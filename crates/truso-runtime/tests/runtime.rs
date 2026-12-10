@@ -478,3 +478,40 @@ async fn duplicate_result_is_journaled_as_ignored() {
     assert_eq!(outs.len(), 1, "the duplicate result emitted an output");
     stop(node).await;
 }
+
+#[tokio::test]
+async fn llm_result_goes_to_the_partition_of_its_intent() {
+    let (cfg, name, client) = setup("llm-placement").await;
+    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
+    // A command produced with another partitioner: not where murmur2 puts the key.
+    let agent = "chat-1";
+    let placed = (partition_for(agent, PARTITIONS) + 1) % PARTITIONS;
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let payload = serde_json::to_vec(&ask("hi")).unwrap();
+    let (partition, _) = producer
+        .send_to_partition(placed, agent, &payload, &[])
+        .await
+        .unwrap();
+    assert_eq!(partition, placed);
+
+    let outs = client.outputs::<echo_llm::Output>(1, T).await;
+    assert_eq!(outs.len(), 1, "the agent never got its answer");
+    assert_eq!(outs[0].2.answer, "echo: hi");
+    stop(node).await;
+
+    let records = timeout(T, JournalReader::read_partition(&cfg, &name, placed, 0))
+        .await
+        .expect("journal read did not reach the end")
+        .unwrap();
+    let mut cell = AgentCell::<EchoLlm>::default();
+    let mut journal = Vec::new();
+    for (_, env) in records.into_iter().filter(|(_, e)| e.agent_id == agent) {
+        apply_journal(&mut cell, &env).unwrap();
+        journal.push(env);
+    }
+    assert_eq!(count_kind(&journal, Kind::LlmResult), 1);
+    assert_eq!(count_kind(&journal, Kind::OutputEmitted), 1);
+    assert!(cell.pending_calls.is_empty(), "the call is still pending");
+    let all = read_all_journal(&cfg, &name, PARTITIONS).await;
+    assert_eq!(count_kind(&all, Kind::DuplicateResultIgnored), 0);
+}

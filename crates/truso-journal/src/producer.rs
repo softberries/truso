@@ -33,9 +33,35 @@ impl CommandProducer {
 
     /// Sends a command keyed by `agent_id` with the given headers (for example
     /// `truso-kind`, `truso-codec`, `truso-call-id`, `truso-command-id`) and
-    /// returns the partition and offset it was written to.
+    /// returns the partition and offset it was written to. The partition is
+    /// [`partition_for`] of the key.
     pub async fn send(
         &self,
+        agent_id: &str,
+        payload: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(i32, i64), JournalError> {
+        self.send_record(None, agent_id, payload, headers).await
+    }
+
+    /// Like [`CommandProducer::send`], but writes to `partition` whatever the
+    /// key hashes to. For records that must land where an agent's journal
+    /// already is, such as an LLM result sent to the partition of its intent.
+    pub async fn send_to_partition(
+        &self,
+        partition: i32,
+        agent_id: &str,
+        payload: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(i32, i64), JournalError> {
+        self.send_record(Some(partition), agent_id, payload, headers)
+            .await
+    }
+
+    /// Sends one record, to `partition` if given, else to the partitioner's choice.
+    async fn send_record(
+        &self,
+        partition: Option<i32>,
         agent_id: &str,
         payload: &[u8],
         headers: &[(&str, &str)],
@@ -49,10 +75,13 @@ impl CommandProducer {
                 })
             },
         );
-        let record = FutureRecord::to(&self.topic)
+        let mut record = FutureRecord::to(&self.topic)
             .key(agent_id)
             .payload(payload)
             .headers(owned);
+        if let Some(p) = partition {
+            record = record.partition(p);
+        }
         let delivery = self
             .producer
             .send(record, QUEUE_TIMEOUT)

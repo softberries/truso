@@ -113,7 +113,7 @@ impl<A: Agent> Runner<A> {
             Ok((state, pending)) => {
                 self.parts.insert(p, state);
                 for (agent_id, effect) in pending {
-                    self.hand_off(&agent_id, effect);
+                    self.hand_off(&agent_id, p, effect);
                 }
                 Ok(())
             }
@@ -178,7 +178,7 @@ impl<A: Agent> Runner<A> {
             })?;
         }
         for effect in out.effects {
-            self.hand_off(&agent_id, effect);
+            self.hand_off(&agent_id, p, effect);
         }
         Ok(())
     }
@@ -195,17 +195,19 @@ impl<A: Agent> Runner<A> {
         self.fenced.insert(p);
     }
 
-    /// Hands on a durable effect for execution, without waiting for it.
-    /// Called for the effects of every committed step and for the effects
-    /// found pending at recovery.
-    fn hand_off(&mut self, agent_id: &AgentId, effect: EffectRequest) {
+    /// Hands on a durable effect of `agent_id`, journaled in partition
+    /// `partition`, for execution, without waiting for it. Called for the
+    /// effects of every committed step and for the effects found pending at
+    /// recovery; a result goes back to `partition`.
+    fn hand_off(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
         tracing::debug!(
             agent_type = self.config.name,
             agent = %agent_id,
+            partition,
             ?effect,
             "dispatching effect"
         );
-        self.dispatcher.dispatch(agent_id, effect);
+        self.dispatcher.dispatch(agent_id, partition, effect);
     }
 }
 

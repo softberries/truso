@@ -2,7 +2,10 @@
 //!
 //! An LLM call runs in its own task, so the processing loop never waits for
 //! it. Its response goes back to the agent as an `llm_result` command on the
-//! agent type's commands topic, where `step` journals it. A call is executed
+//! agent type's commands topic, in the partition the call's intent was
+//! journaled in (not the partition the agent id hashes to, which differs if
+//! the agent's commands were produced with another partitioner), where `step`
+//! journals it. A call is executed
 //! at least once: a call still pending when a partition is recovered is run
 //! again, and `step` ignores any result after the first.
 
@@ -70,9 +73,10 @@ impl Dispatcher {
         })
     }
 
-    /// Starts executing `effect` for `agent_id` and returns without waiting
-    /// for it. A call already running in this process is not started again.
-    pub fn dispatch(&mut self, agent_id: &AgentId, effect: EffectRequest) {
+    /// Starts executing `effect` for `agent_id`, whose intent is journaled in
+    /// `partition`, and returns without waiting for it. The result is sent to
+    /// that partition. A call already running in this process is not started again.
+    pub fn dispatch(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
         self.reap();
         let EffectRequest::Llm { call_id, request } = effect;
         let Some(llm) = self.llm.clone() else {
@@ -106,7 +110,7 @@ impl Dispatcher {
         self.tasks.spawn(
             async move {
                 let _guard = guard;
-                run_llm_call(&llm, &agent_id, &call_id, &request).await;
+                run_llm_call(&llm, &agent_id, partition, &call_id, &request).await;
             }
             .instrument(span),
         );
@@ -122,9 +126,16 @@ impl Dispatcher {
     }
 }
 
-/// Runs one LLM call and sends its response to the agent. On failure the
-/// call is left pending: it is run again at the next recovery.
-async fn run_llm_call(llm: &LlmExecutor, agent_id: &AgentId, call_id: &CallId, req: &LlmRequest) {
+/// Runs one LLM call and sends its response to the agent, in commands
+/// partition `partition`. On failure the call is left pending: it is run
+/// again at the next recovery.
+async fn run_llm_call(
+    llm: &LlmExecutor,
+    agent_id: &AgentId,
+    partition: i32,
+    call_id: &CallId,
+    req: &LlmRequest,
+) {
     let response = match complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await {
         Ok(r) => r,
         Err(e) => {
@@ -134,7 +145,8 @@ async fn run_llm_call(llm: &LlmExecutor, agent_id: &AgentId, call_id: &CallId, r
     };
     let sent = llm
         .producer
-        .send(
+        .send_to_partition(
+            partition,
             agent_id.as_str(),
             response.text.as_bytes(),
             &[

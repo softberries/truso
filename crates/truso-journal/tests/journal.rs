@@ -498,6 +498,31 @@ async fn key_partition_matches_java_murmur2() {
 }
 
 #[tokio::test]
+async fn send_to_partition_ignores_the_key_hash() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("explicit"));
+    ensure_topics(&cfg, &name, 4).await.unwrap();
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let other = (partition_for("acct-1", 4) + 1) % 4;
+    let (partition, _) = producer
+        .send_to_partition(
+            other,
+            "acct-1",
+            b"{}",
+            &[(truso_journal::headers::KIND, "x")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(partition, other);
+    let records = JournalReader::read_commands(&cfg, &name, other)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].agent_id, "acct-1");
+    assert_eq!(records[0].kind, "x");
+}
+
+#[tokio::test]
 async fn output_tail_sees_committed_outputs_only() {
     let k = kafka().await;
     let (cfg, name) = (k.config(), k.unique_name("outputs"));
