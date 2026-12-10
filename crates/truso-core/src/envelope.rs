@@ -79,6 +79,82 @@ mod tests {
         assert!(e.command_id.is_none() && e.encryption.is_none());
     }
 
+    /// Wire bytes of [`golden_envelope`], generated once from this code and
+    /// hard-coded. The journal keeps records for years: if this test fails,
+    /// the envelope's wire format changed and old journals may not decode.
+    const GOLDEN_HEX: &str = concat!(
+        "080112076167656e742d31182a20052a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d2093080d095ffbc313a10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aa4208bbbbbbbbbbbbbbbb4a0568656c6c6f5204746578745a05636d642d3762",
+        "220a056b65792d31120b6165732d3235362d67636d1a0ccccccccccccccccccc",
+        "cccccc6a0663616c6c2d39",
+    );
+
+    fn golden_envelope() -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq: 42,
+            kind: Kind::LlmResult as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_234,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            trace_id: vec![0xaa; 16],
+            span_id: vec![0xbb; 8],
+            payload: b"hello".to_vec(),
+            payload_codec: "text".into(),
+            command_id: Some("cmd-7".into()),
+            encryption: Some(Encryption {
+                key_id: "key-1".into(),
+                algorithm: "aes-256-gcm".into(),
+                nonce: vec![0xcc; 12],
+            }),
+            call_id: Some("call-9".into()),
+        }
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn golden_bytes_decode_to_the_expected_envelope() {
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_HEX)).unwrap();
+        assert_eq!(decoded, golden_envelope());
+        assert_eq!(decoded.kind(), Kind::LlmResult);
+        assert_eq!(decoded.command_id.as_deref(), Some("cmd-7"));
+        assert_eq!(decoded.call_id.as_deref(), Some("call-9"));
+        assert_eq!(decoded.cause.unwrap().offset, 1_234);
+        assert_eq!(decoded.encryption.unwrap().algorithm, "aes-256-gcm");
+    }
+
+    #[test]
+    fn expected_envelope_encodes_to_the_golden_bytes() {
+        assert_eq!(to_hex(&golden_envelope().encode_to_vec()), GOLDEN_HEX);
+    }
+
+    #[test]
+    fn kind_wire_values_are_pinned() {
+        assert_eq!(Kind::Unspecified as i32, 0);
+        assert_eq!(Kind::InputReceived as i32, 1);
+        assert_eq!(Kind::InputRejected as i32, 2);
+        assert_eq!(Kind::Event as i32, 3);
+        assert_eq!(Kind::LlmIntent as i32, 4);
+        assert_eq!(Kind::LlmResult as i32, 5);
+        assert_eq!(Kind::DuplicateResultIgnored as i32, 6);
+        assert_eq!(Kind::OutputEmitted as i32, 7);
+    }
+
     #[test]
     fn kind_accessor_returns_typed_variants() {
         let e = sample_envelope("a", 1, vec![]);
