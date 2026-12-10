@@ -57,7 +57,15 @@ impl TxnWriter {
         let mut c = cfg.client_config();
         c.set("transactional.id", format!("truso.{name}.{partition}"))
             .set("enable.idempotence", "true")
-            .set("partitioner", "murmur2_random");
+            .set("partitioner", "murmur2_random")
+            // Latency, not guarantees (measured in docs/notes/m0.md):
+            // send_offsets_to_transaction took a median 108 ms per command
+            // with the default 100 ms retry backoff, and 15 ms with this one.
+            .set("retry.backoff.ms", "10")
+            // The records of a step are sent at once, so they are usually
+            // delivered before commit_transaction's flush, which otherwise
+            // waits in steps of 100 ms.
+            .set("linger.ms", "0");
         let producer: Arc<TxnProducer> = Arc::new(c.create().map_err(kafka)?);
         let p = Arc::clone(&producer);
         blocking(move || {
