@@ -1,14 +1,21 @@
 //! Connection settings shared by every Kafka client.
 
+use std::fmt;
+
 use rdkafka::ClientConfig;
 
 use crate::JournalError;
 
 /// Environment variable holding the Kafka bootstrap servers.
 const BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
+/// What `Debug` prints in place of an override value.
+const REDACTED: &str = "<redacted>";
 
 /// How to reach the Kafka cluster.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` output names the override keys but never their values, which
+/// may be secrets such as `sasl.password`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct KafkaConfig {
     /// Comma-separated `host:port` list (`bootstrap.servers`).
     pub bootstrap_servers: String,
@@ -37,5 +44,43 @@ impl KafkaConfig {
             c.set(k, v);
         }
         c
+    }
+}
+
+impl fmt::Debug for KafkaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let overrides: Vec<(&str, &str)> = self
+            .overrides
+            .iter()
+            .map(|(k, _)| (k.as_str(), REDACTED))
+            .collect();
+        f.debug_struct("KafkaConfig")
+            .field("bootstrap_servers", &self.bootstrap_servers)
+            .field("overrides", &overrides)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_override_keys_but_redacts_their_values() {
+        let cfg = KafkaConfig {
+            bootstrap_servers: "broker:9092".into(),
+            overrides: vec![
+                ("sasl.password".into(), "hunter2".into()),
+                ("security.protocol".into(), "SASL_SSL".into()),
+            ],
+        };
+        let out = format!("{cfg:?}");
+        assert!(out.contains("broker:9092"), "{out}");
+        assert!(out.contains("sasl.password"), "{out}");
+        assert!(out.contains("security.protocol"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("SASL_SSL"), "{out}");
+        assert_eq!(out.matches(REDACTED).count(), 2, "{out}");
+        assert!(!format!("{cfg:#?}").contains("hunter2"));
     }
 }
