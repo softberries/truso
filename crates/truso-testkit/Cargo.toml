@@ -1,0 +1,15 @@
+[package]
+name = "truso-testkit"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "In-memory harness for unit-testing Truso agents without Kafka"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+truso-core = { version = "0.0.0", path = "../truso-core" }

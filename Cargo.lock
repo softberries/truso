@@ -108,12 +108,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "counter"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "truso-core",
+ "truso-testkit",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "echo-llm"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "truso-core",
+ "truso-testkit",
 ]
 
 [[package]]
@@ -678,6 +697,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "truso-testkit"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "truso-core",
 ]
 
 [[package]]
