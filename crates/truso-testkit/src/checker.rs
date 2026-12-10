@@ -1,0 +1,656 @@
+//! Checks the committed history of an agent type for lost, duplicated or
+//! out-of-order records.
+//!
+//! The invariants checked (numbered as in the M0 plan):
+//!
+//! - **C1** Every agent's journal seqs are contiguous from 1.
+//! - **C2** Every command below the consumer group's committed offset is
+//!   journaled exactly once as an input: one `InputReceived`, `InputRejected`
+//!   or `DuplicateResultIgnored` record caused by it.
+//! - **C3** Every `LlmResult` answers an `LlmIntent` of the same agent, and no
+//!   intent has more than one `LlmResult`. An intent with no result is allowed:
+//!   the call may still be pending.
+//! - **C6** Every `OutputEmitted` record has exactly one output record with the
+//!   same agent, seq and payload, and every output record has its `OutputEmitted`.
+//!
+//! C4 (state equals the fold of the journal) is checked by tests against a
+//! model; C5 belongs to M2.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use truso_core::{Envelope, Kind};
+use truso_journal::{CommandRecord, JournalError, JournalReader, KafkaConfig, OutputMessage};
+
+/// One broken invariant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Violation {
+    /// C1: the agent's journal skips or repeats a seq.
+    SeqGap {
+        /// The agent.
+        agent: String,
+        /// Seq that should have come next.
+        expected: u64,
+        /// Seq found instead.
+        found: u64,
+    },
+    /// C2: a committed command has no input record (it was lost).
+    CommandWithoutInput {
+        /// Commands partition.
+        partition: i32,
+        /// Command offset.
+        offset: i64,
+    },
+    /// C2: a committed command has more than one input record (it was processed again).
+    CommandWithMultipleInputs {
+        /// Commands partition.
+        partition: i32,
+        /// Command offset.
+        offset: i64,
+        /// Number of input records found.
+        count: usize,
+    },
+    /// C3: an `LlmResult` record has no `LlmIntent` with its call id.
+    ResultWithoutIntent {
+        /// The agent.
+        agent: String,
+        /// The call id of the result (empty if the record has none).
+        call_id: String,
+    },
+    /// C3: an LLM call has more than one `LlmResult` record.
+    IntentWithMultipleResults {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+        /// Number of `LlmResult` records found.
+        count: usize,
+    },
+    /// C6: the `OutputEmitted` record and the outputs topic disagree for this
+    /// agent and seq: the output is missing, duplicated, has another payload,
+    /// or has no `OutputEmitted` record.
+    OutputMismatch {
+        /// The agent.
+        agent: String,
+        /// The seq of the output.
+        seq: u64,
+    },
+}
+
+/// What [`JournalChecker::check`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Every violation found; empty if the history is clean.
+    pub violations: Vec<Violation>,
+}
+
+impl CheckReport {
+    /// Panics, listing the violations, unless there are none.
+    ///
+    /// # Panics
+    ///
+    /// If any violation was found.
+    pub fn assert_clean(&self) {
+        assert!(
+            self.violations.is_empty(),
+            "{} journal invariant violations: {:#?}",
+            self.violations.len(),
+            self.violations
+        );
+    }
+}
+
+/// Reads an agent type's committed history from Kafka and checks C1, C2, C3 and C6.
+pub struct JournalChecker;
+
+impl JournalChecker {
+    /// Reads commands, journal and outputs for `name` and checks C1, C2, C3, C6.
+    ///
+    /// Reads committed records only (`read_committed`). Run it once the
+    /// history is quiet: commands that arrive while it reads are checked only
+    /// if their offset was committed before the committed offsets were read.
+    pub async fn check(
+        cfg: &KafkaConfig,
+        name: &str,
+        partitions: i32,
+    ) -> Result<CheckReport, JournalError> {
+        let mut history = History::default();
+        // Offsets first: every command below them is already in the journal,
+        // because the journal records and the offset commit in one transaction.
+        for (p, offset) in
+            (0..partitions).zip(JournalReader::committed_offsets(cfg, name, partitions).await?)
+        {
+            if let Some(o) = offset {
+                history.committed.insert(p, o);
+            }
+        }
+        for p in 0..partitions {
+            history
+                .commands
+                .extend(JournalReader::read_commands(cfg, name, p).await?);
+            history.journal.extend(
+                JournalReader::read_partition(cfg, name, p, 0)
+                    .await?
+                    .into_iter()
+                    .map(|(_, env)| env),
+            );
+            history
+                .outputs
+                .extend(JournalReader::read_outputs(cfg, name, p).await?);
+        }
+        Ok(check_history(&history))
+    }
+}
+
+/// The committed history of one agent type, as read from Kafka.
+#[derive(Clone, Debug, Default)]
+struct History {
+    /// Every command record, in (partition, offset) order.
+    commands: Vec<CommandRecord>,
+    /// The consumer group's committed offset (the next offset to consume),
+    /// per commands partition; absent if nothing was committed.
+    committed: BTreeMap<i32, i64>,
+    /// Every committed journal record, in (partition, offset) order.
+    journal: Vec<Envelope>,
+    /// Every committed output record.
+    outputs: Vec<OutputMessage>,
+}
+
+/// Checks `history`; pure, so it is tested on hand-built histories.
+fn check_history(history: &History) -> CheckReport {
+    let mut violations = Vec::new();
+    check_seqs(&history.journal, &mut violations);
+    check_inputs(history, &mut violations);
+    check_llm_results(&history.journal, &mut violations);
+    check_outputs(history, &mut violations);
+    CheckReport { violations }
+}
+
+/// C1: per agent, seqs in journal order are 1, 2, 3, ...
+fn check_seqs(journal: &[Envelope], violations: &mut Vec<Violation>) {
+    let mut expected: BTreeMap<&str, u64> = BTreeMap::new();
+    for env in journal {
+        let next = expected.entry(env.agent_id.as_str()).or_insert(1);
+        if env.seq != *next {
+            violations.push(Violation::SeqGap {
+                agent: env.agent_id.clone(),
+                expected: *next,
+                found: env.seq,
+            });
+        }
+        // Continue from the record found, so one gap is reported once.
+        *next = env.seq + 1;
+    }
+}
+
+/// C2: each committed command has exactly one input record of its agent.
+fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
+    let mut inputs: BTreeMap<(i32, i64, &str), usize> = BTreeMap::new();
+    for env in &history.journal {
+        let is_input = matches!(
+            env.kind(),
+            Kind::InputReceived | Kind::InputRejected | Kind::DuplicateResultIgnored
+        );
+        if let (true, Some(cause)) = (is_input, &env.cause) {
+            *inputs
+                .entry((cause.partition, cause.offset, env.agent_id.as_str()))
+                .or_default() += 1;
+        }
+    }
+    for cmd in &history.commands {
+        let committed = history.committed.get(&cmd.partition).copied();
+        if !committed.is_some_and(|next| cmd.offset < next) {
+            continue;
+        }
+        let key = (cmd.partition, cmd.offset, cmd.agent_id.as_str());
+        match inputs.get(&key).copied().unwrap_or(0) {
+            1 => {}
+            0 => violations.push(Violation::CommandWithoutInput {
+                partition: cmd.partition,
+                offset: cmd.offset,
+            }),
+            count => violations.push(Violation::CommandWithMultipleInputs {
+                partition: cmd.partition,
+                offset: cmd.offset,
+                count,
+            }),
+        }
+    }
+}
+
+/// C3: every `LlmResult` has an intent, and no intent has two results.
+fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
+    let call = |env: &Envelope| {
+        (
+            env.agent_id.clone(),
+            env.call_id.clone().unwrap_or_default(),
+        )
+    };
+    let intents: BTreeSet<(String, String)> = journal
+        .iter()
+        .filter(|e| e.kind() == Kind::LlmIntent)
+        .map(call)
+        .collect();
+    let mut results: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for env in journal.iter().filter(|e| e.kind() == Kind::LlmResult) {
+        *results.entry(call(env)).or_default() += 1;
+    }
+    for ((agent, call_id), count) in results {
+        if !intents.contains(&(agent.clone(), call_id.clone())) {
+            violations.push(Violation::ResultWithoutIntent { agent, call_id });
+        } else if count > 1 {
+            violations.push(Violation::IntentWithMultipleResults {
+                agent,
+                call_id,
+                count,
+            });
+        }
+    }
+}
+
+/// C6: `OutputEmitted` records and output records match one to one.
+fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
+    let emitted: BTreeMap<(&str, u64), &[u8]> = history
+        .journal
+        .iter()
+        .filter(|e| e.kind() == Kind::OutputEmitted)
+        .map(|e| ((e.agent_id.as_str(), e.seq), e.payload.as_slice()))
+        .collect();
+    let mut published: BTreeMap<(&str, u64), Vec<&[u8]>> = BTreeMap::new();
+    for out in &history.outputs {
+        published
+            .entry((out.agent_id.as_str(), out.seq))
+            .or_default()
+            .push(&out.payload);
+    }
+    let mut mismatched = BTreeSet::new();
+    for (key, payload) in &emitted {
+        if published.get(key).map(Vec::as_slice) != Some(&[*payload][..]) {
+            mismatched.insert(*key);
+        }
+    }
+    mismatched.extend(published.keys().filter(|k| !emitted.contains_key(*k)));
+    violations.extend(
+        mismatched
+            .into_iter()
+            .map(|(agent, seq)| Violation::OutputMismatch {
+                agent: agent.to_owned(),
+                seq,
+            }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truso_core::Cause;
+
+    const COMMANDS: &str = "truso.t.commands";
+
+    /// Builds histories the way the runtime writes them.
+    #[derive(Default)]
+    struct Builder {
+        h: History,
+        next_seq: BTreeMap<String, u64>,
+    }
+
+    impl Builder {
+        /// Appends a command for `agent` to `partition` and returns its offset.
+        fn command(
+            &mut self,
+            partition: i32,
+            agent: &str,
+            kind: &str,
+            call_id: Option<&str>,
+        ) -> i64 {
+            let offset = self
+                .h
+                .commands
+                .iter()
+                .filter(|c| c.partition == partition)
+                .count() as i64;
+            self.h.commands.push(CommandRecord {
+                agent_id: agent.into(),
+                payload: b"{}".to_vec(),
+                kind: kind.into(),
+                codec: "json".into(),
+                call_id: call_id.map(Into::into),
+                command_id: None,
+                partition,
+                offset,
+                timestamp_ms: 1,
+            });
+            offset
+        }
+
+        /// Appends a journal record of `agent` caused by command `offset`; returns its seq.
+        fn record(
+            &mut self,
+            partition: i32,
+            offset: i64,
+            agent: &str,
+            kind: Kind,
+            call_id: Option<&str>,
+            payload: &[u8],
+        ) -> u64 {
+            let seq = self.next_seq.entry(agent.into()).or_insert(1);
+            let this = *seq;
+            *seq += 1;
+            self.h.journal.push(Envelope {
+                schema_version: 1,
+                agent_id: agent.into(),
+                seq: this,
+                kind: kind as i32,
+                cause: Some(Cause {
+                    topic: COMMANDS.into(),
+                    partition,
+                    offset,
+                }),
+                payload: payload.to_vec(),
+                payload_codec: "json".into(),
+                call_id: call_id.map(Into::into),
+                ..Default::default()
+            });
+            this
+        }
+
+        /// A record and its output, as one accepted counter command writes them.
+        fn output(&mut self, partition: i32, offset: i64, agent: &str, payload: &[u8]) {
+            let seq = self.record(partition, offset, agent, Kind::OutputEmitted, None, payload);
+            self.h.outputs.push(OutputMessage {
+                agent_id: agent.into(),
+                seq,
+                payload: payload.to_vec(),
+                codec: "json".into(),
+                partition,
+                offset: self.h.outputs.len() as i64,
+            });
+        }
+
+        /// One accepted counter command: InputReceived, Event, OutputEmitted + output.
+        fn add(&mut self, partition: i32, agent: &str, value: i64) -> i64 {
+            let o = self.command(partition, agent, "command", None);
+            self.record(partition, o, agent, Kind::InputReceived, None, b"{}");
+            self.record(partition, o, agent, Kind::Event, None, b"{}");
+            self.output(
+                partition,
+                o,
+                agent,
+                format!("{{\"value\":{value}}}").as_bytes(),
+            );
+            o
+        }
+
+        /// Marks every command so far as committed.
+        fn commit_all(&mut self) {
+            for c in &self.h.commands {
+                let next = self.h.committed.entry(c.partition).or_insert(0);
+                *next = (*next).max(c.offset + 1);
+            }
+        }
+
+        /// Every command committed, then checked.
+        fn check(mut self) -> CheckReport {
+            self.commit_all();
+            check_history(&self.h)
+        }
+    }
+
+    /// Two agents on two partitions, three commands each.
+    fn clean() -> Builder {
+        let mut b = Builder::default();
+        for v in 1..=3 {
+            b.add(0, "a", v);
+            b.add(1, "b", v);
+        }
+        b
+    }
+
+    #[test]
+    fn clean_history_has_no_violations() {
+        clean().check().assert_clean();
+    }
+
+    #[test]
+    fn detects_seq_gap() {
+        let mut b = Builder::default();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        b.record(0, o, "a", Kind::Event, None, b"{}");
+        // Seq 3 is lost: the next record carries seq 4.
+        b.next_seq.insert("a".into(), 4);
+        b.record(0, o, "a", Kind::Event, None, b"{}");
+        assert_eq!(
+            b.check().violations,
+            [Violation::SeqGap {
+                agent: "a".into(),
+                expected: 3,
+                found: 4
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_repeated_seq() {
+        let mut b = clean();
+        // A record written again with a seq already used.
+        let dup = b.h.journal[0].clone();
+        b.h.journal.push(dup);
+        assert_eq!(
+            b.check().violations,
+            [
+                Violation::SeqGap {
+                    agent: "a".into(),
+                    expected: 10,
+                    found: 1
+                },
+                Violation::CommandWithMultipleInputs {
+                    partition: 0,
+                    offset: 0,
+                    count: 2
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_duplicated_command() {
+        let mut b = clean();
+        // Command a@0/1 processed a second time, with fresh seqs.
+        b.record(0, 1, "a", Kind::InputReceived, None, b"{}");
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: 1,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_lost_command() {
+        let mut b = Builder::default();
+        b.add(0, "a", 1);
+        // Offset 1 is committed but never journaled.
+        b.command(0, "a", "command", None);
+        b.add(0, "a", 2);
+        // Committed offset 3: offsets 0, 1 and 2 were consumed.
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithoutInput {
+                partition: 0,
+                offset: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn commands_at_or_above_the_committed_offset_are_not_checked() {
+        let mut b = clean();
+        b.commit_all();
+        // Arrived after the last commit; not processed yet.
+        b.command(0, "a", "command", None);
+        let h = b.h;
+        check_history(&h).assert_clean();
+    }
+
+    #[test]
+    fn rejected_and_ignored_inputs_count_as_journaled() {
+        let mut b = clean();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"bad");
+        let o = b.command(0, "a", "llm_result", Some("a:99"));
+        b.record(0, o, "a", Kind::DuplicateResultIgnored, Some("a:99"), b"x");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn input_of_another_agent_does_not_count() {
+        let mut b = Builder::default();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "b", Kind::InputReceived, None, b"{}");
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithoutInput {
+                partition: 0,
+                offset: 0
+            }]
+        );
+    }
+
+    /// An Ask that records an intent, then its result arriving as a command.
+    fn ask_and_answer(b: &mut Builder, agent: &str) -> (String, i64) {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let call_id = format!("{agent}:{}", b.next_seq[agent]);
+        b.record(0, o, agent, Kind::LlmIntent, Some(&call_id), b"{}");
+        let r = b.command(0, agent, "llm_result", Some(&call_id));
+        b.record(0, r, agent, Kind::InputReceived, Some(&call_id), b"x");
+        b.record(0, r, agent, Kind::LlmResult, Some(&call_id), b"x");
+        b.record(0, r, agent, Kind::Event, None, b"{}");
+        b.output(0, r, agent, b"{\"answer\":\"x\"}");
+        (call_id, r)
+    }
+
+    #[test]
+    fn llm_call_with_one_result_and_a_pending_call_are_clean() {
+        let mut b = Builder::default();
+        let (call_id, _) = ask_and_answer(&mut b, "e");
+        // The result delivered again (at-least-once execution) is ignored.
+        let r = b.command(0, "e", "llm_result", Some(&call_id));
+        b.record(
+            0,
+            r,
+            "e",
+            Kind::DuplicateResultIgnored,
+            Some(&call_id),
+            b"x",
+        );
+        // A call still pending.
+        let o = b.command(0, "e", "command", None);
+        b.record(0, o, "e", Kind::InputReceived, None, b"{}");
+        let pending = format!("e:{}", b.next_seq["e"]);
+        b.record(0, o, "e", Kind::LlmIntent, Some(&pending), b"{}");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn detects_double_result() {
+        let mut b = Builder::default();
+        let (call_id, _) = ask_and_answer(&mut b, "e");
+        // The second result handled instead of ignored.
+        let r = b.command(0, "e", "llm_result", Some(&call_id));
+        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"x");
+        b.record(0, r, "e", Kind::LlmResult, Some(&call_id), b"x");
+        assert_eq!(
+            b.check().violations,
+            [Violation::IntentWithMultipleResults {
+                agent: "e".into(),
+                call_id,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_result_without_intent() {
+        let mut b = Builder::default();
+        let r = b.command(0, "e", "llm_result", Some("e:7"));
+        b.record(0, r, "e", Kind::InputReceived, Some("e:7"), b"x");
+        b.record(0, r, "e", Kind::LlmResult, Some("e:7"), b"x");
+        assert_eq!(
+            b.check().violations,
+            [Violation::ResultWithoutIntent {
+                agent: "e".into(),
+                call_id: "e:7".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_missing_output() {
+        let mut b = clean();
+        // a's third command: OutputEmitted seq 9 with no output record.
+        let lost =
+            b.h.outputs
+                .iter()
+                .position(|o| o.agent_id == "a" && o.seq == 9)
+                .unwrap();
+        b.h.outputs.remove(lost);
+        assert_eq!(
+            b.check().violations,
+            [Violation::OutputMismatch {
+                agent: "a".into(),
+                seq: 9
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_duplicated_output_and_output_without_record() {
+        let mut b = clean();
+        let mut dup = b.h.outputs[0].clone();
+        dup.offset = 100;
+        b.h.outputs.push(dup.clone());
+        let mut stray = dup;
+        stray.seq = 50;
+        b.h.outputs.push(stray);
+        assert_eq!(
+            b.check().violations,
+            [
+                Violation::OutputMismatch {
+                    agent: "a".into(),
+                    seq: 3
+                },
+                Violation::OutputMismatch {
+                    agent: "a".into(),
+                    seq: 50
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_output_with_another_payload() {
+        let mut b = clean();
+        b.h.outputs[1].payload = b"{\"value\":42}".to_vec();
+        let o = &b.h.outputs[1];
+        let expected = Violation::OutputMismatch {
+            agent: o.agent_id.clone(),
+            seq: o.seq,
+        };
+        assert_eq!(b.check().violations, [expected]);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 journal invariant violations")]
+    fn assert_clean_panics_on_a_violation() {
+        CheckReport {
+            violations: vec![Violation::CommandWithoutInput {
+                partition: 0,
+                offset: 0,
+            }],
+        }
+        .assert_clean();
+    }
+}

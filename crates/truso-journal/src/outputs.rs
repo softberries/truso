@@ -1,6 +1,7 @@
 //! Following the committed outputs of an agent type.
 
 use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::message::BorrowedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 
 use crate::JournalError;
@@ -57,24 +58,28 @@ impl OutputTail {
 
     /// Waits for the next committed output.
     pub async fn next(&mut self) -> Result<OutputMessage, JournalError> {
-        let m = self.consumer.recv().await.map_err(kafka)?;
-        let seq = header_value(&m, HEADER_SEQ)?
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                JournalError::Fatal(format!(
-                    "{} {}/{}: missing or invalid {HEADER_SEQ}",
-                    m.topic(),
-                    m.partition(),
-                    m.offset()
-                ))
-            })?;
-        Ok(OutputMessage {
-            agent_id: record_key(&m)?,
-            seq,
-            payload: m.payload().unwrap_or_default().to_vec(),
-            codec: header_value(&m, HEADER_CODEC)?.unwrap_or_else(|| "json".into()),
-            partition: m.partition(),
-            offset: m.offset(),
-        })
+        output_message(&self.consumer.recv().await.map_err(kafka)?)
     }
+}
+
+/// Decodes an outputs-topic record.
+pub(crate) fn output_message(m: &BorrowedMessage<'_>) -> Result<OutputMessage, JournalError> {
+    let seq = header_value(m, HEADER_SEQ)?
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            JournalError::Fatal(format!(
+                "{} {}/{}: missing or invalid {HEADER_SEQ}",
+                m.topic(),
+                m.partition(),
+                m.offset()
+            ))
+        })?;
+    Ok(OutputMessage {
+        agent_id: record_key(m)?,
+        seq,
+        payload: m.payload().unwrap_or_default().to_vec(),
+        codec: header_value(m, HEADER_CODEC)?.unwrap_or_else(|| "json".into()),
+        partition: m.partition(),
+        offset: m.offset(),
+    })
 }

@@ -151,7 +151,8 @@ impl CommandConsumer {
     }
 }
 
-fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, JournalError> {
+/// Decodes a commands-topic record.
+pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, JournalError> {
     let agent_id = record_key(m)?;
     let header = |name: &str| -> Result<Option<String>, JournalError> { header_value(m, name) };
     Ok(CommandRecord {

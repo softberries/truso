@@ -94,6 +94,26 @@ async fn read_all_journal(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec
     all
 }
 
+/// Every committed output of the agent type, decoded, read to the end of each partition.
+async fn read_all_outputs(
+    cfg: &KafkaConfig,
+    name: &str,
+    partitions: i32,
+) -> Vec<(String, u64, Output)> {
+    let mut all = Vec::new();
+    for p in 0..partitions {
+        let outs = timeout(T, JournalReader::read_outputs(cfg, name, p))
+            .await
+            .expect("outputs read did not reach the end")
+            .unwrap();
+        all.extend(outs.into_iter().map(|o| {
+            let value = serde_json::from_slice(&o.payload).expect("decode output");
+            (o.agent_id, o.seq, value)
+        }));
+    }
+    all
+}
+
 fn count_kind(journal: &[Envelope], kind: Kind) -> usize {
     journal.iter().filter(|e| e.kind() == kind).count()
 }
@@ -143,13 +163,21 @@ async fn restart_does_not_reprocess_committed_commands() {
     assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
     stop(node).await;
 
+    // One more command after the restart: its output proves the node is live
+    // and has processed everything it is going to before it stops.
     let node = start(&cfg, &name);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let outs = client.outputs::<Output>(6, Duration::from_secs(5)).await;
-    assert_eq!(outs.len(), 5, "committed commands were processed again");
+    client.send_json("a1", &add(1)).await;
+    let outs = client.outputs::<Output>(6, T).await;
+    assert_eq!(outs.len(), 6);
     stop(node).await;
+
+    // Read to the end: a reprocessed command would add an output and an input
+    // record, and would push the last value past 6.
+    let outs = read_all_outputs(&cfg, &name, PARTITIONS).await;
+    assert_eq!(outs.len(), 6, "committed commands were processed again");
+    assert_eq!(last_value(&outs, "a1"), 6);
     let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
-    assert_eq!(count_kind(&journal, Kind::InputReceived), 5);
+    assert_eq!(count_kind(&journal, Kind::InputReceived), 6);
 }
 
 #[tokio::test]
@@ -375,10 +403,16 @@ async fn replay_does_not_call_the_llm_again() {
     assert_eq!(llm.calls(), 1);
     stop(node).await;
 
+    // A fresh provider for the restarted node: a second Ask, answered, proves
+    // the node is live and past recovery; only that one call may reach it.
+    let llm = Arc::new(FakeLlm::new());
     let node = start_llm(&cfg, &name, llm.clone());
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(llm.calls(), 1, "a call with a journaled result ran again");
+    client.send_json("chat-1", &ask("again")).await;
+    let outs = client.outputs::<echo_llm::Output>(2, T).await;
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[1].2.answer, "echo: again");
     stop(node).await;
+    assert_eq!(llm.calls(), 1, "a call with a journaled result ran again");
 }
 
 #[tokio::test]

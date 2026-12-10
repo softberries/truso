@@ -1,16 +1,27 @@
-//! Replay: reading the committed records of one journal partition.
+//! Reading committed records of one partition to its end: journal replay, and
+//! read-only views of the commands and outputs topics and of the consumer
+//! group's committed offsets, for checking an agent type's history.
 
-use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::error::KafkaError;
+use std::time::Duration;
+
+use rdkafka::client::{ClientContext, DefaultClientContext};
+use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::message::BorrowedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use truso_core::Envelope;
 
 use crate::JournalError;
 use crate::config::KafkaConfig;
-use crate::error::kafka;
+use crate::consumer::{CommandRecord, command_record};
+use crate::error::{blocking, kafka};
+use crate::outputs::{OutputMessage, output_message};
 use crate::topics::TopicSet;
 
-/// Reads journal partitions for replay.
+/// Timeout of the committed-offsets request.
+const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads partitions of an agent type's topics from a given offset to their end.
 pub struct JournalReader;
 
 impl JournalReader {
@@ -25,36 +36,150 @@ impl JournalReader {
         partition: i32,
         from_offset: i64,
     ) -> Result<Vec<(i64, Envelope)>, JournalError> {
-        let mut c = cfg.client_config();
-        // librdkafka needs a group id to assign partitions; this one never joins
-        // a group and never commits offsets.
-        c.set("group.id", format!("truso.{name}.replay"))
-            .set("isolation.level", "read_committed")
-            .set("enable.partition.eof", "true")
-            .set("enable.auto.commit", "false");
-        let consumer: StreamConsumer = c.create().map_err(kafka)?;
-        let mut tpl = TopicPartitionList::new();
-        tpl.add_partition_offset(
-            &TopicSet::new(name).journal,
-            partition,
-            Offset::Offset(from_offset),
-        )
-        .map_err(kafka)?;
-        consumer.assign(&tpl).map_err(kafka)?;
+        let topic = TopicSet::new(name).journal;
+        read_to_end(cfg, name, &topic, partition, from_offset, |m| {
+            let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
+                JournalError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
+            })?;
+            Ok((m.offset(), env))
+        })
+        .await
+    }
 
-        let mut records = Vec::new();
-        loop {
-            match consumer.recv().await {
-                Ok(m) => {
-                    let env =
-                        Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
-                            JournalError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
-                        })?;
-                    records.push((m.offset(), env));
-                }
-                Err(KafkaError::PartitionEOF(_)) => return Ok(records),
-                Err(e) => return Err(kafka(e)),
-            }
+    /// Reads every record of one commands partition, from the start to its end.
+    pub async fn read_commands(
+        cfg: &KafkaConfig,
+        name: &str,
+        partition: i32,
+    ) -> Result<Vec<CommandRecord>, JournalError> {
+        let topic = TopicSet::new(name).commands;
+        read_to_end(cfg, name, &topic, partition, 0, command_record).await
+    }
+
+    /// Reads every committed record of one outputs partition, from the start to its end.
+    pub async fn read_outputs(
+        cfg: &KafkaConfig,
+        name: &str,
+        partition: i32,
+    ) -> Result<Vec<OutputMessage>, JournalError> {
+        let topic = TopicSet::new(name).outputs;
+        read_to_end(cfg, name, &topic, partition, 0, output_message).await
+    }
+
+    /// The committed offset (the next offset to consume) of consumer group
+    /// `truso.<name>` for commands partitions `0..partitions`, indexed by
+    /// partition; `None` where nothing is committed.
+    ///
+    /// Asks for stable offsets (`read_committed`): an offset still inside an
+    /// open transaction is not returned. Reads only; never joins the group.
+    pub async fn committed_offsets(
+        cfg: &KafkaConfig,
+        name: &str,
+        partitions: i32,
+    ) -> Result<Vec<Option<i64>>, JournalError> {
+        let topic = TopicSet::new(name).commands;
+        let mut c = cfg.client_config();
+        c.set("group.id", format!("truso.{name}"))
+            .set("isolation.level", "read_committed")
+            .set("enable.auto.commit", "false");
+        let consumer: BaseConsumer = c.create().map_err(kafka)?;
+        let mut tpl = TopicPartitionList::new();
+        for p in 0..partitions {
+            tpl.add_partition(&topic, p);
         }
+        let committed = blocking(move || {
+            consumer
+                .committed_offsets(tpl, OFFSETS_TIMEOUT)
+                .map_err(kafka)
+        })
+        .await?;
+        (0..partitions)
+            .map(|p| {
+                let elem = committed.find_partition(&topic, p).ok_or_else(|| {
+                    JournalError::Fatal(format!("no committed offset entry for {topic} {p}"))
+                })?;
+                elem.error().map_err(kafka)?;
+                Ok(match elem.offset() {
+                    Offset::Offset(o) => Some(o),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Reads committed records of `topic` partition `partition` from `from_offset`
+/// to the end, decoding each with `decode`. The end is the last stable offset
+/// (`read_committed`), signalled by partition EOF.
+async fn read_to_end<T>(
+    cfg: &KafkaConfig,
+    name: &str,
+    topic: &str,
+    partition: i32,
+    from_offset: i64,
+    decode: impl Fn(&BorrowedMessage<'_>) -> Result<T, JournalError>,
+) -> Result<Vec<T>, JournalError> {
+    let mut c = cfg.client_config();
+    // librdkafka needs a group id to assign partitions; this one never joins
+    // a group and never commits offsets.
+    c.set("group.id", format!("truso.{name}.replay"))
+        .set("isolation.level", "read_committed")
+        .set("enable.partition.eof", "true")
+        .set("enable.auto.commit", "false");
+    let consumer: StreamConsumer<EndIsNotAnError> =
+        c.create_with_context(EndIsNotAnError).map_err(kafka)?;
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, partition, Offset::Offset(from_offset))
+        .map_err(kafka)?;
+    consumer.assign(&tpl).map_err(kafka)?;
+
+    let mut records = Vec::new();
+    loop {
+        match consumer.recv().await {
+            Ok(m) => records.push(decode(&m)?),
+            Err(KafkaError::PartitionEOF(_)) => return Ok(records),
+            Err(e) => return Err(kafka(e)),
+        }
+    }
+}
+
+/// Client context of a read-to-end consumer. Partition EOF is how such a read
+/// ends, yet librdkafka also reports it as a client-level error, which the
+/// default context logs at ERROR; this context drops it and reports every
+/// other client error as the default context does.
+struct EndIsNotAnError;
+
+impl ClientContext for EndIsNotAnError {
+    fn error(&self, error: KafkaError, reason: &str) {
+        if !is_partition_eof(&error) {
+            DefaultClientContext.error(error, reason);
+        }
+    }
+}
+
+impl ConsumerContext for EndIsNotAnError {}
+
+/// Whether `error` is the end-of-partition signal, in either of the shapes
+/// rdkafka reports it: as a consumer error, or as a client-level error.
+fn is_partition_eof(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::PartitionEOF(_) | KafkaError::Global(RDKafkaErrorCode::PartitionEOF)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_eof_is_recognised_in_both_shapes_and_nothing_else_is() {
+        assert!(is_partition_eof(&KafkaError::PartitionEOF(3)));
+        assert!(is_partition_eof(&KafkaError::Global(
+            RDKafkaErrorCode::PartitionEOF
+        )));
+        assert!(!is_partition_eof(&KafkaError::Global(
+            RDKafkaErrorCode::BrokerTransportFailure
+        )));
     }
 }

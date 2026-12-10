@@ -24,5 +24,6 @@ truso-journal = { version = "0.0.0", path = "../truso-journal" }
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
 echo-llm = { path = "../../examples/echo-llm" }
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
 truso-testkit = { path = "../truso-testkit" }

@@ -1,0 +1,75 @@
+//! A Truso node for the chaos tests: runs the counter and echo-LLM agents,
+//! with a fake LLM and the runtime's fail points compiled in, until Ctrl-C.
+//!
+//! Reads the Kafka connection from `TRUSO_KAFKA_BOOTSTRAP`, the partition
+//! count from `TRUSO_PARTITIONS` (required) and the agent type names from
+//! `TRUSO_COUNTER_NAME` and `TRUSO_ECHO_LLM_NAME` (default `counter` and
+//! `echo-llm`). `TRUSO_FAILPOINT=<name>:<n>` aborts the process on the n-th
+//! hit of fail point `<name>`.
+//!
+//! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
+//! killed with SIGKILL stays a group member until its session expires
+//! (librdkafka's default is 45 s), and no other node gets its partitions
+//! before that; the chaos tests shorten it so that each restart is quick.
+//! librdkafka applies it to every client and warns that producers ignore it.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use counter::Counter;
+use echo_llm::EchoLlm;
+use tracing_subscriber::EnvFilter;
+use truso_effects::FakeLlm;
+use truso_journal::KafkaConfig;
+use truso_runtime::{AgentOptions, Node};
+
+/// Runs the counter and echo-LLM agents until Ctrl-C.
+#[derive(Parser)]
+struct Args {
+    /// Partition count of both agent types' topics.
+    #[arg(long, env = "TRUSO_PARTITIONS")]
+    partitions: i32,
+    /// Agent type name of the counter agent.
+    #[arg(long, env = "TRUSO_COUNTER_NAME", default_value = "counter")]
+    counter_name: String,
+    /// Agent type name of the echo-LLM agent.
+    #[arg(long, env = "TRUSO_ECHO_LLM_NAME", default_value = "echo-llm")]
+    echo_llm_name: String,
+    /// Consumer group session timeout in milliseconds; librdkafka's default if unset.
+    #[arg(long, env = "TRUSO_SESSION_TIMEOUT_MS")]
+    session_timeout_ms: Option<u32>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+    let mut kafka = KafkaConfig::from_env()?;
+    if let Some(ms) = args.session_timeout_ms {
+        // Heartbeats well inside the session, as librdkafka recommends (at most a third).
+        let heartbeat = (ms / 6).max(100);
+        kafka.overrides.extend([
+            ("session.timeout.ms".to_owned(), ms.to_string()),
+            ("heartbeat.interval.ms".to_owned(), heartbeat.to_string()),
+        ]);
+    }
+    let node = Node::builder()
+        .kafka(kafka)
+        .llm(Arc::new(FakeLlm::new()))
+        .register::<Counter>(AgentOptions::new(args.partitions).name(args.counter_name))
+        .register::<EchoLlm>(AgentOptions::new(args.partitions).name(args.echo_llm_name))
+        .build()?;
+    node.run(ctrl_c()).await.context("node failed")?;
+    Ok(())
+}
+
+/// Resolves on Ctrl-C. If the signal handler cannot be installed, reports it
+/// and resolves at once, so the node stops instead of running unstoppable.
+async fn ctrl_c() {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        eprintln!("cannot listen for Ctrl-C: {e}");
+    }
+}
