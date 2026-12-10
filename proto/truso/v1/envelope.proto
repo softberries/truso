@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package truso.v1;
+
+// Journal record envelope: metadata plus an opaque agent payload.
+message Envelope {
+  // Agent payload schema version.
+  uint32 schema_version = 1;
+  // Id of the agent this record belongs to.
+  string agent_id = 2;
+  // Per-agent sequence number; starts at 1 and is contiguous.
+  uint64 seq = 3;
+  // What this record represents.
+  Kind kind = 4;
+  // The command record that caused this journal record.
+  Cause cause = 5;
+  // Arrival timestamp of the causing command, in milliseconds since epoch.
+  int64 timestamp_ms = 6;
+  // Trace id for correlation.
+  bytes trace_id = 7;
+  // Span id for correlation.
+  bytes span_id = 8;
+  // Encoded agent payload.
+  bytes payload = 9;
+  // Name of the codec that encoded the payload.
+  string payload_codec = 10;
+  // Idempotency id of the causing command. Reserved.
+  optional string command_id = 11;
+  // Payload encryption metadata. Reserved.
+  optional Encryption encryption = 12;
+  // Id of the effect call this record relates to.
+  optional string call_id = 13;
+}
+
+// Position of the command record that caused a journal record.
+message Cause {
+  // Command topic.
+  string topic = 1;
+  // Command topic partition.
+  int32 partition = 2;
+  // Offset within the partition.
+  int64 offset = 3;
+}
+
+// Encryption metadata for an envelope payload.
+message Encryption {
+  // Identifier of the key used.
+  string key_id = 1;
+  // Encryption algorithm name.
+  string algorithm = 2;
+  // Nonce used for encryption.
+  bytes nonce = 3;
+}
+
+// Kind of a journal record.
+enum Kind {
+  // Unset; never written.
+  KIND_UNSPECIFIED = 0;
+  // A command was accepted as input.
+  KIND_INPUT_RECEIVED = 1;
+  // A command was rejected.
+  KIND_INPUT_REJECTED = 2;
+  // A domain event produced by the agent.
+  KIND_EVENT = 3;
+  // Intent to call an LLM, recorded before the call.
+  KIND_LLM_INTENT = 4;
+  // Result of an LLM call.
+  KIND_LLM_RESULT = 5;
+  // A result for an already-completed call was ignored.
+  KIND_DUPLICATE_RESULT_IGNORED = 6;
+  // An output was emitted.
+  KIND_OUTPUT_EMITTED = 7;
+}
