@@ -7,6 +7,7 @@ use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::{Offset, TopicPartitionList};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
@@ -197,6 +198,41 @@ async fn committed_records_are_readable_in_order() {
     assert_eq!(seqs, vec![1, 2, 3]);
     assert!(records.windows(2).all(|w| w[0].0 < w[1].0));
     assert_eq!(records[0].1, env(1));
+}
+
+#[tokio::test]
+async fn replay_of_a_truncated_journal_is_an_error() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("truncated"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let (_consumer, group) = group_of(&cfg, &name).await;
+
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    w.begin().unwrap();
+    for seq in 1..=3 {
+        w.append_journal(&env(seq)).unwrap();
+    }
+    w.commit(0, &group).await.unwrap();
+
+    // Delete the first two records: the log now starts at offset 2.
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(&topics.journal, 0, Offset::Offset(2))
+        .unwrap();
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    let elem = deleted.find_partition(&topics.journal, 0).unwrap();
+    elem.error().unwrap();
+    assert_eq!(elem.offset(), Offset::Offset(2), "log start after deletion");
+
+    let result = timeout(WAIT, JournalReader::read_partition(&cfg, &name, 0, 0))
+        .await
+        .expect("replay of a truncated journal must end, not hang");
+    assert!(
+        matches!(result, Err(JournalError::Fatal(_))),
+        "replay from offset 0 below the log start must fail, got {result:?}"
+    );
 }
 
 #[tokio::test]

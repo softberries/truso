@@ -30,6 +30,9 @@ impl JournalReader {
     /// Uses `read_committed`, so the end is the last stable offset: create the
     /// partition's [`crate::TxnWriter`] first, which aborts any transaction a
     /// previous owner left open.
+    ///
+    /// Fails if `from_offset` is not in the partition's log, for example when
+    /// records below it were deleted: a replay never silently skips history.
     pub async fn read_partition(
         cfg: &KafkaConfig,
         name: &str,
@@ -110,7 +113,8 @@ impl JournalReader {
 
 /// Reads committed records of `topic` partition `partition` from `from_offset`
 /// to the end, decoding each with `decode`. The end is the last stable offset
-/// (`read_committed`), signalled by partition EOF.
+/// (`read_committed`), signalled by partition EOF. Fails if `from_offset` is
+/// not in the partition's log.
 async fn read_to_end<T>(
     cfg: &KafkaConfig,
     name: &str,
@@ -122,10 +126,15 @@ async fn read_to_end<T>(
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
+    // `auto.offset.reset=error`: if `from_offset` is outside the log (for
+    // example below the log start of a truncated journal), the read fails
+    // instead of jumping to the end and returning nothing, which would let an
+    // agent restart at seq 1 on top of old history.
     c.set("group.id", format!("truso.{name}.replay"))
         .set("isolation.level", "read_committed")
         .set("enable.partition.eof", "true")
-        .set("enable.auto.commit", "false");
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "error");
     let consumer: StreamConsumer<EndIsNotAnError> =
         c.create_with_context(EndIsNotAnError).map_err(kafka)?;
     let mut tpl = TopicPartitionList::new();
@@ -180,6 +189,9 @@ mod tests {
         )));
         assert!(!is_partition_eof(&KafkaError::Global(
             RDKafkaErrorCode::BrokerTransportFailure
+        )));
+        assert!(!is_partition_eof(&KafkaError::MessageConsumption(
+            RDKafkaErrorCode::AutoOffsetReset
         )));
     }
 }
