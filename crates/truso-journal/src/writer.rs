@@ -58,7 +58,7 @@ impl TxnWriter {
         c.set("transactional.id", format!("truso.{name}.{partition}"))
             .set("enable.idempotence", "true")
             .set("partitioner", "murmur2_random")
-            // Latency, not guarantees (measured in docs/notes/m0.md):
+            // Latency, not guarantees. Measured:
             // send_offsets_to_transaction took a median 108 ms per command
             // with the default 100 ms retry backoff, and 15 ms with this one.
             .set("retry.backoff.ms", "10")
