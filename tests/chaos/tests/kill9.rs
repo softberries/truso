@@ -18,17 +18,17 @@ use truso_journal::{JournalReader, KafkaConfig, OutputMessage, OutputTail, ensur
 use truso_testkit::{CommandClient, JournalChecker, KafkaFixture, ProcessCluster};
 
 const AGENTS: usize = 50;
-const COMMANDS: usize = 5_000;
+/// Commands of the random-point test. Few enough that kills spread over the
+/// whole stream within about ten minutes: every restart costs about 13 s,
+/// and a restarted node commits about 9 commands before it is killed.
+const COMMANDS: usize = 400;
 const PARTITIONS: i32 = 8;
-/// Kills the random-point test makes at least, even if the sender is done sooner.
-const MIN_KILLS: usize = 5;
+/// The random-point test kills nodes until this many commands are committed.
+const KILL_UNTIL: usize = COMMANDS * 95 / 100;
 /// The node binary: `chaos_node`, built with the runtime's fail points.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
 /// Upper bound on any wait for a node or the broker.
 const T: Duration = Duration::from_secs(180);
-/// Upper bound on the final node's work in the random-point test: a node
-/// commits one transaction per command, and measured about 8 commands/s.
-const DRAIN: Duration = Duration::from_secs(1_200);
 /// `SIGABRT`, what `std::process::abort` raises at a fail point.
 const SIGABRT: i32 = 6;
 
@@ -83,7 +83,11 @@ fn cluster(cfg: &KafkaConfig) -> ProcessCluster {
 }
 
 /// A small seeded PRNG (xorshift64*), so a failing run can be replayed.
-struct Rng(u64);
+struct Rng {
+    state: u64,
+    /// The seed this generator started from.
+    seed: u64,
+}
 
 impl Rng {
     /// Seeded from `TRUSO_CHAOS_SEED`, else from the clock; prints the seed.
@@ -98,14 +102,21 @@ impl Rng {
                     .as_nanos() as u64
             });
         eprintln!("{test}: TRUSO_CHAOS_SEED={seed}");
-        Rng(seed | 1)
+        Rng::from_seed(seed)
+    }
+
+    fn from_seed(seed: u64) -> Rng {
+        Rng {
+            state: seed | 1,
+            seed,
+        }
     }
 
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     /// Uniform in `lo..hi`.
@@ -144,21 +155,12 @@ impl OutputCount {
     ///
     /// If that does not happen within `T`.
     async fn wait_for(&mut self, n: usize, what: &str) {
-        self.wait_for_within(n, T, what).await;
-    }
-
-    /// Waits until at least `n` outputs are committed.
-    ///
-    /// # Panics
-    ///
-    /// If that does not happen within `limit`.
-    async fn wait_for_within(&mut self, n: usize, limit: Duration, what: &str) {
-        let reached = tokio::time::timeout(limit, self.count.wait_for(|c| *c >= n))
+        let reached = tokio::time::timeout(T, self.count.wait_for(|c| *c >= n))
             .await
             .is_ok_and(|r| r.is_ok());
         assert!(
             reached,
-            "{what}: {n} outputs not committed within {limit:?} (have {})",
+            "{what}: {n} outputs not committed within {T:?} (have {})",
             self.get()
         );
     }
@@ -236,7 +238,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     // Sends COMMANDS Adds to random agents, recording the expected sum per agent.
     let sender = {
         let client = CommandClient::new(cfg.clone(), &names.counter);
-        let mut rng = Rng(rng.next() | 1);
+        let mut rng = Rng::from_seed(rng.next());
         tokio::spawn(async move {
             let mut model = BTreeMap::new();
             for _ in 0..COMMANDS {
@@ -248,26 +250,32 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     };
 
     // Starts a node, waits until it commits an output, lets it run for a
-    // random 200..1500 ms, kills it with SIGKILL; repeats while the sender
-    // runs, and at least MIN_KILLS times while work is left.
-    let mut kills = 0;
-    while (!sender.is_finished() || kills < MIN_KILLS) && outputs.get() < COMMANDS {
+    // random 200..1500 ms, kills it with SIGKILL; repeats until the stream is
+    // nearly drained, so kills land across the whole stream. Records how many
+    // outputs were committed at each kill.
+    let mut kills_at = Vec::new();
+    while outputs.get() < KILL_UNTIL {
         let before = outputs.get();
         let node = cluster.spawn(&names.env());
         outputs.wait_for(before + 1, "restarted node").await;
         tokio::time::sleep(Duration::from_millis(rng.range(200, 1500))).await;
         cluster.kill9(node);
-        kills += 1;
+        kills_at.push(outputs.get());
     }
     let mut model = sender.await.unwrap();
+    eprintln!(
+        "kill9_at_random_points: TRUSO_CHAOS_SEED={}: {} kills at committed outputs {kills_at:?}",
+        rng.seed,
+        kills_at.len()
+    );
+    assert!(
+        kills_at.iter().any(|n| *n > COMMANDS / 2),
+        "no kill after half of the commands were processed: {kills_at:?}"
+    );
 
     // A final node finishes the work, then proves it is live with one more command.
-    let before_final = outputs.get();
     let _node = cluster.spawn(&names.env());
-    outputs.wait_for(before_final + 1, "final node").await;
-    let (drain_from, drain_started) = (outputs.get(), Instant::now());
-    outputs.wait_for_within(COMMANDS, DRAIN, "final node").await;
-    let drain_rate = (COMMANDS - drain_from) as f64 / drain_started.elapsed().as_secs_f64();
+    outputs.wait_for(COMMANDS, "final node").await;
     let client = CommandClient::new(cfg.clone(), &names.counter);
     add(&client, &mut model, "agent-0", 1).await;
     outputs
@@ -276,9 +284,9 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
 
     assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
     eprintln!(
-        "kill9_at_random_points: {} commands, {kills} kills, {before_final} committed before \
-         the final node, final node {drain_rate:.1} commands/s, {:.1} s",
+        "kill9_at_random_points: {} commands, {} kills, {:.1} s",
         COMMANDS + 1,
+        kills_at.len(),
         started.elapsed().as_secs_f64()
     );
 }

@@ -22,7 +22,8 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 /// `node-<n>.log` in [`ProcessCluster::log_dir`].
 ///
 /// Dropping the cluster kills (SIGKILL) and reaps every node still running, so
-/// a failing test leaves no stray processes.
+/// a failing test leaves no stray processes, and removes the log directory
+/// unless a panic is in progress.
 pub struct ProcessCluster {
     binary: PathBuf,
     bootstrap_servers: String,
@@ -66,7 +67,9 @@ impl ProcessCluster {
         }
     }
 
-    /// Directory holding the nodes' logs. It is kept after the cluster is dropped.
+    /// Directory holding the nodes' logs. Dropping the cluster removes it,
+    /// unless the thread is panicking (a failing test): then it is kept and
+    /// its path printed.
     pub fn log_dir(&self) -> &Path {
         &self.log_dir
     }
@@ -138,6 +141,11 @@ impl Drop for ProcessCluster {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if std::thread::panicking() {
+            eprintln!("node logs kept in {}", self.log_dir.display());
+        } else if let Err(e) = std::fs::remove_dir_all(&self.log_dir) {
+            eprintln!("cannot remove node logs {}: {e}", self.log_dir.display());
+        }
     }
 }
 
@@ -166,11 +174,11 @@ mod tests {
         c
     }
 
-    /// Drops the cluster and removes its log directory.
+    /// Drops the cluster and checks that its log directory went with it.
     fn remove(c: ProcessCluster) {
         let dir = c.log_dir().to_owned();
         drop(c);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!dir.exists(), "{} was not removed", dir.display());
     }
 
     /// Whether process `pid` exists (a reaped process does not).
@@ -228,6 +236,19 @@ mod tests {
         assert!(res.is_err());
         assert!(!exists(pid));
         remove(c);
+    }
+
+    #[test]
+    fn log_dir_is_kept_when_dropped_during_a_panic() {
+        let c = script_cluster();
+        let dir = c.log_dir().to_owned();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _c = c;
+            panic!("test failure");
+        }));
+        assert!(res.is_err());
+        assert!(dir.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
