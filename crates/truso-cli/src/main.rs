@@ -1,0 +1,325 @@
+//! `truso`: a developer CLI for poking at a running Truso node.
+//!
+//! - `truso send <type> <agent-id> <json>` sends a command to an agent.
+//! - `truso outputs <type>` follows the committed outputs of an agent type.
+//! - `truso journal <type> <agent-id>` prints one agent's journal.
+//!
+//! Human-readable results go to stdout, errors to stderr. Exit codes: 0 on
+//! success, 1 on a runtime failure (Kafka unreachable, unknown agent type),
+//! 2 on a usage error (bad arguments, no bootstrap address, invalid JSON).
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use truso_core::Envelope;
+use truso_journal::{
+    CommandProducer, JournalReader, KafkaConfig, OutputMessage, OutputTail, headers,
+    partition_count, partition_for,
+};
+
+/// Poke at a locally running Truso node: send commands, follow outputs, print journals.
+#[derive(Parser)]
+#[command(name = "truso", version)]
+struct Cli {
+    /// Kafka bootstrap servers, `host:port[,host:port...]`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "HOST:PORT",
+        env = "TRUSO_KAFKA_BOOTSTRAP"
+    )]
+    bootstrap: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Send a command to an agent; prints the partition and offset it was written to.
+    Send {
+        /// Agent type, as in the topic names `truso.<type>.commands`.
+        r#type: String,
+        /// Agent id; the record key.
+        agent_id: String,
+        /// Command payload: JSON, unless `--raw`.
+        json: String,
+        /// Caller-chosen command id (`truso-command-id` header).
+        #[arg(long)]
+        command_id: Option<String>,
+        /// Send the payload as given, without checking that it is JSON.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Follow the committed outputs of an agent type, one line per record.
+    Outputs {
+        /// Agent type.
+        r#type: String,
+        /// Only show outputs of this agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Stop after this many shown records.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max: Option<u64>,
+        /// Stop after this many seconds.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+    },
+    /// Print one agent's committed journal in sequence order.
+    Journal {
+        /// Agent type.
+        r#type: String,
+        /// Agent id.
+        agent_id: String,
+        /// One JSON object per line instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// A mistake in how the tool was invoked; exits with code 2.
+#[derive(Debug)]
+struct Usage(String);
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Usage {}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("truso: {e:#}");
+            if e.is::<Usage>() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+/// Whether the reader of our stdout went away (`truso journal | head`); not a failure.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let bootstrap = cli
+        .bootstrap
+        .filter(|b| !b.trim().is_empty())
+        .ok_or_else(|| {
+            Usage("no Kafka bootstrap address: pass --bootstrap <host:port> or set TRUSO_KAFKA_BOOTSTRAP".into())
+        })?;
+    let cfg = KafkaConfig {
+        bootstrap_servers: bootstrap,
+        overrides: Vec::new(),
+    };
+    match cli.command {
+        Command::Send {
+            r#type,
+            agent_id,
+            json,
+            command_id,
+            raw,
+        } => send(&cfg, &r#type, &agent_id, &json, command_id.as_deref(), raw).await,
+        Command::Outputs {
+            r#type,
+            agent,
+            max,
+            timeout,
+        } => outputs(&cfg, &r#type, agent.as_deref(), max, timeout).await,
+        Command::Journal {
+            r#type,
+            agent_id,
+            json,
+        } => journal(&cfg, &r#type, &agent_id, json).await,
+    }
+}
+
+async fn send(
+    cfg: &KafkaConfig,
+    name: &str,
+    agent_id: &str,
+    payload: &str,
+    command_id: Option<&str>,
+    raw: bool,
+) -> anyhow::Result<()> {
+    if !raw && let Err(e) = serde_json::from_str::<Value>(payload) {
+        return Err(Usage(format!(
+            "<json> is not valid JSON ({e}); pass --raw to send it as given"
+        ))
+        .into());
+    }
+    // Sending to a missing type would make the broker auto-create its topic
+    // with the broker's default partition count; fail instead.
+    partition_count(cfg, name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let producer = CommandProducer::new(cfg, name)?;
+    let mut extra = Vec::new();
+    if let Some(id) = command_id {
+        extra.push((headers::COMMAND_ID, id));
+    }
+    let (partition, offset) = producer.send(agent_id, payload.as_bytes(), &extra).await?;
+    println!("sent partition={partition} offset={offset}");
+    Ok(())
+}
+
+async fn outputs(
+    cfg: &KafkaConfig,
+    name: &str,
+    agent: Option<&str>,
+    max: Option<u64>,
+    timeout: Option<u64>,
+) -> anyhow::Result<()> {
+    let mut tail = OutputTail::new(cfg, name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let follow = async {
+        let mut shown = 0u64;
+        loop {
+            let m = tail.next().await?;
+            if agent.is_some_and(|a| a != m.agent_id) {
+                continue;
+            }
+            writeln!(io::stdout().lock(), "{}", output_line(&m))?;
+            shown += 1;
+            if max.is_some_and(|max| shown >= max) {
+                return anyhow::Ok(());
+            }
+        }
+    };
+    let deadline = async {
+        match timeout {
+            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        r = follow => r,
+        () = deadline => Ok(()),
+        r = tokio::signal::ctrl_c() => r.context("cannot listen for Ctrl-C"),
+    }
+}
+
+async fn journal(
+    cfg: &KafkaConfig,
+    name: &str,
+    agent_id: &str,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let partitions = partition_count(cfg, name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let partition = partition_for(agent_id, partitions);
+    let mut records: Vec<_> = JournalReader::read_partition(cfg, name, partition, 0)
+        .await?
+        .into_iter()
+        .map(|(_, env)| env)
+        .filter(|env| env.agent_id == agent_id)
+        .collect();
+    records.sort_by_key(|env| env.seq);
+    let mut out = io::stdout().lock();
+    for env in &records {
+        if as_json {
+            writeln!(out, "{}", journal_json(env)?)?;
+        } else {
+            writeln!(out, "{}", journal_line(env)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// `<agent-id> seq=<n> <payload>`.
+fn output_line(m: &OutputMessage) -> String {
+    format!(
+        "{} seq={} {}",
+        m.agent_id,
+        m.seq,
+        render_payload(&m.payload, &m.codec)
+    )
+}
+
+/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] <payload>`.
+fn journal_line(env: &Envelope) -> anyhow::Result<String> {
+    let cause = env.cause.as_ref().map_or_else(
+        || "none".to_owned(),
+        |c| format!("{}:{}", c.partition, c.offset),
+    );
+    let call = env
+        .call_id
+        .as_deref()
+        .map_or_else(String::new, |id| format!(" call={id}"));
+    Ok(format!(
+        "{} {:?} {} cause={cause}{call} {}",
+        env.seq,
+        env.kind(),
+        rfc3339(env.timestamp_ms)?,
+        render_payload(&env.payload, &env.payload_codec)
+    ))
+}
+
+/// The same fields as [`journal_line`], as one JSON object; `cause` and `call` are null if absent.
+fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
+    Ok(json!({
+        "seq": env.seq,
+        "kind": format!("{:?}", env.kind()),
+        "time": rfc3339(env.timestamp_ms)?,
+        "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
+        "call": env.call_id,
+        "payload": render_payload(&env.payload, &env.payload_codec),
+    }))
+}
+
+/// A payload as text if its codec is `json` or `text` (invalid UTF-8 is replaced), else its size.
+fn render_payload(payload: &[u8], codec: &str) -> String {
+    match codec {
+        "json" | "text" => String::from_utf8_lossy(payload).into_owned(),
+        other => format!("<{} bytes, codec={other}>", payload.len()),
+    }
+}
+
+/// Unix milliseconds as an RFC 3339 UTC timestamp.
+fn rfc3339(unix_ms: i64) -> anyhow::Result<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(unix_ms) * 1_000_000)
+        .map_err(|e| anyhow!("bad journal timestamp {unix_ms}: {e}"))?
+        .format(&Rfc3339)
+        .map_err(|e| anyhow!("cannot format timestamp {unix_ms}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payloads_render_by_codec() {
+        assert_eq!(render_payload(b"{\"a\":1}", "json"), "{\"a\":1}");
+        assert_eq!(render_payload(b"hi", "text"), "hi");
+        assert_eq!(
+            render_payload(&[0, 1, 2], "proto"),
+            "<3 bytes, codec=proto>"
+        );
+    }
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        assert_eq!(
+            rfc3339(1_700_000_000_123).unwrap(),
+            "2023-11-14T22:13:20.123Z"
+        );
+    }
+}

@@ -2663,6 +2663,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "truso-cli"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "counter",
+ "serde_json",
+ "time",
+ "tokio",
+ "truso-core",
+ "truso-journal",
+ "truso-runtime",
+ "truso-testkit",
+]
+
+[[package]]
 name = "truso-core"
 version = "0.0.0"
 dependencies = [
