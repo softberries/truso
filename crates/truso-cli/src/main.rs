@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use truso_core::Envelope;
+use truso_core::{Envelope, Kind};
 use truso_journal::{
     CommandProducer, JournalReader, KafkaConfig, OutputMessage, OutputTail, headers,
     partition_count, partition_for,
@@ -265,9 +265,9 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
         .as_deref()
         .map_or_else(String::new, |id| format!(" call={id}"));
     Ok(format!(
-        "{} {:?} {} cause={cause}{call} {}",
+        "{} {} {} cause={cause}{call} {}",
         env.seq,
-        env.kind(),
+        kind_name(env.kind()),
         rfc3339(env.timestamp_ms)?,
         render_payload(&env.payload, &env.payload_codec)
     ))
@@ -277,12 +277,27 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
 fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
     Ok(json!({
         "seq": env.seq,
-        "kind": format!("{:?}", env.kind()),
+        "kind": kind_name(env.kind()),
         "time": rfc3339(env.timestamp_ms)?,
         "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
         "call": env.call_id,
         "payload": render_payload(&env.payload, &env.payload_codec),
     }))
+}
+
+/// The name `truso journal` prints for a record kind. Part of the CLI's output
+/// contract: spelled out here so a rename in `truso-core` cannot change it.
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Unspecified => "Unspecified",
+        Kind::InputReceived => "InputReceived",
+        Kind::InputRejected => "InputRejected",
+        Kind::Event => "Event",
+        Kind::LlmIntent => "LlmIntent",
+        Kind::LlmResult => "LlmResult",
+        Kind::DuplicateResultIgnored => "DuplicateResultIgnored",
+        Kind::OutputEmitted => "OutputEmitted",
+    }
 }
 
 /// A payload as text if its codec is `json` or `text` (invalid UTF-8 is replaced), else its size.
@@ -313,6 +328,23 @@ mod tests {
             render_payload(&[0, 1, 2], "proto"),
             "<3 bytes, codec=proto>"
         );
+    }
+
+    #[test]
+    fn kind_names_are_pinned() {
+        let names = [
+            (Kind::InputReceived, "InputReceived"),
+            (Kind::InputRejected, "InputRejected"),
+            (Kind::Event, "Event"),
+            (Kind::LlmIntent, "LlmIntent"),
+            (Kind::LlmResult, "LlmResult"),
+            (Kind::DuplicateResultIgnored, "DuplicateResultIgnored"),
+            (Kind::OutputEmitted, "OutputEmitted"),
+            (Kind::Unspecified, "Unspecified"),
+        ];
+        for (kind, name) in names {
+            assert_eq!(kind_name(kind), name);
+        }
     }
 
     #[test]
