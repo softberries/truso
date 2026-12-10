@@ -125,14 +125,20 @@ impl<A: Agent> Runner<A> {
         rec: CommandRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
-        if self.fenced.contains(&p) {
-            return Ok(());
-        }
-        if !self.parts.contains_key(&p) {
-            self.open(p).await?;
+        match route(self.parts.contains_key(&p), self.fenced.contains(&p)) {
+            Route::Process => {}
+            Route::SkipFenced => return Ok(()),
+            Route::SkipNotOwned => {
+                tracing::warn!(
+                    agent_type = self.config.name,
+                    partition = p,
+                    offset = rec.offset,
+                    "command for a partition this node does not hold; skipping it"
+                );
+                return Ok(());
+            }
         }
         let Some(part) = self.parts.get_mut(&p) else {
-            // Fenced while opening.
             return Ok(());
         };
         let next_offset = rec.offset + 1;
@@ -190,6 +196,29 @@ impl<A: Agent> Runner<A> {
             ?effect,
             "effect ready for dispatch"
         );
+    }
+}
+
+/// What to do with a command, given the state of its partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// The partition is open: process the command.
+    Process,
+    /// The partition's writer was fenced: another node owns it now.
+    SkipFenced,
+    /// The partition is not open, for example a command fetched before a
+    /// revocation. A writer is created only on an `Assigned` event, never here:
+    /// creating one would fence the partition's actual owner. The owner
+    /// processes the command from its committed offset.
+    SkipNotOwned,
+}
+
+/// Routes a command for a partition that is `open` and/or `fenced`.
+fn route(open: bool, fenced: bool) -> Route {
+    match (open, fenced) {
+        (_, true) => Route::SkipFenced,
+        (true, false) => Route::Process,
+        (false, false) => Route::SkipNotOwned,
     }
 }
 
@@ -288,6 +317,15 @@ mod tests {
             offset: 41,
             timestamp_ms: 1_700_000_000_123,
         }
+    }
+
+    #[test]
+    fn only_open_unfenced_partitions_are_processed() {
+        assert_eq!(route(true, false), Route::Process);
+        assert_eq!(route(false, true), Route::SkipFenced);
+        assert_eq!(route(true, true), Route::SkipFenced);
+        // Never opened (or already revoked): skipped, not opened.
+        assert_eq!(route(false, false), Route::SkipNotOwned);
     }
 
     #[test]
