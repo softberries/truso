@@ -1,9 +1,18 @@
 //! Core types for Truso: the `Agent` trait, events, envelope, `Ctx` and `Decision`.
 
+pub mod agent;
 pub mod codec;
+pub mod ctx;
 pub mod envelope;
 pub mod ids;
+pub mod step;
 
+pub use agent::{Agent, Decision, Input, LlmRequest, LlmResult};
 pub use codec::{Codec, CodecError, JsonCodec};
+pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
+pub use step::{
+    AgentCell, EffectRequest, Incoming, IncomingKind, OutputRecord, ReplayError, StepOutput,
+    apply_journal, step,
+};
