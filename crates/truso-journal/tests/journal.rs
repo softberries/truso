@@ -252,6 +252,48 @@ async fn second_writer_fences_the_first() {
 }
 
 #[tokio::test]
+async fn fenced_writer_reports_fenced_on_every_operation() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("fence-all"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let (_consumer, group) = group_of(&cfg, &name).await;
+    let out = OutputRecord {
+        seq: 2,
+        payload: b"{}".to_vec(),
+        codec: "json".into(),
+    };
+
+    let a = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    a.begin().unwrap();
+    a.append_journal(&env(1)).unwrap();
+    settle().await;
+    let _b = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let res = a.commit(1, &group).await;
+    assert!(matches!(res, Err(JournalError::Fenced)), "commit: {res:?}");
+
+    // The client now holds a fatal fencing error: every later call must say Fenced.
+    let res = a.append_journal(&env(2));
+    assert!(
+        matches!(res, Err(JournalError::Fenced)),
+        "append_journal: {res:?}"
+    );
+    let res = a.append_output("agent-1", &out);
+    assert!(
+        matches!(res, Err(JournalError::Fenced)),
+        "append_output: {res:?}"
+    );
+    let res = a.begin();
+    assert!(matches!(res, Err(JournalError::Fenced)), "begin: {res:?}");
+    let res = a.abort().await;
+    assert!(matches!(res, Err(JournalError::Fenced)), "abort: {res:?}");
+    let res = a.commit(1, &group).await;
+    assert!(
+        matches!(res, Err(JournalError::Fenced)),
+        "commit again: {res:?}"
+    );
+}
+
+#[tokio::test]
 async fn offset_commits_with_the_transaction() {
     let k = kafka().await;
     let (cfg, name) = (k.config(), k.unique_name("offsets"));

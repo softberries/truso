@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer};
 use rdkafka::{Offset, TopicPartitionList};
@@ -18,6 +19,26 @@ use crate::{HEADER_CODEC, HEADER_SEQ, JournalError};
 const TXN_TIMEOUT: Duration = Duration::from_secs(60);
 
 type TxnProducer = ThreadedProducer<DefaultProducerContext>;
+
+/// Maps an error of `producer`, reporting [`JournalError::Fenced`] whenever the
+/// client holds a fatal fencing error. After fencing, librdkafka refuses produce
+/// calls with the generic code `Fatal`; the cause is only in the client's fatal
+/// error, so it is checked by code here.
+fn txn_error(producer: &TxnProducer, err: KafkaError) -> JournalError {
+    let fenced = producer.client().fatal_error().is_some_and(|(code, _)| {
+        matches!(
+            code,
+            RDKafkaErrorCode::Fenced
+                | RDKafkaErrorCode::ProducerFenced
+                | RDKafkaErrorCode::InvalidProducerEpoch
+        )
+    });
+    if fenced {
+        JournalError::Fenced
+    } else {
+        kafka(err)
+    }
+}
 
 /// Transactional producer owning one partition of an agent type.
 ///
@@ -38,7 +59,11 @@ impl TxnWriter {
             .set("partitioner", "murmur2_random");
         let producer: Arc<TxnProducer> = Arc::new(c.create().map_err(kafka)?);
         let p = Arc::clone(&producer);
-        blocking(move || p.init_transactions(TXN_TIMEOUT).map_err(kafka)).await?;
+        blocking(move || {
+            p.init_transactions(TXN_TIMEOUT)
+                .map_err(|e| txn_error(&p, e))
+        })
+        .await?;
         Ok(TxnWriter {
             producer,
             topics: TopicSet::new(name),
@@ -48,7 +73,9 @@ impl TxnWriter {
 
     /// Begins a transaction.
     pub fn begin(&self) -> Result<(), JournalError> {
-        self.producer.begin_transaction().map_err(kafka)
+        self.producer
+            .begin_transaction()
+            .map_err(|e| txn_error(&self.producer, e))
     }
 
     /// Adds a journal record to the open transaction, keyed by its agent id,
@@ -59,7 +86,9 @@ impl TxnWriter {
             .partition(self.partition)
             .key(env.agent_id.as_str())
             .payload(&payload);
-        self.producer.send(record).map_err(|(e, _)| kafka(e))
+        self.producer
+            .send(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))
     }
 
     /// Adds an output record to the open transaction, keyed by `agent_id`, on
@@ -80,7 +109,9 @@ impl TxnWriter {
             .key(agent_id)
             .payload(&out.payload)
             .headers(headers);
-        self.producer.send(record).map_err(|(e, _)| kafka(e))
+        self.producer
+            .send(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))
     }
 
     /// Adds the consumer offset `next_command_offset` of this writer's commands
@@ -101,8 +132,9 @@ impl TxnWriter {
         let (p, group) = (Arc::clone(&self.producer), group.shared());
         blocking(move || {
             p.send_offsets_to_transaction(&offsets, &group, TXN_TIMEOUT)
-                .map_err(kafka)?;
-            p.commit_transaction(TXN_TIMEOUT).map_err(kafka)
+                .map_err(|e| txn_error(&p, e))?;
+            p.commit_transaction(TXN_TIMEOUT)
+                .map_err(|e| txn_error(&p, e))
         })
         .await
     }
@@ -110,6 +142,10 @@ impl TxnWriter {
     /// Aborts the open transaction; none of its records become visible.
     pub async fn abort(&self) -> Result<(), JournalError> {
         let p = Arc::clone(&self.producer);
-        blocking(move || p.abort_transaction(TXN_TIMEOUT).map_err(kafka)).await
+        blocking(move || {
+            p.abort_transaction(TXN_TIMEOUT)
+                .map_err(|e| txn_error(&p, e))
+        })
+        .await
     }
 }
