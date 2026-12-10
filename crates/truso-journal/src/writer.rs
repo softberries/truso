@@ -1,0 +1,115 @@
+//! The transactional writer: journal, outputs and command offset in one Kafka transaction.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rdkafka::message::{Header, OwnedHeaders};
+use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer};
+use rdkafka::{Offset, TopicPartitionList};
+use truso_core::{Envelope, OutputRecord};
+
+use crate::config::KafkaConfig;
+use crate::consumer::GroupMetadata;
+use crate::error::{blocking, kafka};
+use crate::topics::TopicSet;
+use crate::{HEADER_CODEC, HEADER_SEQ, JournalError};
+
+/// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
+const TXN_TIMEOUT: Duration = Duration::from_secs(60);
+
+type TxnProducer = ThreadedProducer<DefaultProducerContext>;
+
+/// Transactional producer owning one partition of an agent type.
+///
+/// Uses `transactional.id = truso.<name>.<partition>`: creating a writer fences
+/// any older writer of the same partition and aborts its open transaction.
+pub struct TxnWriter {
+    producer: Arc<TxnProducer>,
+    topics: TopicSet,
+    partition: i32,
+}
+
+impl TxnWriter {
+    /// Creates the producer and calls `init_transactions`, fencing older writers.
+    pub async fn new(cfg: &KafkaConfig, name: &str, partition: i32) -> Result<Self, JournalError> {
+        let mut c = cfg.client_config();
+        c.set("transactional.id", format!("truso.{name}.{partition}"))
+            .set("enable.idempotence", "true")
+            .set("partitioner", "murmur2_random");
+        let producer: Arc<TxnProducer> = Arc::new(c.create().map_err(kafka)?);
+        let p = Arc::clone(&producer);
+        blocking(move || p.init_transactions(TXN_TIMEOUT).map_err(kafka)).await?;
+        Ok(TxnWriter {
+            producer,
+            topics: TopicSet::new(name),
+            partition,
+        })
+    }
+
+    /// Begins a transaction.
+    pub fn begin(&self) -> Result<(), JournalError> {
+        self.producer.begin_transaction().map_err(kafka)
+    }
+
+    /// Adds a journal record to the open transaction, keyed by its agent id,
+    /// on this writer's partition.
+    pub fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
+        let payload = env.encode_to_vec();
+        let record = BaseRecord::to(&self.topics.journal)
+            .partition(self.partition)
+            .key(env.agent_id.as_str())
+            .payload(&payload);
+        self.producer.send(record).map_err(|(e, _)| kafka(e))
+    }
+
+    /// Adds an output record to the open transaction, keyed by `agent_id`, on
+    /// this writer's partition, with headers `truso-seq` and `truso-codec`.
+    pub fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError> {
+        let seq = out.seq.to_string();
+        let headers = OwnedHeaders::new()
+            .insert(Header {
+                key: HEADER_SEQ,
+                value: Some(&seq),
+            })
+            .insert(Header {
+                key: HEADER_CODEC,
+                value: Some(&out.codec),
+            });
+        let record = BaseRecord::to(&self.topics.outputs)
+            .partition(self.partition)
+            .key(agent_id)
+            .payload(&out.payload)
+            .headers(headers);
+        self.producer.send(record).map_err(|(e, _)| kafka(e))
+    }
+
+    /// Adds the consumer offset `next_command_offset` of this writer's commands
+    /// partition to the transaction, then commits it.
+    pub async fn commit(
+        &self,
+        next_command_offset: i64,
+        group: &GroupMetadata,
+    ) -> Result<(), JournalError> {
+        let mut offsets = TopicPartitionList::new();
+        offsets
+            .add_partition_offset(
+                &self.topics.commands,
+                self.partition,
+                Offset::Offset(next_command_offset),
+            )
+            .map_err(kafka)?;
+        let (p, group) = (Arc::clone(&self.producer), group.shared());
+        blocking(move || {
+            p.send_offsets_to_transaction(&offsets, &group, TXN_TIMEOUT)
+                .map_err(kafka)?;
+            p.commit_transaction(TXN_TIMEOUT).map_err(kafka)
+        })
+        .await
+    }
+
+    /// Aborts the open transaction; none of its records become visible.
+    pub async fn abort(&self) -> Result<(), JournalError> {
+        let p = Arc::clone(&self.producer);
+        blocking(move || p.abort_transaction(TXN_TIMEOUT).map_err(kafka)).await
+    }
+}

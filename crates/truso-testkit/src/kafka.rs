@@ -1,0 +1,101 @@
+//! A single-broker Apache Kafka container for integration tests.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
+use truso_journal::KafkaConfig;
+
+/// Environment variable selecting the `apache/kafka` image tag.
+const TAG_ENV: &str = "TRUSO_TEST_KAFKA_TAG";
+/// Image tag used when `TRUSO_TEST_KAFKA_TAG` is unset: the newest supported Kafka.
+const DEFAULT_TAG: &str = "4.4.0";
+
+/// Counter making [`KafkaFixture::unique_name`] unique within the process.
+static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
+
+/// A running single-broker KRaft Kafka (official `apache/kafka` image) that
+/// accepts transactions.
+///
+/// Starting one is slow: share one per test binary (for example in a
+/// `tokio::sync::OnceCell`) and isolate tests with [`KafkaFixture::unique_name`].
+/// The container is removed when the fixture is dropped or, for a fixture held
+/// in a `static`, shortly after the test process exits.
+pub struct KafkaFixture {
+    _container: ContainerAsync<Kafka>,
+    bootstrap_servers: String,
+    run_id: u128,
+}
+
+impl KafkaFixture {
+    /// Starts the container (image tag from `TRUSO_TEST_KAFKA_TAG`, default
+    /// `4.4.0`) and waits until the broker is up.
+    ///
+    /// # Panics
+    ///
+    /// If Docker is unavailable or the broker does not start.
+    pub async fn start() -> KafkaFixture {
+        let tag = std::env::var(TAG_ENV).unwrap_or_else(|_| DEFAULT_TAG.to_owned());
+        let container = Kafka::default()
+            .with_jvm_image()
+            .with_tag(tag)
+            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
+            .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
+            .start()
+            .await
+            .expect("start Kafka container");
+        let port = container
+            .get_host_port_ipv4(KAFKA_PORT)
+            .await
+            .expect("Kafka host port");
+        remove_after_exit(container.id());
+        let run_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        KafkaFixture {
+            _container: container,
+            bootstrap_servers: format!("127.0.0.1:{port}"),
+            run_id,
+        }
+    }
+
+    /// Connection settings for the broker.
+    pub fn config(&self) -> KafkaConfig {
+        KafkaConfig {
+            bootstrap_servers: self.bootstrap_servers.clone(),
+            overrides: Vec::new(),
+        }
+    }
+
+    /// A name no other call on this fixture returns, valid as an agent type
+    /// name in topic names: `<prefix>-<run>-<n>`.
+    pub fn unique_name(&self, prefix: &str) -> String {
+        let n = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{:x}-{n}", self.run_id)
+    }
+}
+
+/// Starts a detached watcher that removes the container once this process has
+/// exited. A fixture kept in a `static` is never dropped, so without it the
+/// container would outlive the test run. Best effort: needs `sh` and the
+/// `docker` CLI; on failure the container is left running and a warning printed.
+fn remove_after_exit(container_id: &str) {
+    let script = format!(
+        "trap '' INT TERM HUP; while kill -0 {pid} 2>/dev/null; do sleep 1; done; docker rm -f {container_id}",
+        pid = std::process::id(),
+    );
+    let spawned = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(e) = spawned {
+        eprintln!("KafkaFixture: cannot watch container {container_id} for removal: {e}");
+    }
+}

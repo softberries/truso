@@ -1,0 +1,34 @@
+//! Kafka journal for Truso: topics, transactional writer, command consumer,
+//! journal reader, command producer and outputs tail.
+//!
+//! This is the only crate in the workspace that depends on `rdkafka`; no
+//! `rdkafka` type appears in its public API.
+
+mod config;
+mod consumer;
+mod error;
+mod outputs;
+mod producer;
+mod reader;
+mod topics;
+mod writer;
+
+pub use config::KafkaConfig;
+pub use consumer::{CommandConsumer, CommandRecord, ConsumerEvent, GroupMetadata};
+pub use error::JournalError;
+pub use outputs::{OutputMessage, OutputTail};
+pub use producer::{CommandProducer, partition_for};
+pub use reader::JournalReader;
+pub use topics::{TopicSet, ensure_topics, partition_count};
+pub use writer::TxnWriter;
+
+/// Header carrying a command's kind (default `command`).
+const HEADER_KIND: &str = "truso-kind";
+/// Header carrying the payload codec (default `json`).
+const HEADER_CODEC: &str = "truso-codec";
+/// Header carrying the LLM call id an `llm_result` command answers.
+const HEADER_CALL_ID: &str = "truso-call-id";
+/// Header carrying a caller-chosen command id.
+const HEADER_COMMAND_ID: &str = "truso-command-id";
+/// Header carrying an output's journal seq.
+const HEADER_SEQ: &str = "truso-seq";
