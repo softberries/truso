@@ -99,7 +99,14 @@ pub async fn ensure_topics(
             &topics.commands,
             &[("message.timestamp.type", "LogAppendTime")],
         ),
-        new(&topics.journal, &[("retention.ms", "-1")]),
+        new(
+            &topics.journal,
+            &[
+                ("retention.ms", "-1"),
+                ("retention.bytes", "-1"),
+                ("cleanup.policy", "delete"),
+            ],
+        ),
         new(&topics.snapshots, &compact),
         new(&topics.outputs, &[]),
         new(&topics.timers, &compact),

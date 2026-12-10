@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
+use rdkafka::admin::{AdminClient, AdminOptions, ConfigSource, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -146,6 +146,14 @@ async fn ensure_topics_creates_five_co_partitioned_topics() {
     };
     assert_eq!(value(0, "message.timestamp.type"), "LogAppendTime");
     assert_eq!(value(1, "retention.ms"), "-1");
+    assert_eq!(value(1, "retention.bytes"), "-1");
+    assert_eq!(value(1, "cleanup.policy"), "delete");
+    // Set on the topic itself, not inherited from broker defaults.
+    let journal = configs[1].as_ref().unwrap();
+    for key in ["retention.ms", "retention.bytes", "cleanup.policy"] {
+        let source = &journal.get(key).unwrap().source;
+        assert_eq!(source, &ConfigSource::DynamicTopic, "source of {key}");
+    }
     assert_eq!(value(2, "cleanup.policy"), "compact");
     assert_eq!(value(4, "cleanup.policy"), "compact");
 }
