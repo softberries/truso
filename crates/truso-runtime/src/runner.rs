@@ -1,0 +1,329 @@
+//! The processing loop of one agent type.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use truso_core::{
+    Agent, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput, Timestamp,
+    apply_journal, step,
+};
+use truso_journal::{
+    CommandConsumer, CommandRecord, ConsumerEvent, JournalError, KafkaConfig, TxnWriter,
+    ensure_topics,
+};
+
+use crate::RuntimeError;
+use crate::clock::Clock;
+use crate::failpoint;
+use crate::partition::PartitionState;
+
+/// Attempts at one command's transaction before an abortable error stops the node.
+const MAX_TXN_ATTEMPTS: u32 = 5;
+/// Pause before retrying an aborted transaction, multiplied by the attempt number.
+const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Settings of one registered agent type.
+pub(crate) struct RunnerConfig {
+    /// Kafka connection.
+    pub kafka: KafkaConfig,
+    /// Agent type name: the `<name>` in topic names.
+    pub name: String,
+    /// Partition count of the agent type's topics.
+    pub partitions: i32,
+    /// Clock for runtime-side timing.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// Processes the commands of one agent type, strictly one at a time.
+pub(crate) struct Runner<A: Agent> {
+    config: RunnerConfig,
+    /// Owned partitions with their writer and state.
+    parts: HashMap<i32, PartitionState<A>>,
+    /// Partitions whose writer was fenced: another node owns them now. Their
+    /// commands are skipped until the partition is revoked or assigned again.
+    fenced: HashSet<i32>,
+}
+
+impl<A: Agent> Runner<A> {
+    /// A runner that owns no partitions yet.
+    pub fn new(config: RunnerConfig) -> Self {
+        Runner {
+            config,
+            parts: HashMap::new(),
+            fenced: HashSet::new(),
+        }
+    }
+
+    /// Runs until `stop` turns true (or its sender is dropped). Stops only
+    /// between commands, so no transaction is left open.
+    pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
+        let (cfg, name) = (&self.config.kafka, self.config.name.as_str());
+        let topics = ensure_topics(cfg, name, self.config.partitions).await?;
+        let consumer = CommandConsumer::new(cfg, name)?;
+        tracing::info!(agent_type = name, "runner started");
+        loop {
+            let stopped = async {
+                // An error means the node is gone: stop as well.
+                let _ = stop.wait_for(|s| *s).await;
+            };
+            let event = tokio::select! {
+                biased;
+                () = stopped => break,
+                event = consumer.next() => event?,
+            };
+            match event {
+                ConsumerEvent::Assigned(partitions) => {
+                    for p in partitions {
+                        self.fenced.remove(&p);
+                        if !self.parts.contains_key(&p) {
+                            self.open(p).await?;
+                        }
+                    }
+                }
+                ConsumerEvent::Revoked(partitions) => {
+                    for p in partitions {
+                        self.parts.remove(&p);
+                        self.fenced.remove(&p);
+                    }
+                }
+                ConsumerEvent::Command(rec) => {
+                    self.process(&consumer, &topics.commands, rec).await?;
+                }
+            }
+        }
+        tracing::info!(agent_type = self.config.name, "runner stopped");
+        Ok(())
+    }
+
+    /// Takes over partition `p` and hands on the effects its journal left pending.
+    async fn open(&mut self, p: i32) -> Result<(), RuntimeError> {
+        let c = &self.config;
+        match PartitionState::<A>::open(&c.kafka, &c.name, p, c.clock.as_ref()).await {
+            Ok((state, pending)) => {
+                self.parts.insert(p, state);
+                for (agent_id, effect) in pending {
+                    self.hand_off(&agent_id, effect);
+                }
+                Ok(())
+            }
+            Err(RuntimeError::Journal(JournalError::Fenced)) => {
+                self.mark_fenced(p);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Processes one command in one transaction, then folds the committed
+    /// records into the agent's state and hands on its effects.
+    async fn process(
+        &mut self,
+        consumer: &CommandConsumer,
+        commands_topic: &str,
+        rec: CommandRecord,
+    ) -> Result<(), RuntimeError> {
+        let p = rec.partition;
+        if self.fenced.contains(&p) {
+            return Ok(());
+        }
+        if !self.parts.contains_key(&p) {
+            self.open(p).await?;
+        }
+        let Some(part) = self.parts.get_mut(&p) else {
+            // Fenced while opening.
+            return Ok(());
+        };
+        let next_offset = rec.offset + 1;
+        let agent_id = AgentId::from(rec.agent_id.as_str());
+        let out = step(
+            &agent_id,
+            part.cells.entry(agent_id.clone()).or_default(),
+            incoming(commands_topic, rec),
+        );
+
+        failpoint::hit("before_txn_begin");
+        match commit_step(&part.writer, consumer, &agent_id, &out, next_offset).await {
+            Ok(()) => {}
+            Err(JournalError::Fenced) => {
+                self.mark_fenced(p);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        failpoint::hit("after_commit_before_apply");
+
+        let cell = part.cells.entry(agent_id.clone()).or_default();
+        for env in &out.journal {
+            apply_journal(cell, env).map_err(|source| RuntimeError::Replay {
+                agent_type: self.config.name.clone(),
+                partition: p,
+                source,
+            })?;
+        }
+        for effect in out.effects {
+            self.hand_off(&agent_id, effect);
+        }
+        Ok(())
+    }
+
+    /// Drops partition `p`: another node owns it now. Its writer is not
+    /// re-created, which would fence the new owner.
+    fn mark_fenced(&mut self, p: i32) {
+        tracing::warn!(
+            agent_type = self.config.name,
+            partition = p,
+            "writer fenced: another node owns the partition; dropping it"
+        );
+        self.parts.remove(&p);
+        self.fenced.insert(p);
+    }
+
+    /// Hands on a durable effect for execution. Called for the effects of every
+    /// committed step and for the effects found pending at recovery. No
+    /// dispatcher exists yet, so the effect is only logged.
+    fn hand_off(&self, agent_id: &AgentId, effect: EffectRequest) {
+        tracing::debug!(
+            agent_type = self.config.name,
+            agent = %agent_id,
+            ?effect,
+            "effect ready for dispatch"
+        );
+    }
+}
+
+/// Commits one step's journal records and outputs together with the command
+/// offset in one transaction. On an abortable error the transaction is aborted
+/// and retried, up to [`MAX_TXN_ATTEMPTS`] attempts.
+async fn commit_step(
+    writer: &TxnWriter,
+    consumer: &CommandConsumer,
+    agent_id: &AgentId,
+    out: &StepOutput,
+    next_offset: i64,
+) -> Result<(), JournalError> {
+    let mut attempt = 1;
+    loop {
+        match transaction(writer, consumer, agent_id, out, next_offset).await {
+            Err(JournalError::Abortable(reason)) => {
+                writer.abort().await?;
+                if attempt == MAX_TXN_ATTEMPTS {
+                    return Err(JournalError::Fatal(format!(
+                        "transaction aborted {attempt} times, last: {reason}"
+                    )));
+                }
+                tracing::warn!(agent = %agent_id, attempt, %reason, "transaction aborted; retrying");
+                tokio::time::sleep(RETRY_BACKOFF * attempt).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One attempt at a step's transaction.
+async fn transaction(
+    writer: &TxnWriter,
+    consumer: &CommandConsumer,
+    agent_id: &AgentId,
+    out: &StepOutput,
+    next_offset: i64,
+) -> Result<(), JournalError> {
+    writer.begin()?;
+    for env in &out.journal {
+        writer.append_journal(env)?;
+    }
+    for output in &out.outputs {
+        writer.append_output(agent_id.as_str(), output)?;
+    }
+    failpoint::hit("after_send_before_commit");
+    writer
+        .commit(next_offset, &consumer.group_metadata()?)
+        .await
+}
+
+/// Decodes a command record into the input of `step`.
+///
+/// `truso-kind = llm_result` becomes an LLM result with codec `text`, whatever
+/// the codec header says. Kinds other than `command` and `llm_result` become a
+/// command with a codec `step` does not accept, so they are journaled as rejected.
+fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
+    let (kind, codec) = match rec.kind.as_str() {
+        "command" => (IncomingKind::Command, rec.codec),
+        "llm_result" => (IncomingKind::LlmResult, "text".to_owned()),
+        other => (
+            IncomingKind::Command,
+            format!("<unsupported kind {other:?}>"),
+        ),
+    };
+    Incoming {
+        kind,
+        payload: rec.payload,
+        codec,
+        call_id: rec.call_id.map(CallId::from),
+        command_id: rec.command_id,
+        cause: Cause {
+            topic: commands_topic.to_owned(),
+            partition: rec.partition,
+            offset: rec.offset,
+        },
+        timestamp: Timestamp::from_millis(rec.timestamp_ms),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: &str, codec: &str) -> CommandRecord {
+        CommandRecord {
+            agent_id: "a".into(),
+            payload: b"p".to_vec(),
+            kind: kind.into(),
+            codec: codec.into(),
+            call_id: Some("a:2".into()),
+            command_id: Some("cmd-1".into()),
+            partition: 3,
+            offset: 41,
+            timestamp_ms: 1_700_000_000_123,
+        }
+    }
+
+    #[test]
+    fn command_record_maps_to_incoming() {
+        let i = incoming("truso.t.commands", record("command", "json"));
+        assert_eq!(i.kind, IncomingKind::Command);
+        assert_eq!(i.codec, "json");
+        assert_eq!(i.payload, b"p");
+        assert_eq!(i.call_id, Some(CallId::from("a:2")));
+        assert_eq!(i.command_id.as_deref(), Some("cmd-1"));
+        assert_eq!(
+            i.cause,
+            Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 41
+            }
+        );
+        assert_eq!(i.timestamp, Timestamp::from_millis(1_700_000_000_123));
+    }
+
+    #[test]
+    fn llm_result_is_text_whatever_the_codec_header() {
+        let i = incoming("t", record("llm_result", "json"));
+        assert_eq!(i.kind, IncomingKind::LlmResult);
+        assert_eq!(i.codec, "text");
+    }
+
+    #[test]
+    fn unknown_kind_is_journaled_as_rejected() {
+        let mut rec = record("timer", "json");
+        rec.payload = br#"{"Add":{"amount":1}}"#.to_vec();
+        let cell = truso_core::AgentCell::<counter::Counter>::default();
+        let out = step(&AgentId::from("a"), &cell, incoming("t", rec));
+        let kinds: Vec<_> = out.journal.iter().map(|e| e.kind()).collect();
+        assert_eq!(kinds, [truso_core::Kind::InputRejected]);
+        assert!(out.outputs.is_empty());
+    }
+}

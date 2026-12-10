@@ -2494,12 +2494,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "truso-runtime"
+version = "0.0.0"
+dependencies = [
+ "counter",
+ "echo-llm",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "truso-core",
+ "truso-journal",
+ "truso-testkit",
+]
+
+[[package]]
 name = "truso-testkit"
 version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
  "testcontainers-modules",
+ "tokio",
  "truso-core",
  "truso-journal",
 ]

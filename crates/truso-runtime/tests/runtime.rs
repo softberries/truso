@@ -1,0 +1,249 @@
+//! Integration tests for the node's processing loop against a real Apache Kafka broker.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use counter::{Cmd, Counter, Output};
+use tokio::sync::{OnceCell, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use truso_core::{Envelope, Kind};
+use truso_journal::{JournalError, JournalReader, KafkaConfig, ensure_topics};
+use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_testkit::{CommandClient, KafkaFixture};
+
+static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+
+async fn kafka() -> &'static KafkaFixture {
+    KAFKA.get_or_init(KafkaFixture::start).await
+}
+
+/// Partition count of every agent type in these tests.
+const PARTITIONS: i32 = 4;
+/// Upper bound on any wait for the node or the broker.
+const T: Duration = Duration::from_secs(60);
+
+/// A node running in a spawned task.
+struct Running {
+    stop: oneshot::Sender<()>,
+    handle: JoinHandle<Result<(), RuntimeError>>,
+}
+
+/// Creates the topics, so commands sent before the node starts do not auto-create them.
+async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name(prefix));
+    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(cfg.clone(), &name);
+    (cfg, name, client)
+}
+
+fn start(cfg: &KafkaConfig, name: &str) -> Running {
+    let node = Node::builder()
+        .kafka(cfg.clone())
+        .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+async fn stop(node: Running) {
+    node.stop.send(()).unwrap();
+    timeout(T, node.handle)
+        .await
+        .expect("node did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+fn add(amount: i64) -> Cmd {
+    Cmd::Add { amount }
+}
+
+/// Value of the agent's output with the highest seq.
+fn last_value(outs: &[(String, u64, Output)], agent: &str) -> i64 {
+    outs.iter()
+        .filter(|(a, _, _)| a == agent)
+        .max_by_key(|(_, seq, _)| *seq)
+        .map(|(_, _, o)| o.value)
+        .unwrap_or_else(|| panic!("no output for {agent}"))
+}
+
+/// Every committed journal record of the agent type, partition by partition, in offset order.
+async fn read_all_journal(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec<Envelope> {
+    let mut all = Vec::new();
+    for p in 0..partitions {
+        let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+            .await
+            .expect("journal read did not reach the end")
+            .unwrap();
+        all.extend(records.into_iter().map(|(_, env)| env));
+    }
+    all
+}
+
+fn count_kind(journal: &[Envelope], kind: Kind) -> usize {
+    journal.iter().filter(|e| e.kind() == kind).count()
+}
+
+#[tokio::test]
+async fn processes_commands_and_emits_outputs() {
+    let (cfg, name, client) = setup("process").await;
+    let node = start(&cfg, &name);
+    for a in ["a1", "a2", "a3"] {
+        for _ in 0..5 {
+            client.send_json(a, &add(1)).await;
+        }
+    }
+    let outs = client.outputs::<Output>(15, T).await;
+    assert_eq!(outs.len(), 15);
+    for a in ["a1", "a2", "a3"] {
+        assert_eq!(last_value(&outs, a), 5);
+    }
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn restart_recovers_state_from_journal() {
+    let (cfg, name, client) = setup("recover").await;
+    let node = start(&cfg, &name);
+    for _ in 0..5 {
+        client.send_json("a1", &add(1)).await;
+    }
+    assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
+    stop(node).await;
+
+    let node = start(&cfg, &name);
+    client.send_json("a1", &add(1)).await;
+    let outs = client.outputs::<Output>(6, T).await;
+    assert_eq!(outs.len(), 6);
+    assert_eq!(last_value(&outs, "a1"), 6);
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn restart_does_not_reprocess_committed_commands() {
+    let (cfg, name, client) = setup("no-reprocess").await;
+    let node = start(&cfg, &name);
+    for _ in 0..5 {
+        client.send_json("a1", &add(1)).await;
+    }
+    assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
+    stop(node).await;
+
+    let node = start(&cfg, &name);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let outs = client.outputs::<Output>(6, Duration::from_secs(5)).await;
+    assert_eq!(outs.len(), 5, "committed commands were processed again");
+    stop(node).await;
+    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    assert_eq!(count_kind(&journal, Kind::InputReceived), 5);
+}
+
+#[tokio::test]
+async fn poison_command_is_rejected_and_loop_continues() {
+    let (cfg, name, client) = setup("poison").await;
+    let node = start(&cfg, &name);
+    client.send_json("a1", &add(1)).await;
+    client.send_raw("a1", b"not json").await;
+    client.send_json("a1", &add(1)).await;
+    let outs = client.outputs::<Output>(2, T).await;
+    assert_eq!(outs.len(), 2);
+    assert_eq!(last_value(&outs, "a1"), 2);
+    stop(node).await;
+    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    assert_eq!(count_kind(&journal, Kind::InputRejected), 1);
+}
+
+#[tokio::test]
+async fn journal_seq_is_contiguous_per_agent() {
+    let (cfg, name, client) = setup("contiguous").await;
+    let node = start(&cfg, &name);
+    let agents = ["c1", "c2", "c3", "c4", "c5"];
+    for i in 0..6 {
+        for a in agents {
+            client.send_json(a, &add(i)).await;
+        }
+        client
+            .send_raw(agents[i as usize % agents.len()], b"{")
+            .await;
+    }
+    assert_eq!(client.outputs::<Output>(30, T).await.len(), 30);
+    stop(node).await;
+
+    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let mut seqs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for env in &journal {
+        seqs.entry(env.agent_id.clone()).or_default().push(env.seq);
+    }
+    assert_eq!(seqs.len(), agents.len());
+    for (agent, s) in seqs {
+        let expected: Vec<u64> = (1..=s.len() as u64).collect();
+        assert_eq!(s, expected, "seqs of {agent}");
+    }
+    assert_eq!(count_kind(&journal, Kind::InputRejected), 6);
+}
+
+#[tokio::test]
+async fn startup_fails_on_partition_mismatch() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("mismatch"));
+    ensure_topics(&cfg, &name, 4).await.unwrap();
+    let node = Node::builder()
+        .kafka(cfg)
+        .register::<Counter>(AgentOptions::new(8).name(name.as_str()))
+        .build()
+        .unwrap();
+    let res = timeout(T, node.run(std::future::pending()))
+        .await
+        .expect("run did not fail");
+    assert!(
+        matches!(
+            res,
+            Err(RuntimeError::Journal(
+                JournalError::PartitionMismatch { .. }
+            ))
+        ),
+        "{res:?}"
+    );
+}
+
+#[tokio::test]
+async fn graceful_shutdown_leaves_no_open_transaction() {
+    const PER_AGENT: i64 = 40;
+    let agents = ["g1", "g2", "g3"];
+    let (cfg, name, client) = setup("shutdown").await;
+    let node = start(&cfg, &name);
+    let sender = {
+        let client = CommandClient::new(cfg.clone(), &name);
+        tokio::spawn(async move {
+            for _ in 0..PER_AGENT {
+                for a in agents {
+                    client.send_json(a, &add(1)).await;
+                }
+            }
+        })
+    };
+    // Stop while commands are still arriving.
+    assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
+    stop(node).await;
+    sender.await.unwrap();
+
+    // read_committed reads stop at the first open transaction; reaching the end proves there is none.
+    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    assert!(count_kind(&journal, Kind::InputReceived) < agents.len() * PER_AGENT as usize);
+
+    let node = start(&cfg, &name);
+    let total = agents.len() * PER_AGENT as usize;
+    let outs = client.outputs::<Output>(total, T).await;
+    assert_eq!(outs.len(), total);
+    // A command processed twice would push its agent's value past PER_AGENT.
+    for a in agents {
+        assert_eq!(last_value(&outs, a), PER_AGENT);
+    }
+    stop(node).await;
+}

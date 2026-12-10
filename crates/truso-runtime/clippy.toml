@@ -1,0 +1,5 @@
+# Runtime timing goes through `Clock` (see src/clock.rs); agents read time only from `Ctx::now`.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "use the node's Clock" },
+    { path = "std::time::Instant::now", reason = "use the node's Clock" },
+]

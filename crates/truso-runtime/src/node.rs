@@ -1,0 +1,217 @@
+//! A node: the agent types it runs and their Kafka settings.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use truso_core::Agent;
+use truso_journal::KafkaConfig;
+
+use crate::RuntimeError;
+use crate::clock::{Clock, SystemClock};
+use crate::runner::{Runner, RunnerConfig};
+
+/// The processing loop of one agent type, as started by [`Node::run`].
+type RunnerFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>;
+
+/// Starts the processing loop of one agent type, with its type erased.
+type StartFn = fn(RunnerConfig, watch::Receiver<bool>) -> RunnerFuture;
+
+fn start_runner<A: Agent>(config: RunnerConfig, stop: watch::Receiver<bool>) -> RunnerFuture {
+    Box::pin(Runner::<A>::new(config).run(stop))
+}
+
+/// How a registered agent type is deployed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentOptions {
+    partitions: i32,
+    name: Option<String>,
+}
+
+impl AgentOptions {
+    /// Options with `partitions` partitions for each of the agent type's topics
+    /// and the default name `Agent::TYPE`.
+    pub fn new(partitions: i32) -> Self {
+        AgentOptions {
+            partitions,
+            name: None,
+        }
+    }
+
+    /// Overrides the agent type name used in topic names and the consumer group.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
+/// One registered agent type.
+struct Registration {
+    name: String,
+    partitions: i32,
+    start: StartFn,
+}
+
+/// Builds a [`Node`].
+pub struct NodeBuilder {
+    kafka: Option<KafkaConfig>,
+    clock: Arc<dyn Clock>,
+    agents: Vec<Registration>,
+}
+
+impl NodeBuilder {
+    /// Sets the Kafka connection. Required.
+    pub fn kafka(mut self, cfg: KafkaConfig) -> Self {
+        self.kafka = Some(cfg);
+        self
+    }
+
+    /// Sets the clock for runtime-side timing; defaults to [`SystemClock`].
+    /// Agents never read it: `Ctx::now` is the command's broker timestamp.
+    pub fn clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Registers agent type `A`.
+    pub fn register<A: Agent>(mut self, opts: AgentOptions) -> Self {
+        self.agents.push(Registration {
+            name: opts.name.unwrap_or_else(|| A::TYPE.to_owned()),
+            partitions: opts.partitions,
+            start: start_runner::<A>,
+        });
+        self
+    }
+
+    /// Builds the node. Fails if no Kafka connection is set, no agent type is
+    /// registered, or two registrations share a name.
+    pub fn build(self) -> Result<Node, RuntimeError> {
+        let kafka = self
+            .kafka
+            .ok_or_else(|| RuntimeError::Config("no Kafka connection set".into()))?;
+        if self.agents.is_empty() {
+            return Err(RuntimeError::Config("no agent type registered".into()));
+        }
+        let mut names = HashSet::new();
+        for a in &self.agents {
+            if !names.insert(a.name.as_str()) {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} registered twice",
+                    a.name
+                )));
+            }
+        }
+        Ok(Node {
+            kafka,
+            clock: self.clock,
+            agents: self.agents,
+        })
+    }
+}
+
+/// A Truso node: runs the processing loop of every registered agent type.
+pub struct Node {
+    kafka: KafkaConfig,
+    clock: Arc<dyn Clock>,
+    agents: Vec<Registration>,
+}
+
+impl Node {
+    /// A builder with no agent types and the system clock.
+    pub fn builder() -> NodeBuilder {
+        NodeBuilder {
+            kafka: None,
+            clock: Arc::new(SystemClock),
+            agents: Vec::new(),
+        }
+    }
+
+    /// Runs until `shutdown` resolves, then stops polling, finishes or aborts the open transaction, and returns.
+    ///
+    /// Each agent type runs concurrently in its own task. If one fails, the
+    /// others are stopped and its error is returned.
+    pub async fn run(self, shutdown: impl Future<Output = ()> + Send) -> Result<(), RuntimeError> {
+        let (stop, stopped) = watch::channel(false);
+        let mut runners = JoinSet::new();
+        for a in self.agents {
+            let config = RunnerConfig {
+                kafka: self.kafka.clone(),
+                name: a.name,
+                partitions: a.partitions,
+                clock: Arc::clone(&self.clock),
+            };
+            runners.spawn((a.start)(config, stopped.clone()));
+        }
+        drop(stopped);
+
+        tokio::pin!(shutdown);
+        let mut stopping = false;
+        let mut result = Ok(());
+        loop {
+            tokio::select! {
+                () = &mut shutdown, if !stopping => {
+                    stopping = true;
+                    stop.send_replace(true);
+                }
+                joined = runners.join_next() => {
+                    let Some(joined) = joined else { break };
+                    let outcome = joined
+                        .map_err(|e| RuntimeError::Runner(e.to_string()))
+                        .and_then(|r| r);
+                    if let Err(e) = outcome {
+                        tracing::error!(error = %e, "agent runner failed; stopping the node");
+                        if result.is_ok() {
+                            result = Err(e);
+                        }
+                        stopping = true;
+                        stop.send_replace(true);
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use counter::Counter;
+
+    fn kafka() -> KafkaConfig {
+        KafkaConfig {
+            bootstrap_servers: "127.0.0.1:9".into(),
+            overrides: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn name_defaults_to_agent_type() {
+        let node = Node::builder()
+            .kafka(kafka())
+            .register::<Counter>(AgentOptions::new(2))
+            .build()
+            .unwrap();
+        assert_eq!(node.agents[0].name, "counter");
+        assert_eq!(node.agents[0].partitions, 2);
+    }
+
+    #[test]
+    fn build_rejects_incomplete_or_duplicate_registrations() {
+        let no_kafka = Node::builder()
+            .register::<Counter>(AgentOptions::new(1))
+            .build();
+        assert!(matches!(no_kafka, Err(RuntimeError::Config(_))));
+        let no_agents = Node::builder().kafka(kafka()).build();
+        assert!(matches!(no_agents, Err(RuntimeError::Config(_))));
+        let twice = Node::builder()
+            .kafka(kafka())
+            .register::<Counter>(AgentOptions::new(1))
+            .register::<Counter>(AgentOptions::new(1).name("counter"))
+            .build();
+        assert!(matches!(twice, Err(RuntimeError::Config(_))));
+    }
+}

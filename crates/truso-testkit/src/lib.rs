@@ -4,4 +4,4 @@ mod harness;
 mod kafka;
 
 pub use harness::AgentHarness;
-pub use kafka::KafkaFixture;
+pub use kafka::{CommandClient, KafkaFixture};

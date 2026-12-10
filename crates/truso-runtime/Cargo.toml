@@ -1,0 +1,27 @@
+[package]
+name = "truso-runtime"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Truso node: consumer group, partition lifecycle, transactional processing loop"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+## Enables `failpoint::hit`, driven by the `TRUSO_FAILPOINT` environment variable.
+failpoints = []
+
+[dependencies]
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1.44"
+truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-journal = { version = "0.0.0", path = "../truso-journal" }
+
+[dev-dependencies]
+counter = { path = "../../examples/counter" }
+echo-llm = { path = "../../examples/echo-llm" }
+tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
+truso-testkit = { path = "../truso-testkit" }
