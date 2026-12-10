@@ -5,8 +5,13 @@
 //! journal records and outputs and commits the command offset. In-memory state
 //! changes only after that transaction commits, and is rebuilt from the journal
 //! whenever this node takes over a partition.
+//!
+//! Effects (LLM calls) run after their step commits, outside the transaction,
+//! and their results come back as commands. Calls still pending when a
+//! partition is taken over are run again.
 
 mod clock;
+mod dispatch;
 pub mod failpoint;
 mod node;
 mod partition;

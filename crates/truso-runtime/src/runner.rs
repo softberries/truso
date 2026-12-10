@@ -6,16 +6,18 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use truso_core::{
-    Agent, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput, Timestamp,
-    apply_journal, step,
+    Agent, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput, TEXT_CODEC,
+    Timestamp, apply_journal, step,
 };
+use truso_effects::LlmProvider;
 use truso_journal::{
     CommandConsumer, CommandRecord, ConsumerEvent, JournalError, KafkaConfig, TxnWriter,
-    ensure_topics,
+    ensure_topics, headers,
 };
 
 use crate::RuntimeError;
 use crate::clock::Clock;
+use crate::dispatch::Dispatcher;
 use crate::failpoint;
 use crate::partition::PartitionState;
 
@@ -34,6 +36,8 @@ pub(crate) struct RunnerConfig {
     pub partitions: i32,
     /// Clock for runtime-side timing.
     pub clock: Arc<dyn Clock>,
+    /// Executes the agent type's LLM calls; `None` leaves them pending.
+    pub llm: Option<Arc<dyn LlmProvider>>,
 }
 
 /// Processes the commands of one agent type, strictly one at a time.
@@ -44,16 +48,20 @@ pub(crate) struct Runner<A: Agent> {
     /// Partitions whose writer was fenced: another node owns them now. Their
     /// commands are skipped until the partition is revoked or assigned again.
     fenced: HashSet<i32>,
+    /// Executes the effects of committed steps.
+    dispatcher: Dispatcher,
 }
 
 impl<A: Agent> Runner<A> {
     /// A runner that owns no partitions yet.
-    pub fn new(config: RunnerConfig) -> Self {
-        Runner {
+    pub fn new(config: RunnerConfig) -> Result<Self, RuntimeError> {
+        let dispatcher = Dispatcher::new(&config.kafka, &config.name, config.llm.clone())?;
+        Ok(Runner {
             config,
             parts: HashMap::new(),
             fenced: HashSet::new(),
-        }
+            dispatcher,
+        })
     }
 
     /// Runs until `stop` turns true (or its sender is dropped). Stops only
@@ -61,8 +69,9 @@ impl<A: Agent> Runner<A> {
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
         let (cfg, name) = (&self.config.kafka, self.config.name.as_str());
         let topics = ensure_topics(cfg, name, self.config.partitions).await?;
+        tracing::info!(agent_type = name, ?topics, "topics ensured");
         let consumer = CommandConsumer::new(cfg, name)?;
-        tracing::info!(agent_type = name, "runner started");
+        tracing::info!(agent_type = name, "runner started; polling commands");
         loop {
             let stopped = async {
                 // An error means the node is gone: stop as well.
@@ -186,16 +195,17 @@ impl<A: Agent> Runner<A> {
         self.fenced.insert(p);
     }
 
-    /// Hands on a durable effect for execution. Called for the effects of every
-    /// committed step and for the effects found pending at recovery. No
-    /// dispatcher exists yet, so the effect is only logged.
-    fn hand_off(&self, agent_id: &AgentId, effect: EffectRequest) {
+    /// Hands on a durable effect for execution, without waiting for it.
+    /// Called for the effects of every committed step and for the effects
+    /// found pending at recovery.
+    fn hand_off(&mut self, agent_id: &AgentId, effect: EffectRequest) {
         tracing::debug!(
             agent_type = self.config.name,
             agent = %agent_id,
             ?effect,
-            "effect ready for dispatch"
+            "dispatching effect"
         );
+        self.dispatcher.dispatch(agent_id, effect);
     }
 }
 
@@ -279,8 +289,8 @@ async fn transaction(
 /// command with a codec `step` does not accept, so they are journaled as rejected.
 fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
     let (kind, codec) = match rec.kind.as_str() {
-        "command" => (IncomingKind::Command, rec.codec),
-        "llm_result" => (IncomingKind::LlmResult, "text".to_owned()),
+        headers::KIND_COMMAND => (IncomingKind::Command, rec.codec),
+        headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, TEXT_CODEC.to_owned()),
         other => (
             IncomingKind::Command,
             format!("<unsupported kind {other:?}>"),

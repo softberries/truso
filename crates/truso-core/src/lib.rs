@@ -14,5 +14,5 @@ pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, OutputRecord, ReplayError, StepOutput,
-    apply_journal, step,
+    TEXT_CODEC, apply_journal, step,
 };

@@ -10,8 +10,14 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-core = { version = "0.0.0", path = "../../crates/truso-core" }
+truso-journal = { version = "0.0.0", path = "../../crates/truso-journal" }
+truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime" }
 
 [dev-dependencies]
 proptest = "1.12.0"

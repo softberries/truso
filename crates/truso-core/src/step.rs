@@ -9,8 +9,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
-/// Codec name of plain UTF-8 text payloads.
-const TEXT_CODEC: &str = "text";
+/// Codec name of plain UTF-8 text payloads, such as an LLM result or a
+/// rejection reason.
+pub const TEXT_CODEC: &str = "text";
 
 /// The in-memory state of one agent instance, as folded from its journal.
 pub struct AgentCell<A: Agent> {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_core::Agent;
+use truso_effects::LlmProvider;
 use truso_journal::KafkaConfig;
 
 use crate::RuntimeError;
@@ -21,7 +22,7 @@ type RunnerFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send
 type StartFn = fn(RunnerConfig, watch::Receiver<bool>) -> RunnerFuture;
 
 fn start_runner<A: Agent>(config: RunnerConfig, stop: watch::Receiver<bool>) -> RunnerFuture {
-    Box::pin(Runner::<A>::new(config).run(stop))
+    Box::pin(async move { Runner::<A>::new(config)?.run(stop).await })
 }
 
 /// How a registered agent type is deployed.
@@ -59,6 +60,7 @@ struct Registration {
 pub struct NodeBuilder {
     kafka: Option<KafkaConfig>,
     clock: Arc<dyn Clock>,
+    llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
 }
 
@@ -73,6 +75,14 @@ impl NodeBuilder {
     /// Agents never read it: `Ctx::now` is the command's broker timestamp.
     pub fn clock(mut self, clock: impl Clock) -> Self {
         self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Sets the provider that executes the LLM calls of every agent type.
+    /// Without one, LLM calls are journaled but stay pending, and the first
+    /// one is reported as an error.
+    pub fn llm(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.llm = Some(provider);
         self
     }
 
@@ -107,6 +117,7 @@ impl NodeBuilder {
         Ok(Node {
             kafka,
             clock: self.clock,
+            llm: self.llm,
             agents: self.agents,
         })
     }
@@ -116,15 +127,17 @@ impl NodeBuilder {
 pub struct Node {
     kafka: KafkaConfig,
     clock: Arc<dyn Clock>,
+    llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
 }
 
 impl Node {
-    /// A builder with no agent types and the system clock.
+    /// A builder with no agent types, no LLM provider and the system clock.
     pub fn builder() -> NodeBuilder {
         NodeBuilder {
             kafka: None,
             clock: Arc::new(SystemClock),
+            llm: None,
             agents: Vec::new(),
         }
     }
@@ -142,6 +155,7 @@ impl Node {
                 name: a.name,
                 partitions: a.partitions,
                 clock: Arc::clone(&self.clock),
+                llm: self.llm.clone(),
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }

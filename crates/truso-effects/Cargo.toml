@@ -1,0 +1,17 @@
+[package]
+name = "truso-effects"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Truso effect executors: LLM providers"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+truso-core = { version = "0.0.0", path = "../truso-core" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "macros"] }

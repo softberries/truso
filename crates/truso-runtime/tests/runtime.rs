@@ -1,14 +1,22 @@
 //! Integration tests for the node's processing loop against a real Apache Kafka broker.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
-use tokio::sync::{OnceCell, oneshot};
+use echo_llm::EchoLlm;
+use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_core::{Envelope, Kind};
-use truso_journal::{JournalError, JournalReader, KafkaConfig, ensure_topics};
+use truso_core::{AgentCell, Envelope, Kind, LlmRequest, TEXT_CODEC, apply_journal};
+use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
+use truso_journal::{
+    CommandProducer, JournalError, JournalReader, KafkaConfig, ensure_topics, headers,
+    partition_for,
+};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_testkit::{CommandClient, KafkaFixture};
 
@@ -245,5 +253,194 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
     for a in agents {
         assert_eq!(last_value(&outs, a), PER_AGENT);
     }
+    stop(node).await;
+}
+
+// ---- LLM effects -----------------------------------------------------------
+
+/// Starts a node running `EchoLlm` as agent type `name` with `llm` as its provider.
+fn start_llm(cfg: &KafkaConfig, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
+    let node = Node::builder()
+        .kafka(cfg.clone())
+        .llm(llm)
+        .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(name))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+fn ask(text: &str) -> echo_llm::Cmd {
+    echo_llm::Cmd::Ask { text: text.into() }
+}
+
+/// Every committed journal record of `agent`, in seq order.
+async fn journal_for(cfg: &KafkaConfig, name: &str, agent: &str) -> Vec<Envelope> {
+    let p = partition_for(agent, PARTITIONS);
+    let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+        .await
+        .expect("journal read did not reach the end")
+        .unwrap();
+    records
+        .into_iter()
+        .map(|(_, env)| env)
+        .filter(|env| env.agent_id == agent)
+        .collect()
+}
+
+fn kinds(journal: &[Envelope]) -> Vec<Kind> {
+    journal.iter().map(Envelope::kind).collect()
+}
+
+/// Waits until `agent`'s journal holds `n` records of `kind`, and returns it.
+async fn await_journal_kind(
+    cfg: &KafkaConfig,
+    name: &str,
+    agent: &str,
+    kind: Kind,
+    n: usize,
+) -> Vec<Envelope> {
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let j = journal_for(cfg, name, agent).await;
+        if count_kind(&j, kind) >= n {
+            return j;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "journal of {agent} never held {n} {kind:?}: {:?}",
+            kinds(&j)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Folds `agent`'s committed journal into its state.
+async fn echo_state(cfg: &KafkaConfig, name: &str, agent: &str) -> AgentCell<EchoLlm> {
+    let mut cell = AgentCell::default();
+    for env in journal_for(cfg, name, agent).await {
+        apply_journal(&mut cell, &env).unwrap();
+    }
+    cell
+}
+
+/// A provider whose calls never complete; signals each call it starts.
+struct Stalled {
+    started: Notify,
+}
+
+impl LlmProvider for Stalled {
+    fn complete<'a>(
+        &'a self,
+        _req: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        self.started.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn llm_intent_and_result_are_journaled() {
+    let (cfg, name, client) = setup("llm-journal").await;
+    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
+    client.send_json("chat-1", &ask("hi")).await;
+    let outs = client.outputs::<echo_llm::Output>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.answer, "echo: hi");
+    stop(node).await;
+    let j = journal_for(&cfg, &name, "chat-1").await;
+    assert_eq!(
+        kinds(&j),
+        [
+            Kind::InputReceived,
+            Kind::LlmIntent,
+            Kind::InputReceived,
+            Kind::LlmResult,
+            Kind::Event,
+            Kind::OutputEmitted
+        ]
+    );
+}
+
+#[tokio::test]
+async fn replay_does_not_call_the_llm_again() {
+    let (cfg, name, client) = setup("llm-replay").await;
+    let llm = Arc::new(FakeLlm::new());
+    let node = start_llm(&cfg, &name, llm.clone());
+    client.send_json("chat-1", &ask("hi")).await;
+    assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
+    assert_eq!(llm.calls(), 1);
+    stop(node).await;
+
+    let node = start_llm(&cfg, &name, llm.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(llm.calls(), 1, "a call with a journaled result ran again");
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn pending_call_is_redispatched_after_restart_and_handled_once() {
+    let (cfg, name, client) = setup("llm-pending").await;
+    let stalled = Arc::new(Stalled {
+        started: Notify::new(),
+    });
+    let node = start_llm(&cfg, &name, stalled.clone());
+    client.send_json("chat-1", &ask("hi")).await;
+    timeout(T, stalled.started.notified())
+        .await
+        .expect("the LLM call was never started");
+    stop(node).await;
+    let pending = echo_state(&cfg, &name, "chat-1").await;
+    assert_eq!(pending.pending_calls.len(), 1);
+
+    let llm = Arc::new(FakeLlm::new());
+    let node = start_llm(&cfg, &name, llm.clone());
+    let outs = client.outputs::<echo_llm::Output>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.answer, "echo: hi");
+    stop(node).await;
+
+    assert_eq!(llm.calls(), 1);
+    let cell = echo_state(&cfg, &name, "chat-1").await;
+    assert_eq!(cell.state.answers.len(), 1);
+    assert!(cell.pending_calls.is_empty());
+    let j = journal_for(&cfg, &name, "chat-1").await;
+    assert_eq!(count_kind(&j, Kind::LlmResult), 1);
+}
+
+#[tokio::test]
+async fn duplicate_result_is_journaled_as_ignored() {
+    let (cfg, name, client) = setup("llm-duplicate").await;
+    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
+    client.send_json("chat-1", &ask("hi")).await;
+    assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
+
+    let j = journal_for(&cfg, &name, "chat-1").await;
+    let intent = j.iter().find(|e| e.kind() == Kind::LlmIntent).unwrap();
+    let call_id = intent.call_id.clone().unwrap();
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    producer
+        .send(
+            "chat-1",
+            b"echo: hi",
+            &[
+                (headers::KIND, headers::KIND_LLM_RESULT),
+                (headers::CALL_ID, &call_id),
+                (headers::CODEC, TEXT_CODEC),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let j = await_journal_kind(&cfg, &name, "chat-1", Kind::DuplicateResultIgnored, 1).await;
+    assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 1);
+    assert_eq!(count_kind(&j, Kind::LlmResult), 1);
+    let outs = client
+        .outputs::<echo_llm::Output>(2, Duration::from_secs(5))
+        .await;
+    assert_eq!(outs.len(), 1, "the duplicate result emitted an output");
     stop(node).await;
 }

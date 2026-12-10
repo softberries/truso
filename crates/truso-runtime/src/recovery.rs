@@ -75,14 +75,14 @@ mod tests {
     use super::*;
     use counter::Counter;
     use echo_llm::EchoLlm;
-    use truso_core::{Cause, Incoming, IncomingKind, Timestamp, step};
+    use truso_core::{Cause, Incoming, IncomingKind, TEXT_CODEC, Timestamp, step};
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {
         Incoming {
             kind,
             payload: payload.to_vec(),
             codec: if kind == IncomingKind::LlmResult {
-                "text".into()
+                TEXT_CODEC.into()
             } else {
                 "json".into()
             },

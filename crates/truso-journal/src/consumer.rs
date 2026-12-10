@@ -12,10 +12,11 @@ use rdkafka::consumer::{
 use rdkafka::message::{BorrowedMessage, Headers};
 use tokio::sync::{Mutex, mpsc};
 
+use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::error::kafka;
+use crate::headers;
 use crate::topics::TopicSet;
-use crate::{HEADER_CALL_ID, HEADER_CODEC, HEADER_COMMAND_ID, HEADER_KIND, JournalError};
 
 /// One record of the commands topic.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,10 +157,10 @@ fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, JournalError
     Ok(CommandRecord {
         agent_id,
         payload: m.payload().unwrap_or_default().to_vec(),
-        kind: header(HEADER_KIND)?.unwrap_or_else(|| "command".into()),
-        codec: header(HEADER_CODEC)?.unwrap_or_else(|| "json".into()),
-        call_id: header(HEADER_CALL_ID)?,
-        command_id: header(HEADER_COMMAND_ID)?,
+        kind: header(headers::KIND)?.unwrap_or_else(|| headers::KIND_COMMAND.into()),
+        codec: header(headers::CODEC)?.unwrap_or_else(|| "json".into()),
+        call_id: header(headers::CALL_ID)?,
+        command_id: header(headers::COMMAND_ID)?,
         partition: m.partition(),
         offset: m.offset(),
         timestamp_ms: m.timestamp().to_millis().unwrap_or(-1),

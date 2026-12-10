@@ -22,13 +22,21 @@ pub use reader::JournalReader;
 pub use topics::{TopicSet, ensure_topics, partition_count};
 pub use writer::TxnWriter;
 
-/// Header carrying a command's kind (default `command`).
-const HEADER_KIND: &str = "truso-kind";
-/// Header carrying the payload codec (default `json`).
-const HEADER_CODEC: &str = "truso-codec";
-/// Header carrying the LLM call id an `llm_result` command answers.
-const HEADER_CALL_ID: &str = "truso-call-id";
-/// Header carrying a caller-chosen command id.
-const HEADER_COMMAND_ID: &str = "truso-command-id";
-/// Header carrying an output's journal seq.
-const HEADER_SEQ: &str = "truso-seq";
+/// Kafka header names and well-known values of command and output records.
+pub mod headers {
+    /// Header carrying a command's kind (default [`KIND_COMMAND`]).
+    pub const KIND: &str = "truso-kind";
+    /// Header carrying the payload codec (default `json`).
+    pub const CODEC: &str = "truso-codec";
+    /// Header carrying the LLM call id an `llm_result` command answers.
+    pub const CALL_ID: &str = "truso-call-id";
+    /// Header carrying a caller-chosen command id.
+    pub const COMMAND_ID: &str = "truso-command-id";
+    /// Header carrying an output's journal seq.
+    pub const SEQ: &str = "truso-seq";
+
+    /// [`KIND`] of a command sent to an agent.
+    pub const KIND_COMMAND: &str = "command";
+    /// [`KIND`] of an LLM call's result; the payload is the response text.
+    pub const KIND_LLM_RESULT: &str = "llm_result";
+}

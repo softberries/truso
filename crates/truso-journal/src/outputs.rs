@@ -3,11 +3,12 @@
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::{Message, Offset, TopicPartitionList};
 
+use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::consumer::{header_value, record_key};
 use crate::error::kafka;
+use crate::headers::{CODEC as HEADER_CODEC, SEQ as HEADER_SEQ};
 use crate::topics::{TopicSet, topic_partitions};
-use crate::{HEADER_CODEC, HEADER_SEQ, JournalError};
 
 /// One committed output record.
 #[derive(Clone, Debug, PartialEq, Eq)]

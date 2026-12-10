@@ -4,15 +4,13 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, Envelope, Incoming, IncomingKind, JsonCodec,
-    Kind, LlmRequest, StepOutput, Timestamp, apply_journal, step,
+    Kind, LlmRequest, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
 const START_MS: i64 = 1_700_000_000_000;
 /// Topic name recorded in the `Cause` of every harness input.
 const HARNESS_TOPIC: &str = "harness";
-/// Codec name of plain UTF-8 text payloads.
-const TEXT_CODEC: &str = "text";
 
 /// Runs one agent instance in memory, with no Kafka.
 ///

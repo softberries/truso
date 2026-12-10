@@ -9,11 +9,12 @@ use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedPr
 use rdkafka::{Offset, TopicPartitionList};
 use truso_core::{Envelope, OutputRecord};
 
+use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::consumer::GroupMetadata;
 use crate::error::{blocking, kafka};
+use crate::headers::{CODEC as HEADER_CODEC, SEQ as HEADER_SEQ};
 use crate::topics::TopicSet;
-use crate::{HEADER_CODEC, HEADER_SEQ, JournalError};
 
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
 const TXN_TIMEOUT: Duration = Duration::from_secs(60);
