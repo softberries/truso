@@ -4,3 +4,4 @@
 .env
 .idea/
 /.superpowers/
+/tests/chaos/target
