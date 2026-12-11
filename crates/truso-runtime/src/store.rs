@@ -323,10 +323,10 @@ impl PartitionStore {
             }
             None => None,
             Some(v) => match serde_json::from_slice::<LastApplied>(&v) {
-                Ok(last) if last.offset >= start && last.offset < applied => Some(last),
+                Ok(last) if last.offset >= start && last.offset + 1 == applied => Some(last),
                 Ok(last) => {
                     return Ok(Verdict::Untrusted(format!(
-                        "last applied record {last:?} outside [{start}, {applied})"
+                        "last applied record {last:?} is not the record just before applied offset {applied} (journal starts at {start})"
                     )));
                 }
                 Err(e) => {
@@ -811,6 +811,25 @@ mod tests {
             // Rebuilt: the next restart trusts it again.
             assert_eq!(sim.restart(), (0, false), "{case}: after rebuild");
         }
+    }
+
+    #[test]
+    fn last_record_not_directly_before_applied_is_wiped() {
+        let mut sim = Sim::<Counter>::new();
+        for n in 0..6 {
+            sim.step(if n % 2 == 0 { "a" } else { "b" }, add(n), true);
+        }
+        // A real record of the journal, but not the one before `m/applied`.
+        let (offset, env) = &sim.journal[sim.journal.len() - 2];
+        sim.disk
+            .put(KEY_LAST, &last_json(*offset, &env.agent_id, env.seq));
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Counter>(0, sim.next_offset)
+            .unwrap();
+        let reason = restored.wiped.expect("store is wiped");
+        assert!(reason.contains("not the record just before"), "{reason}");
     }
 
     #[test]
