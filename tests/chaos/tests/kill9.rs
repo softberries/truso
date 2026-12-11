@@ -395,6 +395,15 @@ async fn kill9_with_llm_calls_in_flight() {
     let outs = all_outputs(&cfg, &names.echo).await;
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
     for o in &outs {
+        // A failed call also emits an output; the fake LLM never fails, so
+        // every output must be an answer.
+        serde_json::from_slice::<echo_llm::Output>(&o.payload).unwrap_or_else(|e| {
+            panic!(
+                "output of {} is not an answer ({e}): {}",
+                o.agent_id,
+                String::from_utf8_lossy(&o.payload)
+            )
+        });
         *answered.entry(o.agent_id.clone()).or_default() += 1;
     }
     assert_eq!(

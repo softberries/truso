@@ -5,11 +5,13 @@
 //!
 //! - **C1** Every agent's journal seqs are contiguous from 1.
 //! - **C2** Every command below the consumer group's committed offset is
-//!   journaled exactly once as an input: one `InputReceived`, `InputRejected`
-//!   or `DuplicateResultIgnored` record caused by it.
-//! - **C3** Every `LlmResult` answers an `LlmIntent` of the same agent, and no
-//!   intent has more than one `LlmResult`. An intent with no result is allowed:
-//!   the call may still be pending.
+//!   journaled exactly once as an input: one `InputReceived`, `InputRejected`,
+//!   `DuplicateResultIgnored` or `ResultRejected` record caused by it.
+//! - **C3** Every `LlmResult` or `LlmFailed` answers an `LlmIntent` of the
+//!   same agent, and no intent has more than one of them (a result and a
+//!   failure count together). An intent with neither is allowed: the call may
+//!   still be pending. The `InputReceived` record of a result or failure (one
+//!   with a call id) has an empty payload: the text is in `LlmResult` only.
 //! - **C6** Every `OutputEmitted` record has exactly one output record with the
 //!   same agent, seq and payload, and every output record has its `OutputEmitted`.
 //!
@@ -49,21 +51,28 @@ pub enum Violation {
         /// Number of input records found.
         count: usize,
     },
-    /// C3: an `LlmResult` record has no `LlmIntent` with its call id.
+    /// C3: an `LlmResult` or `LlmFailed` record has no `LlmIntent` with its call id.
     ResultWithoutIntent {
         /// The agent.
         agent: String,
         /// The call id of the result (empty if the record has none).
         call_id: String,
     },
-    /// C3: an LLM call has more than one `LlmResult` record.
+    /// C3: an LLM call has more than one `LlmResult` or `LlmFailed` record.
     IntentWithMultipleResults {
         /// The agent.
         agent: String,
         /// The call id.
         call_id: String,
-        /// Number of `LlmResult` records found.
+        /// Number of `LlmResult` and `LlmFailed` records found.
         count: usize,
+    },
+    /// C3: the `InputReceived` record of a result or failure carries a payload.
+    ResultInputWithPayload {
+        /// The agent.
+        agent: String,
+        /// The seq of the record.
+        seq: u64,
     },
     /// C6: the `OutputEmitted` record and the outputs topic disagree for this
     /// agent and seq: the output is missing, duplicated, has another payload,
@@ -188,7 +197,10 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
     for env in &history.journal {
         let is_input = matches!(
             env.kind(),
-            Kind::InputReceived | Kind::InputRejected | Kind::DuplicateResultIgnored
+            Kind::InputReceived
+                | Kind::InputRejected
+                | Kind::DuplicateResultIgnored
+                | Kind::ResultRejected
         );
         if let (true, Some(cause)) = (is_input, &env.cause) {
             *inputs
@@ -217,7 +229,8 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
     }
 }
 
-/// C3: every `LlmResult` has an intent, and no intent has two results.
+/// C3: every `LlmResult` or `LlmFailed` has an intent, no intent has two of
+/// them, and result inputs carry no payload.
 fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
     let call = |env: &Envelope| {
         (
@@ -231,7 +244,10 @@ fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
         .map(call)
         .collect();
     let mut results: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for env in journal.iter().filter(|e| e.kind() == Kind::LlmResult) {
+    for env in journal
+        .iter()
+        .filter(|e| matches!(e.kind(), Kind::LlmResult | Kind::LlmFailed))
+    {
         *results.entry(call(env)).or_default() += 1;
     }
     for ((agent, call_id), count) in results {
@@ -245,6 +261,17 @@ fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
             });
         }
     }
+    violations.extend(
+        journal
+            .iter()
+            .filter(|e| {
+                e.kind() == Kind::InputReceived && e.call_id.is_some() && !e.payload.is_empty()
+            })
+            .map(|e| Violation::ResultInputWithPayload {
+                agent: e.agent_id.clone(),
+                seq: e.seq,
+            }),
+    );
 }
 
 /// C6: `OutputEmitted` records and output records match one to one.
@@ -315,6 +342,7 @@ mod tests {
                 codec: "json".into(),
                 call_id: call_id.map(Into::into),
                 command_id: None,
+                reason: None,
                 partition,
                 offset,
                 timestamp_ms: 1,
@@ -499,8 +527,10 @@ mod tests {
         let mut b = clean();
         let o = b.command(0, "a", "command", None);
         b.record(0, o, "a", Kind::InputRejected, None, b"bad");
-        let o = b.command(0, "a", "llm_result", Some("a:99"));
-        b.record(0, o, "a", Kind::DuplicateResultIgnored, Some("a:99"), b"x");
+        let o = b.command(0, "a", "llm_result", Some("a:2"));
+        b.record(0, o, "a", Kind::DuplicateResultIgnored, Some("a:2"), b"x");
+        let o = b.command(0, "a", "llm_result", Some("z:99"));
+        b.record(0, o, "a", Kind::ResultRejected, Some("z:99"), b"x");
         b.check().assert_clean();
     }
 
@@ -525,7 +555,7 @@ mod tests {
         let call_id = format!("{agent}:{}", b.next_seq[agent]);
         b.record(0, o, agent, Kind::LlmIntent, Some(&call_id), b"{}");
         let r = b.command(0, agent, "llm_result", Some(&call_id));
-        b.record(0, r, agent, Kind::InputReceived, Some(&call_id), b"x");
+        b.record(0, r, agent, Kind::InputReceived, Some(&call_id), b"");
         b.record(0, r, agent, Kind::LlmResult, Some(&call_id), b"x");
         b.record(0, r, agent, Kind::Event, None, b"{}");
         b.output(0, r, agent, b"{\"answer\":\"x\"}");
@@ -560,7 +590,7 @@ mod tests {
         let (call_id, _) = ask_and_answer(&mut b, "e");
         // The second result handled instead of ignored.
         let r = b.command(0, "e", "llm_result", Some(&call_id));
-        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"x");
+        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"");
         b.record(0, r, "e", Kind::LlmResult, Some(&call_id), b"x");
         assert_eq!(
             b.check().violations,
@@ -576,13 +606,94 @@ mod tests {
     fn detects_result_without_intent() {
         let mut b = Builder::default();
         let r = b.command(0, "e", "llm_result", Some("e:7"));
-        b.record(0, r, "e", Kind::InputReceived, Some("e:7"), b"x");
+        b.record(0, r, "e", Kind::InputReceived, Some("e:7"), b"");
         b.record(0, r, "e", Kind::LlmResult, Some("e:7"), b"x");
         assert_eq!(
             b.check().violations,
             [Violation::ResultWithoutIntent {
                 agent: "e".into(),
                 call_id: "e:7".into()
+            }]
+        );
+    }
+
+    /// An Ask whose call then fails: the failure is its terminal record.
+    fn ask_and_fail(b: &mut Builder, agent: &str) -> String {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let call_id = format!("{agent}:{}", b.next_seq[agent]);
+        b.record(0, o, agent, Kind::LlmIntent, Some(&call_id), b"{}");
+        let f = b.command(0, agent, "llm_failed", Some(&call_id));
+        b.record(0, f, agent, Kind::InputReceived, Some(&call_id), b"");
+        b.record(0, f, agent, Kind::LlmFailed, Some(&call_id), b"");
+        call_id
+    }
+
+    #[test]
+    fn llm_failed_is_a_terminal_record_of_its_intent() {
+        let mut b = Builder::default();
+        let call_id = ask_and_fail(&mut b, "e");
+        // A late result for the failed call is ignored.
+        let r = b.command(0, "e", "llm_result", Some(&call_id));
+        b.record(
+            0,
+            r,
+            "e",
+            Kind::DuplicateResultIgnored,
+            Some(&call_id),
+            b"x",
+        );
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn detects_result_after_failure() {
+        let mut b = Builder::default();
+        let call_id = ask_and_fail(&mut b, "e");
+        let r = b.command(0, "e", "llm_result", Some(&call_id));
+        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"");
+        b.record(0, r, "e", Kind::LlmResult, Some(&call_id), b"x");
+        assert_eq!(
+            b.check().violations,
+            [Violation::IntentWithMultipleResults {
+                agent: "e".into(),
+                call_id,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_failure_without_intent() {
+        let mut b = Builder::default();
+        let f = b.command(0, "e", "llm_failed", Some("e:7"));
+        b.record(0, f, "e", Kind::InputReceived, Some("e:7"), b"");
+        b.record(0, f, "e", Kind::LlmFailed, Some("e:7"), b"");
+        assert_eq!(
+            b.check().violations,
+            [Violation::ResultWithoutIntent {
+                agent: "e".into(),
+                call_id: "e:7".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_result_input_with_payload() {
+        let mut b = Builder::default();
+        let (_, r) = ask_and_answer(&mut b, "e");
+        let input =
+            b.h.journal
+                .iter_mut()
+                .find(|e| e.kind() == Kind::InputReceived && e.cause.as_ref().unwrap().offset == r)
+                .unwrap();
+        input.payload = b"x".to_vec();
+        let seq = input.seq;
+        assert_eq!(
+            b.check().violations,
+            [Violation::ResultInputWithPayload {
+                agent: "e".into(),
+                seq
             }]
         );
     }

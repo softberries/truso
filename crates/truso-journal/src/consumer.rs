@@ -33,6 +33,8 @@ pub struct CommandRecord {
     pub call_id: Option<String>,
     /// `truso-command-id` header, if present.
     pub command_id: Option<String>,
+    /// `truso-reason` header, if present.
+    pub reason: Option<String>,
     /// Partition of the commands topic.
     pub partition: i32,
     /// Offset in that partition.
@@ -162,6 +164,7 @@ pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, J
         codec: header(headers::CODEC)?.unwrap_or_else(|| "json".into()),
         call_id: header(headers::CALL_ID)?,
         command_id: header(headers::COMMAND_ID)?,
+        reason: header(headers::REASON)?,
         partition: m.partition(),
         offset: m.offset(),
         timestamp_ms: m.timestamp().to_millis().unwrap_or(-1),

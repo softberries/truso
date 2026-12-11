@@ -28,8 +28,10 @@ pub mod headers {
     pub const KIND: &str = "truso-kind";
     /// Header carrying the payload codec (default `json`).
     pub const CODEC: &str = "truso-codec";
-    /// Header carrying the LLM call id an `llm_result` command answers.
+    /// Header carrying the LLM call id an `llm_result` or `llm_failed` command answers.
     pub const CALL_ID: &str = "truso-call-id";
+    /// Header carrying why an LLM call failed, on an `llm_failed` command.
+    pub const REASON: &str = "truso-reason";
     /// Header carrying a caller-chosen command id.
     pub const COMMAND_ID: &str = "truso-command-id";
     /// Header carrying an output's journal seq.
@@ -39,4 +41,7 @@ pub mod headers {
     pub const KIND_COMMAND: &str = "command";
     /// [`KIND`] of an LLM call's result; the payload is the response text.
     pub const KIND_LLM_RESULT: &str = "llm_result";
+    /// [`KIND`] of an LLM call that ended without a result; the payload is
+    /// empty and [`REASON`] says why.
+    pub const KIND_LLM_FAILED: &str = "llm_failed";
 }

@@ -1,11 +1,11 @@
 //! The pure processing step and journal folding.
 
-use crate::agent::{Agent, Decision, Input, LlmRequest, LlmResult};
+use crate::agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult};
 use crate::codec::{Codec, CodecError, JsonCodec};
 use crate::ctx::Ctx;
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
@@ -13,14 +13,19 @@ use std::panic::{self, AssertUnwindSafe};
 /// rejection reason.
 pub const TEXT_CODEC: &str = "text";
 
+/// `reason` of a `ResultRejected` record.
+const UNKNOWN_CALL: &str = "unknown_call";
+
 /// The in-memory state of one agent instance, as folded from its journal.
 pub struct AgentCell<A: Agent> {
     /// Agent state.
     pub state: A::State,
     /// Seq the next journal record of this agent takes.
     pub next_seq: u64,
-    /// LLM calls with a recorded intent and no recorded result yet.
-    pub pending_calls: BTreeSet<CallId>,
+    /// LLM calls with a recorded intent and no recorded result or failure
+    /// yet, with their requests, so they can be dispatched again without
+    /// reading the journal.
+    pub pending_calls: BTreeMap<CallId, LlmRequest>,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -28,7 +33,7 @@ impl<A: Agent> Default for AgentCell<A> {
         AgentCell {
             state: A::State::default(),
             next_seq: 1,
-            pending_calls: BTreeSet::new(),
+            pending_calls: BTreeMap::new(),
         }
     }
 }
@@ -74,6 +79,36 @@ pub enum IncomingKind {
     Command,
     /// The result of an LLM call; the payload is the response text as UTF-8.
     LlmResult,
+    /// An LLM call that ended without a result; [`Incoming::reason`] says why.
+    LlmFailed,
+    /// A record kind this version does not know; journaled as rejected.
+    Unknown,
+}
+
+/// Why an input was journaled as `InputRejected`; recorded as the record's `reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    /// A command whose codec this version cannot decode.
+    UnknownCodec,
+    /// A record whose kind this version does not know.
+    UnknownKind,
+    /// A payload that does not decode with its codec.
+    DecodeFailed,
+    /// The agent rejected the input, panicked, or produced something that
+    /// cannot be encoded.
+    Agent,
+}
+
+impl RejectReason {
+    /// The value written to the `reason` field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RejectReason::UnknownCodec => "unknown_codec",
+            RejectReason::UnknownKind => "unknown_kind",
+            RejectReason::DecodeFailed => "decode_failed",
+            RejectReason::Agent => "agent",
+        }
+    }
 }
 
 /// One record read from the commands topic, decoded from its Kafka headers.
@@ -85,10 +120,12 @@ pub struct Incoming {
     pub payload: Vec<u8>,
     /// Name of the payload codec.
     pub codec: String,
-    /// Id of the LLM call a result answers.
+    /// Id of the LLM call a result or failure answers.
     pub call_id: Option<CallId>,
     /// Idempotency id of the command.
     pub command_id: Option<String>,
+    /// Why an LLM call failed, for [`IncomingKind::LlmFailed`].
+    pub reason: Option<String>,
     /// Position of the record in the commands topic.
     pub cause: Cause,
     /// Record timestamp; what [`Ctx::now`] returns.
@@ -109,7 +146,8 @@ pub struct OutputRecord {
 /// An effect to execute after the step commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectRequest {
-    /// Call an LLM; deliver the result as an `LlmResult` incoming record with `call_id`.
+    /// Call an LLM; deliver the result as an `LlmResult` incoming record with
+    /// `call_id`, or an `LlmFailed` one if the call fails for good.
     Llm {
         /// Id of the call, as recorded in the `LlmIntent` record.
         call_id: CallId,
@@ -143,8 +181,8 @@ pub enum ReplayError {
     /// The record has a kind, codec or shape this version cannot fold.
     #[error("unsupported journal record: {0}")]
     Unsupported(String),
-    /// An event payload could not be decoded.
-    #[error("journal event decode failed: {0}")]
+    /// An event or LLM request payload could not be decoded.
+    #[error("journal payload decode failed: {0}")]
     Decode(#[from] CodecError),
 }
 
@@ -169,7 +207,14 @@ impl<'a> Records<'a> {
     }
 
     /// Appends a record and returns its seq.
-    fn push(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, call_id: Option<&CallId>) -> u64 {
+    fn push(
+        &mut self,
+        kind: Kind,
+        payload: Vec<u8>,
+        codec: &str,
+        call_id: Option<&CallId>,
+        reason: Option<&str>,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.journal.push(Envelope {
@@ -186,52 +231,103 @@ impl<'a> Records<'a> {
             command_id: self.incoming.command_id.clone(),
             encryption: None,
             call_id: call_id.map(|c| c.as_str().to_owned()),
+            reason: reason.map(str::to_owned),
         });
         seq
     }
 
     /// Appends the record that stands for the incoming input itself.
-    fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str) {
+    fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, reason: Option<&str>) {
         let call_id = self.incoming.call_id.clone();
-        self.push(kind, payload, codec, call_id.as_ref());
+        self.push(kind, payload, codec, call_id.as_ref(), reason);
     }
 }
 
-/// Runs one input through `A::handle` and returns the records to commit.
+/// An incoming record that reaches the agent.
+enum Delivery<C> {
+    /// A command, for [`Agent::handle`].
+    Command(C),
+    /// The result of a pending call, for [`Agent::handle`].
+    Result(LlmResult),
+    /// The failure of a pending call, for [`Agent::on_llm_failed`].
+    Failure(LlmFailure),
+}
+
+/// An incoming record that does not reach the agent.
+enum Refusal {
+    /// A result or failure for a call this agent made that is no longer pending.
+    Duplicate,
+    /// A result or failure for a call this agent never made.
+    UnknownCall,
+    /// The record cannot be decoded: reason and detail.
+    Rejected(RejectReason, String),
+}
+
+/// Runs one input through the agent and returns the records to commit.
 ///
 /// Pure: does not mutate the cell, reads no clock, and never panics outward
-/// (a panic in `handle` becomes an `InputRejected` record). Record order is
-/// `InputReceived`, [`LlmResult`], `LlmIntent`*, `Event`*, `OutputEmitted`*.
+/// (a panic in the agent becomes an `InputRejected` record). Record order is
+/// `InputReceived`, [`LlmResult` | `LlmFailed`], `LlmIntent`*, `Event`*,
+/// `OutputEmitted`*. The `InputReceived` record of a result or failure carries
+/// the call id and an empty payload; the text is in the `LlmResult` record.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
-    let input = match decode_input::<A>(cell, &incoming) {
-        Ok(Some(input)) => input,
-        Ok(None) => {
+    let delivery = match classify::<A>(agent_id, cell, &incoming) {
+        Ok(delivery) => delivery,
+        Err(Refusal::Duplicate) => {
             records.push_input(
                 Kind::DuplicateResultIgnored,
                 incoming.payload.clone(),
                 &incoming.codec,
+                None,
             );
             return only(records.journal);
         }
-        Err(reason) => return rejected(records, reason),
+        Err(Refusal::UnknownCall) => {
+            records.push_input(
+                Kind::ResultRejected,
+                incoming.payload.clone(),
+                &incoming.codec,
+                Some(UNKNOWN_CALL),
+            );
+            return only(records.journal);
+        }
+        Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
-    let result_call = match &input {
-        Input::LlmResult(r) => Some(r.clone()),
-        Input::Command(_) => None,
+    // The record of the call this input answers: kind, payload, call id, reason.
+    let answer = match &delivery {
+        Delivery::Command(_) => None,
+        Delivery::Result(r) => Some((
+            Kind::LlmResult,
+            r.text.clone().into_bytes(),
+            r.call_id.clone(),
+            None,
+        )),
+        Delivery::Failure(f) => Some((
+            Kind::LlmFailed,
+            Vec::new(),
+            f.call_id.clone(),
+            Some(f.reason.clone()),
+        )),
     };
 
-    let first_intent_seq = cell.next_seq + 1 + u64::from(result_call.is_some());
+    let first_intent_seq = cell.next_seq + 1 + u64::from(answer.is_some());
     let mut ctx = Ctx::new(
         agent_id,
         incoming.timestamp,
         cell.next_seq,
         first_intent_seq,
     );
-    // Agent code (handle, and the Serialize impls of its events) runs inside catch_unwind.
+    // Agent code (handle, on_llm_failed, and the Serialize impls of its
+    // events) runs inside catch_unwind.
     let decision = panic::catch_unwind(AssertUnwindSafe(|| {
-        match A::handle(&cell.state, input, &mut ctx) {
+        let decision = match delivery {
+            Delivery::Command(c) => A::handle(&cell.state, Input::Command(c), &mut ctx),
+            Delivery::Result(r) => A::handle(&cell.state, Input::LlmResult(r), &mut ctx),
+            Delivery::Failure(f) => A::on_llm_failed(&cell.state, f, &mut ctx),
+        };
+        match decision {
             Decision::Accept(events) => events
                 .iter()
                 .map(|e| JsonCodec::encode(e).map_err(|e| format!("event encoding failed: {e}")))
@@ -241,50 +337,65 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     }));
     let encoded_events = match decision {
         Ok(Ok(encoded)) => encoded,
-        Ok(Err(reason)) => return rejected(records, reason),
+        Ok(Err(detail)) => return rejected(records, RejectReason::Agent, detail),
         Err(panic) => {
             return rejected(
                 records,
-                format!("handle panicked: {}", panic_message(&*panic)),
+                RejectReason::Agent,
+                format!("agent panicked: {}", panic_message(&*panic)),
             );
         }
     };
-    if let Some(reason) = ctx.emit_error.take() {
-        return rejected(records, reason);
+    if let Some(detail) = ctx.emit_error.take() {
+        return rejected(records, RejectReason::Agent, detail);
     }
 
     let mut encoded_intents = Vec::with_capacity(ctx.llm_calls.len());
     for (_, request) in &ctx.llm_calls {
         match JsonCodec::encode(request) {
             Ok(bytes) => encoded_intents.push(bytes),
-            Err(e) => return rejected(records, format!("LLM request encoding failed: {e}")),
+            Err(e) => {
+                return rejected(
+                    records,
+                    RejectReason::Agent,
+                    format!("LLM request encoding failed: {e}"),
+                );
+            }
         }
     }
-    records.push_input(
-        Kind::InputReceived,
-        incoming.payload.clone(),
-        &incoming.codec,
-    );
-    if let Some(r) = &result_call {
-        records.push(
-            Kind::LlmResult,
-            r.text.clone().into_bytes(),
-            TEXT_CODEC,
-            Some(&r.call_id),
-        );
+    let input_payload = if answer.is_some() {
+        Vec::new()
+    } else {
+        incoming.payload.clone()
+    };
+    records.push_input(Kind::InputReceived, input_payload, &incoming.codec, None);
+    if let Some((kind, payload, call_id, reason)) = answer {
+        records.push(kind, payload, TEXT_CODEC, Some(&call_id), reason.as_deref());
     }
     let mut effects = Vec::with_capacity(ctx.llm_calls.len());
     for ((call_id, request), bytes) in ctx.llm_calls.into_iter().zip(encoded_intents) {
-        let seq = records.push(Kind::LlmIntent, bytes, JsonCodec::NAME, Some(&call_id));
+        let seq = records.push(
+            Kind::LlmIntent,
+            bytes,
+            JsonCodec::NAME,
+            Some(&call_id),
+            None,
+        );
         debug_assert_eq!(call_id, CallId::derive(agent_id, seq));
         effects.push(EffectRequest::Llm { call_id, request });
     }
     for bytes in encoded_events {
-        records.push(Kind::Event, bytes, JsonCodec::NAME, None);
+        records.push(Kind::Event, bytes, JsonCodec::NAME, None, None);
     }
     let mut outputs = Vec::with_capacity(ctx.outputs.len());
     for payload in ctx.outputs {
-        let seq = records.push(Kind::OutputEmitted, payload.clone(), JsonCodec::NAME, None);
+        let seq = records.push(
+            Kind::OutputEmitted,
+            payload.clone(),
+            JsonCodec::NAME,
+            None,
+            None,
+        );
         outputs.push(OutputRecord {
             seq,
             payload,
@@ -299,39 +410,69 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     }
 }
 
-/// Decodes the incoming record into an input for `handle`.
-///
-/// `Ok(None)` means an LLM result with no pending call (a duplicate);
-/// `Err` carries the reason the input is rejected.
-fn decode_input<A: Agent>(
+/// Decides whether the incoming record reaches the agent, and decodes it if so.
+fn classify<A: Agent>(
+    agent_id: &AgentId,
     cell: &AgentCell<A>,
     incoming: &Incoming,
-) -> Result<Option<Input<A::Command>>, String> {
+) -> Result<Delivery<A::Command>, Refusal> {
     match incoming.kind {
         IncomingKind::Command => {
             if incoming.codec != JsonCodec::NAME {
-                return Err(format!("unsupported command codec: {:?}", incoming.codec));
+                return Err(Refusal::Rejected(
+                    RejectReason::UnknownCodec,
+                    format!("unsupported command codec: {:?}", incoming.codec),
+                ));
             }
             JsonCodec::decode(&incoming.payload)
-                .map(|c| Some(Input::Command(c)))
-                .map_err(|e| format!("command {e}"))
+                .map(Delivery::Command)
+                .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("command {e}")))
         }
-        IncomingKind::LlmResult => {
-            let Some(call_id) = incoming
-                .call_id
-                .as_ref()
-                .filter(|c| cell.pending_calls.contains(*c))
-            else {
-                return Ok(None);
+        IncomingKind::Unknown => Err(Refusal::Rejected(
+            RejectReason::UnknownKind,
+            "unsupported record kind".to_owned(),
+        )),
+        IncomingKind::LlmResult | IncomingKind::LlmFailed => {
+            let Some(call_id) = incoming.call_id.as_ref() else {
+                return Err(Refusal::UnknownCall);
             };
-            let text = String::from_utf8(incoming.payload.clone())
-                .map_err(|e| format!("LLM result is not valid UTF-8: {e}"))?;
-            Ok(Some(Input::LlmResult(LlmResult {
+            if !cell.pending_calls.contains_key(call_id) {
+                return Err(if issued_before(agent_id, cell.next_seq, call_id) {
+                    Refusal::Duplicate
+                } else {
+                    Refusal::UnknownCall
+                });
+            }
+            if incoming.kind == IncomingKind::LlmFailed {
+                return Ok(Delivery::Failure(LlmFailure {
+                    call_id: call_id.clone(),
+                    reason: incoming.reason.clone().unwrap_or_default(),
+                }));
+            }
+            let text = String::from_utf8(incoming.payload.clone()).map_err(|e| {
+                Refusal::Rejected(
+                    RejectReason::DecodeFailed,
+                    format!("LLM result is not valid UTF-8: {e}"),
+                )
+            })?;
+            Ok(Delivery::Result(LlmResult {
                 call_id: call_id.clone(),
                 text,
-            })))
+            }))
         }
     }
+}
+
+/// Whether `call_id` is `CallId::derive(agent_id, n)` for a seq `n` this agent
+/// has already used. The cell does not keep completed call ids, so this holds
+/// for any such seq, not only the seqs of `LlmIntent` records.
+fn issued_before(agent_id: &AgentId, next_seq: u64, call_id: &CallId) -> bool {
+    call_id
+        .as_str()
+        .strip_prefix(agent_id.as_str())
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| (1..next_seq).contains(&n) && CallId::derive(agent_id, n) == *call_id)
 }
 
 /// A step whose only output is the given journal records.
@@ -343,11 +484,16 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
     }
 }
 
-/// A step that records only `InputRejected` with `reason` as its payload.
-/// Called before any record is pushed.
-fn rejected(mut records: Records<'_>, reason: String) -> StepOutput {
+/// A step that records only `InputRejected`, with `reason` as its reason and
+/// `detail` as its payload. Called before any record is pushed.
+fn rejected(mut records: Records<'_>, reason: RejectReason, detail: String) -> StepOutput {
     debug_assert!(records.journal.is_empty());
-    records.push_input(Kind::InputRejected, reason.into_bytes(), TEXT_CODEC);
+    records.push_input(
+        Kind::InputRejected,
+        detail.into_bytes(),
+        TEXT_CODEC,
+        Some(reason.as_str()),
+    );
     only(records.journal)
 }
 
@@ -374,24 +520,21 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         .map_err(|_| ReplayError::Unsupported(format!("unknown kind {}", env.kind)))?;
     match kind {
         Kind::Event => {
-            if env.payload_codec != JsonCodec::NAME {
-                return Err(ReplayError::Unsupported(format!(
-                    "event codec {:?}",
-                    env.payload_codec
-                )));
-            }
-            let event: A::Event = JsonCodec::decode(&env.payload)?;
+            let event: A::Event = decode_json(env, "event")?;
             A::apply(&mut cell.state, &event);
         }
         Kind::LlmIntent => {
-            cell.pending_calls.insert(record_call_id(env)?);
+            let call_id = record_call_id(env)?;
+            let request: LlmRequest = decode_json(env, "LLM intent")?;
+            cell.pending_calls.insert(call_id, request);
         }
-        Kind::LlmResult => {
+        Kind::LlmResult | Kind::LlmFailed => {
             cell.pending_calls.remove(&record_call_id(env)?);
         }
         Kind::InputReceived
         | Kind::InputRejected
         | Kind::DuplicateResultIgnored
+        | Kind::ResultRejected
         | Kind::OutputEmitted => {}
         Kind::Unspecified => {
             return Err(ReplayError::Unsupported("unspecified kind".to_owned()));
@@ -401,7 +544,21 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
     Ok(())
 }
 
-/// The call id of an `LlmIntent` or `LlmResult` record.
+/// Decodes the JSON payload of a `what` record.
+fn decode_json<T: serde::de::DeserializeOwned>(
+    env: &Envelope,
+    what: &str,
+) -> Result<T, ReplayError> {
+    if env.payload_codec != JsonCodec::NAME {
+        return Err(ReplayError::Unsupported(format!(
+            "{what} codec {:?}",
+            env.payload_codec
+        )));
+    }
+    Ok(JsonCodec::decode(&env.payload)?)
+}
+
+/// The call id of an `LlmIntent`, `LlmResult` or `LlmFailed` record.
 fn record_call_id(env: &Envelope) -> Result<CallId, ReplayError> {
     env.call_id
         .as_deref()
@@ -423,6 +580,7 @@ mod tests {
     struct TallyState {
         total: i64,
         answers: Vec<String>,
+        failures: Vec<String>,
         stamps: Vec<(i64, u64, u64)>,
     }
 
@@ -439,6 +597,7 @@ mod tests {
     enum TallyEvent {
         Added(i64),
         Answered(String),
+        Failed(String),
         Stamped(i64, u64, u64),
     }
 
@@ -475,13 +634,45 @@ mod tests {
             }
         }
 
+        fn on_llm_failed(
+            _state: &TallyState,
+            failure: LlmFailure,
+            _ctx: &mut Ctx,
+        ) -> Decision<TallyEvent> {
+            Decision::Accept(vec![TallyEvent::Failed(format!(
+                "{}: {}",
+                failure.call_id, failure.reason
+            ))])
+        }
+
         fn apply(state: &mut TallyState, event: &TallyEvent) {
             match event {
                 TallyEvent::Added(n) => state.total += n,
                 TallyEvent::Answered(t) => state.answers.push(t.clone()),
+                TallyEvent::Failed(f) => state.failures.push(f.clone()),
                 TallyEvent::Stamped(now, a, b) => state.stamps.push((*now, *a, *b)),
             }
         }
+    }
+
+    /// An agent that asks once and keeps the default `on_llm_failed`.
+    struct Quiet;
+
+    impl Agent for Quiet {
+        const TYPE: &'static str = "quiet";
+        type State = ();
+        type Command = String;
+        type Event = ();
+
+        fn handle(_: &(), _: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+            ctx.call_llm(LlmRequest {
+                model: "fake".into(),
+                prompt: "q".into(),
+            });
+            Decision::Accept(vec![])
+        }
+
+        fn apply(_: &mut (), _: &()) {}
     }
 
     fn id() -> AgentId {
@@ -503,6 +694,7 @@ mod tests {
             codec: "json".into(),
             call_id: None,
             command_id: Some("c-1".into()),
+            reason: None,
             cause: cause(),
             timestamp: Timestamp::from_millis(1_700_000_000_000),
         }
@@ -515,6 +707,7 @@ mod tests {
             codec: "text".into(),
             call_id: Some(CallId::from(call_id)),
             command_id: None,
+            reason: None,
             cause: cause(),
             timestamp: Timestamp::from_millis(1_700_000_000_500),
         }
@@ -554,6 +747,7 @@ mod tests {
             command_id: None,
             encryption: None,
             call_id: None,
+            reason: None,
         }
     }
 
@@ -640,6 +834,7 @@ mod tests {
             with_boom_silenced(|| step::<Tally>(&id(), &AgentCell::default(), cmd(r#""Boom""#)));
         assert_eq!(kinds(&out), [Kind::InputRejected]);
         assert!(out.outputs.is_empty() && out.effects.is_empty());
+        assert_eq!(out.journal[0].reason.as_deref(), Some("agent"));
         let reason = String::from_utf8(out.journal[0].payload.clone()).unwrap();
         assert!(reason.contains(BOOM), "{reason}");
     }
@@ -675,7 +870,7 @@ mod tests {
     fn llm_result_for_pending_call_is_handled_once() {
         let mut cell = AgentCell::<Tally>::default();
         step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
-        assert!(cell.pending_calls.contains(&CallId::from("acct-1:2")));
+        assert!(cell.pending_calls.contains_key(&CallId::from("acct-1:2")));
         let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", "hello"));
         assert_eq!(
             kinds(&out),
@@ -699,12 +894,6 @@ mod tests {
         assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
         assert_eq!(out.journal[0].call_id.as_deref(), Some("acct-1:2"));
         assert!(out.outputs.is_empty() && out.effects.is_empty());
-        let mut no_call = llm_result("acct-1:2", "x");
-        no_call.call_id = None;
-        assert_eq!(
-            kinds(&step::<Tally>(&id(), &cell, no_call)),
-            [Kind::DuplicateResultIgnored]
-        );
         step_and_fold(&mut cell, llm_result("acct-1:2", "again"));
         assert_eq!(cell.state.answers, ["hello"]);
     }
@@ -758,6 +947,193 @@ mod tests {
             Err(ReplayError::Decode(_))
         ));
         assert_eq!((cell.state.total, cell.next_seq), (0, 1));
+    }
+
+    fn llm_failed(call_id: &str, reason: &str) -> Incoming {
+        Incoming {
+            kind: IncomingKind::LlmFailed,
+            payload: Vec::new(),
+            codec: "text".into(),
+            call_id: Some(CallId::from(call_id)),
+            command_id: None,
+            reason: Some(reason.into()),
+            cause: cause(),
+            timestamp: Timestamp::from_millis(1_700_000_000_500),
+        }
+    }
+
+    #[test]
+    fn result_input_record_has_empty_payload() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", "hello"));
+        assert_eq!(out.journal[0].kind(), Kind::InputReceived);
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[0].call_id.as_deref(), Some("acct-1:2"));
+        assert_eq!(out.journal[1].kind(), Kind::LlmResult);
+        assert_eq!(out.journal[1].payload, b"hello");
+    }
+
+    #[test]
+    fn result_for_unknown_call_is_result_rejected() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_result("other:99", "hello"));
+        assert_eq!(kinds(&out), [Kind::ResultRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_call"));
+        assert_eq!(out.journal[0].call_id.as_deref(), Some("other:99"));
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+        let before = cell.clone();
+        fold(&mut cell, &out);
+        assert_eq!(cell.next_seq, before.next_seq + 1);
+        assert_eq!(cell.pending_calls, before.pending_calls);
+    }
+
+    #[test]
+    fn result_for_a_call_not_yet_issued_is_result_rejected() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        // next_seq is 3: seq 3 and above were never issued; "acct-1:02",
+        // "acct-1:x" and "acct-1:0" are not ids derive gives below next_seq.
+        for forged in [
+            "acct-1:3",
+            "acct-1:99",
+            "acct-1:02",
+            "acct-1:x",
+            "acct-1:0",
+            "acct-1",
+        ] {
+            let out = step::<Tally>(&id(), &cell, llm_result(forged, "hello"));
+            assert_eq!(kinds(&out), [Kind::ResultRejected], "{forged}");
+            assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_call"));
+        }
+        let mut no_call = llm_result("acct-1:2", "x");
+        no_call.call_id = None;
+        assert_eq!(
+            kinds(&step::<Tally>(&id(), &cell, no_call)),
+            [Kind::ResultRejected]
+        );
+    }
+
+    #[test]
+    fn second_result_is_duplicate_ignored() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        step_and_fold(&mut cell, llm_result("acct-1:2", "hello"));
+        let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", "again"));
+        assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+        assert_eq!(out.journal[0].reason, None);
+    }
+
+    #[test]
+    fn unknown_kind_is_rejected_with_reason() {
+        let mut incoming = cmd(r#"{"Add":2}"#);
+        incoming.kind = IncomingKind::Unknown;
+        let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
+    }
+
+    #[test]
+    fn reject_reasons_are_recorded() {
+        let cell = AgentCell::<Tally>::default();
+        let mut cbor = cmd(r#"{"Add":2}"#);
+        cbor.codec = "cbor".into();
+        for (out, reason) in [
+            (step::<Tally>(&id(), &cell, cbor), "unknown_codec"),
+            (
+                step::<Tally>(&id(), &cell, cmd("not json")),
+                "decode_failed",
+            ),
+            (step::<Tally>(&id(), &cell, cmd(r#""Refuse""#)), "agent"),
+        ] {
+            assert_eq!(kinds(&out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+        }
+        let names: Vec<_> = [
+            RejectReason::UnknownCodec,
+            RejectReason::UnknownKind,
+            RejectReason::DecodeFailed,
+            RejectReason::Agent,
+        ]
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+        assert_eq!(
+            names,
+            ["unknown_codec", "unknown_kind", "decode_failed", "agent"]
+        );
+    }
+
+    #[test]
+    fn llm_failed_removes_pending_and_calls_hook() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_failed("acct-1:2", "provider down"));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LlmFailed, Kind::Event]
+        );
+        assert_eq!(seqs(&out), [3, 4, 5]);
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[0].call_id.as_deref(), Some("acct-1:2"));
+        assert_eq!(out.journal[1].call_id.as_deref(), Some("acct-1:2"));
+        assert_eq!(out.journal[1].reason.as_deref(), Some("provider down"));
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty());
+        assert_eq!(cell.state.failures, ["acct-1:2: provider down"]);
+    }
+
+    #[test]
+    fn llm_failed_for_a_call_not_pending_follows_the_result_rules() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        step_and_fold(&mut cell, llm_failed("acct-1:2", "down"));
+        let again = step::<Tally>(&id(), &cell, llm_failed("acct-1:2", "down"));
+        assert_eq!(kinds(&again), [Kind::DuplicateResultIgnored]);
+        let unknown = step::<Tally>(&id(), &cell, llm_failed("acct-1:40", "down"));
+        assert_eq!(kinds(&unknown), [Kind::ResultRejected]);
+        assert_eq!(unknown.journal[0].reason.as_deref(), Some("unknown_call"));
+    }
+
+    #[test]
+    fn default_llm_failed_hook_records_nothing_more() {
+        let mut cell = AgentCell::<Quiet>::default();
+        let out = step::<Quiet>(&id(), &cell, cmd(r#""Ask""#));
+        for e in &out.journal {
+            apply_journal(&mut cell, e).unwrap();
+        }
+        let out = step::<Quiet>(&id(), &cell, llm_failed("acct-1:2", "down"));
+        assert_eq!(kinds(&out), [Kind::InputReceived, Kind::LlmFailed]);
+    }
+
+    #[test]
+    fn pending_calls_hold_the_request() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let request = LlmRequest {
+            model: "fake".into(),
+            prompt: "hi".into(),
+        };
+        assert_eq!(cell.pending_calls[&CallId::from("acct-1:2")], request);
+    }
+
+    #[test]
+    fn undecodable_intent_is_a_replay_error() {
+        let mut cell = AgentCell::<Tally>::default();
+        let mut intent = record(1, Kind::LlmIntent, "json", b"nope");
+        intent.call_id = Some("acct-1:1".into());
+        assert!(matches!(
+            apply_journal(&mut cell, &intent),
+            Err(ReplayError::Decode(_))
+        ));
+        intent.payload_codec = "text".into();
+        assert!(matches!(
+            apply_journal(&mut cell, &intent),
+            Err(ReplayError::Unsupported(_))
+        ));
+        assert_eq!(cell.next_seq, 1);
+        assert!(cell.pending_calls.is_empty());
     }
 
     #[test]

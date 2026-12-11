@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, Envelope, Incoming, IncomingKind, JsonCodec,
-    Kind, LlmRequest, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
+    LlmRequest, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
@@ -16,7 +16,8 @@ const HARNESS_TOPIC: &str = "harness";
 ///
 /// Every input goes through [`step`] and the resulting journal records are folded
 /// with [`apply_journal`], exactly as the runtime does. LLM calls are never
-/// executed: the test answers them with [`AgentHarness::resolve_llm`].
+/// executed: the test answers them with [`AgentHarness::resolve_llm`] or
+/// [`AgentHarness::fail_llm`].
 ///
 /// All methods that deliver an input panic if `handle` is not deterministic,
 /// because they run `step` twice on the same input and compare the outputs.
@@ -65,12 +66,14 @@ impl<A: Agent> AgentHarness<A> {
             payload.to_vec(),
             JsonCodec::NAME,
             None,
+            None,
         )
     }
 
     /// Delivers `text` as the result of the LLM call `call_id`.
     ///
-    /// A result for a call that is not pending is journaled as ignored.
+    /// A result for a call this agent made that is no longer pending is
+    /// journaled as ignored; one for a call it never made, as rejected.
     ///
     /// # Panics
     ///
@@ -81,6 +84,24 @@ impl<A: Agent> AgentHarness<A> {
             text.as_bytes().to_vec(),
             TEXT_CODEC,
             Some(call_id.clone()),
+            None,
+        )
+    }
+
+    /// Delivers the failure of the LLM call `call_id`, for `reason`, as the
+    /// runtime does once the call has failed for good. Same rules as
+    /// [`AgentHarness::resolve_llm`] for calls that are not pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `on_llm_failed` is not deterministic.
+    pub fn fail_llm(&mut self, call_id: &CallId, reason: &str) -> &mut Self {
+        self.deliver(
+            IncomingKind::LlmFailed,
+            Vec::new(),
+            TEXT_CODEC,
+            Some(call_id.clone()),
+            Some(reason.to_owned()),
         )
     }
 
@@ -113,28 +134,12 @@ impl<A: Agent> AgentHarness<A> {
             .collect()
     }
 
-    /// LLM calls whose intent is journaled and that have no result yet.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a pending call has no decodable `LlmIntent` record.
+    /// LLM calls whose intent is journaled and that have no result or failure yet.
     pub fn pending_llm(&self) -> Vec<(CallId, LlmRequest)> {
         self.cell
             .pending_calls
             .iter()
-            .map(|call_id| {
-                let intent = self
-                    .journal
-                    .iter()
-                    .find(|e| {
-                        e.kind() == Kind::LlmIntent
-                            && e.call_id.as_deref() == Some(call_id.as_str())
-                    })
-                    .expect("pending call has an LlmIntent record");
-                let request = JsonCodec::decode(&intent.payload)
-                    .expect("LlmIntent payload is a JSON LlmRequest");
-                (call_id.clone(), request)
-            })
+            .map(|(call_id, request)| (call_id.clone(), request.clone()))
             .collect()
     }
 
@@ -169,6 +174,7 @@ impl<A: Agent> AgentHarness<A> {
         payload: Vec<u8>,
         codec: &str,
         call_id: Option<CallId>,
+        reason: Option<String>,
     ) -> &mut Self {
         let incoming = Incoming {
             kind,
@@ -176,6 +182,7 @@ impl<A: Agent> AgentHarness<A> {
             codec: codec.to_owned(),
             call_id,
             command_id: None,
+            reason,
             cause: Cause {
                 topic: HARNESS_TOPIC.to_owned(),
                 partition: 0,

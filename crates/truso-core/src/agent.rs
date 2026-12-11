@@ -31,6 +31,19 @@ pub trait Agent: Send + Sync + 'static {
 
     /// Folds one event into the state. Deterministic, no side effects.
     fn apply(state: &mut Self::State, event: &Self::Event);
+
+    /// Decides what happens when an LLM call this agent made ended without a
+    /// result (retries exhausted or a permanent error). The call is no longer
+    /// pending; calling again is the agent's choice. Same rules as
+    /// [`Agent::handle`]. The default records nothing.
+    fn on_llm_failed(
+        state: &Self::State,
+        failure: LlmFailure,
+        ctx: &mut Ctx,
+    ) -> Decision<Self::Event> {
+        let _ = (state, failure, ctx);
+        Decision::Accept(vec![])
+    }
 }
 
 /// An input delivered to [`Agent::handle`].
@@ -68,4 +81,13 @@ pub struct LlmResult {
     pub call_id: CallId,
     /// Response text.
     pub text: String,
+}
+
+/// An LLM call that ended without a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmFailure {
+    /// Id of the call that failed.
+    pub call_id: CallId,
+    /// Why it failed, as reported by the runtime.
+    pub reason: String,
 }

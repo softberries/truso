@@ -30,6 +30,10 @@ message Envelope {
   optional Encryption encryption = 12;
   // Id of the effect call this record relates to.
   optional string call_id = 13;
+  // Why a record was rejected or a call failed: on `InputRejected`
+  // (`unknown_codec`, `unknown_kind`, `decode_failed`, `agent`), on
+  // `ResultRejected` (`unknown_call`) and on `LlmFailed` (the provider's error).
+  optional string reason = 14;
 }
 
 // Position of the command record that caused a journal record.
@@ -66,8 +70,12 @@ enum Kind {
   KIND_LLM_INTENT = 4;
   // Result of an LLM call.
   KIND_LLM_RESULT = 5;
-  // A result for an already-completed call was ignored.
+  // A second result for a call this agent made was ignored.
   KIND_DUPLICATE_RESULT_IGNORED = 6;
   // An output was emitted.
   KIND_OUTPUT_EMITTED = 7;
+  // A result for a call this agent never made.
+  KIND_RESULT_REJECTED = 8;
+  // An LLM call ended without a result.
+  KIND_LLM_FAILED = 9;
 }

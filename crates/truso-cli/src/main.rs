@@ -254,7 +254,7 @@ fn output_line(m: &OutputMessage) -> String {
     )
 }
 
-/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] <payload>`.
+/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] [reason="<reason>"] <payload>`.
 fn journal_line(env: &Envelope) -> anyhow::Result<String> {
     let cause = env.cause.as_ref().map_or_else(
         || "none".to_owned(),
@@ -264,8 +264,12 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
         .call_id
         .as_deref()
         .map_or_else(String::new, |id| format!(" call={id}"));
+    let reason = env
+        .reason
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" reason={r:?}"));
     Ok(format!(
-        "{} {} {} cause={cause}{call} {}",
+        "{} {} {} cause={cause}{call}{reason} {}",
         env.seq,
         kind_name(env.kind()),
         rfc3339(env.timestamp_ms)?,
@@ -273,7 +277,8 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
     ))
 }
 
-/// The same fields as [`journal_line`], as one JSON object; `cause` and `call` are null if absent.
+/// The same fields as [`journal_line`], as one JSON object; `cause`, `call`
+/// and `reason` are null if absent.
 fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
     Ok(json!({
         "seq": env.seq,
@@ -281,6 +286,7 @@ fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
         "time": rfc3339(env.timestamp_ms)?,
         "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
         "call": env.call_id,
+        "reason": env.reason,
         "payload": render_payload(&env.payload, &env.payload_codec),
     }))
 }
@@ -297,6 +303,8 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::LlmResult => "LlmResult",
         Kind::DuplicateResultIgnored => "DuplicateResultIgnored",
         Kind::OutputEmitted => "OutputEmitted",
+        Kind::ResultRejected => "ResultRejected",
+        Kind::LlmFailed => "LlmFailed",
     }
 }
 
@@ -340,11 +348,43 @@ mod tests {
             (Kind::LlmResult, "LlmResult"),
             (Kind::DuplicateResultIgnored, "DuplicateResultIgnored"),
             (Kind::OutputEmitted, "OutputEmitted"),
+            (Kind::ResultRejected, "ResultRejected"),
+            (Kind::LlmFailed, "LlmFailed"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {
             assert_eq!(kind_name(kind), name);
         }
+    }
+
+    #[test]
+    fn journal_line_prints_the_reason_when_set() {
+        let mut env = Envelope {
+            seq: 4,
+            kind: Kind::LlmFailed as i32,
+            timestamp_ms: 1_700_000_000_123,
+            cause: Some(truso_core::Cause {
+                topic: "t".into(),
+                partition: 1,
+                offset: 9,
+            }),
+            call_id: Some("a:2".into()),
+            reason: Some("permanent LLM error: bad".into()),
+            payload_codec: "text".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            journal_line(&env).unwrap(),
+            "4 LlmFailed 2023-11-14T22:13:20.123Z cause=1:9 call=a:2 \
+             reason=\"permanent LLM error: bad\" "
+        );
+        assert_eq!(
+            journal_json(&env).unwrap()["reason"],
+            "permanent LLM error: bad"
+        );
+        env.reason = None;
+        assert!(!journal_line(&env).unwrap().contains("reason"));
+        assert!(journal_json(&env).unwrap()["reason"].is_null());
     }
 
     #[test]

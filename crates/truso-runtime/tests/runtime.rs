@@ -370,6 +370,53 @@ impl LlmProvider for Stalled {
     }
 }
 
+/// A provider whose calls fail with a permanent error.
+struct Broken;
+
+impl LlmProvider for Broken {
+    fn complete<'a>(
+        &'a self,
+        _req: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        Box::pin(async { Err(LlmError::Permanent("bad request".into())) })
+    }
+}
+
+#[tokio::test]
+async fn failed_llm_call_is_journaled_and_delivered() {
+    let (cfg, name, client) = setup("llm-failed").await;
+    let node = start_llm(&cfg, &name, Arc::new(Broken));
+    client.send_json("chat-1", &ask("hi")).await;
+    let outs = client.outputs::<echo_llm::FailedOutput>(1, T).await;
+    assert_eq!(outs.len(), 1, "the failure never reached the agent");
+    stop(node).await;
+
+    let j = journal_for(&cfg, &name, "chat-1").await;
+    let call_id = j[1].call_id.clone().unwrap();
+    assert_eq!(outs[0].2.failed, call_id);
+    assert_eq!(
+        kinds(&j),
+        [
+            Kind::InputReceived,
+            Kind::LlmIntent,
+            Kind::InputReceived,
+            Kind::LlmFailed,
+            Kind::OutputEmitted
+        ]
+    );
+    assert!(j[2].payload.is_empty());
+    assert_eq!(j[3].call_id.as_deref(), Some(call_id.as_str()));
+    assert_eq!(
+        j[3].reason.as_deref(),
+        Some("permanent LLM error: bad request")
+    );
+    let cell = echo_state(&cfg, &name, "chat-1").await;
+    assert!(
+        cell.pending_calls.is_empty(),
+        "the failed call is still pending"
+    );
+}
+
 #[tokio::test]
 async fn llm_intent_and_result_are_journaled() {
     let (cfg, name, client) = setup("llm-journal").await;
@@ -391,6 +438,11 @@ async fn llm_intent_and_result_are_journaled() {
             Kind::OutputEmitted
         ]
     );
+    assert!(
+        j[2].payload.is_empty(),
+        "the result text is journaled twice"
+    );
+    assert_eq!(j[3].payload, b"echo: hi");
 }
 
 #[tokio::test]

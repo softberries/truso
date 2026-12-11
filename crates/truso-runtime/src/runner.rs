@@ -286,17 +286,16 @@ async fn transaction(
 
 /// Decodes a command record into the input of `step`.
 ///
-/// `truso-kind = llm_result` becomes an LLM result with codec `text`, whatever
-/// the codec header says. Kinds other than `command` and `llm_result` become a
-/// command with a codec `step` does not accept, so they are journaled as rejected.
+/// `truso-kind = llm_result` and `llm_failed` become an LLM result or failure
+/// with codec `text`, whatever the codec header says. Any other kind than
+/// these and `command` becomes [`IncomingKind::Unknown`], which `step`
+/// journals as rejected.
 fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
     let (kind, codec) = match rec.kind.as_str() {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec),
         headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, TEXT_CODEC.to_owned()),
-        other => (
-            IncomingKind::Command,
-            format!("<unsupported kind {other:?}>"),
-        ),
+        headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, TEXT_CODEC.to_owned()),
+        _ => (IncomingKind::Unknown, rec.codec),
     };
     Incoming {
         kind,
@@ -304,6 +303,7 @@ fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
         codec,
         call_id: rec.call_id.map(CallId::from),
         command_id: rec.command_id,
+        reason: rec.reason,
         cause: Cause {
             topic: commands_topic.to_owned(),
             partition: rec.partition,
@@ -325,6 +325,7 @@ mod tests {
             codec: codec.into(),
             call_id: Some("a:2".into()),
             command_id: Some("cmd-1".into()),
+            reason: None,
             partition: 3,
             offset: 41,
             timestamp_ms: 1_700_000_000_123,
@@ -367,6 +368,16 @@ mod tests {
     }
 
     #[test]
+    fn llm_failed_carries_its_reason() {
+        let mut rec = record("llm_failed", "json");
+        rec.reason = Some("down".into());
+        let i = incoming("t", rec);
+        assert_eq!(i.kind, IncomingKind::LlmFailed);
+        assert_eq!(i.codec, "text");
+        assert_eq!(i.reason.as_deref(), Some("down"));
+    }
+
+    #[test]
     fn unknown_kind_is_journaled_as_rejected() {
         let mut rec = record("timer", "json");
         rec.payload = br#"{"Add":{"amount":1}}"#.to_vec();
@@ -374,6 +385,7 @@ mod tests {
         let out = step(&AgentId::from("a"), &cell, incoming("t", rec));
         let kinds: Vec<_> = out.journal.iter().map(|e| e.kind()).collect();
         assert_eq!(kinds, [truso_core::Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
         assert!(out.outputs.is_empty());
     }
 }

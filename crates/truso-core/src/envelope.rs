@@ -54,6 +54,7 @@ mod tests {
             command_id: None,
             encryption: None,
             call_id: None,
+            reason: None,
         }
     }
 
@@ -76,7 +77,7 @@ mod tests {
     #[test]
     fn reserved_fields_default_to_none() {
         let e = sample_envelope("a", 1, vec![]);
-        assert!(e.command_id.is_none() && e.encryption.is_none());
+        assert!(e.command_id.is_none() && e.encryption.is_none() && e.reason.is_none());
     }
 
     /// Wire bytes of [`golden_envelope`], generated once from this code and
@@ -113,6 +114,34 @@ mod tests {
                 nonce: vec![0xcc; 12],
             }),
             call_id: Some("call-9".into()),
+            reason: None,
+        }
+    }
+
+    /// Wire bytes of [`golden_failed_envelope`]: a record of a kind added
+    /// after the first golden bytes, with the `reason` field set.
+    const GOLDEN_FAILED_HEX: &str = concat!(
+        "080112076167656e742d31182b20092a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d3093080d095ffbc315204746578746a0663616c6c2d39721870",
+        "65726d616e656e74204c4c4d206572726f723a20626164",
+    );
+
+    fn golden_failed_envelope() -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq: 43,
+            kind: Kind::LlmFailed as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_235,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            payload_codec: "text".into(),
+            call_id: Some("call-9".into()),
+            reason: Some("permanent LLM error: bad".into()),
+            ..Default::default()
         }
     }
 
@@ -144,6 +173,18 @@ mod tests {
     }
 
     #[test]
+    fn golden_failed_bytes_round_trip() {
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_FAILED_HEX)).unwrap();
+        assert_eq!(decoded, golden_failed_envelope());
+        assert_eq!(decoded.kind(), Kind::LlmFailed);
+        assert_eq!(decoded.reason.as_deref(), Some("permanent LLM error: bad"));
+        assert_eq!(
+            to_hex(&golden_failed_envelope().encode_to_vec()),
+            GOLDEN_FAILED_HEX
+        );
+    }
+
+    #[test]
     fn kind_wire_values_are_pinned() {
         assert_eq!(Kind::Unspecified as i32, 0);
         assert_eq!(Kind::InputReceived as i32, 1);
@@ -153,6 +194,8 @@ mod tests {
         assert_eq!(Kind::LlmResult as i32, 5);
         assert_eq!(Kind::DuplicateResultIgnored as i32, 6);
         assert_eq!(Kind::OutputEmitted as i32, 7);
+        assert_eq!(Kind::ResultRejected as i32, 8);
+        assert_eq!(Kind::LlmFailed as i32, 9);
     }
 
     #[test]

@@ -5,11 +5,14 @@
 //! agent type's commands topic, in the partition the call's intent was
 //! journaled in (not the partition the agent id hashes to, which differs if
 //! the agent's commands were produced with another partitioner), where `step`
-//! journals it. A call is executed
-//! at least once: a call still pending when a partition is recovered is run
-//! again, and `step` ignores any result after the first.
+//! journals it. A call that fails for good (a permanent error, or transient
+//! errors on every attempt) goes back the same way as an `llm_failed` command
+//! carrying the error as its `truso-reason`. A call is executed at least once:
+//! a call still pending when a partition is recovered is run again, and `step`
+//! ignores any result or failure after the first.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +20,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
-use truso_journal::{CommandProducer, KafkaConfig, headers};
+use truso_journal::{CommandProducer, JournalError, KafkaConfig, headers};
 
 use crate::RuntimeError;
 
@@ -126,9 +129,36 @@ impl Dispatcher {
     }
 }
 
-/// Runs one LLM call and sends its response to the agent, in commands
-/// partition `partition`. On failure the call is left pending: it is run
-/// again at the next recovery.
+/// Where the outcome of an LLM call goes: the agent type's commands topic.
+trait OutcomeSink: Send + Sync {
+    /// Sends one record keyed by `agent_id` to commands partition `partition`.
+    fn send(
+        &self,
+        partition: i32,
+        agent_id: &str,
+        payload: &[u8],
+        headers: &[(&str, &str)],
+    ) -> impl Future<Output = Result<(), JournalError>> + Send;
+}
+
+impl OutcomeSink for CommandProducer {
+    async fn send(
+        &self,
+        partition: i32,
+        agent_id: &str,
+        payload: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(), JournalError> {
+        self.send_to_partition(partition, agent_id, payload, headers)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Runs one LLM call and sends its outcome to the agent, in commands
+/// partition `partition`: an `llm_result` with the response text, or an
+/// `llm_failed` with the error once the call has failed for good. If the
+/// send fails, the call stays pending and is run again at the next recovery.
 async fn run_llm_call(
     llm: &LlmExecutor,
     agent_id: &AgentId,
@@ -136,28 +166,38 @@ async fn run_llm_call(
     call_id: &CallId,
     req: &LlmRequest,
 ) {
-    let response = match complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await {
-        Ok(r) => r,
+    let outcome = complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await;
+    send_outcome(llm.producer.as_ref(), agent_id, partition, call_id, outcome).await;
+}
+
+/// Sends the outcome of call `call_id` to `sink`.
+async fn send_outcome(
+    sink: &impl OutcomeSink,
+    agent_id: &AgentId,
+    partition: i32,
+    call_id: &CallId,
+    outcome: Result<LlmResponse, LlmError>,
+) {
+    let (kind, payload, reason) = match outcome {
+        Ok(response) => (headers::KIND_LLM_RESULT, response.text.into_bytes(), None),
         Err(e) => {
-            tracing::error!(error = %e, "LLM call failed; it stays pending");
-            return;
+            tracing::warn!(error = %e, "LLM call failed; sending the failure to the agent");
+            (headers::KIND_LLM_FAILED, Vec::new(), Some(e.to_string()))
         }
     };
-    let sent = llm
-        .producer
-        .send_to_partition(
-            partition,
-            agent_id.as_str(),
-            response.text.as_bytes(),
-            &[
-                (headers::KIND, headers::KIND_LLM_RESULT),
-                (headers::CALL_ID, call_id.as_str()),
-                (headers::CODEC, TEXT_CODEC),
-            ],
-        )
+    let mut record_headers = vec![
+        (headers::KIND, kind),
+        (headers::CALL_ID, call_id.as_str()),
+        (headers::CODEC, TEXT_CODEC),
+    ];
+    if let Some(reason) = &reason {
+        record_headers.push((headers::REASON, reason));
+    }
+    let sent = sink
+        .send(partition, agent_id.as_str(), &payload, &record_headers)
         .await;
     if let Err(e) = sent {
-        tracing::warn!(error = %e, "sending the LLM result failed; the call stays pending");
+        tracing::warn!(error = %e, kind, "sending the LLM call outcome failed; the call stays pending");
     }
 }
 
@@ -217,7 +257,6 @@ impl Drop for InFlightGuard {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -288,6 +327,100 @@ mod tests {
         let r = complete_with_retry(&p, &req(), LLM_RETRY_BACKOFF).await;
         assert!(matches!(r, Err(LlmError::Transient(_))), "{r:?}");
         assert_eq!(p.calls.load(Ordering::SeqCst), MAX_LLM_ATTEMPTS);
+    }
+
+    /// A record sent to a [`Recorded`] sink: partition, key, payload, headers.
+    type SentRecord = (i32, String, Vec<u8>, Vec<(String, String)>);
+
+    /// A sink that keeps what it is sent.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<SentRecord>>);
+
+    impl OutcomeSink for Recorded {
+        async fn send(
+            &self,
+            partition: i32,
+            agent_id: &str,
+            payload: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<(), JournalError> {
+            let headers = headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            self.0.lock().unwrap().push((
+                partition,
+                agent_id.to_owned(),
+                payload.to_vec(),
+                headers,
+            ));
+            Ok(())
+        }
+    }
+
+    /// Runs one call against `provider` and returns what was sent.
+    async fn outcome_of(provider: &Scripted) -> Vec<SentRecord> {
+        let sink = Recorded::default();
+        let outcome = complete_with_retry(provider, &req(), LLM_RETRY_BACKOFF).await;
+        send_outcome(&sink, &AgentId::from("a"), 4, &CallId::from("a:2"), outcome).await;
+        sink.0.into_inner().unwrap()
+    }
+
+    fn header<'a>(record: &'a SentRecord, name: &str) -> Option<&'a str> {
+        record
+            .3
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_call_sends_llm_failed() {
+        let p = Scripted::default();
+        let sent = outcome_of(&p).await;
+        assert_eq!(p.calls.load(Ordering::SeqCst), MAX_LLM_ATTEMPTS);
+        assert_eq!(sent.len(), 1);
+        let record = &sent[0];
+        assert_eq!((record.0, record.1.as_str()), (4, "a"));
+        assert!(record.2.is_empty());
+        assert_eq!(
+            header(record, headers::KIND),
+            Some(headers::KIND_LLM_FAILED)
+        );
+        assert_eq!(header(record, headers::CALL_ID), Some("a:2"));
+        assert_eq!(
+            header(record, headers::REASON),
+            Some("transient LLM error: down")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_error_sends_llm_failed_at_once() {
+        let p = Scripted::new([Err(LlmError::Permanent("bad".into())), ok("never")]);
+        let sent = outcome_of(&p).await;
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            header(&sent[0], headers::KIND),
+            Some(headers::KIND_LLM_FAILED)
+        );
+        assert_eq!(
+            header(&sent[0], headers::REASON),
+            Some("permanent LLM error: bad")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_call_sends_llm_result() {
+        let p = Scripted::new([transient(), ok("yes")]);
+        let sent = outcome_of(&p).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].2, b"yes");
+        assert_eq!(
+            header(&sent[0], headers::KIND),
+            Some(headers::KIND_LLM_RESULT)
+        );
+        assert_eq!(header(&sent[0], headers::REASON), None);
     }
 
     #[test]

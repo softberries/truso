@@ -2,10 +2,7 @@
 
 use std::collections::HashMap;
 
-use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Codec, EffectRequest, Envelope, JsonCodec, Kind, LlmRequest,
-    ReplayError, apply_journal,
-};
+use truso_core::{Agent, AgentCell, AgentId, EffectRequest, Envelope, ReplayError, apply_journal};
 use truso_journal::{JournalReader, KafkaConfig};
 
 use crate::RuntimeError;
@@ -14,7 +11,8 @@ use crate::RuntimeError;
 pub(crate) struct Recovered<A: Agent> {
     /// Every agent with at least one journal record.
     pub cells: HashMap<AgentId, AgentCell<A>>,
-    /// LLM calls with a recorded intent and no recorded result, in journal order.
+    /// LLM calls with a recorded intent and no recorded result or failure,
+    /// taken from the cells.
     pub pending: Vec<(AgentId, EffectRequest)>,
 }
 
@@ -36,36 +34,26 @@ pub(crate) async fn recover<A: Agent>(
 }
 
 /// Folds journal records, in offset order, into per-agent cells and collects
-/// the LLM calls still pending at the end.
+/// the LLM calls the cells hold as pending at the end.
 pub(crate) fn fold<A: Agent>(
     records: impl IntoIterator<Item = Envelope>,
 ) -> Result<Recovered<A>, ReplayError> {
     let mut cells: HashMap<AgentId, AgentCell<A>> = HashMap::new();
-    let mut intents = Vec::new();
     for env in records {
         let agent_id = AgentId::from(env.agent_id.as_str());
-        apply_journal(cells.entry(agent_id.clone()).or_default(), &env)?;
-        if env.kind() == Kind::LlmIntent {
-            if env.payload_codec != JsonCodec::NAME {
-                return Err(ReplayError::Unsupported(format!(
-                    "LLM intent codec {:?}",
-                    env.payload_codec
-                )));
-            }
-            let request: LlmRequest = JsonCodec::decode(&env.payload)?;
-            // apply_journal accepted the record, so it carries a call id.
-            let call_id = CallId::from(env.call_id.unwrap_or_default());
-            intents.push((agent_id, call_id, request));
-        }
+        apply_journal(cells.entry(agent_id).or_default(), &env)?;
     }
-    let pending = intents
-        .into_iter()
-        .filter(|(agent_id, call_id, _)| {
-            cells
-                .get(agent_id)
-                .is_some_and(|c| c.pending_calls.contains(call_id))
+    let pending = cells
+        .iter()
+        .flat_map(|(agent_id, cell)| {
+            cell.pending_calls.iter().map(|(call_id, request)| {
+                let effect = EffectRequest::Llm {
+                    call_id: call_id.clone(),
+                    request: request.clone(),
+                };
+                (agent_id.clone(), effect)
+            })
         })
-        .map(|(agent_id, call_id, request)| (agent_id, EffectRequest::Llm { call_id, request }))
         .collect();
     Ok(Recovered { cells, pending })
 }
@@ -75,19 +63,22 @@ mod tests {
     use super::*;
     use counter::Counter;
     use echo_llm::EchoLlm;
-    use truso_core::{Cause, Incoming, IncomingKind, TEXT_CODEC, Timestamp, step};
+    use truso_core::{
+        CallId, Cause, Incoming, IncomingKind, Kind, LlmRequest, TEXT_CODEC, Timestamp, step,
+    };
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {
         Incoming {
             kind,
             payload: payload.to_vec(),
-            codec: if kind == IncomingKind::LlmResult {
-                TEXT_CODEC.into()
-            } else {
+            codec: if kind == IncomingKind::Command {
                 "json".into()
+            } else {
+                TEXT_CODEC.into()
             },
             call_id: call_id.cloned(),
             command_id: None,
+            reason: (kind == IncomingKind::LlmFailed).then(|| "down".to_owned()),
             cause: Cause {
                 topic: "truso.t.commands".into(),
                 partition: 0,
@@ -175,6 +166,23 @@ mod tests {
                 },
             )]
         );
+    }
+
+    #[test]
+    fn fold_does_not_return_failed_calls() {
+        let ask = incoming(IncomingKind::Command, br#"{"Ask":{"text":"one"}}"#, None);
+        let mut live = HashMap::new();
+        let mut journal = run::<EchoLlm>(&mut live, "e", vec![ask]);
+        let call = CallId::derive(&AgentId::from("e"), 2);
+        journal.extend(run::<EchoLlm>(
+            &mut live,
+            "e",
+            vec![incoming(IncomingKind::LlmFailed, b"", Some(&call))],
+        ));
+
+        let rec = fold::<EchoLlm>(journal).unwrap();
+        assert_eq!(rec.cells, live);
+        assert!(rec.pending.is_empty());
     }
 
     #[test]

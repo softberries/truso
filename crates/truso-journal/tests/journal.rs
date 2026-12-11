@@ -388,6 +388,7 @@ async fn command_headers_round_trip_with_defaults() {
                 ("truso-codec", "text"),
                 ("truso-call-id", "call-7"),
                 ("truso-command-id", "cmd-9"),
+                ("truso-reason", "why"),
             ],
         )
         .await
@@ -401,6 +402,7 @@ async fn command_headers_round_trip_with_defaults() {
     assert_eq!(plain.codec, "json");
     assert_eq!(plain.call_id, None);
     assert_eq!(plain.command_id, None);
+    assert_eq!(plain.reason, None);
     assert_eq!((plain.partition, plain.offset), (0, 0));
 
     let full = next_command(&consumer).await;
@@ -409,6 +411,7 @@ async fn command_headers_round_trip_with_defaults() {
     assert_eq!(full.codec, "text");
     assert_eq!(full.call_id.as_deref(), Some("call-7"));
     assert_eq!(full.command_id.as_deref(), Some("cmd-9"));
+    assert_eq!(full.reason.as_deref(), Some("why"));
 }
 
 #[tokio::test]
