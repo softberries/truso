@@ -45,9 +45,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kafka_tag: ["4.2.2", "4.4.0"]
+        # The disk store runs on Kafka 4.4.0 only; RocksDB runs nightly.
+        include:
+          - { kafka_tag: "4.2.2", store: memory }
+          - { kafka_tag: "4.4.0", store: memory }
+          - { kafka_tag: "4.4.0", store: redb }
     env:
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+      TRUSO_STORE: ${{ matrix.store }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -2,14 +2,18 @@
 //!
 //! Reads the Kafka connection from `TRUSO_KAFKA_BOOTSTRAP`, the partition
 //! count from `TRUSO_PARTITIONS` (required) and an optional agent type name
-//! from `TRUSO_AGENT_NAME`.
+//! from `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, the default, `redb`, or
+//! `rocksdb` if built with that feature) and `TRUSO_STATE_DIR` choose the
+//! local state store.
+
+use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
 use counter::Counter;
 use tracing_subscriber::EnvFilter;
 use truso_journal::KafkaConfig;
-use truso_runtime::{AgentOptions, Node};
+use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the counter agent until Ctrl-C.
 #[derive(Parser)]
@@ -20,6 +24,12 @@ struct Args {
     /// Agent type name used in topic names; defaults to `counter`.
     #[arg(long, env = "TRUSO_AGENT_NAME")]
     name: Option<String>,
+    /// Local state store: `memory`, `redb`, or `rocksdb` if built with that feature.
+    #[arg(long, env = "TRUSO_STORE", default_value = "memory")]
+    store: StoreKind,
+    /// Directory of the local state stores; required unless the store is `memory`.
+    #[arg(long, env = "TRUSO_STATE_DIR")]
+    state_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -28,14 +38,21 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    if args.store != StoreKind::Memory && args.state_dir.is_none() {
+        anyhow::bail!("TRUSO_STATE_DIR is required for the {:?} store", args.store);
+    }
     let mut opts = AgentOptions::new(args.partitions);
     if let Some(name) = args.name {
         opts = opts.name(name);
     }
-    let node = Node::builder()
+    let mut builder = Node::builder()
         .kafka(KafkaConfig::from_env()?)
         .register::<Counter>(opts)
-        .build()?;
+        .store(args.store);
+    if let Some(dir) = args.state_dir {
+        builder = builder.state_dir(dir);
+    }
+    let node = builder.build()?;
     node.run(ctrl_c()).await.context("node failed")?;
     Ok(())
 }

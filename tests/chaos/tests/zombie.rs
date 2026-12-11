@@ -179,6 +179,13 @@ async fn paused_owner_is_fenced_after_takeover() {
     ensure_topics(&cfg, &counter, PARTITIONS).await.unwrap();
     ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
     let partitions = PARTITIONS.to_string();
+    let mut cluster = ProcessCluster::new(Path::new(NODE), &cfg);
+    // Each node has a state directory of its own (used only if `TRUSO_STORE`,
+    // inherited from the test, names a disk store).
+    let state_a = cluster.state_dir("a");
+    let state_b = cluster.state_dir("b");
+    let state_a = state_a.to_str().expect("UTF-8 state dir");
+    let state_b = state_b.to_str().expect("UTF-8 state dir");
     let env = vec![
         ("TRUSO_PARTITIONS", partitions.as_str()),
         // A stopped node holds its partitions until its group session
@@ -188,7 +195,6 @@ async fn paused_owner_is_fenced_after_takeover() {
         ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
     ];
     let mut outputs = OutputCount::follow(&cfg, &counter).await;
-    let mut cluster = ProcessCluster::new(Path::new(NODE), &cfg);
     let release = cluster.log_dir().join("release");
     let release_str = release.to_str().expect("UTF-8 log dir").to_owned();
     let hold_spec = format!("after_send_before_commit:{HOLD_AT}:hold");
@@ -196,6 +202,7 @@ async fn paused_owner_is_fenced_after_takeover() {
     // 1. Node A holds inside the transaction of its 25th command.
     let mut a_env = env.clone();
     a_env.extend([
+        ("TRUSO_STATE_DIR", state_a),
         ("TRUSO_FAILPOINT", hold_spec.as_str()),
         ("TRUSO_FAILPOINT_RELEASE", release_str.as_str()),
         ("TRUSO_TRANSACTION_TIMEOUT_MS", HELD_TXN_TIMEOUT_MS),
@@ -224,7 +231,9 @@ async fn paused_owner_is_fenced_after_takeover() {
 
     // 3. B takes over once A's session expires and commits every command,
     //    the one A holds open included.
-    let _b = cluster.spawn(&env);
+    let mut b_env = env.clone();
+    b_env.push(("TRUSO_STATE_DIR", state_b));
+    let _b = cluster.spawn(&b_env);
     outputs.wait_for(FIRST, "node B").await;
 
     // 4. A resumes: its held commit must fail as fenced.

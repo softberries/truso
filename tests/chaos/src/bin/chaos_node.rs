@@ -8,6 +8,9 @@
 //! hit of fail point `<name>`; `<name>:<n>:hold` blocks there instead until
 //! the file named by `TRUSO_FAILPOINT_RELEASE` exists.
 //!
+//! `TRUSO_STORE` (`memory`, the default, or `redb`) and `TRUSO_STATE_DIR` choose
+//! the local state store; each node needs a directory of its own.
+//!
 //! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
 //! killed with SIGKILL stays a group member until its session expires
 //! (librdkafka's default is 45 s), and no other node gets its partitions
@@ -18,6 +21,7 @@
 //! (librdkafka's default is 60 s): how long the broker lets a transaction stay
 //! open before it aborts it, which by itself fences a stalled writer.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -27,7 +31,7 @@ use echo_llm::EchoLlm;
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
 use truso_journal::KafkaConfig;
-use truso_runtime::{AgentOptions, Node};
+use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.
 #[derive(Parser)]
@@ -47,6 +51,12 @@ struct Args {
     /// Transaction timeout in milliseconds; librdkafka's default if unset.
     #[arg(long, env = "TRUSO_TRANSACTION_TIMEOUT_MS")]
     transaction_timeout_ms: Option<u32>,
+    /// Local state store: `memory`, `redb`, or `rocksdb` if built with that feature.
+    #[arg(long, env = "TRUSO_STORE", default_value = "memory")]
+    store: StoreKind,
+    /// Directory of the local state stores; required unless the store is `memory`.
+    #[arg(long, env = "TRUSO_STATE_DIR")]
+    state_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -57,6 +67,9 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    if args.store != StoreKind::Memory && args.state_dir.is_none() {
+        anyhow::bail!("TRUSO_STATE_DIR is required for the {:?} store", args.store);
+    }
     let mut kafka = KafkaConfig::from_env()?;
     if let Some(ms) = args.session_timeout_ms {
         // Heartbeats well inside the session, as librdkafka recommends (at most a third).
@@ -71,12 +84,16 @@ async fn main() -> anyhow::Result<()> {
             .overrides
             .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
     }
-    let node = Node::builder()
+    let mut builder = Node::builder()
         .kafka(kafka)
         .llm(Arc::new(FakeLlm::new()))
         .register::<Counter>(AgentOptions::new(args.partitions).name(args.counter_name))
         .register::<EchoLlm>(AgentOptions::new(args.partitions).name(args.echo_llm_name))
-        .build()?;
+        .store(args.store);
+    if let Some(dir) = args.state_dir {
+        builder = builder.state_dir(dir);
+    }
+    let node = builder.build()?;
     node.run(ctrl_c()).await.context("node failed")?;
     Ok(())
 }

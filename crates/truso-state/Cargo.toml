@@ -10,4 +10,18 @@ publish = false
 workspace = true
 
 [dependencies]
+redb = { version = "5.0.1", optional = true }
+# No compression libraries: fewer C builds, and the stored values are small.
+# `bindgen-runtime` is rocksdb's own default for finding libclang (build time only).
+rocksdb = { version = "0.25.0", default-features = false, features = ["bindgen-runtime"], optional = true }
 thiserror = "2.0.21"
+
+[features]
+default = ["redb"]
+## The redb store: pure Rust.
+redb = ["dep:redb"]
+## The RocksDB store: builds the RocksDB C++ library, which takes minutes.
+rocksdb = ["dep:rocksdb"]
+
+[dev-dependencies]
+tempfile = "3.27.0"

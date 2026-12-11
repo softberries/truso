@@ -10,6 +10,11 @@ publish = false
 workspace = true
 
 [features]
+default = ["redb"]
+## The redb local state store.
+redb = ["truso-state/redb"]
+## The RocksDB local state store; builds the RocksDB C++ library.
+rocksdb = ["truso-state/rocksdb"]
 ## Enables `failpoint::hit`, driven by the `TRUSO_FAILPOINT` environment variable.
 failpoints = []
 
@@ -23,7 +28,7 @@ tracing = "0.1.44"
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-effects = { version = "0.0.0", path = "../truso-effects" }
 truso-journal = { version = "0.0.0", path = "../truso-journal" }
-truso-state = { version = "0.0.0", path = "../truso-state" }
+truso-state = { version = "0.0.0", path = "../truso-state", default-features = false }
 
 [dev-dependencies]
 counter = { path = "../../examples/counter" }

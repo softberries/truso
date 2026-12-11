@@ -44,8 +44,10 @@ struct Names {
 
 impl Names {
     /// Environment for a node running both types.
-    fn env(&self) -> Vec<(&str, &str)> {
+    fn env<'a>(&'a self, state_dir: &'a str) -> Vec<(&'a str, &'a str)> {
         vec![
+            // Used only if `TRUSO_STORE` (inherited from the test) names a disk store.
+            ("TRUSO_STATE_DIR", state_dir),
             ("TRUSO_PARTITIONS", "8"),
             // A killed node holds its partitions until its group session
             // expires; 6 s is the broker's default minimum.
@@ -75,6 +77,26 @@ async fn setup(prefix: &str) -> (KafkaConfig, Names) {
 
 fn cluster(cfg: &KafkaConfig) -> ProcessCluster {
     ProcessCluster::new(Path::new(NODE), cfg)
+}
+
+/// With a disk store (`TRUSO_STORE`), checks that the nodes created a store
+/// per partition of the counter type, so a run that silently fell back to
+/// memory does not pass.
+fn assert_store_used(state_dir: &str, counter: &str) {
+    if std::env::var("TRUSO_STORE").is_ok_and(|s| s != "memory") {
+        let dir = Path::new(state_dir).join(counter);
+        let partitions = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("no state directory {}: {e}", dir.display()))
+            .count();
+        assert!(partitions > 0, "{} holds no partition store", dir.display());
+    }
+}
+
+/// The state directory of the cluster's one logical node: every run of the
+/// node, killed or not, opens the same one, as a restarted process would.
+fn state_dir(cluster: &ProcessCluster) -> String {
+    let dir = cluster.state_dir("node");
+    dir.to_str().expect("UTF-8 state dir").to_owned()
 }
 
 /// A small seeded PRNG (xorshift64*), so a failing run can be replayed.
@@ -160,6 +182,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     let mut rng = Rng::new("kill9_at_random_points");
     let mut outputs = OutputCount::follow(&cfg, &names.counter).await;
     let mut cluster = cluster(&cfg);
+    let state = state_dir(&cluster);
 
     // Sends COMMANDS Adds to random agents, recording the expected sum per agent.
     let sender = {
@@ -182,7 +205,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     let mut kills_at = Vec::new();
     while outputs.get() < KILL_UNTIL {
         let before = outputs.get();
-        let node = cluster.spawn(&names.env());
+        let node = cluster.spawn(&names.env(&state));
         outputs.wait_for(before + 1, "restarted node").await;
         tokio::time::sleep(Duration::from_millis(rng.range(200, 1500))).await;
         cluster.kill9(node);
@@ -200,7 +223,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     );
 
     // A final node finishes the work, then proves it is live with one more command.
-    let _node = cluster.spawn(&names.env());
+    let _node = cluster.spawn(&names.env(&state));
     outputs.wait_for(COMMANDS, "final node").await;
     let client = CommandClient::new(cfg.clone(), &names.counter);
     add(&client, &mut model, "agent-0", 1).await;
@@ -209,6 +232,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
         .await;
 
     assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
+    assert_store_used(&state, &names.counter);
     eprintln!(
         "kill9_at_random_points: {} commands, {} kills, {:.1} s",
         COMMANDS + 1,
@@ -232,9 +256,10 @@ async fn kill_at_every_fail_point() {
             let (cfg, names) = setup(&format!("fp-{n}")).await;
             let mut outputs = OutputCount::follow(&cfg, &names.counter).await;
             let mut cluster = cluster(&cfg);
+            let state = state_dir(&cluster);
             let client = CommandClient::new(cfg.clone(), &names.counter);
             let spec = format!("{fp}:{n}");
-            let mut env = names.env();
+            let mut env = names.env(&state);
             env.push(("TRUSO_FAILPOINT", &spec));
 
             let node = cluster.spawn(&env);
@@ -267,7 +292,7 @@ async fn kill_at_every_fail_point() {
                 "{spec}: outputs committed before the abort"
             );
 
-            let _node = cluster.spawn(&names.env());
+            let _node = cluster.spawn(&names.env(&state));
             outputs.wait_for(SENT, &spec).await;
             add(&client, &mut model, "fp-agent-0", 1).await;
             outputs.wait_for(SENT + 1, &spec).await;
@@ -291,6 +316,7 @@ async fn kill9_with_llm_calls_in_flight() {
     let mut rng = Rng::new("kill9_with_llm_calls_in_flight");
     let mut outputs = OutputCount::follow(&cfg, &names.echo).await;
     let mut cluster = cluster(&cfg);
+    let state = state_dir(&cluster);
     let client = CommandClient::new(cfg.clone(), &names.echo);
     let mut asked: BTreeMap<String, usize> = BTreeMap::new();
     let ask = async |rng: &mut Rng, asked: &mut BTreeMap<String, usize>| {
@@ -304,7 +330,7 @@ async fn kill9_with_llm_calls_in_flight() {
     // then kills it a little later, while calls are still being executed.
     for _ in 0..KILLS {
         let before = outputs.get();
-        let node = cluster.spawn(&names.env());
+        let node = cluster.spawn(&names.env(&state));
         for _ in 0..ASKS / KILLS {
             ask(&mut rng, &mut asked).await;
         }
@@ -313,7 +339,7 @@ async fn kill9_with_llm_calls_in_flight() {
         cluster.kill9(node);
     }
 
-    let _node = cluster.spawn(&names.env());
+    let _node = cluster.spawn(&names.env(&state));
     outputs.wait_for(ASKS, "final node").await;
     ask(&mut rng, &mut asked).await;
     outputs.wait_for(ASKS + 1, "final node, probe ask").await;

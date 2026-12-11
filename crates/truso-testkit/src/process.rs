@@ -74,6 +74,14 @@ impl ProcessCluster {
         &self.log_dir
     }
 
+    /// A directory for a node's local state, inside [`ProcessCluster::log_dir`]
+    /// (so it goes with the cluster), not created here. Give nodes that run
+    /// at the same time different `label`s, and the successive runs of one
+    /// logical node the same, so that a restart finds what its last run left.
+    pub fn state_dir(&self, label: &str) -> PathBuf {
+        self.log_dir.join(format!("state-{label}"))
+    }
+
     /// Starts a node with `env` added to the inherited environment.
     ///
     /// # Panics

@@ -27,6 +27,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+## Builds the node with the RocksDB state store too (`TRUSO_STORE=rocksdb`).
+rocksdb = ["truso-runtime/rocksdb"]
+
 [dev-dependencies]
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
