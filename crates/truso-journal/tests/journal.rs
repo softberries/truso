@@ -280,19 +280,30 @@ async fn committed_records_are_readable_in_order() {
     let (_consumer, group) = group_of(&cfg, &name).await;
 
     let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
-    w.begin().unwrap();
-    for seq in 1..=3 {
-        w.append_journal(&env(seq)).unwrap();
+    let mut reported = Vec::new();
+    for seqs in [1..=3, 4..=5] {
+        w.begin().unwrap();
+        for seq in seqs {
+            w.append_journal(&env(seq)).unwrap();
+        }
+        reported.extend(w.commit(0, &group).await.unwrap().journal_offsets);
     }
-    w.commit(0, &group).await.unwrap();
 
     let records = JournalReader::read_partition(&cfg, &name, 0, 0)
         .await
         .unwrap();
     let seqs: Vec<u64> = records.iter().map(|(_, e)| e.seq).collect();
-    assert_eq!(seqs, vec![1, 2, 3]);
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
     assert!(records.windows(2).all(|w| w[0].0 < w[1].0));
     assert_eq!(records[0].1, env(1));
+    // The commit reports where each journal record was written: the first
+    // transaction's commit marker sits between offsets 2 and 4.
+    let offsets: Vec<i64> = records.iter().map(|(o, _)| *o).collect();
+    assert_eq!(reported, offsets);
+    assert_eq!(offsets, [0, 1, 2, 4, 5]);
+    // The end is past the second commit marker.
+    let (start, end) = JournalReader::offsets(&cfg, &name, 0).await.unwrap();
+    assert_eq!((start, end), (0, 7));
 }
 
 #[tokio::test]
@@ -320,6 +331,9 @@ async fn replay_of_a_truncated_journal_is_an_error() {
     let elem = deleted.find_partition(&topics.journal, 0).unwrap();
     elem.error().unwrap();
     assert_eq!(elem.offset(), Offset::Offset(2), "log start after deletion");
+    // Three records and a commit marker; the log now starts at 2.
+    let bounds = JournalReader::offsets(&cfg, &name, 0).await.unwrap();
+    assert_eq!(bounds, (2, 4));
 
     let result = timeout(WAIT, JournalReader::read_partition(&cfg, &name, 0, 0))
         .await
@@ -824,7 +838,7 @@ async fn record_over_the_topic_limit_is_too_large_at_commit() {
         w.begin().unwrap();
         w.append_journal(&env(1)).unwrap();
         match w.commit(0, &group).await {
-            Ok(()) => break,
+            Ok(_) => break,
             Err(JournalError::Abortable(_)) if attempt < 5 => {
                 w.abort().await.unwrap();
                 attempt += 1;

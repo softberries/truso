@@ -2607,12 +2607,22 @@ dependencies = [
 name = "truso-runtime"
 version = "0.0.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
  "truso-core",
  "truso-effects",
  "truso-journal",
+ "truso-state",
+]
+
+[[package]]
+name = "truso-state"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

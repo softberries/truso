@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -10,10 +11,15 @@ use tokio::task::JoinSet;
 use truso_core::Agent;
 use truso_effects::LlmProvider;
 use truso_journal::KafkaConfig;
+use truso_state::{StateError, StateStore, StoreKind};
 
 use crate::RuntimeError;
 use crate::clock::{Clock, SystemClock};
 use crate::runner::{Runner, RunnerConfig};
+
+/// Opens the local state store of (agent type name, partition).
+pub(crate) type StoreFactory =
+    Arc<dyn Fn(&str, i32) -> Result<Box<dyn StateStore>, StateError> + Send + Sync>;
 
 /// The processing loop of one agent type, as started by [`Node::run`].
 type RunnerFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>;
@@ -63,6 +69,9 @@ pub struct NodeBuilder {
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
+    state_dir: Option<PathBuf>,
+    store_kind: StoreKind,
+    store_factory: Option<StoreFactory>,
 }
 
 impl NodeBuilder {
@@ -95,6 +104,36 @@ impl NodeBuilder {
         self
     }
 
+    /// Sets the directory of the local state stores: partition `p` of agent
+    /// type `name` is stored in `<dir>/<name>/<p>/`. [`StoreKind::Memory`]
+    /// ignores it.
+    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Sets the kind of the local state stores; defaults to
+    /// [`StoreKind::Memory`], which keeps nothing across a restart, so each
+    /// takeover replays the whole journal partition.
+    pub fn store(mut self, kind: StoreKind) -> Self {
+        self.store_kind = kind;
+        self
+    }
+
+    /// Sets how the local state store of a partition is opened, overriding
+    /// [`NodeBuilder::store`] and [`NodeBuilder::state_dir`]. `open` is
+    /// called with the agent type name and the partition each time the node
+    /// takes the partition over, after its writer fenced older owners; the
+    /// store it returns is used until the partition is released. For tests
+    /// and embedders that keep stores elsewhere.
+    pub fn store_factory(
+        mut self,
+        open: impl Fn(&str, i32) -> Result<Box<dyn StateStore>, StateError> + Send + Sync + 'static,
+    ) -> Self {
+        self.store_factory = Some(Arc::new(open));
+        self
+    }
+
     /// Registers agent type `A`.
     pub fn register<A: Agent>(mut self, opts: AgentOptions) -> Self {
         self.agents.push(Registration {
@@ -123,12 +162,22 @@ impl NodeBuilder {
                 )));
             }
         }
+        let (kind, state_dir) = (self.store_kind, self.state_dir);
+        let store = self.store_factory.unwrap_or_else(|| {
+            Arc::new(move |name: &str, partition: i32| {
+                let dir = state_dir
+                    .as_ref()
+                    .map(|d| d.join(name).join(partition.to_string()));
+                truso_state::open(kind, dir.as_deref())
+            })
+        });
         Ok(Node {
             kafka,
             node_id: self.node_id.unwrap_or_else(default_node_id),
             clock: self.clock,
             llm: self.llm,
             agents: self.agents,
+            store,
         })
     }
 }
@@ -140,6 +189,7 @@ pub struct Node {
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
+    store: StoreFactory,
 }
 
 impl Node {
@@ -151,6 +201,9 @@ impl Node {
             clock: Arc::new(SystemClock),
             llm: None,
             agents: Vec::new(),
+            state_dir: None,
+            store_kind: StoreKind::default(),
+            store_factory: None,
         }
     }
 
@@ -169,6 +222,7 @@ impl Node {
                 partitions: a.partitions,
                 clock: Arc::clone(&self.clock),
                 llm: self.llm.clone(),
+                store: Arc::clone(&self.store),
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }

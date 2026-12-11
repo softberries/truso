@@ -1,22 +1,31 @@
-//! Rebuilding a partition's agent state from its journal.
+//! Rebuilding a partition's agent state from its local store and the tail
+//! of its journal.
 
 use std::collections::HashMap;
 
-use truso_core::{Agent, AgentCell, AgentId, EffectRequest, Envelope, ReplayError, apply_journal};
+use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
 use truso_journal::{JournalReader, KafkaConfig};
 
 use crate::RuntimeError;
+use crate::store::{PartitionStore, Restored};
 
-/// The state of one partition, folded from its journal.
+/// The state of one partition, as of the end of its journal.
 pub(crate) struct Recovered<A: Agent> {
     /// Every agent with at least one journal record.
     pub cells: HashMap<AgentId, AgentCell<A>>,
     /// LLM calls with a recorded intent and no recorded result or failure,
     /// taken from the cells.
     pub pending: Vec<(AgentId, EffectRequest)>,
+    /// Journal records read and folded: those the store did not hold yet.
+    pub replayed: usize,
+    /// Why the store was wiped before the replay, if it was.
+    pub wiped: Option<String>,
 }
 
-/// Reads journal partition `partition` from the start to its end and folds it.
+/// Loads partition `partition`'s cells from `store`, then reads the journal
+/// from the store's applied offset to its end, folds it in and writes the
+/// result back to the store. A store that does not match the journal is
+/// wiped first, and the whole journal is read.
 ///
 /// Create the partition's `TxnWriter` first: it aborts any transaction a
 /// previous owner left open, which would otherwise hold the read back.
@@ -24,26 +33,30 @@ pub(crate) async fn recover<A: Agent>(
     cfg: &KafkaConfig,
     name: &str,
     partition: i32,
+    store: &mut PartitionStore,
 ) -> Result<Recovered<A>, RuntimeError> {
-    let records = JournalReader::read_partition(cfg, name, partition, 0).await?;
-    fold(records.into_iter().map(|(_, env)| env)).map_err(|source| RuntimeError::Replay {
-        agent_type: name.to_owned(),
-        partition,
-        source,
+    let (start, end) = JournalReader::offsets(cfg, name, partition).await?;
+    let Restored {
+        mut cells,
+        from,
+        wiped,
+    } = store.restore::<A>(start, end)?;
+    let records = JournalReader::read_partition(cfg, name, partition, from).await?;
+    store.catch_up(&mut cells, &records)?;
+    let pending = pending_calls(&cells);
+    Ok(Recovered {
+        cells,
+        pending,
+        replayed: records.len(),
+        wiped,
     })
 }
 
-/// Folds journal records, in offset order, into per-agent cells and collects
-/// the LLM calls the cells hold as pending at the end.
-pub(crate) fn fold<A: Agent>(
-    records: impl IntoIterator<Item = Envelope>,
-) -> Result<Recovered<A>, ReplayError> {
-    let mut cells: HashMap<AgentId, AgentCell<A>> = HashMap::new();
-    for env in records {
-        let agent_id = AgentId::from(env.agent_id.as_str());
-        apply_journal(cells.entry(agent_id).or_default(), &env)?;
-    }
-    let pending = cells
+/// The LLM calls `cells` hold as pending, as effects to dispatch.
+fn pending_calls<A: Agent>(
+    cells: &HashMap<AgentId, AgentCell<A>>,
+) -> Vec<(AgentId, EffectRequest)> {
+    cells
         .iter()
         .flat_map(|(agent_id, cell)| {
             cell.pending_calls.iter().map(|(call_id, request)| {
@@ -54,8 +67,30 @@ pub(crate) fn fold<A: Agent>(
                 (agent_id.clone(), effect)
             })
         })
-        .collect();
-    Ok(Recovered { cells, pending })
+        .collect()
+}
+
+/// Folds journal records, in offset order, into per-agent cells and collects
+/// the LLM calls the cells hold as pending at the end: a full replay, the
+/// reference the store is checked against.
+#[cfg(test)]
+pub(crate) fn fold<A: Agent>(
+    records: impl IntoIterator<Item = truso_core::Envelope>,
+) -> Result<Recovered<A>, truso_core::ReplayError> {
+    let mut cells: HashMap<AgentId, AgentCell<A>> = HashMap::new();
+    let mut replayed = 0;
+    for env in records {
+        let agent_id = AgentId::from(env.agent_id.as_str());
+        truso_core::apply_journal(cells.entry(agent_id).or_default(), &env)?;
+        replayed += 1;
+    }
+    let pending = pending_calls(&cells);
+    Ok(Recovered {
+        cells,
+        pending,
+        replayed,
+        wiped: None,
+    })
 }
 
 #[cfg(test)]
@@ -64,7 +99,8 @@ mod tests {
     use counter::Counter;
     use echo_llm::EchoLlm;
     use truso_core::{
-        CallId, Cause, Incoming, IncomingKind, Kind, LlmRequest, TEXT_CODEC, Timestamp, step,
+        CallId, Cause, Envelope, Incoming, IncomingKind, Kind, LlmRequest, ReplayError, TEXT_CODEC,
+        Timestamp, apply_journal, step,
     };
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {

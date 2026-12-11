@@ -14,18 +14,20 @@ workspace = true
 failpoints = []
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1.44"
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-effects = { version = "0.0.0", path = "../truso-effects" }
 truso-journal = { version = "0.0.0", path = "../truso-journal" }
+truso-state = { version = "0.0.0", path = "../truso-state" }
 
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
 echo-llm = { path = "../../examples/echo-llm" }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+proptest = "1.12.0"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 truso-testkit = { path = "../truso-testkit" }

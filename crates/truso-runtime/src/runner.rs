@@ -13,14 +13,15 @@ use truso_core::{
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
-    CommandConsumer, CommandRecord, ConsumerEvent, DeadReason, DeadRecord, JournalError,
-    KafkaConfig, TxnWriter, ensure_topics, headers, partition_for,
+    CommandConsumer, CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord,
+    JournalError, KafkaConfig, TxnWriter, ensure_topics, headers, partition_for,
 };
 
 use crate::RuntimeError;
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
+use crate::node::StoreFactory;
 use crate::partition::PartitionState;
 
 /// Attempts at one command's transaction before an abortable error stops the node.
@@ -42,6 +43,8 @@ pub(crate) struct RunnerConfig {
     pub clock: Arc<dyn Clock>,
     /// Executes the agent type's LLM calls; `None` leaves them pending.
     pub llm: Option<Arc<dyn LlmProvider>>,
+    /// Opens the local state store of a partition.
+    pub store: StoreFactory,
 }
 
 /// The operations of a partition's transactional writer that the runner
@@ -64,11 +67,12 @@ pub(crate) trait TxnWrite: Send + Sync {
 
     /// Adds the command offset `next_offset` to the open transaction, with
     /// the consumer group's metadata read from `consumer`, and commits it.
+    /// Returns the offsets of the transaction's journal records.
     fn commit(
         &self,
         next_offset: i64,
         consumer: &Self::Consumer,
-    ) -> impl Future<Output = Result<(), JournalError>> + Send;
+    ) -> impl Future<Output = Result<CommitInfo, JournalError>> + Send;
 
     /// Aborts the open transaction.
     fn abort(&self) -> impl Future<Output = Result<(), JournalError>> + Send;
@@ -97,7 +101,7 @@ impl TxnWrite for TxnWriter {
         &self,
         next_offset: i64,
         consumer: &CommandConsumer,
-    ) -> Result<(), JournalError> {
+    ) -> Result<CommitInfo, JournalError> {
         TxnWriter::commit(self, next_offset, &consumer.group_metadata()?).await
     }
 
@@ -192,7 +196,10 @@ impl<A: Agent> Runner<A> {
     /// Takes over partition `p` and hands on the effects its journal left pending.
     async fn open(&mut self, p: i32) -> Result<(), RuntimeError> {
         let c = &self.config;
-        match PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, c.clock.as_ref()).await {
+        let opened =
+            PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, c.clock.as_ref(), &c.store)
+                .await;
+        match opened {
             Ok((state, pending)) => {
                 self.parts.insert(p, state);
                 for (agent_id, effect) in pending {
@@ -245,8 +252,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
     }
 
-    /// Processes one command in one transaction, then replaces the agent's
-    /// state with the step folded into it and hands on its effects.
+    /// Processes one command in one transaction, then writes the step to the
+    /// partition's store, replaces the agent's state with the step folded
+    /// into it and hands on its effects. A failed store write stops the
+    /// runner: the transaction is committed, so the next takeover of the
+    /// partition replays it from the journal.
     ///
     /// A command in another partition than its key's, one whose step panics
     /// while folded into a copy of the agent's state, and one whose step has a
@@ -303,8 +313,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             agent_id: &agent_id,
             out: &out,
         };
-        match commit(&self.config, &part.writer, consumer, p, batch, next_offset).await {
-            Ok(()) => {}
+        let info = match commit(&self.config, &part.writer, consumer, p, batch, next_offset).await {
+            Ok(info) => info,
             Err(JournalError::Fenced) => {
                 self.mark_fenced(p).await;
                 return Ok(());
@@ -314,9 +324,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 return self.dead_letter(consumer, commands_topic, dead).await;
             }
             Err(e) => return Err(e.into()),
-        }
+        };
         failpoint::hit("after_commit_before_apply");
 
+        part.store
+            .record_step(&agent_id, &working, &out.journal, &info.journal_offsets)?;
         part.cells.insert(agent_id.clone(), working);
         for effect in out.effects {
             self.hand_off(&agent_id, p, effect);
@@ -326,7 +338,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
     /// Writes `rec` to the dead-letter topic and commits its offset, in one
     /// transaction; without its payload ([`DeadRecord::without_payload`]) if
-    /// it is too large with it. The partition must be open.
+    /// it is too large with it. The partition must be open. The transaction
+    /// has no journal records and changes no agent, so the partition's store
+    /// is not written.
     async fn dead_letter(
         &mut self,
         consumer: &W::Consumer,
@@ -349,7 +363,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             rec
         };
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 tracing::error!(
                     node_id = self.config.node_id,
                     agent_type = self.config.name,
@@ -460,6 +474,7 @@ impl Batch<'_> {
 /// command offset in one transaction. On an abortable error the transaction is
 /// aborted and retried, up to [`MAX_TXN_ATTEMPTS`] attempts; on
 /// [`JournalError::RecordTooLarge`] it is aborted and the error returned.
+/// Returns the offsets of the committed attempt's journal records.
 async fn commit<W: TxnWrite>(
     cfg: &RunnerConfig,
     writer: &W,
@@ -467,7 +482,7 @@ async fn commit<W: TxnWrite>(
     partition: i32,
     batch: Batch<'_>,
     next_offset: i64,
-) -> Result<(), JournalError> {
+) -> Result<CommitInfo, JournalError> {
     let mut attempt = 1;
     loop {
         match transaction(writer, consumer, batch, next_offset).await {
@@ -494,7 +509,7 @@ async fn commit<W: TxnWrite>(
                 writer.abort().await?;
                 return Err(JournalError::RecordTooLarge);
             }
-            Ok(()) => {
+            Ok(info) => {
                 tracing::debug!(
                     node_id = cfg.node_id,
                     agent_type = cfg.name,
@@ -503,7 +518,7 @@ async fn commit<W: TxnWrite>(
                     batch = batch.label(),
                     "transaction committed"
                 );
-                return Ok(());
+                return Ok(info);
             }
             other => return other,
         }
@@ -516,7 +531,7 @@ async fn transaction<W: TxnWrite>(
     consumer: &W::Consumer,
     batch: Batch<'_>,
     next_offset: i64,
-) -> Result<(), JournalError> {
+) -> Result<CommitInfo, JournalError> {
     writer.begin()?;
     match batch {
         Batch::Step { agent_id, out } => {
@@ -569,8 +584,10 @@ mod tests {
     use std::sync::Mutex;
 
     use counter::Counter;
+    use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
 
     use crate::clock::SystemClock;
+    use crate::store::PartitionStore;
 
     /// Partition count of the runner under test.
     const PARTS: i32 = 4;
@@ -583,6 +600,10 @@ mod tests {
         aborted: u32,
         /// Command offsets of the committed transactions.
         committed: Vec<i64>,
+        /// Journal records added to the open transaction.
+        txn_journal: i64,
+        /// Journal offset the next committed journal record takes.
+        next_journal_offset: i64,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -606,12 +627,16 @@ mod tests {
         type Consumer = ();
 
         fn begin(&self) -> Result<(), JournalError> {
-            self.log.lock().unwrap().begun += 1;
+            let mut log = self.log.lock().unwrap();
+            log.begun += 1;
+            log.txn_journal = 0;
             Ok(())
         }
 
         fn append_journal(&self, _env: &Envelope) -> Result<(), JournalError> {
-            self.log.lock().unwrap().appended += 1;
+            let mut log = self.log.lock().unwrap();
+            log.appended += 1;
+            log.txn_journal += 1;
             Ok(())
         }
 
@@ -625,12 +650,19 @@ mod tests {
             Ok(())
         }
 
-        async fn commit(&self, next_offset: i64, _consumer: &()) -> Result<(), JournalError> {
-            let result = self.commits.lock().unwrap().pop_front().unwrap_or(Ok(()));
-            if result.is_ok() {
-                self.log.lock().unwrap().committed.push(next_offset);
-            }
-            result
+        /// Journal records take consecutive offsets; each commit marker takes one.
+        async fn commit(
+            &self,
+            next_offset: i64,
+            _consumer: &(),
+        ) -> Result<CommitInfo, JournalError> {
+            self.commits.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
+            let mut log = self.log.lock().unwrap();
+            log.committed.push(next_offset);
+            let first = log.next_journal_offset;
+            let journal_offsets = (first..first + log.txn_journal).collect();
+            log.next_journal_offset = first + log.txn_journal + 1;
+            Ok(CommitInfo { journal_offsets })
         }
 
         async fn abort(&self) -> Result<(), JournalError> {
@@ -640,8 +672,22 @@ mod tests {
     }
 
     /// A counter runner owning the partition of agent `a` with `writer`, no
-    /// LLM provider and no Kafka connection. Returns it with that partition.
+    /// LLM provider, no Kafka connection and an empty in-memory store,
+    /// opened as a takeover opens it. Returns it with that partition.
     fn fake_runner(writer: FakeWriter) -> (Runner<Counter, FakeWriter>, i32) {
+        let (mut runner, p) = fake_runner_with_store(writer, Box::new(MemoryStore::default()));
+        let part = runner.parts.get_mut(&p).unwrap();
+        let restored = part.store.restore::<Counter>(0, 0).unwrap();
+        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        (runner, p)
+    }
+
+    /// A counter runner owning the partition of agent `a` with `writer` and
+    /// `store`, used as is.
+    fn fake_runner_with_store(
+        writer: FakeWriter,
+        store: Box<dyn StateStore>,
+    ) -> (Runner<Counter, FakeWriter>, i32) {
         let config = RunnerConfig {
             kafka: KafkaConfig {
                 bootstrap_servers: "127.0.0.1:9".into(),
@@ -652,6 +698,7 @@ mod tests {
             partitions: PARTS,
             clock: Arc::new(SystemClock),
             llm: None,
+            store: Arc::new(|_: &str, _: i32| Ok(Box::new(MemoryStore::default()))),
         };
         let mut runner = Runner::new(config).unwrap();
         let p = partition_for("a", PARTS);
@@ -660,6 +707,7 @@ mod tests {
             PartitionState {
                 writer,
                 cells: HashMap::new(),
+                store: PartitionStore::new(store, "t", p, Counter::SCHEMA_VERSION),
             },
         );
         (runner, p)
@@ -744,6 +792,79 @@ mod tests {
         assert_eq!((log.begun, log.aborted), (3 + 5, 2 + 5));
         assert_eq!(log.committed, [1]);
         assert_eq!(value(&runner, p), Some(1));
+    }
+
+    /// A store whose writes all fail, after recording that they were tried.
+    struct BrokenStore(Arc<Mutex<u32>>);
+
+    impl StateStore for BrokenStore {
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+            Ok(None)
+        }
+        fn write(&mut self, _batch: Vec<WriteOp>) -> Result<(), StateError> {
+            *self.0.lock().unwrap() += 1;
+            Err(StateError::Backend("disk full".into()))
+        }
+        fn scan_prefix(&self, _prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+            Ok(Vec::new())
+        }
+        fn clear(&mut self) -> Result<(), StateError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn store_write_failure_after_commit_stops_the_runner() {
+        let writes = Arc::new(Mutex::new(0));
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let store = Box::new(BrokenStore(Arc::clone(&writes)));
+        let (mut runner, p) = fake_runner_with_store(writer, store);
+
+        let err = runner
+            .process(&(), "t.commands", add_one(p, 0))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::State(_)), "{err:?}");
+        // Committed, then the store write was tried; the live state does not
+        // run ahead of the store (the node stops either way).
+        assert_eq!(log.lock().unwrap().committed, [1]);
+        assert_eq!(*writes.lock().unwrap(), 1);
+        assert_eq!(value(&runner, p), None);
+    }
+
+    #[tokio::test]
+    async fn committed_step_is_written_to_the_store() {
+        let (mut runner, p) = fake_runner(FakeWriter::new([]));
+        for offset in 0..2 {
+            runner
+                .process(&(), "t.commands", add_one(p, offset))
+                .await
+                .unwrap();
+        }
+        assert_eq!(value(&runner, p), Some(2));
+        // Restoring the store as a takeover would gives what the runner
+        // holds, with nothing left to replay.
+        let journal_end = log_end(&runner, p);
+        let part = runner.parts.get_mut(&p).unwrap();
+        let restored = part.store.restore::<Counter>(0, journal_end).unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(
+            restored.from,
+            journal_end - 1,
+            "offset after the last record"
+        );
+        assert_eq!(restored.cells, part.cells);
+    }
+
+    /// The fake journal's end: the offset after the last commit marker.
+    fn log_end(runner: &Runner<Counter, FakeWriter>, p: i32) -> i64 {
+        runner.parts[&p]
+            .writer
+            .log
+            .lock()
+            .unwrap()
+            .next_journal_offset
     }
 
     fn record(kind: &str, codec: &str) -> CommandRecord {

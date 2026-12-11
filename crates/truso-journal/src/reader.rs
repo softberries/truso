@@ -50,6 +50,31 @@ impl JournalReader {
         .await
     }
 
+    /// The (start, end) offsets of one journal partition: its log start
+    /// offset and its high watermark, the offset the next record will take.
+    ///
+    /// Create the partition's [`crate::TxnWriter`] first: it aborts any
+    /// transaction a previous owner left open, so that the end is also where
+    /// a committed read ([`JournalReader::read_partition`]) stops.
+    pub async fn offsets(
+        cfg: &KafkaConfig,
+        name: &str,
+        partition: i32,
+    ) -> Result<(i64, i64), JournalError> {
+        let topic = TopicSet::new(name).journal;
+        let mut c = cfg.client_config();
+        c.set("group.id", format!("truso.{name}.replay"))
+            .set("isolation.level", "read_committed")
+            .set("enable.auto.commit", "false");
+        let consumer: BaseConsumer = c.create().map_err(kafka)?;
+        blocking(move || {
+            consumer
+                .fetch_watermarks(&topic, partition, OFFSETS_TIMEOUT)
+                .map_err(kafka)
+        })
+        .await
+    }
+
     /// Reads every record of one commands partition, from the start to its
     /// end. A record the consumer yields as [`crate::ConsumerEvent::Dead`]
     /// (no key, or a key or `truso-*` header that is not UTF-8) is an `Err`

@@ -1,11 +1,11 @@
 //! The transactional writer: journal, outputs and command offset in one Kafka transaction.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
-use rdkafka::producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use truso_core::{Envelope, OutputRecord};
 
@@ -23,7 +23,18 @@ use crate::topics::TopicSet;
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
 const TXN_TIMEOUT: Duration = Duration::from_secs(60);
 
-type TxnProducer = ThreadedProducer<DefaultProducerContext>;
+/// A future producer: each send returns a delivery future, which is how the
+/// writer learns the offsets of the journal records it wrote. Its own thread
+/// serves delivery reports, so nothing has to poll it.
+type TxnProducer = FutureProducer;
+
+/// What a committed transaction wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// The journal offset of each [`TxnWriter::append_journal`] call of the
+    /// transaction, in call order.
+    pub journal_offsets: Vec<i64>,
+}
 
 /// Maps an error of `producer`, reporting [`JournalError::Fenced`] whenever the
 /// client holds a fatal fencing error. After fencing, librdkafka refuses produce
@@ -53,6 +64,8 @@ pub struct TxnWriter {
     producer: Arc<TxnProducer>,
     topics: TopicSet,
     partition: i32,
+    /// Delivery futures of the open transaction's journal records, in call order.
+    journal_deliveries: Mutex<Vec<DeliveryFuture>>,
 }
 
 impl TxnWriter {
@@ -81,11 +94,21 @@ impl TxnWriter {
             producer,
             topics: TopicSet::new(name),
             partition,
+            journal_deliveries: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The delivery futures of the open transaction's journal records.
+    fn deliveries(&self) -> std::sync::MutexGuard<'_, Vec<DeliveryFuture>> {
+        // A panic while the lock was held cannot leave the list half-changed.
+        self.journal_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Begins a transaction.
     pub fn begin(&self) -> Result<(), JournalError> {
+        self.deliveries().clear();
         self.producer
             .begin_transaction()
             .map_err(|e| txn_error(&self.producer, e))
@@ -98,13 +121,16 @@ impl TxnWriter {
     /// client's `message.max.bytes`; the transaction must then be aborted.
     pub fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
         let payload = env.encode_to_vec();
-        let record = BaseRecord::to(&self.topics.journal)
+        let record = FutureRecord::to(&self.topics.journal)
             .partition(self.partition)
             .key(env.agent_id.as_str())
             .payload(&payload);
-        self.producer
-            .send(record)
-            .map_err(|(e, _)| txn_error(&self.producer, e))
+        let delivery = self
+            .producer
+            .send_result(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(delivery);
+        Ok(())
     }
 
     /// Adds an output record to the open transaction, keyed by `agent_id`, on
@@ -120,13 +146,15 @@ impl TxnWriter {
                 key: HEADER_CODEC,
                 value: Some(&out.codec),
             });
-        let record = BaseRecord::to(&self.topics.outputs)
+        let record = FutureRecord::to(&self.topics.outputs)
             .partition(self.partition)
             .key(agent_id)
             .payload(&out.payload)
             .headers(headers);
+        // Its delivery is checked by the commit; the future is not needed.
         self.producer
-            .send(record)
+            .send_result(record)
+            .map(drop)
             .map_err(|(e, _)| txn_error(&self.producer, e))
     }
 
@@ -173,27 +201,31 @@ impl TxnWriter {
                 value: Some(len),
             });
         }
-        let mut record = BaseRecord::<[u8], [u8]>::to(&self.topics.dead)
+        let mut record = FutureRecord::<[u8], [u8]>::to(&self.topics.dead)
             .partition(self.partition)
             .payload(&rec.payload)
             .headers(headers);
         record.key = rec.key.as_deref();
         self.producer
-            .send(record)
+            .send_result(record)
+            .map(drop)
             .map_err(|(e, _)| txn_error(&self.producer, e))
     }
 
     /// Adds the consumer offset `next_command_offset` of this writer's commands
-    /// partition to the transaction, then commits it.
+    /// partition to the transaction, then commits it, and returns the offsets
+    /// its journal records were written at.
     ///
     /// Fails with [`JournalError::RecordTooLarge`] if the broker refused a
     /// record of the transaction as too large for its topic; the transaction
-    /// must then be aborted.
+    /// must then be aborted. Fails with [`JournalError::Fatal`] if the
+    /// transaction committed but a journal record's delivery report is
+    /// missing or failed, which the commit should have made impossible.
     pub async fn commit(
         &self,
         next_command_offset: i64,
         group: &GroupMetadata,
-    ) -> Result<(), JournalError> {
+    ) -> Result<CommitInfo, JournalError> {
         let mut offsets = TopicPartitionList::new();
         offsets
             .add_partition_offset(
@@ -209,11 +241,32 @@ impl TxnWriter {
             p.commit_transaction(TXN_TIMEOUT)
                 .map_err(|e| txn_error(&p, e))
         })
-        .await
+        .await?;
+        // The commit flushed every record, so each delivery report is in.
+        let deliveries = std::mem::take(&mut *self.deliveries());
+        let mut journal_offsets = Vec::with_capacity(deliveries.len());
+        for delivery in deliveries {
+            let offset = match delivery.await {
+                Ok(Ok(d)) => d.offset,
+                Ok(Err((e, _))) => {
+                    return Err(JournalError::Fatal(format!(
+                        "committed journal record reported as not delivered: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(JournalError::Fatal(
+                        "committed journal record has no delivery report".into(),
+                    ));
+                }
+            };
+            journal_offsets.push(offset);
+        }
+        Ok(CommitInfo { journal_offsets })
     }
 
     /// Aborts the open transaction; none of its records become visible.
     pub async fn abort(&self) -> Result<(), JournalError> {
+        self.deliveries().clear();
         let p = Arc::clone(&self.producer);
         blocking(move || {
             p.abort_transaction(TXN_TIMEOUT)

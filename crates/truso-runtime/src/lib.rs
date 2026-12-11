@@ -3,8 +3,14 @@
 //!
 //! Each command is processed in one Kafka transaction that appends the step's
 //! journal records and outputs and commits the command offset. In-memory state
-//! changes only after that transaction commits, and is rebuilt from the journal
-//! whenever this node takes over a partition.
+//! changes only after that transaction commits.
+//!
+//! Each owned partition has a local state store ([`StateStore`]), a cache of
+//! its journal: after each committed transaction, the changed agent's state,
+//! the journal offsets of its new records and the next journal offset to
+//! apply are written to it. Taking over a partition loads the store and
+//! replays only the journal from that offset on; a store that does not match
+//! the journal is wiped and rebuilt from the whole journal.
 //!
 //! A commands record the node cannot process (no key, a key or header that is
 //! not UTF-8, a key that hashes to another partition, a record over the size
@@ -22,9 +28,11 @@ mod node;
 mod partition;
 mod recovery;
 mod runner;
+mod store;
 
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
+pub use truso_state::{StateError, StateStore, StoreKind};
 
 use truso_core::ReplayError;
 use truso_journal::JournalError;
@@ -44,6 +52,21 @@ pub enum RuntimeError {
         partition: i32,
         /// What went wrong.
         source: ReplayError,
+    },
+    /// A partition's local state store failed. A failed write after a
+    /// commit leaves the store behind the journal; the next takeover of the
+    /// partition replays the difference.
+    #[error(transparent)]
+    State(#[from] StateError),
+    /// An agent's state could not be encoded for the local state store.
+    #[error("state of {agent_type} agent {agent} does not encode: {reason}")]
+    StateEncode {
+        /// Agent type name.
+        agent_type: String,
+        /// Agent id.
+        agent: String,
+        /// What went wrong.
+        reason: String,
     },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]

@@ -22,7 +22,7 @@ pub use outputs::{OutputMessage, OutputTail};
 pub use producer::{CommandProducer, partition_for};
 pub use reader::JournalReader;
 pub use topics::{TopicSet, ensure_topics, partition_count};
-pub use writer::TxnWriter;
+pub use writer::{CommitInfo, TxnWriter};
 
 /// Kafka header names and well-known values of command and output records.
 pub mod headers {
