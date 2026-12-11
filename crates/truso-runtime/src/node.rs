@@ -59,6 +59,7 @@ struct Registration {
 /// Builds a [`Node`].
 pub struct NodeBuilder {
     kafka: Option<KafkaConfig>,
+    node_id: Option<String>,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
@@ -68,6 +69,14 @@ impl NodeBuilder {
     /// Sets the Kafka connection. Required.
     pub fn kafka(mut self, cfg: KafkaConfig) -> Self {
         self.kafka = Some(cfg);
+        self
+    }
+
+    /// Sets the id that names this node in its logs (field `node_id`);
+    /// defaults to `<hostname>-<pid>`. Give each node of an agent type its
+    /// own, including several nodes in one process.
+    pub fn node_id(mut self, id: impl Into<String>) -> Self {
+        self.node_id = Some(id.into());
         self
     }
 
@@ -116,6 +125,7 @@ impl NodeBuilder {
         }
         Ok(Node {
             kafka,
+            node_id: self.node_id.unwrap_or_else(default_node_id),
             clock: self.clock,
             llm: self.llm,
             agents: self.agents,
@@ -126,6 +136,7 @@ impl NodeBuilder {
 /// A Truso node: runs the processing loop of every registered agent type.
 pub struct Node {
     kafka: KafkaConfig,
+    node_id: String,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
@@ -136,6 +147,7 @@ impl Node {
     pub fn builder() -> NodeBuilder {
         NodeBuilder {
             kafka: None,
+            node_id: None,
             clock: Arc::new(SystemClock),
             llm: None,
             agents: Vec::new(),
@@ -152,6 +164,7 @@ impl Node {
         for a in self.agents {
             let config = RunnerConfig {
                 kafka: self.kafka.clone(),
+                node_id: self.node_id.clone(),
                 name: a.name,
                 partitions: a.partitions,
                 clock: Arc::clone(&self.clock),
@@ -176,7 +189,11 @@ impl Node {
                         .map_err(|e| RuntimeError::Runner(e.to_string()))
                         .and_then(|r| r);
                     if let Err(e) = outcome {
-                        tracing::error!(error = %e, "agent runner failed; stopping the node");
+                        tracing::error!(
+                            node_id = self.node_id,
+                            error = %e,
+                            "agent runner failed; stopping the node"
+                        );
                         if result.is_ok() {
                             result = Err(e);
                         }
@@ -188,6 +205,25 @@ impl Node {
         }
         result
     }
+}
+
+/// `<hostname>-<pid>`. The standard library has no hostname call, so the
+/// hostname is the `HOSTNAME` environment variable, else the first line of
+/// `/proc/sys/kernel/hostname` or `/etc/hostname`, else `unknown-host`.
+fn default_node_id() -> String {
+    let from_file = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.lines().next().map(str::to_owned))
+    };
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| from_file("/proc/sys/kernel/hostname"))
+        .or_else(|| from_file("/etc/hostname"))
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "unknown-host".to_owned());
+    format!("{host}-{}", std::process::id())
 }
 
 #[cfg(test)]
@@ -211,6 +247,21 @@ mod tests {
             .unwrap();
         assert_eq!(node.agents[0].name, "counter");
         assert_eq!(node.agents[0].partitions, 2);
+    }
+
+    #[test]
+    fn node_id_defaults_to_host_and_pid() {
+        let build = |b: NodeBuilder| {
+            b.kafka(kafka())
+                .register::<Counter>(AgentOptions::new(1))
+                .build()
+                .unwrap()
+        };
+        let default = build(Node::builder());
+        let suffix = format!("-{}", std::process::id());
+        let host = default.node_id.strip_suffix(&suffix);
+        assert!(host.is_some_and(|h| !h.is_empty()), "{}", default.node_id);
+        assert_eq!(build(Node::builder().node_id("n-1")).node_id, "n-1");
     }
 
     #[test]

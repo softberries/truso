@@ -10,9 +10,10 @@ use crate::clock::Clock;
 use crate::recovery::{Recovered, recover};
 
 /// An owned partition: its transactional writer and the agents it holds.
-pub(crate) struct PartitionState<A: Agent> {
+/// The writer is a [`TxnWriter`] except in unit tests of the runner.
+pub(crate) struct PartitionState<A: Agent, W = TxnWriter> {
     /// Writer with `transactional.id = truso.<name>.<partition>`.
-    pub writer: TxnWriter,
+    pub writer: W,
     /// Agent state as of the last committed transaction.
     pub cells: HashMap<AgentId, AgentCell<A>>,
 }
@@ -23,6 +24,7 @@ impl<A: Agent> PartitionState<A> {
     /// journal. Returns the state and the effects found pending in the journal.
     pub async fn open(
         cfg: &KafkaConfig,
+        node_id: &str,
         name: &str,
         partition: i32,
         clock: &dyn Clock,
@@ -31,6 +33,7 @@ impl<A: Agent> PartitionState<A> {
         let writer = TxnWriter::new(cfg, name, partition).await?;
         let Recovered { cells, pending } = recover::<A>(cfg, name, partition).await?;
         tracing::info!(
+            node_id,
             agent_type = name,
             partition,
             agents = cells.len(),

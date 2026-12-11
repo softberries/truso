@@ -2722,6 +2722,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "truso-core",
  "truso-effects",
  "truso-journal",

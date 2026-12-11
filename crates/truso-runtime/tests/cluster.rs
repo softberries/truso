@@ -1,0 +1,402 @@
+//! Several nodes sharing an agent type, in one process, against a real Apache
+//! Kafka broker: partitions spread and move as nodes join and leave, and a
+//! node that loses a partition cancels the partition's running LLM calls.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use counter::{Cmd, Counter, Output};
+use echo_llm::EchoLlm;
+use tokio::sync::{OnceCell, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use truso_core::{Agent, Kind, LlmRequest};
+use truso_effects::{LlmError, LlmProvider, LlmResponse};
+use truso_journal::{JournalReader, KafkaConfig, ensure_topics, headers};
+use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture};
+
+static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+
+async fn kafka() -> &'static KafkaFixture {
+    KAFKA.get_or_init(KafkaFixture::start).await
+}
+
+/// Partition count of every agent type in these tests.
+const PARTITIONS: i32 = 12;
+/// Counter agents in the join-and-leave test.
+const AGENTS: usize = 60;
+/// Commands sent in each phase of the join-and-leave test.
+const PHASE: usize = 120;
+/// Upper bound on any wait for the nodes or the broker. Rebalances wait for
+/// every member to rejoin, and a member that left is noticed within the
+/// session timeout.
+const T: Duration = Duration::from_secs(120);
+
+/// Creates the topics and returns the connection settings, with a 6 s group
+/// session timeout (the broker's minimum), and the agent type's name.
+async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
+    let k = kafka().await;
+    let mut cfg = k.config();
+    cfg.overrides
+        .push(("session.timeout.ms".into(), "6000".into()));
+    let name = k.unique_name(prefix);
+    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(cfg.clone(), &name);
+    (cfg, name, client)
+}
+
+/// A node running in a spawned task.
+struct Running {
+    stop: oneshot::Sender<()>,
+    handle: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl Running {
+    /// Asks the node to stop, without waiting for it.
+    fn request_stop(self) -> JoinHandle<Result<(), RuntimeError>> {
+        self.stop.send(()).unwrap();
+        self.handle
+    }
+}
+
+/// Starts node `node_id` running agent `A` as agent type `name`.
+fn start<A: Agent>(
+    cfg: &KafkaConfig,
+    name: &str,
+    node_id: &str,
+    llm: Option<Arc<dyn LlmProvider>>,
+) -> Running {
+    let mut builder = Node::builder()
+        .kafka(cfg.clone())
+        .node_id(node_id)
+        .register::<A>(AgentOptions::new(PARTITIONS).name(name));
+    if let Some(llm) = llm {
+        builder = builder.llm(llm);
+    }
+    let node = builder.build().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+async fn stopped(handle: JoinHandle<Result<(), RuntimeError>>) {
+    timeout(T, handle)
+        .await
+        .expect("node did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// Waits until `done` holds, checking every 100 ms, for at most [`T`].
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let waited = timeout(T, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting until {what}");
+}
+
+/// The partitions recovered per (agent type, node id).
+type RecoveredBy = BTreeMap<(String, String), BTreeSet<i64>>;
+
+/// The partitions each node recovered, per agent type, read from the
+/// runtime's `partition recovered` log lines and their `node_id`,
+/// `agent_type` and `partition` fields.
+#[derive(Clone, Default)]
+struct Recoveries(Arc<Mutex<RecoveredBy>>);
+
+impl Recoveries {
+    /// The process-wide instance, installed as the global subscriber's only layer.
+    fn global() -> &'static Recoveries {
+        static GLOBAL: OnceLock<Recoveries> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            let recoveries = Recoveries::default();
+            let subscriber = tracing_subscriber::registry().with(recoveries.clone());
+            tracing::subscriber::set_global_default(subscriber).expect("set global subscriber");
+            recoveries
+        })
+    }
+
+    /// Partitions of agent type `name` recovered by node `node_id` so far.
+    fn of(&self, name: &str, node_id: &str) -> BTreeSet<i64> {
+        let map = self.0.lock().unwrap();
+        map.get(&(name.to_owned(), node_id.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The fields of one log line that [`Recoveries`] reads.
+#[derive(Default)]
+struct LogLine {
+    message: String,
+    node_id: Option<String>,
+    agent_type: Option<String>,
+    partition: Option<i64>,
+}
+
+impl Visit for LogLine {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "node_id" => self.node_id = Some(value.to_owned()),
+            "agent_type" => self.agent_type = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "partition" {
+            self.partition = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Recoveries {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut line = LogLine::default();
+        event.record(&mut line);
+        if line.message != "partition recovered" {
+            return;
+        }
+        let (Some(node), Some(agent_type), Some(p)) =
+            (line.node_id, line.agent_type, line.partition)
+        else {
+            panic!("partition recovered without node_id, agent_type and partition");
+        };
+        let mut map = self.0.lock().unwrap();
+        map.entry((agent_type, node)).or_default().insert(p);
+    }
+}
+
+/// Sends commands `from..from + PHASE`: command `n` adds `n % 7 + 1` to
+/// agent `n % AGENTS`, and is applied to that agent's reference harness too.
+async fn send_phase(
+    client: &CommandClient,
+    reference: &mut BTreeMap<String, AgentHarness<Counter>>,
+    from: usize,
+) {
+    for n in from..from + PHASE {
+        let agent = format!("acct-{}", n % AGENTS);
+        let cmd = Cmd::Add {
+            amount: (n % 7) as i64 + 1,
+        };
+        client.send_json(&agent, &cmd).await;
+        reference
+            .entry(agent.clone())
+            .or_insert_with(|| AgentHarness::new(&agent))
+            .send(cmd);
+    }
+}
+
+/// Asserts that `expected` outputs arrive.
+async fn assert_outputs(client: &CommandClient, expected: usize) {
+    let outs = client.outputs::<Output>(expected, T).await;
+    assert_eq!(outs.len(), expected, "outputs missing");
+}
+
+#[tokio::test]
+async fn partitions_spread_and_move_on_join_and_leave() {
+    let recoveries = Recoveries::global();
+    let (cfg, name, client) = setup("cluster-move").await;
+    let mut reference = BTreeMap::new();
+
+    // Node 1 alone owns every partition.
+    let node1 = start::<Counter>(&cfg, &name, "node-1", None);
+    send_phase(&client, &mut reference, 0).await;
+    assert_outputs(&client, PHASE).await;
+    assert_eq!(recoveries.of(&name, "node-1").len(), PARTITIONS as usize);
+
+    // Nodes 2 and 3 join while commands arrive: each takes partitions over.
+    let node2 = start::<Counter>(&cfg, &name, "node-2", None);
+    let node3 = start::<Counter>(&cfg, &name, "node-3", None);
+    send_phase(&client, &mut reference, PHASE).await;
+    assert_outputs(&client, 2 * PHASE).await;
+    wait_until("nodes 2 and 3 own partitions", || {
+        !recoveries.of(&name, "node-2").is_empty() && !recoveries.of(&name, "node-3").is_empty()
+    })
+    .await;
+
+    // Node 1 leaves while commands arrive: its partitions move to nodes 2 and 3.
+    let node1 = node1.request_stop();
+    send_phase(&client, &mut reference, 2 * PHASE).await;
+    stopped(node1).await;
+    assert_outputs(&client, 3 * PHASE).await;
+    wait_until("nodes 2 and 3 have taken over every partition", || {
+        let taken: BTreeSet<i64> = recoveries
+            .of(&name, "node-2")
+            .union(&recoveries.of(&name, "node-3"))
+            .copied()
+            .collect();
+        taken.len() == PARTITIONS as usize
+    })
+    .await;
+
+    stopped(node2.request_stop()).await;
+    stopped(node3.request_stop()).await;
+
+    JournalChecker::check(&cfg, &name, PARTITIONS)
+        .await
+        .unwrap()
+        .assert_clean();
+    // Read to the end: no command is lost or processed twice, and every
+    // counter ends where a single node would have left it.
+    let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
+    let mut count = 0;
+    for p in 0..PARTITIONS {
+        for o in JournalReader::read_outputs(&cfg, &name, p).await.unwrap() {
+            let out: Output = serde_json::from_slice(&o.payload).unwrap();
+            count += 1;
+            let entry = last.entry(o.agent_id).or_insert((0, 0));
+            if o.seq > entry.0 {
+                *entry = (o.seq, out.value);
+            }
+        }
+    }
+    assert_eq!(count, 3 * PHASE);
+    let finals: BTreeMap<String, i64> = last.into_iter().map(|(a, (_, v))| (a, v)).collect();
+    let expected: BTreeMap<String, i64> = reference
+        .iter()
+        .map(|(a, h)| (a.clone(), h.state().value))
+        .collect();
+    assert_eq!(finals.len(), AGENTS);
+    assert_eq!(finals, expected);
+}
+
+/// An LLM whose calls wait until a shared gate opens, then answer
+/// `"echo: <prompt>"`. Counts the calls it has running; a call stops
+/// running when it answers or is dropped (cancelled).
+struct GatedLlm {
+    gate: watch::Receiver<bool>,
+    running: Arc<AtomicU32>,
+}
+
+impl GatedLlm {
+    fn new(gate: &watch::Sender<bool>) -> Arc<GatedLlm> {
+        Arc::new(GatedLlm {
+            gate: gate.subscribe(),
+            running: Arc::default(),
+        })
+    }
+
+    fn running(&self) -> u32 {
+        self.running.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts one running call of a [`GatedLlm`] until dropped.
+struct RunningCall(Arc<AtomicU32>);
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl LlmProvider for GatedLlm {
+    fn complete<'a>(
+        &'a self,
+        req: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let call = RunningCall(Arc::clone(&self.running));
+        let mut gate = self.gate.clone();
+        Box::pin(async move {
+            let _call = call;
+            gate.wait_for(|open| *open)
+                .await
+                .map_err(|_| LlmError::Permanent("gate dropped".into()))?;
+            Ok(LlmResponse {
+                text: format!("echo: {}", req.prompt),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn revoked_partition_cancels_its_llm_calls() {
+    const CALLS: u32 = 24;
+    let (cfg, name, client) = setup("cluster-cancel").await;
+    let (gate, _) = watch::channel(false);
+    let (llm1, llm2) = (GatedLlm::new(&gate), GatedLlm::new(&gate));
+
+    // Node 1 owns every partition and starts every call; none can finish.
+    let node1 = start::<EchoLlm>(&cfg, &name, "node-1", Some(llm1.clone()));
+    for i in 0..CALLS {
+        let ask = echo_llm::Cmd::Ask {
+            text: format!("q{i}"),
+        };
+        client.send_json(&format!("chat-{i}"), &ask).await;
+    }
+    wait_until("node 1 runs every call", || llm1.running() == CALLS).await;
+
+    // Node 2 joins and takes partitions over: node 1 cancels their calls
+    // and node 2 runs them again. Without the cancellation node 1 would
+    // keep all of its calls and the total would stay above CALLS.
+    let node2 = start::<EchoLlm>(&cfg, &name, "node-2", Some(llm2.clone()));
+    wait_until("the moved calls run on node 2 only", || {
+        llm2.running() > 0 && llm1.running() + llm2.running() == CALLS
+    })
+    .await;
+    assert!(llm1.running() > 0, "node 1 kept no partition");
+
+    gate.send_replace(true);
+    let outs = client.outputs::<echo_llm::Output>(CALLS as usize, T).await;
+    assert_eq!(outs.len(), CALLS as usize);
+    stopped(node1.request_stop()).await;
+    stopped(node2.request_stop()).await;
+
+    // Exactly one result was sent per call (a cancelled call sent none) and
+    // journaled once, with no duplicate to ignore.
+    let mut sent: BTreeMap<String, usize> = BTreeMap::new();
+    let mut journaled: BTreeMap<String, usize> = BTreeMap::new();
+    let mut duplicates = 0;
+    for p in 0..PARTITIONS {
+        for rec in JournalReader::read_commands(&cfg, &name, p).await.unwrap() {
+            let rec = rec.expect("no undecodable command");
+            if rec.kind == headers::KIND_LLM_RESULT {
+                *sent
+                    .entry(rec.call_id.expect("result call id"))
+                    .or_default() += 1;
+            }
+        }
+        for (_, env) in JournalReader::read_partition(&cfg, &name, p, 0)
+            .await
+            .unwrap()
+        {
+            match env.kind() {
+                Kind::LlmResult => {
+                    let call = env.call_id.clone().expect("LlmResult call id");
+                    *journaled.entry(call).or_default() += 1;
+                }
+                Kind::DuplicateResultIgnored => duplicates += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(sent.len(), CALLS as usize, "{sent:?}");
+    assert!(sent.values().all(|&n| n == 1), "{sent:?}");
+    assert_eq!(journaled, sent);
+    assert_eq!(duplicates, 0);
+    JournalChecker::check(&cfg, &name, PARTITIONS)
+        .await
+        .unwrap()
+        .assert_clean();
+}

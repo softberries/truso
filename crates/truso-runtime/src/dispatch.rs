@@ -10,9 +10,11 @@
 //! errors on every attempt) goes back the same way as an `llm_failed` command
 //! carrying the error as its `truso-reason`. A call is executed at least once:
 //! a call still pending when a partition is recovered is run again, and `step`
-//! ignores any result or failure after the first.
+//! ignores any result or failure after the first. The calls of a partition
+//! this node loses are cancelled ([`Dispatcher::cancel_partition`]): its new
+//! owner runs them again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -32,6 +34,8 @@ const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Runs the effects of one agent type.
 pub(crate) struct Dispatcher {
+    /// This node's id, for logs.
+    node_id: String,
     /// Agent type name, for logs.
     agent_type: String,
     /// The provider and the producer its results go out on; `None` if the
@@ -39,9 +43,10 @@ pub(crate) struct Dispatcher {
     llm: Option<LlmExecutor>,
     /// Calls running in this process.
     in_flight: InFlight,
-    /// Running calls. Dropping the dispatcher aborts them; their calls stay
-    /// pending in the journal and are run again at the next recovery.
-    tasks: JoinSet<()>,
+    /// Running calls, by the commands partition their intent is journaled in.
+    /// Dropping the dispatcher aborts them; their calls stay pending in the
+    /// journal and are run again at the next recovery.
+    tasks: HashMap<i32, JoinSet<()>>,
     /// Whether the missing provider has been reported.
     reported_no_provider: bool,
 }
@@ -54,10 +59,11 @@ struct LlmExecutor {
 }
 
 impl Dispatcher {
-    /// A dispatcher for agent type `agent_type`, sending results to its
-    /// commands topic.
+    /// A dispatcher for agent type `agent_type` on node `node_id`, sending
+    /// results to its commands topic.
     pub fn new(
         kafka: &KafkaConfig,
+        node_id: &str,
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
     ) -> Result<Self, RuntimeError> {
@@ -69,10 +75,11 @@ impl Dispatcher {
             None => None,
         };
         Ok(Dispatcher {
+            node_id: node_id.to_owned(),
             agent_type: agent_type.to_owned(),
             llm,
             in_flight: InFlight::default(),
-            tasks: JoinSet::new(),
+            tasks: HashMap::new(),
             reported_no_provider: false,
         })
     }
@@ -87,7 +94,9 @@ impl Dispatcher {
             if !self.reported_no_provider {
                 self.reported_no_provider = true;
                 tracing::error!(
+                    node_id = self.node_id,
                     agent_type = self.agent_type,
+                    partition,
                     agent = %agent_id,
                     %call_id,
                     "no LLM provider configured; LLM calls stay pending"
@@ -97,7 +106,9 @@ impl Dispatcher {
         };
         let Some(guard) = self.in_flight.claim(&call_id) else {
             tracing::debug!(
+                node_id = self.node_id,
                 agent_type = self.agent_type,
+                partition,
                 agent = %agent_id,
                 %call_id,
                 "LLM call already running; not starting it again"
@@ -106,12 +117,14 @@ impl Dispatcher {
         };
         let span = tracing::info_span!(
             "llm_call",
+            node_id = self.node_id,
             agent_type = self.agent_type,
+            partition,
             agent = %agent_id,
             %call_id
         );
         let agent_id = agent_id.clone();
-        self.tasks.spawn(
+        self.tasks.entry(partition).or_default().spawn(
             async move {
                 let _guard = guard;
                 run_llm_call(&llm, &agent_id, partition, &call_id, &request).await;
@@ -120,13 +133,45 @@ impl Dispatcher {
         );
     }
 
-    /// Collects finished call tasks, so the set does not grow without bound.
+    /// Aborts the running calls whose intent is journaled in `partition` and
+    /// waits until they have stopped, so none of them starts sending an
+    /// outcome after this returns and each can be started again. An outcome
+    /// already handed to the producer may still be delivered; `step` ignores
+    /// it if the new owner's arrives first. For a partition this node no
+    /// longer owns: its new owner runs the calls again at recovery.
+    pub async fn cancel_partition(&mut self, partition: i32) {
+        let Some(mut tasks) = self.tasks.remove(&partition) else {
+            return;
+        };
+        let running = tasks.len();
+        tasks.shutdown().await;
+        if running > 0 {
+            tracing::info!(
+                node_id = self.node_id,
+                agent_type = self.agent_type,
+                partition,
+                cancelled = running,
+                "LLM calls of a partition this node lost cancelled"
+            );
+        }
+    }
+
+    /// Collects finished call tasks, so the sets do not grow without bound.
     fn reap(&mut self) {
-        while let Some(joined) = self.tasks.try_join_next() {
-            if let Err(e) = joined {
-                tracing::error!(agent_type = self.agent_type, error = %e, "LLM call task failed");
+        for (partition, tasks) in &mut self.tasks {
+            while let Some(joined) = tasks.try_join_next() {
+                if let Err(e) = joined {
+                    tracing::error!(
+                        node_id = self.node_id,
+                        agent_type = self.agent_type,
+                        partition,
+                        error = %e,
+                        "LLM call task failed"
+                    );
+                }
             }
         }
+        self.tasks.retain(|_, tasks| !tasks.is_empty());
     }
 }
 
@@ -422,6 +467,69 @@ mod tests {
             Some(headers::KIND_LLM_RESULT)
         );
         assert_eq!(header(&sent[0], headers::REASON), None);
+    }
+
+    /// A provider whose calls never end; counts the calls running.
+    #[derive(Default)]
+    struct Hanging(Arc<AtomicU32>);
+
+    /// Counts one running call of [`Hanging`] until dropped.
+    struct Running(Arc<AtomicU32>);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl LlmProvider for Hanging {
+        fn complete<'a>(
+            &'a self,
+            _req: &'a LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let running = Running(Arc::clone(&self.0));
+            Box::pin(async move {
+                let _running = running;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_partition_stops_only_that_partitions_calls() {
+        let hanging = Arc::new(Hanging::default());
+        let kafka = KafkaConfig {
+            bootstrap_servers: "127.0.0.1:9".into(),
+            overrides: Vec::new(),
+        };
+        let provider: Arc<dyn LlmProvider> = hanging.clone();
+        let mut d = Dispatcher::new(&kafka, "node-1", "t", Some(provider)).unwrap();
+        let call = |id: &str| EffectRequest::Llm {
+            call_id: CallId::from(id),
+            request: req(),
+        };
+        d.dispatch(&AgentId::from("a"), 1, call("a:2"));
+        d.dispatch(&AgentId::from("a"), 1, call("a:4"));
+        d.dispatch(&AgentId::from("b"), 2, call("b:2"));
+        let running = || hanging.0.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running() < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("calls did not start");
+
+        d.cancel_partition(1).await;
+        // Stopped by the time it returns, and free to be started again.
+        assert_eq!(running(), 1);
+        assert!(d.in_flight.claim(&CallId::from("a:2")).is_some());
+        assert!(d.in_flight.claim(&CallId::from("a:4")).is_some());
+        assert!(d.in_flight.claim(&CallId::from("b:2")).is_none());
+        // A partition with no calls: nothing to do.
+        d.cancel_partition(3).await;
+        assert_eq!(running(), 1);
     }
 
     #[test]

@@ -27,4 +27,5 @@ echo-llm = { path = "../../examples/echo-llm" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 truso-testkit = { path = "../truso-testkit" }

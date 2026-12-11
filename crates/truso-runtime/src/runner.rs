@@ -1,14 +1,15 @@
 //! The processing loop of one agent type.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput,
-    TEXT_CODEC, Timestamp, apply_journal, step,
+    Agent, AgentCell, AgentId, CallId, Cause, EffectRequest, Envelope, Incoming, IncomingKind,
+    OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
@@ -31,6 +32,8 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 pub(crate) struct RunnerConfig {
     /// Kafka connection.
     pub kafka: KafkaConfig,
+    /// Id of the node, for logs.
+    pub node_id: String,
     /// Agent type name: the `<name>` in topic names.
     pub name: String,
     /// Partition count of the agent type's topics.
@@ -41,11 +44,73 @@ pub(crate) struct RunnerConfig {
     pub llm: Option<Arc<dyn LlmProvider>>,
 }
 
+/// The operations of a partition's transactional writer that the runner
+/// uses: [`TxnWriter`] in a node, a fake in unit tests.
+pub(crate) trait TxnWrite: Send + Sync {
+    /// What [`TxnWrite::commit`] reads the consumer group's metadata from.
+    type Consumer: Sync;
+
+    /// Begins a transaction.
+    fn begin(&self) -> Result<(), JournalError>;
+
+    /// Adds a journal record to the open transaction.
+    fn append_journal(&self, env: &Envelope) -> Result<(), JournalError>;
+
+    /// Adds an output record of `agent_id` to the open transaction.
+    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError>;
+
+    /// Adds a dead-lettered commands record to the open transaction.
+    fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError>;
+
+    /// Adds the command offset `next_offset` to the open transaction, with
+    /// the consumer group's metadata read from `consumer`, and commits it.
+    fn commit(
+        &self,
+        next_offset: i64,
+        consumer: &Self::Consumer,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send;
+
+    /// Aborts the open transaction.
+    fn abort(&self) -> impl Future<Output = Result<(), JournalError>> + Send;
+}
+
+impl TxnWrite for TxnWriter {
+    type Consumer = CommandConsumer;
+
+    fn begin(&self) -> Result<(), JournalError> {
+        TxnWriter::begin(self)
+    }
+
+    fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
+        TxnWriter::append_journal(self, env)
+    }
+
+    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError> {
+        TxnWriter::append_output(self, agent_id, out)
+    }
+
+    fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError> {
+        TxnWriter::append_dead(self, rec)
+    }
+
+    async fn commit(
+        &self,
+        next_offset: i64,
+        consumer: &CommandConsumer,
+    ) -> Result<(), JournalError> {
+        TxnWriter::commit(self, next_offset, &consumer.group_metadata()?).await
+    }
+
+    async fn abort(&self) -> Result<(), JournalError> {
+        TxnWriter::abort(self).await
+    }
+}
+
 /// Processes the commands of one agent type, strictly one at a time.
-pub(crate) struct Runner<A: Agent> {
+pub(crate) struct Runner<A: Agent, W = TxnWriter> {
     config: RunnerConfig,
     /// Owned partitions with their writer and state.
-    parts: HashMap<i32, PartitionState<A>>,
+    parts: HashMap<i32, PartitionState<A, W>>,
     /// Partitions whose writer was fenced: another node owns them now. Their
     /// commands are skipped until the partition is revoked or assigned again.
     fenced: HashSet<i32>,
@@ -54,25 +119,22 @@ pub(crate) struct Runner<A: Agent> {
 }
 
 impl<A: Agent> Runner<A> {
-    /// A runner that owns no partitions yet.
-    pub fn new(config: RunnerConfig) -> Result<Self, RuntimeError> {
-        let dispatcher = Dispatcher::new(&config.kafka, &config.name, config.llm.clone())?;
-        Ok(Runner {
-            config,
-            parts: HashMap::new(),
-            fenced: HashSet::new(),
-            dispatcher,
-        })
-    }
-
     /// Runs until `stop` turns true (or its sender is dropped). Stops only
     /// between commands, so no transaction is left open.
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
-        let (cfg, name) = (&self.config.kafka, self.config.name.as_str());
+        let (cfg, node_id, name) = (
+            &self.config.kafka,
+            self.config.node_id.as_str(),
+            self.config.name.as_str(),
+        );
         let topics = ensure_topics(cfg, name, self.config.partitions).await?;
-        tracing::info!(agent_type = name, ?topics, "topics ensured");
+        tracing::info!(node_id, agent_type = name, ?topics, "topics ensured");
         let consumer = CommandConsumer::new(cfg, name)?;
-        tracing::info!(agent_type = name, "runner started; polling commands");
+        tracing::info!(
+            node_id,
+            agent_type = name,
+            "runner started; polling commands"
+        );
         loop {
             let stopped = async {
                 // An error means the node is gone: stop as well.
@@ -85,6 +147,12 @@ impl<A: Agent> Runner<A> {
             };
             match event {
                 ConsumerEvent::Assigned(partitions) => {
+                    tracing::info!(
+                        node_id = self.config.node_id,
+                        agent_type = self.config.name,
+                        ?partitions,
+                        "partitions assigned"
+                    );
                     for p in partitions {
                         self.fenced.remove(&p);
                         if !self.parts.contains_key(&p) {
@@ -93,9 +161,14 @@ impl<A: Agent> Runner<A> {
                     }
                 }
                 ConsumerEvent::Revoked(partitions) => {
+                    tracing::info!(
+                        node_id = self.config.node_id,
+                        agent_type = self.config.name,
+                        ?partitions,
+                        "partitions revoked"
+                    );
                     for p in partitions {
-                        self.parts.remove(&p);
-                        self.fenced.remove(&p);
+                        self.release(p).await;
                     }
                 }
                 ConsumerEvent::Command(rec) => {
@@ -108,14 +181,18 @@ impl<A: Agent> Runner<A> {
                 }
             }
         }
-        tracing::info!(agent_type = self.config.name, "runner stopped");
+        tracing::info!(
+            node_id = self.config.node_id,
+            agent_type = self.config.name,
+            "runner stopped"
+        );
         Ok(())
     }
 
     /// Takes over partition `p` and hands on the effects its journal left pending.
     async fn open(&mut self, p: i32) -> Result<(), RuntimeError> {
         let c = &self.config;
-        match PartitionState::<A>::open(&c.kafka, &c.name, p, c.clock.as_ref()).await {
+        match PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, c.clock.as_ref()).await {
             Ok((state, pending)) => {
                 self.parts.insert(p, state);
                 for (agent_id, effect) in pending {
@@ -124,11 +201,29 @@ impl<A: Agent> Runner<A> {
                 Ok(())
             }
             Err(RuntimeError::Journal(JournalError::Fenced)) => {
-                self.mark_fenced(p);
+                self.mark_fenced(p).await;
                 Ok(())
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+impl<A: Agent, W: TxnWrite> Runner<A, W> {
+    /// A runner that owns no partitions yet.
+    pub fn new(config: RunnerConfig) -> Result<Self, RuntimeError> {
+        let dispatcher = Dispatcher::new(
+            &config.kafka,
+            &config.node_id,
+            &config.name,
+            config.llm.clone(),
+        )?;
+        Ok(Runner {
+            config,
+            parts: HashMap::new(),
+            fenced: HashSet::new(),
+            dispatcher,
+        })
     }
 
     /// Whether this node processes the record at `offset` of commands
@@ -139,6 +234,7 @@ impl<A: Agent> Runner<A> {
             Route::SkipFenced => false,
             Route::SkipNotOwned => {
                 tracing::warn!(
+                    node_id = self.config.node_id,
                     agent_type = self.config.name,
                     partition = p,
                     offset,
@@ -158,7 +254,7 @@ impl<A: Agent> Runner<A> {
     /// is unchanged.
     async fn process(
         &mut self,
-        consumer: &CommandConsumer,
+        consumer: &W::Consumer,
         commands_topic: &str,
         rec: CommandRecord,
     ) -> Result<(), RuntimeError> {
@@ -207,10 +303,10 @@ impl<A: Agent> Runner<A> {
             agent_id: &agent_id,
             out: &out,
         };
-        match commit(&part.writer, consumer, batch, next_offset).await {
+        match commit(&self.config, &part.writer, consumer, p, batch, next_offset).await {
             Ok(()) => {}
             Err(JournalError::Fenced) => {
-                self.mark_fenced(p);
+                self.mark_fenced(p).await;
                 return Ok(());
             }
             Err(JournalError::RecordTooLarge) => {
@@ -233,7 +329,7 @@ impl<A: Agent> Runner<A> {
     /// it is too large with it. The partition must be open.
     async fn dead_letter(
         &mut self,
-        consumer: &CommandConsumer,
+        consumer: &W::Consumer,
         commands_topic: &str,
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
@@ -241,12 +337,13 @@ impl<A: Agent> Runner<A> {
         let Some(writer) = self.parts.get(&p).map(|part| &part.writer) else {
             return Ok(());
         };
-        let mut result = commit(writer, consumer, Batch::Dead(&rec), rec.offset + 1).await;
+        let cfg = &self.config;
+        let mut result = commit(cfg, writer, consumer, p, Batch::Dead(&rec), rec.offset + 1).await;
         let rec = if matches!(result, Err(JournalError::RecordTooLarge)) {
             // Too large even as a dead record (`commit` aborted it): write it
             // without its payload. If that is still too large, the node stops.
             let cut = rec.without_payload();
-            result = commit(writer, consumer, Batch::Dead(&cut), cut.offset + 1).await;
+            result = commit(cfg, writer, consumer, p, Batch::Dead(&cut), cut.offset + 1).await;
             cut
         } else {
             rec
@@ -254,7 +351,9 @@ impl<A: Agent> Runner<A> {
         match result {
             Ok(()) => {
                 tracing::error!(
+                    node_id = self.config.node_id,
                     agent_type = self.config.name,
+                    partition = p,
                     reason = rec.reason.as_str(),
                     source = format!("{commands_topic}:{p}:{}", rec.offset),
                     truncated = rec.truncated,
@@ -263,23 +362,34 @@ impl<A: Agent> Runner<A> {
                 Ok(())
             }
             Err(JournalError::Fenced) => {
-                self.mark_fenced(p);
+                self.mark_fenced(p).await;
                 Ok(())
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Drops partition `p`: another node owns it now. Its writer is not
-    /// re-created, which would fence the new owner.
-    fn mark_fenced(&mut self, p: i32) {
+    /// Drops partition `p`: its writer was fenced, so another node owns it
+    /// now. Its writer is not re-created, which would fence the new owner,
+    /// and its running LLM calls are cancelled: the new owner runs them.
+    async fn mark_fenced(&mut self, p: i32) {
         tracing::warn!(
+            node_id = self.config.node_id,
             agent_type = self.config.name,
             partition = p,
             "writer fenced: another node owns the partition; dropping it"
         );
         self.parts.remove(&p);
         self.fenced.insert(p);
+        self.dispatcher.cancel_partition(p).await;
+    }
+
+    /// Drops revoked partition `p`: its writer, its agents' state and its
+    /// running LLM calls. Called between commands, so no transaction is open.
+    async fn release(&mut self, p: i32) {
+        self.parts.remove(&p);
+        self.fenced.remove(&p);
+        self.dispatcher.cancel_partition(p).await;
     }
 
     /// Hands on a durable effect of `agent_id`, journaled in partition
@@ -288,9 +398,10 @@ impl<A: Agent> Runner<A> {
     /// recovery; a result goes back to `partition`.
     fn hand_off(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
         tracing::debug!(
+            node_id = self.config.node_id,
             agent_type = self.config.name,
-            agent = %agent_id,
             partition,
+            agent = %agent_id,
             ?effect,
             "dispatching effect"
         );
@@ -345,13 +456,15 @@ impl Batch<'_> {
     }
 }
 
-/// Commits `batch` together with the command offset in one transaction. On an
-/// abortable error the transaction is aborted and retried, up to
-/// [`MAX_TXN_ATTEMPTS`] attempts; on [`JournalError::RecordTooLarge`] it is
-/// aborted and the error returned.
-async fn commit(
-    writer: &TxnWriter,
-    consumer: &CommandConsumer,
+/// Commits `batch` of commands partition `partition` together with the
+/// command offset in one transaction. On an abortable error the transaction is
+/// aborted and retried, up to [`MAX_TXN_ATTEMPTS`] attempts; on
+/// [`JournalError::RecordTooLarge`] it is aborted and the error returned.
+async fn commit<W: TxnWrite>(
+    cfg: &RunnerConfig,
+    writer: &W,
+    consumer: &W::Consumer,
+    partition: i32,
     batch: Batch<'_>,
     next_offset: i64,
 ) -> Result<(), JournalError> {
@@ -365,7 +478,15 @@ async fn commit(
                         "transaction aborted {attempt} times, last: {reason}"
                     )));
                 }
-                tracing::warn!(batch = batch.label(), attempt, %reason, "transaction aborted; retrying");
+                tracing::warn!(
+                    node_id = cfg.node_id,
+                    agent_type = cfg.name,
+                    partition,
+                    batch = batch.label(),
+                    attempt,
+                    %reason,
+                    "transaction aborted; retrying"
+                );
                 tokio::time::sleep(RETRY_BACKOFF * attempt).await;
                 attempt += 1;
             }
@@ -379,9 +500,9 @@ async fn commit(
 }
 
 /// One attempt at a batch's transaction.
-async fn transaction(
-    writer: &TxnWriter,
-    consumer: &CommandConsumer,
+async fn transaction<W: TxnWrite>(
+    writer: &W,
+    consumer: &W::Consumer,
     batch: Batch<'_>,
     next_offset: i64,
 ) -> Result<(), JournalError> {
@@ -398,9 +519,7 @@ async fn transaction(
         Batch::Dead(rec) => writer.append_dead(rec)?,
     }
     failpoint::hit("after_send_before_commit");
-    writer
-        .commit(next_offset, &consumer.group_metadata()?)
-        .await
+    writer.commit(next_offset, consumer).await
 }
 
 /// Decodes a command record into the input of `step`.
@@ -435,6 +554,186 @@ fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use counter::Counter;
+
+    use crate::clock::SystemClock;
+
+    /// Partition count of the runner under test.
+    const PARTS: i32 = 4;
+
+    /// What a [`FakeWriter`] was asked to do.
+    #[derive(Debug, Default)]
+    struct WriterLog {
+        begun: u32,
+        appended: u32,
+        aborted: u32,
+        /// Command offsets of the committed transactions.
+        committed: Vec<i64>,
+    }
+
+    /// A writer whose commits return scripted results (then `Ok`), and which
+    /// records its calls in a log that outlives it.
+    #[derive(Default)]
+    struct FakeWriter {
+        log: Arc<Mutex<WriterLog>>,
+        commits: Mutex<VecDeque<Result<(), JournalError>>>,
+    }
+
+    impl FakeWriter {
+        fn new(commits: impl IntoIterator<Item = Result<(), JournalError>>) -> Self {
+            FakeWriter {
+                log: Arc::default(),
+                commits: Mutex::new(commits.into_iter().collect()),
+            }
+        }
+    }
+
+    impl TxnWrite for FakeWriter {
+        type Consumer = ();
+
+        fn begin(&self) -> Result<(), JournalError> {
+            self.log.lock().unwrap().begun += 1;
+            Ok(())
+        }
+
+        fn append_journal(&self, _env: &Envelope) -> Result<(), JournalError> {
+            self.log.lock().unwrap().appended += 1;
+            Ok(())
+        }
+
+        fn append_output(&self, _agent_id: &str, _out: &OutputRecord) -> Result<(), JournalError> {
+            self.log.lock().unwrap().appended += 1;
+            Ok(())
+        }
+
+        fn append_dead(&self, _rec: &DeadRecord) -> Result<(), JournalError> {
+            self.log.lock().unwrap().appended += 1;
+            Ok(())
+        }
+
+        async fn commit(&self, next_offset: i64, _consumer: &()) -> Result<(), JournalError> {
+            let result = self.commits.lock().unwrap().pop_front().unwrap_or(Ok(()));
+            if result.is_ok() {
+                self.log.lock().unwrap().committed.push(next_offset);
+            }
+            result
+        }
+
+        async fn abort(&self) -> Result<(), JournalError> {
+            self.log.lock().unwrap().aborted += 1;
+            Ok(())
+        }
+    }
+
+    /// A counter runner owning the partition of agent `a` with `writer`, no
+    /// LLM provider and no Kafka connection. Returns it with that partition.
+    fn fake_runner(writer: FakeWriter) -> (Runner<Counter, FakeWriter>, i32) {
+        let config = RunnerConfig {
+            kafka: KafkaConfig {
+                bootstrap_servers: "127.0.0.1:9".into(),
+                overrides: Vec::new(),
+            },
+            node_id: "node-1".into(),
+            name: "t".into(),
+            partitions: PARTS,
+            clock: Arc::new(SystemClock),
+            llm: None,
+        };
+        let mut runner = Runner::new(config).unwrap();
+        let p = partition_for("a", PARTS);
+        runner.parts.insert(
+            p,
+            PartitionState {
+                writer,
+                cells: HashMap::new(),
+            },
+        );
+        (runner, p)
+    }
+
+    /// `Add 1` for agent `a` at `offset` of commands partition `p`.
+    fn add_one(p: i32, offset: i64) -> CommandRecord {
+        let mut rec = record("command", "json");
+        rec.payload = br#"{"Add":{"amount":1}}"#.to_vec();
+        rec.partition = p;
+        rec.offset = offset;
+        rec
+    }
+
+    /// Counter value of agent `a` in partition `p`, if the runner holds it.
+    fn value(runner: &Runner<Counter, FakeWriter>, p: i32) -> Option<i64> {
+        let cell = runner.parts.get(&p)?.cells.get(&AgentId::from("a"))?;
+        Some(cell.state.value)
+    }
+
+    #[tokio::test]
+    async fn fenced_commit_marks_partition_and_skips_its_commands() {
+        let writer = FakeWriter::new([Err(JournalError::Fenced)]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer);
+
+        // The node keeps running: a fenced commit is not an error.
+        runner
+            .process(&(), "t.commands", add_one(p, 0))
+            .await
+            .unwrap();
+        assert!(runner.fenced.contains(&p));
+        assert!(!runner.parts.contains_key(&p), "fenced writer kept");
+        assert!(!runner.owns(p, 1));
+
+        // Later commands of the partition are skipped: no transaction is begun.
+        runner
+            .process(&(), "t.commands", add_one(p, 1))
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.begun, 1);
+        assert!(log.committed.is_empty());
+        assert_eq!(log.aborted, 0, "a fenced writer cannot abort");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abortable_error_is_retried_then_stops_after_five() {
+        let abortable = || Err(JournalError::Abortable("busy".into()));
+        let writer = FakeWriter::new(
+            [abortable(), abortable(), Ok(())]
+                .into_iter()
+                .chain(std::iter::repeat_with(abortable).take(5)),
+        );
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer);
+
+        // Aborted twice, committed at the third attempt.
+        runner
+            .process(&(), "t.commands", add_one(p, 0))
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!((log.begun, log.aborted), (3, 2));
+            assert_eq!(log.committed, [1]);
+        }
+        assert_eq!(value(&runner, p), Some(1));
+
+        // Aborted five times: the runner stops with an error, and the state
+        // does not take the step that never committed.
+        let err = runner
+            .process(&(), "t.commands", add_one(p, 1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Journal(JournalError::Fatal(m))
+                if m.contains("aborted 5 times") && m.contains("busy")),
+            "{err:?}"
+        );
+        let log = log.lock().unwrap();
+        assert_eq!((log.begun, log.aborted), (3 + 5, 2 + 5));
+        assert_eq!(log.committed, [1]);
+        assert_eq!(value(&runner, p), Some(1));
+    }
 
     fn record(kind: &str, codec: &str) -> CommandRecord {
         CommandRecord {
