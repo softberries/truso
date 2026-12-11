@@ -2,12 +2,14 @@
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
+use testcontainers_modules::testcontainers::core::logs::LogFrame;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 use truso_journal::{CommandProducer, KafkaConfig, OutputTail};
@@ -16,6 +18,11 @@ use truso_journal::{CommandProducer, KafkaConfig, OutputTail};
 const TAG_ENV: &str = "TRUSO_TEST_KAFKA_TAG";
 /// Image tag used when `TRUSO_TEST_KAFKA_TAG` is unset: the newest supported Kafka.
 const DEFAULT_TAG: &str = "4.4.0";
+
+/// How many times [`KafkaFixture::start`] tries to start the container before giving up.
+const START_ATTEMPTS: u32 = 2;
+/// Label put on every fixture container so a failed attempt can be found again.
+const ATTEMPT_LABEL: &str = "truso.testkit.attempt";
 
 /// Counter making [`KafkaFixture::unique_name`] unique within the process.
 static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
@@ -42,15 +49,23 @@ impl KafkaFixture {
     /// If Docker is unavailable or the broker does not start.
     pub async fn start() -> KafkaFixture {
         let tag = std::env::var(TAG_ENV).unwrap_or_else(|_| DEFAULT_TAG.to_owned());
-        let container = Kafka::default()
-            .with_jvm_image()
-            .with_tag(tag)
-            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
-            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
-            .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
-            .start()
-            .await
-            .expect("start Kafka container");
+        let mut last_failure = String::new();
+        let mut started = None;
+        for attempt in 1..=START_ATTEMPTS {
+            match start_container(&tag).await {
+                Ok(container) => {
+                    started = Some(container);
+                    break;
+                }
+                Err(failure) => {
+                    eprintln!("kafka fixture start attempt {attempt} failed: {failure}");
+                    last_failure = failure;
+                }
+            }
+        }
+        let container = started.unwrap_or_else(|| {
+            panic!("start Kafka container failed after {START_ATTEMPTS} attempts: {last_failure}")
+        });
         let port = container
             .get_host_port_ipv4(KAFKA_PORT)
             .await
@@ -160,6 +175,89 @@ impl CommandClient {
     }
 }
 
+/// Starts one Kafka container with image tag `tag` and waits until it is ready.
+///
+/// On failure the error text holds the testcontainers error and the
+/// container's output. testcontainers does not return the container of a failed
+/// start, so its output is captured while it streams (log consumer); a
+/// container still present afterwards (for example after a startup timeout) is
+/// found through [`ATTEMPT_LABEL`], its `docker logs` appended, and removed.
+async fn start_container(tag: &str) -> Result<ContainerAsync<Kafka>, String> {
+    let attempt_id = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_NAME.fetch_add(1, Ordering::Relaxed)
+    );
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&streamed);
+    let result = Kafka::default()
+        .with_jvm_image()
+        .with_tag(tag)
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
+        .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
+        .with_label(ATTEMPT_LABEL, attempt_id.as_str())
+        .with_log_consumer(move |frame: &LogFrame| {
+            let (stream, bytes) = match frame {
+                LogFrame::StdOut(b) => ("stdout", b),
+                LogFrame::StdErr(b) => ("stderr", b),
+            };
+            if let Ok(mut out) = sink.lock() {
+                out.push_str(&format!("[{stream}] {}", String::from_utf8_lossy(bytes)));
+            }
+        })
+        .start()
+        .await;
+    let error = match result {
+        Ok(container) => return Ok(container),
+        Err(e) => e,
+    };
+    // Let the log stream deliver what the container printed before it died.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut message = format!("image tag {tag}: {error:?}");
+    let streamed = streamed.lock().map(|s| s.clone()).unwrap_or_default();
+    if !streamed.is_empty() {
+        message.push_str("\ncontainer output:\n");
+        message.push_str(&streamed);
+    }
+    for (id, logs) in remove_attempt_containers(&attempt_id) {
+        message.push_str(&format!(
+            "\nleftover container {id} removed; docker logs:\n{logs}"
+        ));
+    }
+    Err(message)
+}
+
+/// Removes containers labelled with `attempt_id` that a failed start left
+/// behind, returning each id with its `docker logs` (stdout and stderr). Best
+/// effort: needs the `docker` CLI; returns nothing if it is unavailable.
+fn remove_attempt_containers(attempt_id: &str) -> Vec<(String, String)> {
+    let filter = format!("label={ATTEMPT_LABEL}={attempt_id}");
+    let Ok(listing) = Command::new("docker")
+        .args(["ps", "-a", "-q", "--filter", &filter])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for id in String::from_utf8_lossy(&listing.stdout).split_whitespace() {
+        let logs = Command::new("docker")
+            .args(["logs", id])
+            .output()
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        let _ = Command::new("docker").args(["rm", "-f", id]).output();
+        removed.push((id.to_owned(), logs));
+    }
+    removed
+}
+
 /// Starts a detached watcher that removes the container once this process has
 /// exited. A fixture kept in a `static` is never dropped, so without it the
 /// container would outlive the test run. Best effort: needs `sh` and the
@@ -177,5 +275,23 @@ fn remove_after_exit(container_id: &str) {
         .spawn();
     if let Err(e) = spawned {
         eprintln!("KafkaFixture: cannot watch container {container_id} for removal: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_failure_reports_container_logs() {
+        let tag = "0.0.0-does-not-exist";
+        let failure = start_container(tag)
+            .await
+            .map(|_| ())
+            .expect_err("a non-existent image tag must not start");
+        assert!(
+            failure.contains(tag),
+            "failure text lacks the tag: {failure}"
+        );
     }
 }

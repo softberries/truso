@@ -16,3 +16,6 @@ testcontainers-modules = { version = "0.15.0", features = ["kafka"] }
 tokio = { version = "1.54.1", features = ["time"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-journal = { version = "0.0.0", path = "../truso-journal" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
