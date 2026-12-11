@@ -56,8 +56,15 @@ pub enum RuntimeError {
     /// A partition's local state store failed. A failed write after a
     /// commit leaves the store behind the journal; the next takeover of the
     /// partition replays the difference.
-    #[error(transparent)]
-    State(#[from] StateError),
+    #[error("state store of {agent_type} partition {partition} failed: {source}")]
+    State {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition whose store failed.
+        partition: i32,
+        /// What went wrong.
+        source: StateError,
+    },
     /// An agent's state could not be encoded for the local state store.
     #[error("state of {agent_type} agent {agent} does not encode: {reason}")]
     StateEncode {

@@ -23,9 +23,10 @@ pub(crate) struct Recovered<A: Agent> {
 }
 
 /// Loads partition `partition`'s cells from `store`, then reads the journal
-/// from the store's applied offset to its end, folds it in and writes the
-/// result back to the store. A store that does not match the journal is
-/// wiped first, and the whole journal is read.
+/// from the store's last applied record to its end, checks that record, folds
+/// the records after it in and writes the result back to the store. A store
+/// that does not match the journal is wiped first, and the whole journal is
+/// read.
 ///
 /// Create the partition's `TxnWriter` first: it aborts any transaction a
 /// previous owner left open, which would otherwise hold the read back.
@@ -36,18 +37,27 @@ pub(crate) async fn recover<A: Agent>(
     store: &mut PartitionStore,
 ) -> Result<Recovered<A>, RuntimeError> {
     let (start, end) = JournalReader::offsets(cfg, name, partition).await?;
+    let mut restored = store.restore::<A>(start, end)?;
+    let mut records =
+        JournalReader::read_partition(cfg, name, partition, restored.read_from()).await?;
+    let held = match store.check_tail(&mut restored, &records)? {
+        Some(held) => held,
+        None => {
+            // Wiped: the journal is read again from the start.
+            records = JournalReader::read_partition(cfg, name, partition, restored.from).await?;
+            0
+        }
+    };
     let Restored {
-        mut cells,
-        from,
-        wiped,
-    } = store.restore::<A>(start, end)?;
-    let records = JournalReader::read_partition(cfg, name, partition, from).await?;
-    store.catch_up(&mut cells, &records)?;
+        mut cells, wiped, ..
+    } = restored;
+    let tail = &records[held..];
+    store.catch_up(&mut cells, tail)?;
     let pending = pending_calls(&cells);
     Ok(Recovered {
         cells,
         pending,
-        replayed: records.len(),
+        replayed: tail.len(),
         wiped,
     })
 }

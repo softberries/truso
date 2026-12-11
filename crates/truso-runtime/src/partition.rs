@@ -39,7 +39,11 @@ impl<A: Agent> PartitionState<A> {
     ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
         let started = clock.now();
         let writer = TxnWriter::new(cfg, name, partition).await?;
-        let store = make_store(name, partition)?;
+        let store = make_store(name, partition).map_err(|source| RuntimeError::State {
+            agent_type: name.to_owned(),
+            partition,
+            source,
+        })?;
         let mut store = PartitionStore::new(store, name, partition, A::SCHEMA_VERSION);
         let Recovered {
             cells,

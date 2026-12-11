@@ -4,7 +4,8 @@
 //! The store is a cache of the journal, never its source of truth: it may lag
 //! the journal (a crash between commit and store write), and is wiped and
 //! rebuilt whenever it cannot be trusted (another format, another partition or
-//! schema version, or an applied offset outside the journal).
+//! schema version, an applied offset outside the journal, or a last applied
+//! record the journal does not hold at its offset).
 //!
 //! Key layout:
 //!
@@ -13,15 +14,18 @@
 //! | `m/format` | [`FORMAT`] as `u32` big-endian |
 //! | `m/identity` | JSON `{ "agent_type", "partition", "schema_version" }` |
 //! | `m/applied` | next journal offset to apply, `i64` big-endian |
+//! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
 //! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls" }` |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
+//!
+//! `m/applied` and `m/last` are always written in the same batch.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{Agent, AgentCell, AgentId, CallId, Envelope, LlmRequest, apply_journal};
 use truso_journal::JournalError;
-use truso_state::{StateStore, WriteOp};
+use truso_state::{StateError, StateStore, WriteOp};
 
 use crate::RuntimeError;
 
@@ -30,6 +34,7 @@ const FORMAT: u32 = 1;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
+const KEY_LAST: &[u8] = b"m/last";
 const CELL_PREFIX: &str = "c/";
 /// Most journal records whose effect one catch-up write holds.
 const CATCH_UP_BATCH: usize = 1_000;
@@ -40,6 +45,27 @@ struct Identity {
     agent_type: String,
     partition: i32,
     schema_version: u32,
+}
+
+/// The last journal record folded into a store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LastApplied {
+    /// Its journal offset.
+    pub offset: i64,
+    /// Its agent id.
+    pub agent_id: String,
+    /// Its seq.
+    pub seq: u64,
+}
+
+impl LastApplied {
+    fn of(offset: i64, env: &Envelope) -> Self {
+        LastApplied {
+            offset,
+            agent_id: env.agent_id.clone(),
+            seq: env.seq,
+        }
+    }
 }
 
 /// A cell as stored, borrowed for encoding.
@@ -56,6 +82,28 @@ struct StoredCell<S> {
     state: S,
     next_seq: u64,
     pending_calls: BTreeMap<CallId, LlmRequest>,
+}
+
+/// Encodes a cell as stored under `c/<agent_id>`.
+///
+/// Floats round-trip exactly: `serde_json` is built with `float_roundtrip`.
+/// A non-finite float encodes as `null` and then fails to decode.
+fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&CellRef {
+        state: &cell.state,
+        next_seq: cell.next_seq,
+        pending_calls: &cell.pending_calls,
+    })
+}
+
+/// Decodes a cell encoded by [`encode_cell`].
+fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_json::Error> {
+    let cell: StoredCell<A::State> = serde_json::from_slice(bytes)?;
+    Ok(AgentCell {
+        state: cell.state,
+        next_seq: cell.next_seq,
+        pending_calls: cell.pending_calls,
+    })
 }
 
 /// The key of an agent's cell.
@@ -75,22 +123,47 @@ fn put(key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> WriteOp {
     }
 }
 
+/// The writes that mark the journal applied up to and including `last`.
+fn applied_ops(last: &LastApplied) -> [WriteOp; 2] {
+    // Plain data: encoding cannot fail.
+    let last_json = serde_json::to_vec(last).expect("last applied record encodes as JSON");
+    [
+        put(KEY_APPLIED, (last.offset + 1).to_be_bytes()),
+        put(KEY_LAST, last_json),
+    ]
+}
+
 /// What [`PartitionStore::restore`] found.
 pub(crate) struct Restored<A: Agent> {
     /// The cells the store holds, as of `from`.
     pub cells: HashMap<AgentId, AgentCell<A>>,
-    /// The journal offset to replay from.
+    /// The journal offset to fold from.
     pub from: i64,
+    /// The last journal record the cells hold, to be checked against the
+    /// journal ([`PartitionStore::check_tail`]); `None` if none is applied.
+    pub last: Option<LastApplied>,
     /// Why the store was wiped, if it was.
     pub wiped: Option<String>,
+}
+
+impl<A: Agent> Restored<A> {
+    /// The journal offset to read from: the last applied record, so it can
+    /// be checked, else [`Restored::from`].
+    pub fn read_from(&self) -> i64 {
+        self.last.as_ref().map_or(self.from, |l| l.offset)
+    }
 }
 
 /// What the store's metadata says about it.
 enum Verdict {
     /// Nothing is stored yet.
     Empty,
-    /// The store matches this partition and holds the journal up to `applied`.
-    Trusted { applied: i64 },
+    /// The store matches this partition and holds the journal up to
+    /// `applied`, the last record applied being `last`.
+    Trusted {
+        applied: i64,
+        last: Option<LastApplied>,
+    },
     /// The store cannot be used, for this reason.
     Untrusted(String),
 }
@@ -120,9 +193,32 @@ impl PartitionStore {
         }
     }
 
+    /// A failure of this store, with its agent type and partition.
+    fn failed(&self, source: StateError) -> RuntimeError {
+        RuntimeError::State {
+            agent_type: self.identity.agent_type.clone(),
+            partition: self.identity.partition,
+            source,
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, RuntimeError> {
+        self.store.get(key).map_err(|e| self.failed(e))
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<truso_state::Entry>, RuntimeError> {
+        self.store.scan_prefix(prefix).map_err(|e| self.failed(e))
+    }
+
+    fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), RuntimeError> {
+        self.store.write(batch).map_err(|e| self.failed(e))
+    }
+
     /// Checks the store against the journal's `start` and `end` offsets and
     /// loads its cells. A store that cannot be trusted, or whose cells do not
-    /// decode, is wiped and then replays from offset 0.
+    /// decode, is wiped and then replays from offset 0. The caller still
+    /// checks [`Restored::last`] against the journal with
+    /// [`PartitionStore::check_tail`].
     pub fn restore<A: Agent>(&mut self, start: i64, end: i64) -> Result<Restored<A>, RuntimeError> {
         let reason = match self.verdict(start, end)? {
             Verdict::Empty => {
@@ -130,14 +226,16 @@ impl PartitionStore {
                 return Ok(Restored {
                     cells: HashMap::new(),
                     from: 0,
+                    last: None,
                     wiped: None,
                 });
             }
-            Verdict::Trusted { applied } => match self.load_cells::<A>()? {
+            Verdict::Trusted { applied, last } => match self.load_cells::<A>()? {
                 Ok(cells) => {
                     return Ok(Restored {
                         cells,
                         from: applied,
+                        last,
                         wiped: None,
                     });
                 }
@@ -145,19 +243,50 @@ impl PartitionStore {
             },
             Verdict::Untrusted(reason) => reason,
         };
-        self.store.clear()?;
+        self.wipe(reason)
+    }
+
+    /// Checks that `tail`, the journal read from [`Restored::read_from`],
+    /// starts with the store's last applied record. Returns how many leading
+    /// records of `tail` the store already holds, or `None` after wiping the
+    /// store (and resetting `restored`) because the journal does not hold
+    /// that record at its offset; the journal must then be read from
+    /// [`Restored::from`] again.
+    pub fn check_tail<A: Agent>(
+        &mut self,
+        restored: &mut Restored<A>,
+        tail: &[(i64, Envelope)],
+    ) -> Result<Option<usize>, RuntimeError> {
+        let Some(last) = &restored.last else {
+            return Ok(Some(0));
+        };
+        let found = tail
+            .first()
+            .map(|(offset, env)| LastApplied::of(*offset, env));
+        if found.as_ref() == Some(last) {
+            return Ok(Some(1));
+        }
+        let reason = format!("last applied record {last:?} not in the journal, found {found:?}");
+        *restored = self.wipe(reason)?;
+        Ok(None)
+    }
+
+    /// Empties the store and writes its metadata, with nothing applied.
+    fn wipe<A: Agent>(&mut self, reason: String) -> Result<Restored<A>, RuntimeError> {
+        self.store.clear().map_err(|e| self.failed(e))?;
         self.write_meta()?;
         Ok(Restored {
             cells: HashMap::new(),
             from: 0,
+            last: None,
             wiped: Some(reason),
         })
     }
 
     /// Reads the store's metadata.
     fn verdict(&self, start: i64, end: i64) -> Result<Verdict, RuntimeError> {
-        let Some(format) = self.store.get(KEY_FORMAT)? else {
-            return Ok(if self.store.scan_prefix(b"")?.is_empty() {
+        let Some(format) = self.get(KEY_FORMAT)? else {
+            return Ok(if self.scan_prefix(b"")?.is_empty() {
                 Verdict::Empty
             } else {
                 Verdict::Untrusted("no format".into())
@@ -166,12 +295,12 @@ impl PartitionStore {
         if format != FORMAT.to_be_bytes() {
             return Ok(Verdict::Untrusted(format!("format {format:?}")));
         }
-        let identity = self.store.get(KEY_IDENTITY)?;
+        let identity = self.get(KEY_IDENTITY)?;
         let identity = identity.and_then(|v| serde_json::from_slice::<Identity>(&v).ok());
         if identity.as_ref() != Some(&self.identity) {
             return Ok(Verdict::Untrusted(format!("identity {identity:?}")));
         }
-        let applied = self.store.get(KEY_APPLIED)?;
+        let applied = self.get(KEY_APPLIED)?;
         let Some(applied) = applied.and_then(|v| Some(i64::from_be_bytes(v.try_into().ok()?)))
         else {
             return Ok(Verdict::Untrusted("no applied offset".into()));
@@ -186,7 +315,28 @@ impl PartitionStore {
                 "applied offset {applied} below journal start {start}"
             )));
         }
-        Ok(Verdict::Trusted { applied })
+        let last = match self.get(KEY_LAST)? {
+            None if applied > 0 => {
+                return Ok(Verdict::Untrusted(format!(
+                    "applied offset {applied} without a last applied record"
+                )));
+            }
+            None => None,
+            Some(v) => match serde_json::from_slice::<LastApplied>(&v) {
+                Ok(last) if last.offset >= start && last.offset < applied => Some(last),
+                Ok(last) => {
+                    return Ok(Verdict::Untrusted(format!(
+                        "last applied record {last:?} outside [{start}, {applied})"
+                    )));
+                }
+                Err(e) => {
+                    return Ok(Verdict::Untrusted(format!(
+                        "last applied record does not decode: {e}"
+                    )));
+                }
+            },
+        };
+        Ok(Verdict::Trusted { applied, last })
     }
 
     /// The stored cells, or why one of them does not decode.
@@ -194,24 +344,17 @@ impl PartitionStore {
         &self,
     ) -> Result<Result<HashMap<AgentId, AgentCell<A>>, String>, RuntimeError> {
         let mut cells = HashMap::new();
-        for (key, value) in self.store.scan_prefix(CELL_PREFIX.as_bytes())? {
+        for (key, value) in self.scan_prefix(CELL_PREFIX.as_bytes())? {
             let decoded = std::str::from_utf8(&key[CELL_PREFIX.len()..])
                 .map_err(|e| e.to_string())
                 .and_then(|id| {
-                    let cell: StoredCell<A::State> =
-                        serde_json::from_slice(&value).map_err(|e| e.to_string())?;
+                    let cell = decode_cell::<A>(&value).map_err(|e| e.to_string())?;
                     Ok((AgentId::from(id), cell))
                 });
-            let (agent_id, cell) = match decoded {
-                Ok(decoded) => decoded,
+            match decoded {
+                Ok((agent_id, cell)) => cells.insert(agent_id, cell),
                 Err(e) => return Ok(Err(format!("cell {key:?} does not decode: {e}"))),
             };
-            let cell = AgentCell {
-                state: cell.state,
-                next_seq: cell.next_seq,
-                pending_calls: cell.pending_calls,
-            };
-            cells.insert(agent_id, cell);
         }
         Ok(Ok(cells))
     }
@@ -220,12 +363,11 @@ impl PartitionStore {
     fn write_meta(&mut self) -> Result<(), RuntimeError> {
         // Strings and integers: encoding cannot fail.
         let identity = serde_json::to_vec(&self.identity).expect("identity encodes as JSON");
-        self.store.write(vec![
+        self.write(vec![
             put(KEY_FORMAT, FORMAT.to_be_bytes()),
             put(KEY_IDENTITY, identity),
             put(KEY_APPLIED, 0_i64.to_be_bytes()),
-        ])?;
-        Ok(())
+        ])
     }
 
     /// Folds `records`, the journal from [`Restored::from`] to its end, into
@@ -238,7 +380,7 @@ impl PartitionStore {
     ) -> Result<(), RuntimeError> {
         for chunk in records.chunks(CATCH_UP_BATCH) {
             let mut touched = BTreeSet::new();
-            let mut index = Vec::with_capacity(chunk.len() + 1);
+            let mut index = Vec::with_capacity(chunk.len() + 2);
             for (offset, env) in chunk {
                 let agent_id = AgentId::from(env.agent_id.as_str());
                 apply_journal(cells.entry(agent_id.clone()).or_default(), env).map_err(
@@ -251,22 +393,22 @@ impl PartitionStore {
                 index.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
                 touched.insert(agent_id);
             }
-            let mut batch = Vec::with_capacity(touched.len() + index.len() + 1);
+            let mut batch = Vec::with_capacity(touched.len() + index.len() + 2);
             for agent_id in &touched {
                 batch.push(self.cell_op(agent_id, &cells[agent_id])?);
             }
             batch.extend(index);
-            if let Some((last, _)) = chunk.last() {
-                batch.push(put(KEY_APPLIED, (last + 1).to_be_bytes()));
+            if let Some((offset, env)) = chunk.last() {
+                batch.extend(applied_ops(&LastApplied::of(*offset, env)));
             }
-            self.store.write(batch)?;
+            self.write(batch)?;
         }
         Ok(())
     }
 
     /// Writes a committed step of `agent_id`: its cell after the step, the
     /// index entries of the step's `journal` records, written at `offsets`,
-    /// and the offset after the last of them as the next one to apply.
+    /// and the last of them as the last record applied.
     pub fn record_step<A: Agent>(
         &mut self,
         agent_id: &AgentId,
@@ -281,17 +423,16 @@ impl PartitionStore {
                 journal.len()
             ))));
         }
-        let Some(last) = offsets.last() else {
+        let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
             return Ok(());
         };
-        let mut batch = Vec::with_capacity(journal.len() + 2);
+        let mut batch = Vec::with_capacity(journal.len() + 3);
         batch.push(self.cell_op(agent_id, cell)?);
         for (env, offset) in journal.iter().zip(offsets) {
             batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
         }
-        batch.push(put(KEY_APPLIED, (last + 1).to_be_bytes()));
-        self.store.write(batch)?;
-        Ok(())
+        batch.extend(applied_ops(&LastApplied::of(*last_offset, last_env)));
+        self.write(batch)
     }
 
     /// The write of `agent_id`'s cell.
@@ -300,12 +441,7 @@ impl PartitionStore {
         agent_id: &AgentId,
         cell: &AgentCell<A>,
     ) -> Result<WriteOp, RuntimeError> {
-        let stored = CellRef {
-            state: &cell.state,
-            next_seq: cell.next_seq,
-            pending_calls: &cell.pending_calls,
-        };
-        let value = serde_json::to_vec(&stored).map_err(|e| RuntimeError::StateEncode {
+        let value = encode_cell(cell).map_err(|e| RuntimeError::StateEncode {
             agent_type: self.identity.agent_type.clone(),
             agent: agent_id.to_string(),
             reason: e.to_string(),
@@ -357,6 +493,11 @@ mod tests {
             PartitionStore::new(Box::new(self.clone()), "t", 0, 1)
         }
 
+        fn delete(&self, key: &[u8]) {
+            let op = WriteOp::Delete { key: key.to_vec() };
+            self.store.lock().unwrap().write(vec![op]).unwrap();
+        }
+
         fn put(&self, key: &[u8], value: &[u8]) {
             self.store
                 .lock()
@@ -385,6 +526,15 @@ mod tests {
             },
             timestamp: Timestamp::from_millis(1),
         }
+    }
+
+    fn last_json(offset: i64, agent_id: &str, seq: u64) -> Vec<u8> {
+        let last = LastApplied {
+            offset,
+            agent_id: agent_id.into(),
+            seq,
+        };
+        serde_json::to_vec(&last).unwrap()
     }
 
     fn ask(text: &str) -> Incoming {
@@ -450,17 +600,23 @@ mod tests {
         /// number of records replayed and whether the store was wiped.
         fn restart(&mut self) -> (usize, bool) {
             self.store = self.disk.open();
-            let restored = self.store.restore::<A>(0, self.next_offset).unwrap();
+            let mut restored = self.store.restore::<A>(0, self.next_offset).unwrap();
+            let read = |from: i64| -> Vec<(i64, Envelope)> {
+                let records = self.journal.iter().filter(|(o, _)| *o >= from);
+                records.cloned().collect()
+            };
+            let mut records = read(restored.read_from());
+            let held = match self.store.check_tail(&mut restored, &records).unwrap() {
+                Some(held) => held,
+                None => {
+                    records = read(restored.from);
+                    0
+                }
+            };
             let mut cells = restored.cells;
-            let tail: Vec<_> = self
-                .journal
-                .iter()
-                .filter(|(o, _)| *o >= restored.from)
-                .cloned()
-                .collect();
-            self.store.catch_up(&mut cells, &tail).unwrap();
+            self.store.catch_up(&mut cells, &records[held..]).unwrap();
             self.cells = cells;
-            (tail.len(), restored.wiped.is_some())
+            (records.len() - held, restored.wiped.is_some())
         }
 
         /// The index the store holds, by key.
@@ -524,11 +680,16 @@ mod tests {
         let mut expected = vec![cell_key("a")];
         expected.extend((1..=journal_len as u64).map(|seq| index_key("a", seq)));
         expected.push(KEY_APPLIED.to_vec());
+        expected.push(KEY_LAST.to_vec());
         assert_eq!(keys, expected);
         drop(batches);
         assert_eq!(sim.index(), sim.expected_index());
         let applied = sim.disk.get(KEY_APPLIED).unwrap().unwrap();
-        assert_eq!(applied, (sim.journal.last().unwrap().0 + 1).to_be_bytes());
+        let (last_offset, last_env) = sim.journal.last().unwrap();
+        assert_eq!(applied, (last_offset + 1).to_be_bytes());
+        let last: LastApplied =
+            serde_json::from_slice(&sim.disk.get(KEY_LAST).unwrap().unwrap()).unwrap();
+        assert_eq!(last, LastApplied::of(*last_offset, last_env));
     }
 
     #[test]
@@ -594,7 +755,7 @@ mod tests {
         })
         .unwrap();
         type Tamper = fn(&Shared, &[u8], &[u8]);
-        let cases: [(&str, Tamper); 6] = [
+        let cases: [(&str, Tamper); 12] = [
             ("format", |d, _, _| d.put(KEY_FORMAT, &2_u32.to_be_bytes())),
             ("partition", |d, other, _| d.put(KEY_IDENTITY, other)),
             ("schema", |d, _, newer| d.put(KEY_IDENTITY, newer)),
@@ -602,6 +763,24 @@ mod tests {
                 d.put(KEY_APPLIED, &1_000_i64.to_be_bytes())
             }),
             ("cell", |d, _, _| d.put(&cell_key("a"), b"{")),
+            ("no last", |d, _, _| d.delete(KEY_LAST)),
+            ("last undecodable", |d, _, _| d.put(KEY_LAST, b"{")),
+            // The last record is agent `b`'s seq 9 at offset 22 (checked
+            // below): another agent, another seq, and an offset holding no
+            // record (a commit marker) name records this journal does not
+            // have, as after the journal topic was recreated.
+            ("last other agent", |d, _, _| {
+                d.put(KEY_LAST, &last_json(22, "a", 9))
+            }),
+            ("last other seq", |d, _, _| {
+                d.put(KEY_LAST, &last_json(22, "b", 8))
+            }),
+            ("last at a marker", |d, _, _| {
+                d.put(KEY_LAST, &last_json(19, "b", 9))
+            }),
+            ("last past applied", |d, _, _| {
+                d.put(KEY_LAST, &last_json(23, "b", 9))
+            }),
             ("no format", |d, _, _| {
                 d.store
                     .lock()
@@ -618,6 +797,13 @@ mod tests {
                 sim.step(if n % 2 == 0 { "a" } else { "b" }, add(n), true);
             }
             let live = sim.cells.clone();
+            let (offset, env) = sim.journal.last().unwrap();
+            let expected_last = LastApplied {
+                offset: 22,
+                agent_id: "b".into(),
+                seq: 9,
+            };
+            assert_eq!(LastApplied::of(*offset, env), expected_last);
             tamper(&sim.disk, &other_identity, &newer_schema);
             assert_eq!(sim.restart(), (sim.journal.len(), true), "{case}");
             assert_eq!(sim.cells, live, "{case}");
@@ -636,6 +822,72 @@ mod tests {
         assert!(restored.wiped.unwrap().contains("below journal start"));
         assert_eq!(restored.from, 0);
         assert!(restored.cells.is_empty());
+    }
+
+    /// An agent whose state is floats, for the cell codec.
+    struct Floats;
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct FloatState {
+        values: Vec<f64>,
+    }
+
+    impl Agent for Floats {
+        const TYPE: &'static str = "floats";
+        type State = FloatState;
+        type Command = ();
+        type Event = ();
+
+        fn handle(
+            _state: &FloatState,
+            _input: truso_core::Input<()>,
+            _ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<()> {
+            truso_core::Decision::Reject("not used".into())
+        }
+
+        fn apply(_state: &mut FloatState, _event: &()) {}
+    }
+
+    /// Any finite `f64`, from its bit pattern.
+    fn finite_f64() -> impl Strategy<Value = f64> {
+        any::<u64>()
+            .prop_map(f64::from_bits)
+            .prop_filter("finite", |x| x.is_finite())
+    }
+
+    proptest! {
+        #[test]
+        fn finite_floats_round_trip_through_the_cell_codec(
+            values in proptest::collection::vec(finite_f64(), 1..8)
+        ) {
+            let cell = AgentCell::<Floats> {
+                state: FloatState { values: values.clone() },
+                next_seq: 3,
+                pending_calls: BTreeMap::new(),
+            };
+            let decoded = decode_cell::<Floats>(&encode_cell(&cell).unwrap()).unwrap();
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&decoded.state.values), bits(&values));
+            prop_assert_eq!(decoded.next_seq, 3);
+        }
+    }
+
+    #[test]
+    fn non_finite_float_does_not_decode() {
+        let cell = AgentCell::<Floats> {
+            state: FloatState {
+                values: vec![f64::NAN],
+            },
+            next_seq: 1,
+            pending_calls: BTreeMap::new(),
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert_eq!(
+            bytes,
+            br#"{"state":{"values":[null]},"next_seq":1,"pending_calls":{}}"#
+        );
+        assert!(decode_cell::<Floats>(&bytes).is_err());
     }
 
     /// One operation of the property test.

@@ -7,22 +7,26 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
+use echo_llm::EchoLlm;
 use serde_json::json;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use truso_core::{AgentCell, apply_journal};
+use truso_core::{Agent, AgentCell, Kind, LlmRequest, apply_journal};
+use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
 use truso_journal::{JournalReader, KafkaConfig, ensure_topics, partition_for};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
-use truso_testkit::{CommandClient, KafkaFixture};
+use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
 
@@ -111,20 +115,34 @@ struct Running {
 
 /// Starts node `node_id` running the counter as agent type `name`, with `stores`.
 fn start(cfg: &KafkaConfig, name: &str, node_id: &str, stores: &Stores) -> Running {
+    start_agent::<Counter>(cfg, name, node_id, stores, None)
+}
+
+/// Starts node `node_id` running agent `A` as agent type `name`, with
+/// `stores` and, if given, `llm`.
+fn start_agent<A: Agent>(
+    cfg: &KafkaConfig,
+    name: &str,
+    node_id: &str,
+    stores: &Stores,
+    llm: Option<Arc<dyn LlmProvider>>,
+) -> Running {
     Log::global();
     let stores = stores.clone();
-    let node = Node::builder()
+    let mut builder = Node::builder()
         .kafka(cfg.clone())
         .node_id(node_id)
-        .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
+        .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .store_factory(move |_agent_type, p| {
             Ok(Box::new(SharedStore {
                 store: stores.of(p),
                 fail_next_write: Arc::clone(&stores.fail_next_write),
             }))
-        })
-        .build()
-        .unwrap();
+        });
+    if let Some(llm) = llm {
+        builder = builder.llm(llm);
+    }
+    let node = builder.build().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let handle = tokio::spawn(node.run(async move {
         let _ = stopped.await;
@@ -283,15 +301,27 @@ impl<S: tracing::Subscriber> Layer<S> for Log {
     }
 }
 
-/// Asserts that the store of partition `p` holds what a full replay of the
-/// journal gives: every agent's cell, an index entry for every journal record
-/// with its offset, and the next offset to apply.
+/// Asserts that the store of partition `p` of counter agents holds what a
+/// full replay of the journal gives.
 async fn assert_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: &str, p: i32) {
+    assert_agent_store_matches_journal::<Counter>(stores, cfg, name, p).await;
+}
+
+/// Asserts that the store of partition `p` of agents `A` holds what a full
+/// replay of the journal gives: every agent's cell, an index entry for every
+/// journal record with its offset, the next offset to apply and the last
+/// record applied.
+async fn assert_agent_store_matches_journal<A: Agent>(
+    stores: &Stores,
+    cfg: &KafkaConfig,
+    name: &str,
+    p: i32,
+) {
     let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
         .await
         .expect("journal read did not reach the end")
         .unwrap();
-    let mut cells: BTreeMap<String, AgentCell<Counter>> = BTreeMap::new();
+    let mut cells: BTreeMap<String, AgentCell<A>> = BTreeMap::new();
     let mut index = BTreeMap::new();
     for (offset, env) in &records {
         apply_journal(cells.entry(env.agent_id.clone()).or_default(), env).unwrap();
@@ -323,6 +353,13 @@ async fn assert_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: 
         Some(applied.to_be_bytes().to_vec()),
         "applied offset of partition {p}"
     );
+    let last = records
+        .last()
+        .map(|(o, env)| json!({ "offset": o, "agent_id": env.agent_id, "seq": env.seq }));
+    let stored_last = stores
+        .get(p, b"m/last")
+        .map(|v| serde_json::from_slice::<serde_json::Value>(&v).unwrap());
+    assert_eq!(stored_last, last, "last applied record of partition {p}");
 }
 
 async fn assert_every_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: &str) {
@@ -392,7 +429,11 @@ async fn store_behind_by_one_transaction_catches_up() {
         .await
         .expect("node did not stop")
         .unwrap();
-    assert!(matches!(result, Err(RuntimeError::State(_))), "{result:?}");
+    assert!(
+        matches!(&result, Err(RuntimeError::State { agent_type, partition, .. })
+            if *agent_type == name && *partition == p),
+        "{result:?}"
+    );
     let txn_records = journal_len(&cfg, &name, p).await - before;
     assert!(txn_records > 0);
 
@@ -484,5 +525,137 @@ async fn foreign_store_is_wiped() {
         assert_eq!(last_value(&outs, &b), 5, "{node_id}");
         stop(node).await;
         assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    }
+}
+
+#[tokio::test]
+async fn store_of_a_recreated_journal_is_wiped() {
+    let (cfg, name, client) = setup("store-recreated").await;
+    let stores = Stores::default();
+    let p = 2;
+    let a = agent_in(p);
+
+    let node = start(&cfg, &name, "n1", &stores);
+    for _ in 0..5 {
+        client.send_json(&a, &add_one()).await;
+    }
+    assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
+    stop(node).await;
+
+    // As if the journal topic had been deleted and recreated with other
+    // records: `m/applied` is still within the journal, but the record the
+    // store names as its last applied one is not at that offset.
+    let last: serde_json::Value =
+        serde_json::from_slice(&stores.get(p, b"m/last").unwrap()).unwrap();
+    let foreign = json!({ "offset": last["offset"], "agent_id": "ghost", "seq": last["seq"] });
+    stores.put(p, b"m/last", &serde_json::to_vec(&foreign).unwrap());
+
+    let journal = journal_len(&cfg, &name, p).await;
+    let node = start(&cfg, &name, "n2", &stores);
+    let recovered = Log::recovered(&name, "n2").await;
+    for (q, r) in &recovered {
+        let expected = if *q == p {
+            Recovery {
+                replayed: journal,
+                wiped: true,
+                wipe_logged: true,
+            }
+        } else {
+            Recovery::default()
+        };
+        assert_eq!(r, &expected, "recovery of partition {q}");
+    }
+    client.send_json(&a, &add_one()).await;
+    let outs = client.outputs::<Output>(6, T).await;
+    assert_eq!(outs.len(), 6);
+    assert_eq!(last_value(&outs, &a), 6);
+    stop(node).await;
+    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+}
+
+/// A provider whose calls never complete; counts the calls it starts.
+#[derive(Default)]
+struct Stalled {
+    started: AtomicU32,
+}
+
+impl LlmProvider for Stalled {
+    fn complete<'a>(
+        &'a self,
+        _req: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn pending_calls_restored_from_the_store_are_dispatched_once() {
+    let (cfg, name, client) = setup("store-pending").await;
+    let stores = Stores::default();
+    let agents: Vec<String> = (0..4).map(|n| format!("chat-{n}")).collect();
+    let ask = |text: &str| echo_llm::Cmd::Ask { text: text.into() };
+
+    let stalled = Arc::new(Stalled::default());
+    let node = start_agent::<EchoLlm>(&cfg, &name, "n1", &stores, Some(stalled.clone()));
+    for a in &agents {
+        client.send_json(a, &ask(a)).await;
+    }
+    let waited = timeout(T, async {
+        while stalled.started.load(Ordering::SeqCst) < agents.len() as u32 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "the LLM calls were never started");
+    stop(node).await;
+    // The stores hold every call as pending.
+    let pending: usize = (0..PARTITIONS)
+        .flat_map(|p| stores.scan(p, b"c/"))
+        .map(|(_, v)| {
+            let cell: serde_json::Value = serde_json::from_slice(&v).unwrap();
+            cell["pending_calls"].as_object().unwrap().len()
+        })
+        .sum();
+    assert_eq!(pending, agents.len());
+    for p in 0..PARTITIONS {
+        assert_agent_store_matches_journal::<EchoLlm>(&stores, &cfg, &name, p).await;
+    }
+
+    // The restart reads nothing from the journal: the calls come from the store.
+    let llm = Arc::new(FakeLlm::new());
+    let node = start_agent::<EchoLlm>(&cfg, &name, "n2", &stores, Some(llm.clone()));
+    let recovered = Log::recovered(&name, "n2").await;
+    for (p, r) in &recovered {
+        assert_eq!(r, &Recovery::default(), "recovery of partition {p}");
+    }
+    let outs = client.outputs::<echo_llm::Output>(agents.len(), T).await;
+    assert_eq!(outs.len(), agents.len());
+    stop(node).await;
+    assert_eq!(llm.calls(), agents.len() as u64);
+
+    // Every intent has exactly one result.
+    let mut intents = BTreeMap::new();
+    for p in 0..PARTITIONS {
+        let records = JournalReader::read_partition(&cfg, &name, p, 0)
+            .await
+            .unwrap();
+        for (_, env) in records {
+            let call = env.call_id.clone().unwrap_or_default();
+            match env.kind() {
+                Kind::LlmIntent => *intents.entry(call).or_insert(0) += 0,
+                Kind::LlmResult => *intents.entry(call).or_insert(0) += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(intents.len(), agents.len(), "{intents:?}");
+    assert!(intents.values().all(|n| *n == 1), "{intents:?}");
+    JournalChecker::check(&cfg, &name, PARTITIONS)
+        .await
+        .unwrap()
+        .assert_clean();
+    for p in 0..PARTITIONS {
+        assert_agent_store_matches_journal::<EchoLlm>(&stores, &cfg, &name, p).await;
     }
 }

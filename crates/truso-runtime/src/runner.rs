@@ -825,7 +825,11 @@ mod tests {
             .process(&(), "t.commands", add_one(p, 0))
             .await
             .unwrap_err();
-        assert!(matches!(err, RuntimeError::State(_)), "{err:?}");
+        assert!(
+            matches!(&err, RuntimeError::State { agent_type, partition, .. }
+                if agent_type == "t" && *partition == p),
+            "{err:?}"
+        );
         // Committed, then the store write was tried; the live state does not
         // run ahead of the store (the node stops either way).
         assert_eq!(log.lock().unwrap().committed, [1]);
