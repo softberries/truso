@@ -44,6 +44,10 @@ pub mod headers {
     /// Header of a dead-lettered record carrying where it was read:
     /// `<topic>:<partition>:<offset>`.
     pub const DEAD_SOURCE: &str = "truso-dead-source";
+    /// Header of a dead-lettered record written without its payload, because
+    /// the record with it was too large: the original payload length in bytes,
+    /// in decimal.
+    pub const DEAD_TRUNCATED: &str = "truso-dead-truncated";
 
     /// [`KIND`] of a command sent to an agent.
     pub const KIND_COMMAND: &str = "command";

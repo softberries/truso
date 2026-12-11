@@ -263,15 +263,19 @@ async fn dead(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `partition=<p> offset=<o> reason=<reason> key=<"key"|none> payload=<n> bytes`;
-/// the key as UTF-8 with invalid bytes replaced, Debug-quoted.
+/// `partition=<p> offset=<o> reason=<reason> key=<"key"|none> payload=<n> bytes`,
+/// then ` truncated=<original length>` if the record was written without its
+/// payload; the key as UTF-8 with invalid bytes replaced, Debug-quoted.
 fn dead_line(rec: &DeadRecord) -> String {
     let key = rec.key.as_deref().map_or_else(
         || "none".to_owned(),
         |k| format!("{:?}", String::from_utf8_lossy(k)),
     );
+    let truncated = rec
+        .truncated
+        .map_or_else(String::new, |n| format!(" truncated={n}"));
     format!(
-        "partition={} offset={} reason={} key={key} payload={} bytes",
+        "partition={} offset={} reason={} key={key} payload={} bytes{truncated}",
         rec.partition,
         rec.offset,
         rec.reason,
@@ -431,6 +435,7 @@ mod tests {
             payload: b"{}".to_vec(),
             headers: Vec::new(),
             reason: truso_journal::DeadReason::Misplaced,
+            truncated: None,
         };
         assert_eq!(
             dead_line(&rec),
@@ -447,6 +452,11 @@ mod tests {
         assert_eq!(
             dead_line(&rec),
             "partition=2 offset=7 reason=no_key key=none payload=2 bytes"
+        );
+        let rec = rec.without_payload();
+        assert_eq!(
+            dead_line(&rec),
+            "partition=2 offset=7 reason=no_key key=none payload=0 bytes truncated=2"
         );
     }
 

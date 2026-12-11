@@ -57,6 +57,7 @@ impl CommandRecord {
             payload: self.payload,
             headers: self.headers,
             reason,
+            truncated: None,
         }
     }
 }

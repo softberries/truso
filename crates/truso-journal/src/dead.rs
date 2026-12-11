@@ -78,9 +78,23 @@ pub struct DeadRecord {
     pub headers: Vec<(String, Vec<u8>)>,
     /// Why it cannot be processed.
     pub reason: DeadReason,
+    /// Set if the record was dead-lettered without its payload because it was
+    /// too large with it: the original payload length in bytes
+    /// ([`headers::DEAD_TRUNCATED`]). `payload` is then empty.
+    pub truncated: Option<usize>,
 }
 
 impl DeadRecord {
+    /// The record without its payload, marked as truncated from the payload's
+    /// length; for a record too large to dead-letter whole.
+    pub fn without_payload(self) -> Self {
+        DeadRecord {
+            truncated: Some(self.truncated.unwrap_or(self.payload.len())),
+            payload: Vec::new(),
+            ..self
+        }
+    }
+
     /// The value of the [`headers::DEAD_SOURCE`] header:
     /// `<commands topic>:<partition>:<offset>`.
     pub(crate) fn source(&self, commands_topic: &str) -> String {
@@ -96,6 +110,7 @@ impl DeadRecord {
             payload: m.payload().unwrap_or_default().to_vec(),
             headers: raw_headers(m),
             reason,
+            truncated: None,
         }
     }
 }
@@ -134,6 +149,13 @@ pub(crate) fn dead_record(m: &BorrowedMessage<'_>) -> Result<DeadRecord, Journal
     let (partition, offset) = last(headers::DEAD_SOURCE)
         .and_then(parse_source)
         .ok_or_else(|| bad("missing or invalid dead source"))?;
+    let truncated = match last(headers::DEAD_TRUNCATED) {
+        None => None,
+        Some(len) => Some(
+            len.parse()
+                .map_err(|_| bad("invalid dead truncated length"))?,
+        ),
+    };
     Ok(DeadRecord {
         partition,
         offset,
@@ -141,6 +163,7 @@ pub(crate) fn dead_record(m: &BorrowedMessage<'_>) -> Result<DeadRecord, Journal
         payload: m.payload().unwrap_or_default().to_vec(),
         headers,
         reason,
+        truncated,
     })
 }
 
@@ -186,11 +209,41 @@ mod tests {
             payload: Vec::new(),
             headers: Vec::new(),
             reason: DeadReason::NoKey,
+            truncated: None,
         };
         let source = rec.source("truso.t.commands");
         assert_eq!(source, "truso.t.commands:3:41");
         assert_eq!(parse_source(&source), Some((3, 41)));
         assert_eq!(parse_source("3:41"), None);
         assert_eq!(parse_source("t:x:41"), None);
+    }
+
+    #[test]
+    fn without_payload_keeps_the_original_length() {
+        let rec = DeadRecord {
+            partition: 1,
+            offset: 2,
+            key: Some(b"a".to_vec()),
+            payload: vec![b'x'; 7],
+            headers: vec![("h".into(), b"v".to_vec())],
+            reason: DeadReason::TooLarge,
+            truncated: None,
+        };
+        let cut = rec.clone().without_payload();
+        assert_eq!(cut.payload, b"");
+        assert_eq!(cut.truncated, Some(7));
+        assert_eq!((&cut.key, &cut.headers), (&rec.key, &rec.headers));
+        assert_eq!(cut.reason, DeadReason::TooLarge);
+        // Truncating twice keeps the first length.
+        assert_eq!(
+            DeadRecord {
+                payload: Vec::new(),
+                truncated: Some(7),
+                ..rec
+            }
+            .without_payload()
+            .truncated,
+            Some(7)
+        );
     }
 }

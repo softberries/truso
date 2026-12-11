@@ -838,3 +838,72 @@ async fn restart_does_not_reprocess_dead_records() {
     assert_eq!(dead.len(), 2, "dead records were dead-lettered again");
     assert_history_clean(&cfg, &name).await;
 }
+
+#[tokio::test]
+async fn dead_record_too_large_is_written_without_its_payload() {
+    let (cfg, name, client) = setup("dead-truncated").await;
+    // The node's clients refuse records over 10 000 bytes; the topics accept
+    // about 1 MB. The command fits the topic, but its InputReceived record
+    // (which carries the payload) and its dead copy do not fit the node.
+    let mut small = cfg.clone();
+    small
+        .overrides
+        .push(("message.max.bytes".into(), "10000".into()));
+    let node = start(&small, &name);
+    let padded = format!(r#"{{"Add":{{"amount":5}}{}}}"#, " ".repeat(20_000));
+    let len = padded.len();
+    client.send_raw("a", padded.as_bytes()).await;
+    client.send_json("a", &add(1)).await;
+
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(outs.len(), 1, "the node did not continue");
+    assert_eq!(last_value(&outs, "a"), 1);
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::TooLarge);
+    assert!(dead[0].payload.is_empty());
+    assert_eq!(dead[0].truncated, Some(len));
+    let len_text = len.to_string();
+    assert_eq!(
+        header(&dead[0], headers::DEAD_TRUNCATED),
+        Some(len_text.as_str())
+    );
+    assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
+    assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("too_large"));
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn journal_record_refused_by_the_broker_is_dead_lettered() {
+    let k = kafka().await;
+    let (cfg, name, client) = setup("dead-broker-large").await;
+    // The broker refuses journal records over 2 000 bytes; the node's client
+    // allows 1 MB, so the refusal comes at commit.
+    k.alter_topic_config(&TopicSet::new(&name).journal, "max.message.bytes", "2000");
+    // A dynamic topic config reaches the broker shortly after the tool returns.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let node = start_agent::<Bomb>(&cfg, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 5_000 }).await;
+    send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
+
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(outs.len(), 1, "the node did not continue");
+    assert_eq!(last_value(&outs, "a"), 1);
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::TooLarge);
+    assert_eq!(dead[0].offset, grow);
+    assert_eq!(dead[0].truncated, None);
+    let j = journal_for(&cfg, &name, "a").await;
+    assert_eq!(
+        kinds(&j),
+        [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
+    );
+    assert_eq!(j[0].seq, 1, "seqs of the aborted step were used");
+    assert_history_clean(&cfg, &name).await;
+}

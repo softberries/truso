@@ -669,6 +669,7 @@ async fn undecodable_commands_are_yielded_as_dead() {
             payload: b"no key".to_vec(),
             headers: vec![("x-other".into(), bad_utf8.to_vec())],
             reason: DeadReason::NoKey,
+            truncated: None,
         }
     );
     let bad_key = next_dead(&consumer).await;
@@ -745,6 +746,7 @@ async fn dead_record_commits_with_the_offset_and_reads_back() {
                 (headers::DEAD_SOURCE.into(), source.into_bytes()),
             ],
             reason: DeadReason::NoKey,
+            truncated: None,
         }
     );
     let committed = JournalReader::committed_offsets(&cfg, &name, 2)

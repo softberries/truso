@@ -16,7 +16,7 @@ use crate::dead::DeadRecord;
 use crate::error::{blocking, kafka};
 use crate::headers::{
     CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
-    SEQ as HEADER_SEQ,
+    DEAD_TRUNCATED as HEADER_DEAD_TRUNCATED, SEQ as HEADER_SEQ,
 };
 use crate::topics::TopicSet;
 
@@ -132,8 +132,9 @@ impl TxnWriter {
 
     /// Adds a dead-lettered commands record to the open transaction: to the
     /// same partition of `truso.<name>.dead`, with its key, payload and
-    /// headers as received plus [`crate::headers::DEAD_REASON`] and
-    /// [`crate::headers::DEAD_SOURCE`].
+    /// headers as received plus [`crate::headers::DEAD_REASON`],
+    /// [`crate::headers::DEAD_SOURCE`] and, if the record is truncated,
+    /// [`crate::headers::DEAD_TRUNCATED`].
     ///
     /// Fails with [`JournalError::Config`] if the record is not from this
     /// writer's commands partition.
@@ -145,11 +146,12 @@ impl TxnWriter {
             )));
         }
         let source = rec.source(&self.topics.commands);
-        let headers = rec
+        let truncated = rec.truncated.map(|n| n.to_string());
+        let mut headers = rec
             .headers
             .iter()
             .fold(
-                OwnedHeaders::new_with_capacity(rec.headers.len() + 2),
+                OwnedHeaders::new_with_capacity(rec.headers.len() + 3),
                 |h, (key, value)| {
                     h.insert(Header {
                         key,
@@ -165,6 +167,12 @@ impl TxnWriter {
                 key: HEADER_DEAD_SOURCE,
                 value: Some(&source),
             });
+        if let Some(len) = &truncated {
+            headers = headers.insert(Header {
+                key: HEADER_DEAD_TRUNCATED,
+                value: Some(len),
+            });
+        }
         let mut record = BaseRecord::<[u8], [u8]>::to(&self.topics.dead)
             .partition(self.partition)
             .payload(&rec.payload)

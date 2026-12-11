@@ -229,7 +229,8 @@ impl<A: Agent> Runner<A> {
     }
 
     /// Writes `rec` to the dead-letter topic and commits its offset, in one
-    /// transaction. The partition must be open.
+    /// transaction; without its payload ([`DeadRecord::without_payload`]) if
+    /// it is too large with it. The partition must be open.
     async fn dead_letter(
         &mut self,
         consumer: &CommandConsumer,
@@ -237,15 +238,26 @@ impl<A: Agent> Runner<A> {
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
-        let Some(part) = self.parts.get(&p) else {
+        let Some(writer) = self.parts.get(&p).map(|part| &part.writer) else {
             return Ok(());
         };
-        match commit(&part.writer, consumer, Batch::Dead(&rec), rec.offset + 1).await {
+        let mut result = commit(writer, consumer, Batch::Dead(&rec), rec.offset + 1).await;
+        let rec = if matches!(result, Err(JournalError::RecordTooLarge)) {
+            // Too large even as a dead record (`commit` aborted it): write it
+            // without its payload. If that is still too large, the node stops.
+            let cut = rec.without_payload();
+            result = commit(writer, consumer, Batch::Dead(&cut), cut.offset + 1).await;
+            cut
+        } else {
+            rec
+        };
+        match result {
             Ok(()) => {
                 tracing::error!(
                     agent_type = self.config.name,
                     reason = rec.reason.as_str(),
                     source = format!("{commands_topic}:{p}:{}", rec.offset),
+                    truncated = rec.truncated,
                     "command cannot be processed; dead-lettered"
                 );
                 Ok(())

@@ -24,6 +24,9 @@ const START_ATTEMPTS: u32 = 2;
 /// Label put on every fixture container so a failed attempt can be found again.
 const ATTEMPT_LABEL: &str = "truso.testkit.attempt";
 
+/// Bootstrap address of the broker's internal listener, from inside its container.
+const INTERNAL_BOOTSTRAP: &str = "localhost:9093";
+
 /// Counter making [`KafkaFixture::unique_name`] unique within the process.
 static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 
@@ -35,7 +38,7 @@ static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 /// The container is removed when the fixture is dropped or, for a fixture held
 /// in a `static`, shortly after the test process exits.
 pub struct KafkaFixture {
-    _container: ContainerAsync<Kafka>,
+    container: ContainerAsync<Kafka>,
     bootstrap_servers: String,
     run_id: u128,
 }
@@ -76,7 +79,7 @@ impl KafkaFixture {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         KafkaFixture {
-            _container: container,
+            container,
             bootstrap_servers: format!("127.0.0.1:{port}"),
             run_id,
         }
@@ -88,6 +91,40 @@ impl KafkaFixture {
             bootstrap_servers: self.bootstrap_servers.clone(),
             overrides: Vec::new(),
         }
+    }
+
+    /// Sets the configuration `key=value` on an existing `topic`, with the
+    /// broker's own `kafka-configs.sh` (for settings the journal crate does
+    /// not expose, such as `max.message.bytes`). Blocks until the tool exits.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec` cannot run or the tool fails.
+    pub fn alter_topic_config(&self, topic: &str, key: &str, value: &str) {
+        let out = Command::new("docker")
+            .args([
+                "exec",
+                self.container.id(),
+                "/opt/kafka/bin/kafka-configs.sh",
+                "--bootstrap-server",
+                INTERNAL_BOOTSTRAP,
+                "--entity-type",
+                "topics",
+                "--entity-name",
+                topic,
+                "--alter",
+                "--add-config",
+                &format!("{key}={value}"),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run docker exec");
+        assert!(
+            out.status.success(),
+            "kafka-configs.sh failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A name no other call on this fixture returns, valid as an agent type

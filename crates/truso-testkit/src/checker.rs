@@ -64,6 +64,15 @@ pub enum Violation {
         /// Number of input records found.
         count: usize,
     },
+    /// C2: a commands record is in the dead-letter topic more than once.
+    DeadLetteredTwice {
+        /// Commands partition.
+        partition: i32,
+        /// Command offset.
+        offset: i64,
+        /// Number of dead-letter records found.
+        count: usize,
+    },
     /// C3: an `LlmResult` or `LlmFailed` record has no `LlmIntent` with its call id.
     ResultWithoutIntent {
         /// The agent.
@@ -231,11 +240,17 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
                 .or_default() += 1;
         }
     }
-    let dead: BTreeSet<(i32, i64)> = history
-        .dead
-        .iter()
-        .map(|d| (d.partition, d.offset))
-        .collect();
+    let mut dead: BTreeMap<(i32, i64), usize> = BTreeMap::new();
+    for d in &history.dead {
+        *dead.entry((d.partition, d.offset)).or_default() += 1;
+    }
+    violations.extend(dead.iter().filter(|(_, n)| **n > 1).map(
+        |(&(partition, offset), &count)| Violation::DeadLetteredTwice {
+            partition,
+            offset,
+            count,
+        },
+    ));
     for cmd in &history.commands {
         let (partition, offset) = match cmd {
             Ok(c) => (c.partition, c.offset),
@@ -245,7 +260,7 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
         if !committed.is_some_and(|next| offset < next) {
             continue;
         }
-        if dead.contains(&(partition, offset)) {
+        if dead.contains_key(&(partition, offset)) {
             let count = any_inputs.get(&(partition, offset)).copied().unwrap_or(0);
             if count > 0 {
                 violations.push(Violation::DeadAndProcessed {
@@ -504,6 +519,7 @@ mod tests {
             payload: b"{}".to_vec(),
             headers: Vec::new(),
             reason: DeadReason::NoKey,
+            truncated: None,
         }
     }
 
@@ -860,6 +876,22 @@ mod tests {
                 partition: 0,
                 offset: o,
                 count: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_command_dead_lettered_twice() {
+        let mut b = clean();
+        let o = b.keyless(1);
+        b.dead_letter(1, o);
+        b.dead_letter(1, o);
+        assert_eq!(
+            b.check().violations,
+            [Violation::DeadLetteredTwice {
+                partition: 1,
+                offset: o,
+                count: 2
             }]
         );
     }
