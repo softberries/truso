@@ -114,7 +114,7 @@ impl ProcessCluster {
     /// # Panics
     ///
     /// If the signal cannot be sent.
-    pub fn pause(&mut self, node: &NodeHandle) {
+    pub fn pause(&self, node: &NodeHandle) {
         self.signal(node, "STOP");
     }
 
@@ -123,7 +123,7 @@ impl ProcessCluster {
     /// # Panics
     ///
     /// If the signal cannot be sent.
-    pub fn resume(&mut self, node: &NodeHandle) {
+    pub fn resume(&self, node: &NodeHandle) {
         self.signal(node, "CONT");
     }
 
@@ -151,7 +151,7 @@ impl ProcessCluster {
     /// Sends signal `name` (as `kill -<name>` spells it) to the node. The
     /// standard library sends only SIGKILL, and `unsafe` is forbidden, so
     /// this runs `kill`.
-    fn signal(&mut self, node: &NodeHandle, name: &str) {
+    fn signal(&self, node: &NodeHandle, name: &str) {
         let pid = self.nodes.get(&node.id).expect("node of this cluster").id();
         let status = Command::new("kill")
             .args([format!("-{name}"), pid.to_string()])

@@ -7,11 +7,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use counter::{Cmd, Output};
-use tokio::sync::{OnceCell, watch};
-use tokio::task::JoinHandle;
-use truso_journal::{JournalReader, KafkaConfig, OutputMessage, OutputTail, ensure_topics};
-use truso_testkit::{CommandClient, JournalChecker, KafkaFixture, NodeHandle, ProcessCluster};
+use common::{OutputCount, T, all_outputs, kafka, last_values};
+use counter::Cmd;
+use truso_journal::ensure_topics;
+use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
+
+mod common;
 
 const AGENTS: usize = 20;
 const PARTITIONS: i32 = 4;
@@ -19,12 +20,10 @@ const PARTITIONS: i32 = 4;
 const FIRST: usize = 200;
 /// Commands sent after it resumed.
 const SECOND: usize = 40;
-/// The held node stops inside its 25th transaction: 24 commands are committed.
+/// The held node stops inside its 25th transaction attempt.
 const HOLD_AT: usize = 25;
 /// The node binary: `chaos_node`, built with the runtime's fail points.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
-/// Upper bound on any wait for a node or the broker.
-const T: Duration = Duration::from_secs(180);
 /// Transaction timeout of the held node, well above `T`. The broker aborts a
 /// transaction open longer than this, which fences its writer as well: with
 /// the default 60 s, a run whose takeover did not fence the held writer could
@@ -44,55 +43,6 @@ const FENCED: &str = "writer fenced";
 const COMMITTED: &str = "transaction committed";
 /// Message of the runner's line for a consumer assignment.
 const ASSIGNED: &str = "partitions assigned";
-
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
-
-async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
-}
-
-/// Follows an outputs topic in the background and publishes how many
-/// committed outputs it has read.
-struct OutputCount {
-    count: watch::Receiver<usize>,
-    task: JoinHandle<()>,
-}
-
-impl OutputCount {
-    async fn follow(cfg: &KafkaConfig, name: &str) -> OutputCount {
-        let mut tail = OutputTail::new(cfg, name).await.unwrap();
-        let (tx, count) = watch::channel(0);
-        let task = tokio::spawn(async move {
-            loop {
-                tail.next().await.expect("read output");
-                tx.send_modify(|n| *n += 1);
-            }
-        });
-        OutputCount { count, task }
-    }
-
-    /// Waits until at least `n` outputs are committed.
-    ///
-    /// # Panics
-    ///
-    /// If that does not happen within `T`.
-    async fn wait_for(&mut self, n: usize, what: &str) {
-        let reached = tokio::time::timeout(T, self.count.wait_for(|c| *c >= n))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        assert!(
-            reached,
-            "{what}: {n} outputs not committed within {T:?} (have {})",
-            *self.count.borrow()
-        );
-    }
-}
-
-impl Drop for OutputCount {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
 
 /// Waits up to `timeout` until `node`'s log satisfies `found`, and returns the log.
 ///
@@ -194,26 +144,13 @@ fn held_partition(events: &[Event]) -> Option<i32> {
     })
 }
 
-/// Every committed output of agent type `name`, read to the end.
-async fn all_outputs(cfg: &KafkaConfig, name: &str) -> Vec<OutputMessage> {
-    let mut all = Vec::new();
-    for p in 0..PARTITIONS {
-        all.extend(JournalReader::read_outputs(cfg, name, p).await.unwrap());
-    }
-    all
-}
-
-/// Each counter agent's last value (the output with the highest seq).
-fn last_values(outs: &[OutputMessage]) -> BTreeMap<String, i64> {
-    let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
-    for o in outs {
-        let value = serde_json::from_slice::<Output>(&o.payload).unwrap().value;
-        let e = last.entry(o.agent_id.clone()).or_insert((0, 0));
-        if o.seq > e.0 {
-            *e = (o.seq, value);
-        }
-    }
-    last.into_iter().map(|(a, (_, v))| (a, v)).collect()
+/// How many transactions committed before the hold line.
+fn committed_before_hold(events: &[Event]) -> usize {
+    events
+        .iter()
+        .take_while(|e| **e != Event::Hold)
+        .filter(|e| matches!(e, Event::Committed { .. }))
+        .count()
 }
 
 /// Sends `count` Adds, the i-th to `agent-<(offset + i) % AGENTS>` with
@@ -241,9 +178,9 @@ async fn paused_owner_is_fenced_after_takeover() {
     let echo = k.unique_name("zombie-echo");
     ensure_topics(&cfg, &counter, PARTITIONS).await.unwrap();
     ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
-    assert_eq!(PARTITIONS.to_string(), "4", "env hard-codes 4");
+    let partitions = PARTITIONS.to_string();
     let env = vec![
-        ("TRUSO_PARTITIONS", "4"),
+        ("TRUSO_PARTITIONS", partitions.as_str()),
         // A stopped node holds its partitions until its group session
         // expires; 6 s is the broker's default minimum.
         ("TRUSO_SESSION_TIMEOUT_MS", "6000"),
@@ -269,11 +206,20 @@ async fn paused_owner_is_fenced_after_takeover() {
     let mut model = BTreeMap::new();
     send(&client, &mut model, 0, FIRST).await;
 
-    // 2. Once A holds, stop it.
-    wait_log(&cluster, &a, T, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
+    // 2. Once A holds, stop it. Its commits before the hold become visible.
+    let log = wait_log(&cluster, &a, T, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
     cluster.pause(&a);
+    let committed_before = committed_before_hold(&events(&log, &counter));
+    // The fail point counts transaction attempts, not commands: an abortable
+    // error retried before the hold uses up a hit, so A may have committed
+    // fewer than HOLD_AT - 1 commands. The proof is in the output count and
+    // the checker below, not in this number.
+    assert!(
+        (1..HOLD_AT).contains(&committed_before),
+        "{committed_before} committed lines before the hold:\n{log}"
+    );
     outputs
-        .wait_for(HOLD_AT - 1, "node A before the hold")
+        .wait_for(committed_before, "node A before the hold")
         .await;
 
     // 3. B takes over once A's session expires and commits every command,
@@ -296,7 +242,7 @@ async fn paused_owner_is_fenced_after_takeover() {
 
     // 6. A is alive, landed nothing after the takeover, and the history is clean.
     assert!(cluster.is_running(&a), "node A exited after being fenced");
-    let outs = all_outputs(&cfg, &counter).await;
+    let outs = all_outputs(&cfg, &counter, PARTITIONS).await;
     assert_eq!(
         outs.len(),
         FIRST + SECOND,
@@ -315,15 +261,6 @@ async fn paused_owner_is_fenced_after_takeover() {
     let log = cluster.log(&a);
     let events = events(&log, &counter);
     let hold = events.iter().position(|e| *e == Event::Hold).unwrap();
-    let committed_before = events[..hold]
-        .iter()
-        .filter(|e| matches!(e, Event::Committed { .. }))
-        .count();
-    assert_eq!(
-        committed_before,
-        HOLD_AT - 1,
-        "committed lines before the hold:\n{log}"
-    );
     // Between the hold and the fence, A commits nothing: the runner is
     // sequential, so the held transaction's outcome is its next event.
     let fence = hold
