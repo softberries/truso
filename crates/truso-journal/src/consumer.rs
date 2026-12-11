@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::JournalError;
 use crate::config::KafkaConfig;
+use crate::dead::{DeadReason, DeadRecord, raw_headers};
 use crate::error::kafka;
 use crate::headers;
 use crate::topics::TopicSet;
@@ -41,6 +42,23 @@ pub struct CommandRecord {
     pub offset: i64,
     /// Broker-assigned (log append) timestamp in milliseconds, `-1` if absent.
     pub timestamp_ms: i64,
+    /// Every header of the record as received, in order; a header with no
+    /// value has an empty one.
+    pub headers: Vec<(String, Vec<u8>)>,
+}
+
+impl CommandRecord {
+    /// The record as received (key, payload and headers), to dead-letter for `reason`.
+    pub fn into_dead(self, reason: DeadReason) -> DeadRecord {
+        DeadRecord {
+            partition: self.partition,
+            offset: self.offset,
+            key: Some(self.agent_id.into_bytes()),
+            payload: self.payload,
+            headers: self.headers,
+            reason,
+        }
+    }
 }
 
 /// What [`CommandConsumer::next`] yields.
@@ -48,6 +66,9 @@ pub struct CommandRecord {
 pub enum ConsumerEvent {
     /// A command to process.
     Command(CommandRecord),
+    /// A record that cannot be decoded as a command (no key, or a key or
+    /// `truso-*` header that is not UTF-8); it is to be dead-lettered.
+    Dead(DeadRecord),
     /// Commands partitions newly assigned to this consumer.
     Assigned(Vec<i32>),
     /// Commands partitions being taken away from this consumer.
@@ -140,7 +161,10 @@ impl CommandConsumer {
         tokio::select! {
             biased;
             Some(event) = events.recv() => Ok(event),
-            msg = self.consumer.recv() => Ok(ConsumerEvent::Command(command_record(&msg.map_err(kafka)?)?)),
+            msg = self.consumer.recv() => Ok(match command_record(&msg.map_err(kafka)?) {
+                Ok(rec) => ConsumerEvent::Command(rec),
+                Err(dead) => ConsumerEvent::Dead(dead),
+            }),
         }
     }
 
@@ -153,10 +177,13 @@ impl CommandConsumer {
     }
 }
 
-/// Decodes a commands-topic record.
-pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, JournalError> {
-    let agent_id = record_key(m)?;
-    let header = |name: &str| -> Result<Option<String>, JournalError> { header_value(m, name) };
+/// Decodes a commands-topic record, or returns it as a [`DeadRecord`] if it
+/// has no key, or its key or a `truso-*` header it reads is not UTF-8.
+pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, DeadRecord> {
+    let dead = |reason| DeadRecord::from_message(m, reason);
+    let key = m.key().ok_or_else(|| dead(DeadReason::NoKey))?;
+    let agent_id = String::from_utf8(key.to_vec()).map_err(|_| dead(DeadReason::BadKey))?;
+    let header = |name: &str| header_value(m, name).map_err(|_| dead(DeadReason::BadHeader));
     Ok(CommandRecord {
         agent_id,
         payload: m.payload().unwrap_or_default().to_vec(),
@@ -168,6 +195,7 @@ pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, J
         partition: m.partition(),
         offset: m.offset(),
         timestamp_ms: m.timestamp().to_millis().unwrap_or(-1),
+        headers: raw_headers(m),
     })
 }
 

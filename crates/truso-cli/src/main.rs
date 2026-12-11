@@ -3,6 +3,7 @@
 //! - `truso send <type> <agent-id> <json>` sends a command to an agent.
 //! - `truso outputs <type>` follows the committed outputs of an agent type.
 //! - `truso journal <type> <agent-id>` prints one agent's journal.
+//! - `truso dead <type>` prints the records the node dead-lettered.
 //!
 //! Human-readable results go to stdout, errors to stderr. Exit codes: 0 on
 //! success, 1 on a runtime failure (Kafka unreachable, unknown agent type),
@@ -19,7 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_core::{Envelope, Kind};
 use truso_journal::{
-    CommandProducer, JournalReader, KafkaConfig, OutputMessage, OutputTail, headers,
+    CommandProducer, DeadRecord, JournalReader, KafkaConfig, OutputMessage, OutputTail, headers,
     partition_count, partition_for,
 };
 
@@ -79,6 +80,12 @@ enum Command {
         /// One JSON object per line instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Print the commands records the node could not process (the dead-letter
+    /// topic), one line per record.
+    Dead {
+        /// Agent type.
+        r#type: String,
     },
 }
 
@@ -147,6 +154,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent_id,
             json,
         } => journal(&cfg, &r#type, &agent_id, json).await,
+        Command::Dead { r#type } => dead(&cfg, &r#type).await,
     }
 }
 
@@ -242,6 +250,33 @@ async fn journal(
         }
     }
     Ok(())
+}
+
+async fn dead(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
+    let records = JournalReader::read_dead(cfg, name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let mut out = io::stdout().lock();
+    for rec in &records {
+        writeln!(out, "{}", dead_line(rec))?;
+    }
+    Ok(())
+}
+
+/// `partition=<p> offset=<o> reason=<reason> key=<"key"|none> payload=<n> bytes`;
+/// the key as UTF-8 with invalid bytes replaced, Debug-quoted.
+fn dead_line(rec: &DeadRecord) -> String {
+    let key = rec.key.as_deref().map_or_else(
+        || "none".to_owned(),
+        |k| format!("{:?}", String::from_utf8_lossy(k)),
+    );
+    format!(
+        "partition={} offset={} reason={} key={key} payload={} bytes",
+        rec.partition,
+        rec.offset,
+        rec.reason,
+        rec.payload.len()
+    )
 }
 
 /// `<agent-id> seq=<n> <payload>`.
@@ -385,6 +420,34 @@ mod tests {
         env.reason = None;
         assert!(!journal_line(&env).unwrap().contains("reason"));
         assert!(journal_json(&env).unwrap()["reason"].is_null());
+    }
+
+    #[test]
+    fn dead_line_prints_position_reason_key_and_size() {
+        let mut rec = DeadRecord {
+            partition: 2,
+            offset: 7,
+            key: Some(b"acct-1".to_vec()),
+            payload: b"{}".to_vec(),
+            headers: Vec::new(),
+            reason: truso_journal::DeadReason::Misplaced,
+        };
+        assert_eq!(
+            dead_line(&rec),
+            r#"partition=2 offset=7 reason=misplaced key="acct-1" payload=2 bytes"#
+        );
+        rec.key = Some(vec![b'a', 0xff]);
+        assert!(
+            dead_line(&rec).contains("key=\"a\u{fffd}\""),
+            "{}",
+            dead_line(&rec)
+        );
+        rec.key = None;
+        rec.reason = truso_journal::DeadReason::NoKey;
+        assert_eq!(
+            dead_line(&rec),
+            "partition=2 offset=7 reason=no_key key=none payload=2 bytes"
+        );
     }
 
     #[test]

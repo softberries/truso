@@ -1,18 +1,19 @@
 //! The processing loop of one agent type.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use truso_core::{
-    Agent, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput, TEXT_CODEC,
-    Timestamp, apply_journal, step,
+    Agent, AgentCell, AgentId, CallId, Cause, EffectRequest, Incoming, IncomingKind, StepOutput,
+    TEXT_CODEC, Timestamp, apply_journal, step,
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
-    CommandConsumer, CommandRecord, ConsumerEvent, JournalError, KafkaConfig, TxnWriter,
-    ensure_topics, headers,
+    CommandConsumer, CommandRecord, ConsumerEvent, DeadReason, DeadRecord, JournalError,
+    KafkaConfig, TxnWriter, ensure_topics, headers, partition_for,
 };
 
 use crate::RuntimeError;
@@ -100,6 +101,11 @@ impl<A: Agent> Runner<A> {
                 ConsumerEvent::Command(rec) => {
                     self.process(&consumer, &topics.commands, rec).await?;
                 }
+                ConsumerEvent::Dead(rec) => {
+                    if self.owns(rec.partition, rec.offset) {
+                        self.dead_letter(&consumer, &topics.commands, rec).await?;
+                    }
+                }
             }
         }
         tracing::info!(agent_type = self.config.name, "runner stopped");
@@ -125,8 +131,31 @@ impl<A: Agent> Runner<A> {
         }
     }
 
-    /// Processes one command in one transaction, then folds the committed
-    /// records into the agent's state and hands on its effects.
+    /// Whether this node processes the record at `offset` of commands
+    /// partition `p`: it holds the partition and its writer is not fenced.
+    fn owns(&self, p: i32, offset: i64) -> bool {
+        match route(self.parts.contains_key(&p), self.fenced.contains(&p)) {
+            Route::Process => true,
+            Route::SkipFenced => false,
+            Route::SkipNotOwned => {
+                tracing::warn!(
+                    agent_type = self.config.name,
+                    partition = p,
+                    offset,
+                    "command for a partition this node does not hold; skipping it"
+                );
+                false
+            }
+        }
+    }
+
+    /// Processes one command in one transaction, then replaces the agent's
+    /// state with the step folded into it and hands on its effects.
+    ///
+    /// A command in another partition than its key's, one whose step panics
+    /// while folded into a copy of the agent's state, and one whose step has a
+    /// record over the size limit are dead-lettered instead; the agent's state
+    /// is unchanged.
     async fn process(
         &mut self,
         consumer: &CommandConsumer,
@@ -134,53 +163,99 @@ impl<A: Agent> Runner<A> {
         rec: CommandRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
-        match route(self.parts.contains_key(&p), self.fenced.contains(&p)) {
-            Route::Process => {}
-            Route::SkipFenced => return Ok(()),
-            Route::SkipNotOwned => {
-                tracing::warn!(
-                    agent_type = self.config.name,
-                    partition = p,
-                    offset = rec.offset,
-                    "command for a partition this node does not hold; skipping it"
-                );
-                return Ok(());
-            }
+        if !self.owns(p, rec.offset) {
+            return Ok(());
+        }
+        if partition_for(&rec.agent_id, self.config.partitions) != p {
+            let dead = rec.into_dead(DeadReason::Misplaced);
+            return self.dead_letter(consumer, commands_topic, dead).await;
         }
         let Some(part) = self.parts.get_mut(&p) else {
             return Ok(());
         };
         let next_offset = rec.offset + 1;
         let agent_id = AgentId::from(rec.agent_id.as_str());
-        let out = step(
-            &agent_id,
-            part.cells.entry(agent_id.clone()).or_default(),
-            incoming(commands_topic, rec),
-        );
+        let input = incoming(commands_topic, &rec);
+        // Agent code runs here: `apply` and the state's `Clone` and
+        // `Deserialize` while folding (`step` catches panics in `handle`
+        // itself). The live cell is only read; on a panic the copy is dropped.
+        let folded = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut working: AgentCell<A> = part.cells.get(&agent_id).cloned().unwrap_or_default();
+            let out = step(&agent_id, &working, input);
+            for env in &out.journal {
+                apply_journal(&mut working, env)?;
+            }
+            Ok((out, working))
+        }));
+        let (out, working) = match folded {
+            Ok(Ok(stepped)) => stepped,
+            Ok(Err(source)) => {
+                return Err(RuntimeError::Replay {
+                    agent_type: self.config.name.clone(),
+                    partition: p,
+                    source,
+                });
+            }
+            Err(_) => {
+                let dead = rec.into_dead(DeadReason::AgentPanic);
+                return self.dead_letter(consumer, commands_topic, dead).await;
+            }
+        };
 
         failpoint::hit("before_txn_begin");
-        match commit_step(&part.writer, consumer, &agent_id, &out, next_offset).await {
+        let batch = Batch::Step {
+            agent_id: &agent_id,
+            out: &out,
+        };
+        match commit(&part.writer, consumer, batch, next_offset).await {
             Ok(()) => {}
             Err(JournalError::Fenced) => {
                 self.mark_fenced(p);
                 return Ok(());
             }
+            Err(JournalError::RecordTooLarge) => {
+                let dead = rec.into_dead(DeadReason::TooLarge);
+                return self.dead_letter(consumer, commands_topic, dead).await;
+            }
             Err(e) => return Err(e.into()),
         }
         failpoint::hit("after_commit_before_apply");
 
-        let cell = part.cells.entry(agent_id.clone()).or_default();
-        for env in &out.journal {
-            apply_journal(cell, env).map_err(|source| RuntimeError::Replay {
-                agent_type: self.config.name.clone(),
-                partition: p,
-                source,
-            })?;
-        }
+        part.cells.insert(agent_id.clone(), working);
         for effect in out.effects {
             self.hand_off(&agent_id, p, effect);
         }
         Ok(())
+    }
+
+    /// Writes `rec` to the dead-letter topic and commits its offset, in one
+    /// transaction. The partition must be open.
+    async fn dead_letter(
+        &mut self,
+        consumer: &CommandConsumer,
+        commands_topic: &str,
+        rec: DeadRecord,
+    ) -> Result<(), RuntimeError> {
+        let p = rec.partition;
+        let Some(part) = self.parts.get(&p) else {
+            return Ok(());
+        };
+        match commit(&part.writer, consumer, Batch::Dead(&rec), rec.offset + 1).await {
+            Ok(()) => {
+                tracing::error!(
+                    agent_type = self.config.name,
+                    reason = rec.reason.as_str(),
+                    source = format!("{commands_topic}:{p}:{}", rec.offset),
+                    "command cannot be processed; dead-lettered"
+                );
+                Ok(())
+            }
+            Err(JournalError::Fenced) => {
+                self.mark_fenced(p);
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Drops partition `p`: another node owns it now. Its writer is not
@@ -234,19 +309,43 @@ fn route(open: bool, fenced: bool) -> Route {
     }
 }
 
-/// Commits one step's journal records and outputs together with the command
-/// offset in one transaction. On an abortable error the transaction is aborted
-/// and retried, up to [`MAX_TXN_ATTEMPTS`] attempts.
-async fn commit_step(
+/// What one transaction writes besides the command offset.
+#[derive(Clone, Copy)]
+enum Batch<'a> {
+    /// A step's journal records and outputs.
+    Step {
+        /// The agent the step belongs to.
+        agent_id: &'a AgentId,
+        /// The step.
+        out: &'a StepOutput,
+    },
+    /// A dead-lettered record.
+    Dead(&'a DeadRecord),
+}
+
+impl Batch<'_> {
+    /// What the batch is for, for logs.
+    fn label(&self) -> String {
+        match self {
+            Batch::Step { agent_id, .. } => format!("agent {agent_id}"),
+            Batch::Dead(rec) => format!("dead record {}/{}", rec.partition, rec.offset),
+        }
+    }
+}
+
+/// Commits `batch` together with the command offset in one transaction. On an
+/// abortable error the transaction is aborted and retried, up to
+/// [`MAX_TXN_ATTEMPTS`] attempts; on [`JournalError::RecordTooLarge`] it is
+/// aborted and the error returned.
+async fn commit(
     writer: &TxnWriter,
     consumer: &CommandConsumer,
-    agent_id: &AgentId,
-    out: &StepOutput,
+    batch: Batch<'_>,
     next_offset: i64,
 ) -> Result<(), JournalError> {
     let mut attempt = 1;
     loop {
-        match transaction(writer, consumer, agent_id, out, next_offset).await {
+        match transaction(writer, consumer, batch, next_offset).await {
             Err(JournalError::Abortable(reason)) => {
                 writer.abort().await?;
                 if attempt == MAX_TXN_ATTEMPTS {
@@ -254,29 +353,37 @@ async fn commit_step(
                         "transaction aborted {attempt} times, last: {reason}"
                     )));
                 }
-                tracing::warn!(agent = %agent_id, attempt, %reason, "transaction aborted; retrying");
+                tracing::warn!(batch = batch.label(), attempt, %reason, "transaction aborted; retrying");
                 tokio::time::sleep(RETRY_BACKOFF * attempt).await;
                 attempt += 1;
+            }
+            Err(JournalError::RecordTooLarge) => {
+                writer.abort().await?;
+                return Err(JournalError::RecordTooLarge);
             }
             other => return other,
         }
     }
 }
 
-/// One attempt at a step's transaction.
+/// One attempt at a batch's transaction.
 async fn transaction(
     writer: &TxnWriter,
     consumer: &CommandConsumer,
-    agent_id: &AgentId,
-    out: &StepOutput,
+    batch: Batch<'_>,
     next_offset: i64,
 ) -> Result<(), JournalError> {
     writer.begin()?;
-    for env in &out.journal {
-        writer.append_journal(env)?;
-    }
-    for output in &out.outputs {
-        writer.append_output(agent_id.as_str(), output)?;
+    match batch {
+        Batch::Step { agent_id, out } => {
+            for env in &out.journal {
+                writer.append_journal(env)?;
+            }
+            for output in &out.outputs {
+                writer.append_output(agent_id.as_str(), output)?;
+            }
+        }
+        Batch::Dead(rec) => writer.append_dead(rec)?,
     }
     failpoint::hit("after_send_before_commit");
     writer
@@ -290,20 +397,20 @@ async fn transaction(
 /// with codec `text`, whatever the codec header says. Any other kind than
 /// these and `command` becomes [`IncomingKind::Unknown`], which `step`
 /// journals as rejected.
-fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
+fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
     let (kind, codec) = match rec.kind.as_str() {
-        headers::KIND_COMMAND => (IncomingKind::Command, rec.codec),
+        headers::KIND_COMMAND => (IncomingKind::Command, rec.codec.clone()),
         headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, TEXT_CODEC.to_owned()),
         headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, TEXT_CODEC.to_owned()),
-        other => (IncomingKind::Unknown(other.to_owned()), rec.codec),
+        other => (IncomingKind::Unknown(other.to_owned()), rec.codec.clone()),
     };
     Incoming {
         kind,
-        payload: rec.payload,
+        payload: rec.payload.clone(),
         codec,
-        call_id: rec.call_id.map(CallId::from),
-        command_id: rec.command_id,
-        reason: rec.reason,
+        call_id: rec.call_id.as_deref().map(CallId::from),
+        command_id: rec.command_id.clone(),
+        reason: rec.reason.clone(),
         cause: Cause {
             topic: commands_topic.to_owned(),
             partition: rec.partition,
@@ -329,6 +436,7 @@ mod tests {
             partition: 3,
             offset: 41,
             timestamp_ms: 1_700_000_000_123,
+            headers: Vec::new(),
         }
     }
 
@@ -343,7 +451,7 @@ mod tests {
 
     #[test]
     fn command_record_maps_to_incoming() {
-        let i = incoming("truso.t.commands", record("command", "json"));
+        let i = incoming("truso.t.commands", &record("command", "json"));
         assert_eq!(i.kind, IncomingKind::Command);
         assert_eq!(i.codec, "json");
         assert_eq!(i.payload, b"p");
@@ -362,7 +470,7 @@ mod tests {
 
     #[test]
     fn llm_result_is_text_whatever_the_codec_header() {
-        let i = incoming("t", record("llm_result", "json"));
+        let i = incoming("t", &record("llm_result", "json"));
         assert_eq!(i.kind, IncomingKind::LlmResult);
         assert_eq!(i.codec, "text");
     }
@@ -371,7 +479,7 @@ mod tests {
     fn llm_failed_carries_its_reason() {
         let mut rec = record("llm_failed", "json");
         rec.reason = Some("down".into());
-        let i = incoming("t", rec);
+        let i = incoming("t", &rec);
         assert_eq!(i.kind, IncomingKind::LlmFailed);
         assert_eq!(i.codec, "text");
         assert_eq!(i.reason.as_deref(), Some("down"));
@@ -382,7 +490,7 @@ mod tests {
         let mut rec = record("timer", "json");
         rec.payload = br#"{"Add":{"amount":1}}"#.to_vec();
         let cell = truso_core::AgentCell::<counter::Counter>::default();
-        let out = step(&AgentId::from("a"), &cell, incoming("t", rec));
+        let out = step(&AgentId::from("a"), &cell, incoming("t", &rec));
         let kinds: Vec<_> = out.journal.iter().map(|e| e.kind()).collect();
         assert_eq!(kinds, [truso_core::Kind::InputRejected]);
         assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));

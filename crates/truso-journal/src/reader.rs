@@ -14,9 +14,10 @@ use truso_core::Envelope;
 use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::consumer::{CommandRecord, command_record};
+use crate::dead::{DeadRecord, dead_record};
 use crate::error::{blocking, kafka};
 use crate::outputs::{OutputMessage, output_message};
-use crate::topics::TopicSet;
+use crate::topics::{TopicSet, topic_partitions};
 
 /// Timeout of the committed-offsets request.
 const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,14 +50,36 @@ impl JournalReader {
         .await
     }
 
-    /// Reads every record of one commands partition, from the start to its end.
+    /// Reads every record of one commands partition, from the start to its
+    /// end. A record the consumer yields as [`crate::ConsumerEvent::Dead`]
+    /// (no key, or a key or `truso-*` header that is not UTF-8) is an `Err`
+    /// with its reason.
     pub async fn read_commands(
         cfg: &KafkaConfig,
         name: &str,
         partition: i32,
-    ) -> Result<Vec<CommandRecord>, JournalError> {
+    ) -> Result<Vec<Result<CommandRecord, DeadRecord>>, JournalError> {
         let topic = TopicSet::new(name).commands;
-        read_to_end(cfg, name, &topic, partition, 0, command_record).await
+        read_to_end(cfg, name, &topic, partition, 0, |m| Ok(command_record(m))).await
+    }
+
+    /// Reads every committed record of the dead-letter topic
+    /// `truso.<name>.dead`, partition by partition, each in offset order.
+    ///
+    /// `partition` and `offset` of each record are its position in the
+    /// commands topic, from its [`crate::headers::DEAD_SOURCE`] header; its
+    /// headers include the two `truso-dead-*` headers. Fails with
+    /// [`JournalError::Config`] if the topic does not exist.
+    pub async fn read_dead(cfg: &KafkaConfig, name: &str) -> Result<Vec<DeadRecord>, JournalError> {
+        let topic = TopicSet::new(name).dead;
+        let partitions = topic_partitions(cfg, &topic)
+            .await?
+            .ok_or_else(|| JournalError::Config(format!("topic {topic} does not exist")))?;
+        let mut records = Vec::new();
+        for p in 0..partitions {
+            records.extend(read_to_end(cfg, name, &topic, p, 0, dead_record).await?);
+        }
+        Ok(records)
     }
 
     /// Reads every committed record of one outputs partition, from the start to its end.

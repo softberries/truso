@@ -6,6 +6,11 @@
 //! changes only after that transaction commits, and is rebuilt from the journal
 //! whenever this node takes over a partition.
 //!
+//! A commands record the node cannot process (no key, a key or header that is
+//! not UTF-8, a key that hashes to another partition, a record over the size
+//! limit, a panic while folding the step) is written to the dead-letter topic
+//! `truso.<name>.dead` in the transaction that commits its offset.
+//!
 //! Effects (LLM calls) run after their step commits, outside the transaction,
 //! and their results come back as commands. Calls still pending when a
 //! partition is taken over are run again.

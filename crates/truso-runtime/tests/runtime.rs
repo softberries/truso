@@ -8,17 +8,20 @@ use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
 use echo_llm::EchoLlm;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_core::{AgentCell, Envelope, Kind, LlmRequest, TEXT_CODEC, apply_journal};
+use truso_core::{
+    Agent, AgentCell, Ctx, Decision, Envelope, Input, Kind, LlmRequest, TEXT_CODEC, apply_journal,
+};
 use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
 use truso_journal::{
-    CommandProducer, JournalError, JournalReader, KafkaConfig, ensure_topics, headers,
-    partition_for,
+    CommandProducer, DeadReason, DeadRecord, JournalError, JournalReader, KafkaConfig, TopicSet,
+    ensure_topics, headers, partition_for,
 };
 use truso_runtime::{AgentOptions, Node, RuntimeError};
-use truso_testkit::{CommandClient, KafkaFixture};
+use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
 
@@ -47,9 +50,14 @@ async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
 }
 
 fn start(cfg: &KafkaConfig, name: &str) -> Running {
+    start_agent::<Counter>(cfg, name)
+}
+
+/// Starts a node running agent `A` as agent type `name`.
+fn start_agent<A: Agent>(cfg: &KafkaConfig, name: &str) -> Running {
     let node = Node::builder()
         .kafka(cfg.clone())
-        .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
+        .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .build()
         .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -239,10 +247,9 @@ async fn startup_fails_on_partition_mismatch() {
         .expect("run did not fail");
     assert!(
         matches!(
-            res,
-            Err(RuntimeError::Journal(
-                JournalError::PartitionMismatch { .. }
-            ))
+            &res,
+            Err(RuntimeError::Journal(JournalError::TopicMismatch { setting, .. }))
+                if setting == "partitions"
         ),
         "{res:?}"
     );
@@ -531,39 +538,303 @@ async fn duplicate_result_is_journaled_as_ignored() {
     stop(node).await;
 }
 
+/// A command produced with another partitioner (not where murmur2 puts its
+/// key) is dead-lettered (decision 023): it is not journaled and its LLM call
+/// is never made. Before 023 it was processed where it landed, and the result
+/// had to follow it there.
 #[tokio::test]
-async fn llm_result_goes_to_the_partition_of_its_intent() {
+async fn misplaced_ask_is_dead_lettered_without_calling_the_llm() {
     let (cfg, name, client) = setup("llm-placement").await;
-    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
-    // A command produced with another partitioner: not where murmur2 puts the key.
+    let llm = Arc::new(FakeLlm::new());
+    let node = start_llm(&cfg, &name, llm.clone());
     let agent = "chat-1";
     let placed = (partition_for(agent, PARTITIONS) + 1) % PARTITIONS;
     let producer = CommandProducer::new(&cfg, &name).unwrap();
     let payload = serde_json::to_vec(&ask("hi")).unwrap();
-    let (partition, _) = producer
+    producer
         .send_to_partition(placed, agent, &payload, &[])
         .await
         .unwrap();
-    assert_eq!(partition, placed);
+    let dead = await_dead(&cfg, &name, 1).await;
+    assert_eq!(dead[0].reason, DeadReason::Misplaced);
 
+    // A well-placed Ask is answered: the node is live, and its one call is the only one.
+    client.send_json(agent, &ask("again")).await;
     let outs = client.outputs::<echo_llm::Output>(1, T).await;
-    assert_eq!(outs.len(), 1, "the agent never got its answer");
-    assert_eq!(outs[0].2.answer, "echo: hi");
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.answer, "echo: again");
     stop(node).await;
 
-    let records = timeout(T, JournalReader::read_partition(&cfg, &name, placed, 0))
-        .await
-        .expect("journal read did not reach the end")
-        .unwrap();
-    let mut cell = AgentCell::<EchoLlm>::default();
-    let mut journal = Vec::new();
-    for (_, env) in records.into_iter().filter(|(_, e)| e.agent_id == agent) {
-        apply_journal(&mut cell, &env).unwrap();
-        journal.push(env);
-    }
-    assert_eq!(count_kind(&journal, Kind::LlmResult), 1);
-    assert_eq!(count_kind(&journal, Kind::OutputEmitted), 1);
-    assert!(cell.pending_calls.is_empty(), "the call is still pending");
+    assert_eq!(llm.calls(), 1, "the misplaced Ask called the LLM");
     let all = read_all_journal(&cfg, &name, PARTITIONS).await;
+    assert_eq!(count_kind(&all, Kind::LlmIntent), 1);
     assert_eq!(count_kind(&all, Kind::DuplicateResultIgnored), 0);
+    assert_history_clean(&cfg, &name).await;
+}
+
+// ---- Dead letters ------------------------------------------------------------
+
+/// A counter whose `apply` panics on `Boomed`, and whose `Grow` records an
+/// event of about `bytes` bytes.
+struct Bomb;
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct BombState {
+    value: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum BombCmd {
+    Add { amount: i64 },
+    Boom,
+    Grow { bytes: usize },
+}
+
+#[derive(Serialize, Deserialize)]
+enum BombEvent {
+    Added { amount: i64 },
+    Boomed,
+    Grown { filler: String },
+}
+
+impl Agent for Bomb {
+    const TYPE: &'static str = "bomb";
+    type State = BombState;
+    type Command = BombCmd;
+    type Event = BombEvent;
+
+    fn handle(state: &BombState, input: Input<BombCmd>, ctx: &mut Ctx) -> Decision<BombEvent> {
+        match input {
+            Input::Command(BombCmd::Add { amount }) => {
+                ctx.emit(&Output {
+                    value: state.value + amount,
+                });
+                Decision::Accept(vec![BombEvent::Added { amount }])
+            }
+            Input::Command(BombCmd::Boom) => Decision::Accept(vec![BombEvent::Boomed]),
+            Input::Command(BombCmd::Grow { bytes }) => Decision::Accept(vec![BombEvent::Grown {
+                filler: "x".repeat(bytes),
+            }]),
+            _ => Decision::Reject("bomb accepts only commands".to_owned()),
+        }
+    }
+
+    fn apply(state: &mut BombState, event: &BombEvent) {
+        match event {
+            BombEvent::Added { amount } => state.value += amount,
+            BombEvent::Boomed => panic!("bomb went off"),
+            BombEvent::Grown { .. } => {}
+        }
+    }
+}
+
+/// Waits until the dead-letter topic holds `n` records, and returns them.
+async fn await_dead(cfg: &KafkaConfig, name: &str, n: usize) -> Vec<DeadRecord> {
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let dead = timeout(T, JournalReader::read_dead(cfg, name))
+            .await
+            .expect("dead-letter read did not reach the end")
+            .unwrap();
+        if dead.len() >= n {
+            return dead;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dead-letter topic never held {n} records: {dead:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The last value of header `name` of `rec`, as UTF-8.
+fn header<'a>(rec: &'a DeadRecord, name: &str) -> Option<&'a str> {
+    rec.headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| std::str::from_utf8(v).unwrap())
+}
+
+/// Sends `cmd` to `agent` and returns its commands partition and offset.
+async fn send_cmd(producer: &CommandProducer, agent: &str, cmd: &impl Serialize) -> (i32, i64) {
+    let payload = serde_json::to_vec(cmd).unwrap();
+    producer.send(agent, &payload, &[]).await.unwrap()
+}
+
+async fn assert_history_clean(cfg: &KafkaConfig, name: &str) {
+    timeout(T, JournalChecker::check(cfg, name, PARTITIONS))
+        .await
+        .expect("check did not finish")
+        .unwrap()
+        .assert_clean();
+}
+
+#[tokio::test]
+async fn keyless_record_is_dead_lettered_and_node_continues() {
+    let (cfg, name, client) = setup("dead-keyless").await;
+    let node = start(&cfg, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let p = partition_for("a", PARTITIONS);
+    let (_, keyless) = producer
+        .send_raw(p, None, b"{\"Add\":{\"amount\":5}}", &[])
+        .await
+        .unwrap();
+    let (_, good) = send_cmd(&producer, "a", &add(1)).await;
+    assert!(good > keyless);
+
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(outs.len(), 1, "the node did not continue");
+    assert_eq!(last_value(&outs, "a"), 1);
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::NoKey);
+    assert_eq!((dead[0].partition, dead[0].offset), (p, keyless));
+    assert_eq!(dead[0].key, None);
+    let source = format!("{}:{p}:{keyless}", TopicSet::new(&name).commands);
+    assert_eq!(
+        header(&dead[0], headers::DEAD_SOURCE),
+        Some(source.as_str())
+    );
+    assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("no_key"));
+    let committed = JournalReader::committed_offsets(&cfg, &name, PARTITIONS)
+        .await
+        .unwrap();
+    assert_eq!(committed[p as usize], Some(good + 1));
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn misplaced_command_is_dead_lettered() {
+    let (cfg, name, client) = setup("dead-misplaced").await;
+    let node = start(&cfg, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let home = partition_for("a", PARTITIONS);
+    let other = (home + 1) % PARTITIONS;
+    let payload = serde_json::to_vec(&add(10)).unwrap();
+    let (_, misplaced) = producer
+        .send_to_partition(other, "a", &payload, &[])
+        .await
+        .unwrap();
+    send_cmd(&producer, "a", &add(1)).await;
+
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(
+        last_value(&outs, "a"),
+        1,
+        "the misplaced command was processed"
+    );
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::Misplaced);
+    assert_eq!((dead[0].partition, dead[0].offset), (other, misplaced));
+    assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
+    assert_eq!(dead[0].payload, payload);
+    let records = timeout(T, JournalReader::read_partition(&cfg, &name, other, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        records.iter().all(|(_, e)| e.agent_id != "a"),
+        "the misplaced command was journaled"
+    );
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn panicking_agent_is_dead_lettered() {
+    let (cfg, name, client) = setup("dead-panic").await;
+    let node = start_agent::<Bomb>(&cfg, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
+    let (_, boom) = send_cmd(&producer, "a", &BombCmd::Boom).await;
+    send_cmd(&producer, "a", &BombCmd::Add { amount: 2 }).await;
+
+    let outs = client.outputs::<Output>(2, T).await;
+    assert_eq!(outs.len(), 2);
+    assert_eq!(last_value(&outs, "a"), 3);
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::AgentPanic);
+    assert_eq!(dead[0].offset, boom);
+    let j = journal_for(&cfg, &name, "a").await;
+    let seqs: Vec<u64> = j.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=6).collect::<Vec<_>>());
+    assert_eq!(
+        kinds(&j),
+        [
+            Kind::InputReceived,
+            Kind::Event,
+            Kind::OutputEmitted,
+            Kind::InputReceived,
+            Kind::Event,
+            Kind::OutputEmitted
+        ]
+    );
+    assert!(j.iter().all(|e| e.cause.as_ref().unwrap().offset != boom));
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn oversized_journal_record_is_dead_lettered() {
+    let (cfg, name, client) = setup("dead-large").await;
+    // The node's clients refuse records over 10 000 bytes.
+    let mut small = cfg.clone();
+    small
+        .overrides
+        .push(("message.max.bytes".into(), "10000".into()));
+    let node = start_agent::<Bomb>(&small, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 20_000 }).await;
+    send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
+
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(last_value(&outs, "a"), 1);
+    let dead = await_dead(&cfg, &name, 1).await;
+    stop(node).await;
+
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].reason, DeadReason::TooLarge);
+    assert_eq!(dead[0].offset, grow);
+    let j = journal_for(&cfg, &name, "a").await;
+    assert_eq!(
+        kinds(&j),
+        [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
+    );
+    assert_eq!(j[0].seq, 1, "seqs of the aborted step were used");
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn restart_does_not_reprocess_dead_records() {
+    let (cfg, name, client) = setup("dead-restart").await;
+    let node = start(&cfg, &name);
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let home = partition_for("a", PARTITIONS);
+    producer.send_raw(home, None, b"{}", &[]).await.unwrap();
+    let payload = serde_json::to_vec(&add(10)).unwrap();
+    producer
+        .send_to_partition((home + 1) % PARTITIONS, "a", &payload, &[])
+        .await
+        .unwrap();
+    assert_eq!(await_dead(&cfg, &name, 2).await.len(), 2);
+    stop(node).await;
+
+    // A command after the restart: its output proves the node is live and
+    // past recovery.
+    let node = start(&cfg, &name);
+    send_cmd(&producer, "a", &add(1)).await;
+    let outs = client.outputs::<Output>(1, T).await;
+    assert_eq!(last_value(&outs, "a"), 1);
+    stop(node).await;
+
+    let dead = await_dead(&cfg, &name, 2).await;
+    assert_eq!(dead.len(), 2, "dead records were dead-lettered again");
+    assert_history_clean(&cfg, &name).await;
 }

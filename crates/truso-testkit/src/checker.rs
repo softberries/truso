@@ -6,7 +6,8 @@
 //! - **C1** Every agent's journal seqs are contiguous from 1.
 //! - **C2** Every command below the consumer group's committed offset is
 //!   journaled exactly once as an input: one `InputReceived`, `InputRejected`,
-//!   `DuplicateResultIgnored` or `ResultRejected` record caused by it.
+//!   `DuplicateResultIgnored` or `ResultRejected` record caused by it; or it
+//!   is in the dead-letter topic and has no input record at all.
 //! - **C3** Every `LlmResult` or `LlmFailed` answers an `LlmIntent` of the
 //!   same agent, and no intent has more than one of them (a result and a
 //!   failure count together). An intent with neither is allowed: the call may
@@ -21,7 +22,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use truso_core::{Envelope, Kind};
-use truso_journal::{CommandRecord, JournalError, JournalReader, KafkaConfig, OutputMessage};
+use truso_journal::{
+    CommandRecord, DeadRecord, JournalError, JournalReader, KafkaConfig, OutputMessage,
+};
 
 /// One broken invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +47,16 @@ pub enum Violation {
     },
     /// C2: a committed command has more than one input record (it was processed again).
     CommandWithMultipleInputs {
+        /// Commands partition.
+        partition: i32,
+        /// Command offset.
+        offset: i64,
+        /// Number of input records found.
+        count: usize,
+    },
+    /// C2: a command is in the dead-letter topic and also has input records
+    /// (it was both dead-lettered and processed).
+    DeadAndProcessed {
         /// Commands partition.
         partition: i32,
         /// Command offset.
@@ -112,7 +125,8 @@ impl CheckReport {
 pub struct JournalChecker;
 
 impl JournalChecker {
-    /// Reads commands, journal and outputs for `name` and checks C1, C2, C3, C6.
+    /// Reads commands, journal, outputs and dead-letter records for `name` and
+    /// checks C1, C2, C3, C6.
     ///
     /// Reads committed records only (`read_committed`). Run it once the
     /// history is quiet: commands that arrive while it reads are checked only
@@ -146,6 +160,7 @@ impl JournalChecker {
                 .outputs
                 .extend(JournalReader::read_outputs(cfg, name, p).await?);
         }
+        history.dead = JournalReader::read_dead(cfg, name).await?;
         Ok(check_history(&history))
     }
 }
@@ -153,8 +168,9 @@ impl JournalChecker {
 /// The committed history of one agent type, as read from Kafka.
 #[derive(Clone, Debug, Default)]
 struct History {
-    /// Every command record, in (partition, offset) order.
-    commands: Vec<CommandRecord>,
+    /// Every commands record, in (partition, offset) order; `Err` for one
+    /// that does not decode as a command.
+    commands: Vec<Result<CommandRecord, DeadRecord>>,
     /// The consumer group's committed offset (the next offset to consume),
     /// per commands partition; absent if nothing was committed.
     committed: BTreeMap<i32, i64>,
@@ -162,6 +178,8 @@ struct History {
     journal: Vec<Envelope>,
     /// Every committed output record.
     outputs: Vec<OutputMessage>,
+    /// Every committed dead-letter record, with its commands position.
+    dead: Vec<DeadRecord>,
 }
 
 /// Checks `history`; pure, so it is tested on hand-built histories.
@@ -191,9 +209,11 @@ fn check_seqs(journal: &[Envelope], violations: &mut Vec<Violation>) {
     }
 }
 
-/// C2: each committed command has exactly one input record of its agent.
+/// C2: each committed command has exactly one input record of its agent, or
+/// is dead-lettered and has no input record of any agent.
 fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
     let mut inputs: BTreeMap<(i32, i64, &str), usize> = BTreeMap::new();
+    let mut any_inputs: BTreeMap<(i32, i64), usize> = BTreeMap::new();
     for env in &history.journal {
         let is_input = matches!(
             env.kind(),
@@ -206,23 +226,50 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
             *inputs
                 .entry((cause.partition, cause.offset, env.agent_id.as_str()))
                 .or_default() += 1;
+            *any_inputs
+                .entry((cause.partition, cause.offset))
+                .or_default() += 1;
         }
     }
+    let dead: BTreeSet<(i32, i64)> = history
+        .dead
+        .iter()
+        .map(|d| (d.partition, d.offset))
+        .collect();
     for cmd in &history.commands {
-        let committed = history.committed.get(&cmd.partition).copied();
-        if !committed.is_some_and(|next| cmd.offset < next) {
+        let (partition, offset) = match cmd {
+            Ok(c) => (c.partition, c.offset),
+            Err(d) => (d.partition, d.offset),
+        };
+        let committed = history.committed.get(&partition).copied();
+        if !committed.is_some_and(|next| offset < next) {
             continue;
         }
-        let key = (cmd.partition, cmd.offset, cmd.agent_id.as_str());
-        match inputs.get(&key).copied().unwrap_or(0) {
+        if dead.contains(&(partition, offset)) {
+            let count = any_inputs.get(&(partition, offset)).copied().unwrap_or(0);
+            if count > 0 {
+                violations.push(Violation::DeadAndProcessed {
+                    partition,
+                    offset,
+                    count,
+                });
+            }
+            continue;
+        }
+        let count = match cmd {
+            Ok(c) => inputs
+                .get(&(partition, offset, c.agent_id.as_str()))
+                .copied()
+                .unwrap_or(0),
+            // Cannot be processed, so it must have been dead-lettered.
+            Err(_) => 0,
+        };
+        match count {
             1 => {}
-            0 => violations.push(Violation::CommandWithoutInput {
-                partition: cmd.partition,
-                offset: cmd.offset,
-            }),
+            0 => violations.push(Violation::CommandWithoutInput { partition, offset }),
             count => violations.push(Violation::CommandWithMultipleInputs {
-                partition: cmd.partition,
-                offset: cmd.offset,
+                partition,
+                offset,
                 count,
             }),
         }
@@ -310,6 +357,7 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
 mod tests {
     use super::*;
     use truso_core::Cause;
+    use truso_journal::DeadReason;
 
     const COMMANDS: &str = "truso.t.commands";
 
@@ -329,13 +377,8 @@ mod tests {
             kind: &str,
             call_id: Option<&str>,
         ) -> i64 {
-            let offset = self
-                .h
-                .commands
-                .iter()
-                .filter(|c| c.partition == partition)
-                .count() as i64;
-            self.h.commands.push(CommandRecord {
+            let offset = self.next_offset(partition);
+            self.h.commands.push(Ok(CommandRecord {
                 agent_id: agent.into(),
                 payload: b"{}".to_vec(),
                 kind: kind.into(),
@@ -346,8 +389,33 @@ mod tests {
                 partition,
                 offset,
                 timestamp_ms: 1,
-            });
+                headers: Vec::new(),
+            }));
             offset
+        }
+
+        /// The offset the next command of `partition` takes.
+        fn next_offset(&self, partition: i32) -> i64 {
+            self.h
+                .commands
+                .iter()
+                .filter(|c| match c {
+                    Ok(c) => c.partition == partition,
+                    Err(d) => d.partition == partition,
+                })
+                .count() as i64
+        }
+
+        /// Appends a commands record with no key to `partition`; returns its offset.
+        fn keyless(&mut self, partition: i32) -> i64 {
+            let offset = self.next_offset(partition);
+            self.h.commands.push(Err(dead(partition, offset)));
+            offset
+        }
+
+        /// Records the commands record at `partition`/`offset` in the dead-letter topic.
+        fn dead_letter(&mut self, partition: i32, offset: i64) {
+            self.h.dead.push(dead(partition, offset));
         }
 
         /// Appends a journal record of `agent` caused by command `offset`; returns its seq.
@@ -411,8 +479,12 @@ mod tests {
         /// Marks every command so far as committed.
         fn commit_all(&mut self) {
             for c in &self.h.commands {
-                let next = self.h.committed.entry(c.partition).or_insert(0);
-                *next = (*next).max(c.offset + 1);
+                let (partition, offset) = match c {
+                    Ok(c) => (c.partition, c.offset),
+                    Err(d) => (d.partition, d.offset),
+                };
+                let next = self.h.committed.entry(partition).or_insert(0);
+                *next = (*next).max(offset + 1);
             }
         }
 
@@ -420,6 +492,18 @@ mod tests {
         fn check(mut self) -> CheckReport {
             self.commit_all();
             check_history(&self.h)
+        }
+    }
+
+    /// A dead record of the commands record at `partition`/`offset`.
+    fn dead(partition: i32, offset: i64) -> DeadRecord {
+        DeadRecord {
+            partition,
+            offset,
+            key: None,
+            payload: b"{}".to_vec(),
+            headers: Vec::new(),
+            reason: DeadReason::NoKey,
         }
     }
 
@@ -751,6 +835,46 @@ mod tests {
             seq: o.seq,
         };
         assert_eq!(b.check().violations, [expected]);
+    }
+
+    #[test]
+    fn dead_lettered_commands_need_no_input() {
+        let mut b = clean();
+        let o = b.keyless(0);
+        b.dead_letter(0, o);
+        // A misplaced command: decodable, dead-lettered, not processed.
+        let o = b.command(1, "a", "command", None);
+        b.dead_letter(1, o);
+        b.add(0, "a", 4);
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn detects_dead_lettered_command_that_was_also_processed() {
+        let mut b = clean();
+        let o = b.add(0, "a", 4);
+        b.dead_letter(0, o);
+        assert_eq!(
+            b.check().violations,
+            [Violation::DeadAndProcessed {
+                partition: 0,
+                offset: o,
+                count: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_undecodable_command_that_was_not_dead_lettered() {
+        let mut b = clean();
+        let o = b.keyless(1);
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithoutInput {
+                partition: 1,
+                offset: o
+            }]
+        );
     }
 
     #[test]

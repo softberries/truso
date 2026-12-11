@@ -12,8 +12,12 @@ use truso_core::{Envelope, OutputRecord};
 use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::consumer::GroupMetadata;
+use crate::dead::DeadRecord;
 use crate::error::{blocking, kafka};
-use crate::headers::{CODEC as HEADER_CODEC, SEQ as HEADER_SEQ};
+use crate::headers::{
+    CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
+    SEQ as HEADER_SEQ,
+};
 use crate::topics::TopicSet;
 
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
@@ -89,6 +93,9 @@ impl TxnWriter {
 
     /// Adds a journal record to the open transaction, keyed by its agent id,
     /// on this writer's partition.
+    ///
+    /// Fails with [`JournalError::RecordTooLarge`] if the record is over the
+    /// client's `message.max.bytes`; the transaction must then be aborted.
     pub fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
         let payload = env.encode_to_vec();
         let record = BaseRecord::to(&self.topics.journal)
@@ -123,8 +130,57 @@ impl TxnWriter {
             .map_err(|(e, _)| txn_error(&self.producer, e))
     }
 
+    /// Adds a dead-lettered commands record to the open transaction: to the
+    /// same partition of `truso.<name>.dead`, with its key, payload and
+    /// headers as received plus [`crate::headers::DEAD_REASON`] and
+    /// [`crate::headers::DEAD_SOURCE`].
+    ///
+    /// Fails with [`JournalError::Config`] if the record is not from this
+    /// writer's commands partition.
+    pub fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError> {
+        if rec.partition != self.partition {
+            return Err(JournalError::Config(format!(
+                "dead record of commands partition {} given to the writer of partition {}",
+                rec.partition, self.partition
+            )));
+        }
+        let source = rec.source(&self.topics.commands);
+        let headers = rec
+            .headers
+            .iter()
+            .fold(
+                OwnedHeaders::new_with_capacity(rec.headers.len() + 2),
+                |h, (key, value)| {
+                    h.insert(Header {
+                        key,
+                        value: Some(value),
+                    })
+                },
+            )
+            .insert(Header {
+                key: HEADER_DEAD_REASON,
+                value: Some(rec.reason.as_str()),
+            })
+            .insert(Header {
+                key: HEADER_DEAD_SOURCE,
+                value: Some(&source),
+            });
+        let mut record = BaseRecord::<[u8], [u8]>::to(&self.topics.dead)
+            .partition(self.partition)
+            .payload(&rec.payload)
+            .headers(headers);
+        record.key = rec.key.as_deref();
+        self.producer
+            .send(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))
+    }
+
     /// Adds the consumer offset `next_command_offset` of this writer's commands
     /// partition to the transaction, then commits it.
+    ///
+    /// Fails with [`JournalError::RecordTooLarge`] if the broker refused a
+    /// record of the transaction as too large for its topic; the transaction
+    /// must then be aborted.
     pub async fn commit(
         &self,
         next_command_offset: i64,

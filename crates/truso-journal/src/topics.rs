@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::types::RDKafkaRespErr;
@@ -16,7 +16,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ensure_topics` waits for newly created topics to appear in metadata.
 const CREATE_PROPAGATION: Duration = Duration::from_secs(10);
 
-/// The five co-partitioned topics of one agent type.
+/// The six co-partitioned topics of one agent type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicSet {
     /// `truso.<name>.commands`: inputs, keyed by agent id.
@@ -29,6 +29,8 @@ pub struct TopicSet {
     pub outputs: String,
     /// `truso.<name>.timers`: compacted timers.
     pub timers: String,
+    /// `truso.<name>.dead`: commands records that cannot be processed, kept forever.
+    pub dead: String,
 }
 
 impl TopicSet {
@@ -41,24 +43,55 @@ impl TopicSet {
             snapshots: t("snapshots"),
             outputs: t("outputs"),
             timers: t("timers"),
+            dead: t("dead"),
         }
     }
 
-    /// All five names, in declaration order.
-    fn all(&self) -> [&str; 5] {
+    /// Each topic with the configuration it is created with, in declaration order.
+    fn specs(&self) -> [(&str, &'static [(&'static str, &'static str)]); 6] {
         [
-            &self.commands,
-            &self.journal,
-            &self.snapshots,
-            &self.outputs,
-            &self.timers,
+            (&self.commands, COMMANDS_CONFIG),
+            (&self.journal, JOURNAL_CONFIG),
+            (&self.snapshots, COMPACTED_CONFIG),
+            (&self.outputs, OUTPUTS_CONFIG),
+            (&self.timers, COMPACTED_CONFIG),
+            (&self.dead, DEAD_CONFIG),
         ]
     }
 }
 
-/// Creates the agent type's five topics with `partitions` partitions each, or
-/// accepts them if they exist. Fails with [`JournalError::PartitionMismatch`]
-/// if any of them has a different partition count.
+/// Configuration of the commands topic.
+const COMMANDS_CONFIG: &[(&str, &str)] = &[
+    ("cleanup.policy", "delete"),
+    ("message.timestamp.type", "LogAppendTime"),
+];
+/// Configuration of the journal topic: the source of truth, kept forever.
+const JOURNAL_CONFIG: &[(&str, &str)] = &[
+    ("cleanup.policy", "delete"),
+    ("retention.ms", "-1"),
+    ("retention.bytes", "-1"),
+];
+/// Configuration of the snapshots and timers topics.
+const COMPACTED_CONFIG: &[(&str, &str)] = &[("cleanup.policy", "compact")];
+/// Configuration of the outputs topic.
+const OUTPUTS_CONFIG: &[(&str, &str)] = &[("cleanup.policy", "delete")];
+/// Configuration of the dead-letter topic: kept forever.
+const DEAD_CONFIG: &[(&str, &str)] = &[
+    ("cleanup.policy", "delete"),
+    ("retention.ms", "-1"),
+    ("retention.bytes", "-1"),
+];
+/// Configuration keys compared on every existing topic.
+const VERIFIED_KEYS: &[&str] = &["cleanup.policy"];
+/// Configuration keys compared on an existing journal topic, besides [`VERIFIED_KEYS`].
+const VERIFIED_JOURNAL_KEYS: &[&str] = &["retention.ms", "retention.bytes"];
+
+/// Creates the agent type's six topics with `partitions` partitions each, or
+/// accepts those that exist if they are set up as they would be created.
+///
+/// Fails with [`JournalError::TopicMismatch`] if any topic has a different
+/// partition count, or if a topic that already existed has a different
+/// `cleanup.policy`, or (the journal topic) `retention.ms` or `retention.bytes`.
 pub async fn ensure_topics(
     cfg: &KafkaConfig,
     name: &str,
@@ -87,34 +120,22 @@ pub async fn ensure_topics(
     };
     let replication = if brokers == 1 { 1 } else { 3 };
 
-    let new = |topic, configs: &[(&'static str, &'static str)]| {
-        configs.iter().fold(
-            NewTopic::new(topic, partitions, TopicReplication::Fixed(replication)),
-            |t, (k, v)| t.set(k, v),
-        )
-    };
-    let compact = [("cleanup.policy", "compact")];
-    let requests = [
-        new(
-            &topics.commands,
-            &[("message.timestamp.type", "LogAppendTime")],
-        ),
-        new(
-            &topics.journal,
-            &[
-                ("retention.ms", "-1"),
-                ("retention.bytes", "-1"),
-                ("cleanup.policy", "delete"),
-            ],
-        ),
-        new(&topics.snapshots, &compact),
-        new(&topics.outputs, &[]),
-        new(&topics.timers, &compact),
-    ];
+    let specs = topics.specs();
+    let requests: Vec<NewTopic<'_>> = specs
+        .iter()
+        .map(|(topic, configs)| {
+            configs.iter().fold(
+                NewTopic::new(topic, partitions, TopicReplication::Fixed(replication)),
+                |t, (k, v)| t.set(k, v),
+            )
+        })
+        .collect();
     let opts = AdminOptions::new().operation_timeout(Some(REQUEST_TIMEOUT));
+    let mut existing = Vec::new();
     for result in admin.create_topics(&requests, &opts).await.map_err(kafka)? {
         match result {
-            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+            Ok(_) => {}
+            Err((topic, RDKafkaErrorCode::TopicAlreadyExists)) => existing.push(topic),
             Err((topic, code)) => {
                 return Err(JournalError::Fatal(format!("create topic {topic}: {code}")));
             }
@@ -122,7 +143,7 @@ pub async fn ensure_topics(
     }
 
     let deadline = Instant::now() + CREATE_PROPAGATION;
-    for topic in topics.all() {
+    for (topic, _) in specs {
         let actual = loop {
             match topic_partitions(cfg, topic).await? {
                 Some(n) => break n,
@@ -137,11 +158,57 @@ pub async fn ensure_topics(
             }
         };
         if actual != partitions {
-            return Err(JournalError::PartitionMismatch {
+            return Err(JournalError::TopicMismatch {
                 topic: topic.to_owned(),
-                expected: partitions,
-                actual,
+                setting: "partitions".to_owned(),
+                expected: partitions.to_string(),
+                found: actual.to_string(),
             });
+        }
+    }
+
+    let existing: Vec<_> = specs
+        .into_iter()
+        .filter(|(topic, _)| existing.iter().any(|e| e == topic))
+        .collect();
+    if existing.is_empty() {
+        // The client refuses a describe request with no resources.
+        return Ok(topics);
+    }
+    let resources: Vec<_> = existing
+        .iter()
+        .map(|(topic, _)| ResourceSpecifier::Topic(topic))
+        .collect();
+    let described = admin
+        .describe_configs(&resources, &opts)
+        .await
+        .map_err(kafka)?;
+    for ((topic, configs), result) in existing.into_iter().zip(described) {
+        let resource = result
+            .map_err(|code| JournalError::Fatal(format!("describe topic {topic}: {code}")))?;
+        let keys = if topic == topics.journal {
+            [VERIFIED_KEYS, VERIFIED_JOURNAL_KEYS].concat()
+        } else {
+            VERIFIED_KEYS.to_vec()
+        };
+        for key in keys {
+            let expected = configs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+                .ok_or_else(|| JournalError::Fatal(format!("no {key} for topic {topic}")))?;
+            let found = resource
+                .get(key)
+                .and_then(|e| e.value.as_deref())
+                .unwrap_or_default();
+            if found != expected {
+                return Err(JournalError::TopicMismatch {
+                    topic: topic.to_owned(),
+                    setting: key.to_owned(),
+                    expected: expected.to_owned(),
+                    found: found.to_owned(),
+                });
+            }
         }
     }
     Ok(topics)

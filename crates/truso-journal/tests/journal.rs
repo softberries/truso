@@ -3,7 +3,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rdkafka::ClientConfig;
-use rdkafka::admin::{AdminClient, AdminOptions, ConfigSource, ResourceSpecifier};
+use rdkafka::admin::{
+    AdminClient, AdminOptions, ConfigSource, NewTopic, ResourceSpecifier, TopicReplication,
+};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -12,8 +14,9 @@ use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
 use truso_journal::{
-    CommandConsumer, CommandProducer, CommandRecord, ConsumerEvent, JournalError, JournalReader,
-    KafkaConfig, OutputTail, TopicSet, TxnWriter, ensure_topics, partition_count, partition_for,
+    CommandConsumer, CommandProducer, CommandRecord, ConsumerEvent, DeadReason, DeadRecord,
+    JournalError, JournalReader, KafkaConfig, OutputTail, TopicSet, TxnWriter, ensure_topics,
+    headers, partition_count, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -102,7 +105,7 @@ async fn group_of(
 }
 
 #[tokio::test]
-async fn ensure_topics_creates_five_co_partitioned_topics() {
+async fn ensure_topics_creates_six_co_partitioned_topics() {
     let k = kafka().await;
     let (cfg, name) = (k.config(), k.unique_name("create"));
     let topics = ensure_topics(&cfg, &name, 4).await.unwrap();
@@ -112,7 +115,8 @@ async fn ensure_topics_creates_five_co_partitioned_topics() {
     assert_eq!(topics.snapshots, format!("truso.{name}.snapshots"));
     assert_eq!(topics.outputs, format!("truso.{name}.outputs"));
     assert_eq!(topics.timers, format!("truso.{name}.timers"));
-    assert_eq!(topics.commands, expected.commands);
+    assert_eq!(topics.dead, format!("truso.{name}.dead"));
+    assert_eq!(topics, expected);
 
     let admin = admin(&cfg);
     let all = [
@@ -121,6 +125,7 @@ async fn ensure_topics_creates_five_co_partitioned_topics() {
         &topics.snapshots,
         &topics.outputs,
         &topics.timers,
+        &topics.dead,
     ];
     let metadata = admin
         .inner()
@@ -154,8 +159,13 @@ async fn ensure_topics_creates_five_co_partitioned_topics() {
         let source = &journal.get(key).unwrap().source;
         assert_eq!(source, &ConfigSource::DynamicTopic, "source of {key}");
     }
+    assert_eq!(value(0, "cleanup.policy"), "delete");
     assert_eq!(value(2, "cleanup.policy"), "compact");
+    assert_eq!(value(3, "cleanup.policy"), "delete");
     assert_eq!(value(4, "cleanup.policy"), "compact");
+    assert_eq!(value(5, "cleanup.policy"), "delete");
+    assert_eq!(value(5, "retention.ms"), "-1");
+    assert_eq!(value(5, "retention.bytes"), "-1");
 }
 
 #[tokio::test]
@@ -167,22 +177,99 @@ async fn ensure_topics_is_idempotent() {
 }
 
 #[tokio::test]
-async fn ensure_topics_rejects_mismatched_partition_count() {
+async fn existing_topic_with_wrong_partition_count_is_rejected() {
     let k = kafka().await;
     let (cfg, name) = (k.config(), k.unique_name("mismatch"));
     ensure_topics(&cfg, &name, 4).await.unwrap();
     let err = ensure_topics(&cfg, &name, 8).await.unwrap_err();
+    match err {
+        JournalError::TopicMismatch {
+            topic,
+            setting,
+            expected,
+            found,
+        } => {
+            assert_eq!(topic, TopicSet::new(&name).commands);
+            assert_eq!(setting, "partitions");
+            assert_eq!((expected.as_str(), found.as_str()), ("8", "4"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Creates `topic` with `partitions` partitions and the given configuration.
+async fn create_topic(cfg: &KafkaConfig, topic: &str, partitions: i32, config: &[(&str, &str)]) {
+    let new = config.iter().fold(
+        NewTopic::new(topic, partitions, TopicReplication::Fixed(1)),
+        |t, (k, v)| t.set(k, v),
+    );
+    let res = admin(cfg)
+        .create_topics(&[new], &AdminOptions::new())
+        .await
+        .unwrap();
+    res[0].as_ref().unwrap();
+}
+
+#[tokio::test]
+async fn existing_journal_topic_with_compaction_is_rejected() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("compacted"));
+    let journal = TopicSet::new(&name).journal;
+    create_topic(&cfg, &journal, 4, &[("cleanup.policy", "compact")]).await;
+    let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
+    match err {
+        JournalError::TopicMismatch {
+            topic,
+            setting,
+            expected,
+            found,
+        } => {
+            assert_eq!(topic, journal);
+            assert_eq!(setting, "cleanup.policy");
+            assert_eq!((expected.as_str(), found.as_str()), ("delete", "compact"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn existing_journal_topic_with_finite_retention_is_rejected() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("retention"));
+    let journal = TopicSet::new(&name).journal;
+    create_topic(
+        &cfg,
+        &journal,
+        4,
+        &[("cleanup.policy", "delete"), ("retention.bytes", "-1")],
+    )
+    .await;
+    let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
     assert!(
-        matches!(
-            err,
-            JournalError::PartitionMismatch {
-                expected: 8,
-                actual: 4,
-                ..
-            }
-        ),
+        matches!(&err, JournalError::TopicMismatch { topic, setting, expected, .. }
+            if *topic == journal && setting == "retention.ms" && expected == "-1"),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn existing_topics_created_as_ensure_topics_would_are_accepted() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("precreated"));
+    let journal = TopicSet::new(&name).journal;
+    create_topic(
+        &cfg,
+        &journal,
+        2,
+        &[
+            ("cleanup.policy", "delete"),
+            ("retention.ms", "-1"),
+            ("retention.bytes", "-1"),
+            ("max.message.bytes", "2000"),
+        ],
+    )
+    .await;
+    ensure_topics(&cfg, &name, 2).await.unwrap();
 }
 
 #[tokio::test]
@@ -521,8 +608,233 @@ async fn send_to_partition_ignores_the_key_hash() {
         .await
         .unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].agent_id, "acct-1");
-    assert_eq!(records[0].kind, "x");
+    let rec = records[0].as_ref().unwrap();
+    assert_eq!(rec.agent_id, "acct-1");
+    assert_eq!(rec.kind, "x");
+}
+
+/// Waits for the next record the consumer yields as dead, skipping rebalance notifications.
+async fn next_dead(consumer: &CommandConsumer) -> DeadRecord {
+    timeout(WAIT, async {
+        loop {
+            match consumer.next().await.unwrap() {
+                ConsumerEvent::Dead(d) => return d,
+                ConsumerEvent::Command(c) => panic!("expected a dead record, got {c:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no dead record within timeout")
+}
+
+#[tokio::test]
+async fn undecodable_commands_are_yielded_as_dead() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("undecodable"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let bad_utf8: &[u8] = &[0xff, 0xfe];
+    producer
+        .send_raw(0, None, b"no key", &[("x-other", bad_utf8)])
+        .await
+        .unwrap();
+    producer
+        .send_raw(0, Some(bad_utf8), b"bad key", &[])
+        .await
+        .unwrap();
+    producer
+        .send_raw(
+            0,
+            Some(b"a"),
+            b"bad header",
+            &[(headers::COMMAND_ID, bad_utf8)],
+        )
+        .await
+        .unwrap();
+    // A non-UTF-8 value of a header the runtime does not read is no reason.
+    producer
+        .send_raw(0, Some(b"a"), b"fine", &[("x-other", bad_utf8)])
+        .await
+        .unwrap();
+
+    let consumer = CommandConsumer::new(&cfg, &name).unwrap();
+    let no_key = next_dead(&consumer).await;
+    assert_eq!(
+        no_key,
+        DeadRecord {
+            partition: 0,
+            offset: 0,
+            key: None,
+            payload: b"no key".to_vec(),
+            headers: vec![("x-other".into(), bad_utf8.to_vec())],
+            reason: DeadReason::NoKey,
+        }
+    );
+    let bad_key = next_dead(&consumer).await;
+    assert_eq!(bad_key.reason, DeadReason::BadKey);
+    assert_eq!(bad_key.key.as_deref(), Some(bad_utf8));
+    assert_eq!(bad_key.offset, 1);
+    let bad_header = next_dead(&consumer).await;
+    assert_eq!(bad_header.reason, DeadReason::BadHeader);
+    assert_eq!(bad_header.key.as_deref(), Some(&b"a"[..]));
+    let fine = next_command(&consumer).await;
+    assert_eq!((fine.offset, fine.payload.as_slice()), (3, &b"fine"[..]));
+    assert_eq!(fine.headers, [("x-other".to_owned(), bad_utf8.to_vec())]);
+
+    let read = JournalReader::read_commands(&cfg, &name, 0).await.unwrap();
+    let reasons: Vec<_> = read
+        .iter()
+        .map(|r| r.as_ref().err().map(|d| d.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            Some(DeadReason::NoKey),
+            Some(DeadReason::BadKey),
+            Some(DeadReason::BadHeader),
+            None
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dead_record_commits_with_the_offset_and_reads_back() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("dead"));
+    ensure_topics(&cfg, &name, 2).await.unwrap();
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    producer
+        .send_raw(1, None, b"payload", &[(headers::KIND, b"command")])
+        .await
+        .unwrap();
+    let consumer = CommandConsumer::new(&cfg, &name).unwrap();
+    let dead = next_dead(&consumer).await;
+    let group = consumer.group_metadata().unwrap();
+    let w = TxnWriter::new(&cfg, &name, 1).await.unwrap();
+
+    // Aborted: nothing in the dead topic.
+    w.begin().unwrap();
+    w.append_dead(&dead).unwrap();
+    settle().await;
+    w.abort().await.unwrap();
+    assert!(
+        JournalReader::read_dead(&cfg, &name)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    w.begin().unwrap();
+    w.append_dead(&dead).unwrap();
+    w.commit(dead.offset + 1, &group).await.unwrap();
+
+    let read = JournalReader::read_dead(&cfg, &name).await.unwrap();
+    assert_eq!(read.len(), 1);
+    let source = format!("{}:1:0", TopicSet::new(&name).commands);
+    assert_eq!(
+        read[0],
+        DeadRecord {
+            partition: 1,
+            offset: 0,
+            key: None,
+            payload: b"payload".to_vec(),
+            headers: vec![
+                (headers::KIND.into(), b"command".to_vec()),
+                (headers::DEAD_REASON.into(), b"no_key".to_vec()),
+                (headers::DEAD_SOURCE.into(), source.into_bytes()),
+            ],
+            reason: DeadReason::NoKey,
+        }
+    );
+    let committed = JournalReader::committed_offsets(&cfg, &name, 2)
+        .await
+        .unwrap();
+    assert_eq!(committed, [None, Some(1)]);
+    // Only to the writer's own partition.
+    let other = DeadRecord {
+        partition: 0,
+        ..dead
+    };
+    assert!(matches!(
+        w.append_dead(&other),
+        Err(JournalError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn record_over_the_client_limit_is_too_large_at_append() {
+    let k = kafka().await;
+    let (mut cfg, name) = (k.config(), k.unique_name("too-large-client"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let (_consumer, group) = group_of(&cfg, &name).await;
+    cfg.overrides
+        .push(("message.max.bytes".into(), "2000".into()));
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let mut big = env(1);
+    big.payload = vec![b'x'; 5000];
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    let res = w.append_journal(&big);
+    assert!(matches!(res, Err(JournalError::RecordTooLarge)), "{res:?}");
+    w.abort().await.unwrap();
+    // The writer stays usable.
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.commit(0, &group).await.unwrap();
+    let records = JournalReader::read_partition(&cfg, &name, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+}
+
+#[tokio::test]
+async fn record_over_the_topic_limit_is_too_large_at_commit() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("too-large-topic"));
+    create_topic(
+        &cfg,
+        &TopicSet::new(&name).journal,
+        1,
+        &[
+            ("cleanup.policy", "delete"),
+            ("retention.ms", "-1"),
+            ("retention.bytes", "-1"),
+            ("max.message.bytes", "2000"),
+        ],
+    )
+    .await;
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let (_consumer, group) = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let mut big = env(1);
+    big.payload = vec![b'x'; 5000];
+    w.begin().unwrap();
+    w.append_journal(&big).unwrap();
+    let res = w.commit(0, &group).await;
+    assert!(matches!(res, Err(JournalError::RecordTooLarge)), "{res:?}");
+    w.abort().await.unwrap();
+    // The writer stays usable. Observed: after the broker refused a record,
+    // the next transaction's offset commit fails once as abortable
+    // ("Erroneous state") and succeeds when retried, as the runtime does.
+    let mut attempt = 1;
+    loop {
+        w.begin().unwrap();
+        w.append_journal(&env(1)).unwrap();
+        match w.commit(0, &group).await {
+            Ok(()) => break,
+            Err(JournalError::Abortable(_)) if attempt < 5 => {
+                w.abort().await.unwrap();
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("attempt {attempt}: {e:?}"),
+        }
+    }
+    let records = JournalReader::read_partition(&cfg, &name, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
 }
 
 #[tokio::test]

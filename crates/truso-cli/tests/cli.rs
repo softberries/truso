@@ -8,7 +8,7 @@ use counter::Counter;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_journal::{JournalReader, KafkaConfig, ensure_topics, partition_for};
+use truso_journal::{CommandProducer, JournalReader, KafkaConfig, ensure_topics, partition_for};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_testkit::KafkaFixture;
 
@@ -202,8 +202,9 @@ async fn send_with_command_id_sets_the_header() {
         .unwrap()
         .unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].command_id.as_deref(), Some("c-1"));
-    assert_eq!(records[0].payload, ADD_2.as_bytes());
+    let rec = records[0].as_ref().unwrap();
+    assert_eq!(rec.command_id.as_deref(), Some("c-1"));
+    assert_eq!(rec.payload, ADD_2.as_bytes());
 }
 
 #[tokio::test]
@@ -239,6 +240,50 @@ async fn unknown_agent_type_is_a_runtime_error() {
     let k = kafka().await;
     let cfg = k.config();
     let out = truso(&cfg, &["journal", "no-such-type", "a"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("no-such-type"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn dead_prints_one_line_per_dead_lettered_record() {
+    let (cfg, name, node) = counter_node("cli-dead").await;
+    let out = truso(&cfg, &["dead", &name]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let misplaced = (partition_for("acct-1", PARTITIONS) + 1) % PARTITIONS;
+    let (_, offset) = producer
+        .send_to_partition(misplaced, "acct-1", ADD_2.as_bytes(), &[])
+        .await
+        .unwrap();
+    let (_, keyless) = producer.send_raw(0, None, b"x", &[]).await.unwrap();
+    let deadline = Instant::now() + T;
+    while JournalReader::read_dead(&cfg, &name).await.unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "records were not dead-lettered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    node.stop().await;
+
+    let out = truso(&cfg, &["dead", &name]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let mut lines: Vec<_> = stdout(&out).lines().map(str::to_owned).collect();
+    lines.sort();
+    let mut expected = vec![
+        format!(
+            "partition={misplaced} offset={offset} reason=misplaced key=\"acct-1\" payload={} bytes",
+            ADD_2.len()
+        ),
+        format!("partition=0 offset={keyless} reason=no_key key=none payload=1 bytes"),
+    ];
+    expected.sort();
+    assert_eq!(lines, expected);
+}
+
+#[tokio::test]
+async fn dead_for_unknown_agent_type_is_a_runtime_error() {
+    let k = kafka().await;
+    let out = truso(&k.config(), &["dead", "no-such-type"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("no-such-type"), "{}", stderr(&out));
 }

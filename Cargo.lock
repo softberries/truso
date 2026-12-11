@@ -2717,6 +2717,7 @@ version = "0.0.0"
 dependencies = [
  "counter",
  "echo-llm",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

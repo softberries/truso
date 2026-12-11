@@ -1,11 +1,12 @@
 //! Kafka journal for Truso: topics, transactional writer, command consumer,
-//! journal reader, command producer and outputs tail.
+//! journal reader, command producer, outputs tail and dead-letter records.
 //!
 //! This is the only crate in the workspace that depends on `rdkafka`; no
 //! `rdkafka` type appears in its public API.
 
 mod config;
 mod consumer;
+mod dead;
 mod error;
 mod outputs;
 mod producer;
@@ -15,6 +16,7 @@ mod writer;
 
 pub use config::KafkaConfig;
 pub use consumer::{CommandConsumer, CommandRecord, ConsumerEvent, GroupMetadata};
+pub use dead::{DeadReason, DeadRecord};
 pub use error::JournalError;
 pub use outputs::{OutputMessage, OutputTail};
 pub use producer::{CommandProducer, partition_for};
@@ -36,6 +38,12 @@ pub mod headers {
     pub const COMMAND_ID: &str = "truso-command-id";
     /// Header carrying an output's journal seq.
     pub const SEQ: &str = "truso-seq";
+    /// Header of a dead-lettered record carrying why it was dead-lettered
+    /// ([`crate::DeadReason::as_str`]).
+    pub const DEAD_REASON: &str = "truso-dead-reason";
+    /// Header of a dead-lettered record carrying where it was read:
+    /// `<topic>:<partition>:<offset>`.
+    pub const DEAD_SOURCE: &str = "truso-dead-source";
 
     /// [`KIND`] of a command sent to an agent.
     pub const KIND_COMMAND: &str = "command";

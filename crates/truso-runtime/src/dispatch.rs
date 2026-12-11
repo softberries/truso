@@ -3,9 +3,10 @@
 //! An LLM call runs in its own task, so the processing loop never waits for
 //! it. Its response goes back to the agent as an `llm_result` command on the
 //! agent type's commands topic, in the partition the call's intent was
-//! journaled in (not the partition the agent id hashes to, which differs if
-//! the agent's commands were produced with another partitioner), where `step`
-//! journals it. A call that fails for good (a permanent error, or transient
+//! journaled in, where `step` journals it. Since misplaced commands are
+//! dead-lettered (decision 023) that is the partition the agent id hashes to;
+//! only a journal written before could hold an intent elsewhere, and a result
+//! sent there is dead-lettered as misplaced. A call that fails for good (a permanent error, or transient
 //! errors on every attempt) goes back the same way as an `llm_failed` command
 //! carrying the error as its `truso-reason`. A call is executed at least once:
 //! a call still pending when a partition is recovered is run again, and `step`

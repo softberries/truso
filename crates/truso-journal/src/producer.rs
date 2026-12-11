@@ -58,6 +58,20 @@ impl CommandProducer {
             .await
     }
 
+    /// Sends a record exactly as given, to `partition`: no key if `key` is
+    /// `None`, and header values as raw bytes. For tools and tests that need
+    /// records the runtime cannot decode as commands, such as a record with no
+    /// key or with a key that is not UTF-8.
+    pub async fn send_raw(
+        &self,
+        partition: i32,
+        key: Option<&[u8]>,
+        payload: &[u8],
+        headers: &[(&str, &[u8])],
+    ) -> Result<(i32, i64), JournalError> {
+        self.produce(Some(partition), key, payload, headers).await
+    }
+
     /// Sends one record, to `partition` if given, else to the partitioner's choice.
     async fn send_record(
         &self,
@@ -65,6 +79,19 @@ impl CommandProducer {
         agent_id: &str,
         payload: &[u8],
         headers: &[(&str, &str)],
+    ) -> Result<(i32, i64), JournalError> {
+        let headers: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+        self.produce(partition, Some(agent_id.as_bytes()), payload, &headers)
+            .await
+    }
+
+    /// Sends one record with raw key and header values.
+    async fn produce(
+        &self,
+        partition: Option<i32>,
+        key: Option<&[u8]>,
+        payload: &[u8],
+        headers: &[(&str, &[u8])],
     ) -> Result<(i32, i64), JournalError> {
         let owned = headers.iter().fold(
             OwnedHeaders::new_with_capacity(headers.len()),
@@ -75,13 +102,11 @@ impl CommandProducer {
                 })
             },
         );
-        let mut record = FutureRecord::to(&self.topic)
-            .key(agent_id)
+        let mut record = FutureRecord::<[u8], [u8]>::to(&self.topic)
             .payload(payload)
             .headers(owned);
-        if let Some(p) = partition {
-            record = record.partition(p);
-        }
+        record.key = key;
+        record.partition = partition;
         let delivery = self
             .producer
             .send(record, QUEUE_TIMEOUT)
