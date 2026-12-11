@@ -69,16 +69,16 @@ mod tests {
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {
         Incoming {
-            kind,
-            payload: payload.to_vec(),
             codec: if kind == IncomingKind::Command {
                 "json".into()
             } else {
                 TEXT_CODEC.into()
             },
+            reason: (kind == IncomingKind::LlmFailed).then(|| "down".to_owned()),
+            kind,
+            payload: payload.to_vec(),
             call_id: call_id.cloned(),
             command_id: None,
-            reason: (kind == IncomingKind::LlmFailed).then(|| "down".to_owned()),
             cause: Cause {
                 topic: "truso.t.commands".into(),
                 partition: 0,

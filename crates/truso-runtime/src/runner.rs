@@ -295,7 +295,7 @@ fn incoming(commands_topic: &str, rec: CommandRecord) -> Incoming {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec),
         headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, TEXT_CODEC.to_owned()),
         headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, TEXT_CODEC.to_owned()),
-        _ => (IncomingKind::Unknown, rec.codec),
+        other => (IncomingKind::Unknown(other.to_owned()), rec.codec),
     };
     Incoming {
         kind,
@@ -386,6 +386,8 @@ mod tests {
         let kinds: Vec<_> = out.journal.iter().map(|e| e.kind()).collect();
         assert_eq!(kinds, [truso_core::Kind::InputRejected]);
         assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
+        assert_eq!(out.journal[0].payload, br#"<unsupported kind "timer">"#);
+        assert_eq!(out.journal[0].call_id, None);
         assert!(out.outputs.is_empty());
     }
 }

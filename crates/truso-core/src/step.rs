@@ -73,7 +73,7 @@ where
 }
 
 /// What an incoming record is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IncomingKind {
     /// A command for the agent.
     Command,
@@ -81,8 +81,9 @@ pub enum IncomingKind {
     LlmResult,
     /// An LLM call that ended without a result; [`Incoming::reason`] says why.
     LlmFailed,
-    /// A record kind this version does not know; journaled as rejected.
-    Unknown,
+    /// A record kind this version does not know, with the kind's name;
+    /// journaled as rejected.
+    Unknown(String),
 }
 
 /// Why an input was journaled as `InputRejected`; recorded as the record's `reason`.
@@ -120,7 +121,7 @@ pub struct Incoming {
     pub payload: Vec<u8>,
     /// Name of the payload codec.
     pub codec: String,
-    /// Id of the LLM call a result or failure answers.
+    /// Id of the LLM call a result or failure answers. Ignored for other kinds.
     pub call_id: Option<CallId>,
     /// Idempotency id of the command.
     pub command_id: Option<String>,
@@ -236,9 +237,13 @@ impl<'a> Records<'a> {
         seq
     }
 
-    /// Appends the record that stands for the incoming input itself.
+    /// Appends the record that stands for the incoming input itself. It
+    /// carries the incoming call id only if the input is a result or failure.
     fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, reason: Option<&str>) {
-        let call_id = self.incoming.call_id.clone();
+        let call_id = match self.incoming.kind {
+            IncomingKind::LlmResult | IncomingKind::LlmFailed => self.incoming.call_id.clone(),
+            IncomingKind::Command | IncomingKind::Unknown(_) => None,
+        };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
     }
 }
@@ -252,6 +257,10 @@ enum Delivery<C> {
     /// The failure of a pending call, for [`Agent::on_llm_failed`].
     Failure(LlmFailure),
 }
+
+/// The record of the call an input answers: kind (`LlmResult` or
+/// `LlmFailed`), payload, call id, reason.
+type Answer = (Kind, Vec<u8>, CallId, Option<String>);
 
 /// An incoming record that does not reach the agent.
 enum Refusal {
@@ -295,8 +304,7 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
-    // The record of the call this input answers: kind, payload, call id, reason.
-    let answer = match &delivery {
+    let answer: Option<Answer> = match &delivery {
         Delivery::Command(_) => None,
         Delivery::Result(r) => Some((
             Kind::LlmResult,
@@ -337,17 +345,17 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     }));
     let encoded_events = match decision {
         Ok(Ok(encoded)) => encoded,
-        Ok(Err(detail)) => return rejected(records, RejectReason::Agent, detail),
+        Ok(Err(detail)) => return rejected_by_agent(records, answer, detail),
         Err(panic) => {
-            return rejected(
+            return rejected_by_agent(
                 records,
-                RejectReason::Agent,
+                answer,
                 format!("agent panicked: {}", panic_message(&*panic)),
             );
         }
     };
     if let Some(detail) = ctx.emit_error.take() {
-        return rejected(records, RejectReason::Agent, detail);
+        return rejected_by_agent(records, answer, detail);
     }
 
     let mut encoded_intents = Vec::with_capacity(ctx.llm_calls.len());
@@ -355,9 +363,9 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         match JsonCodec::encode(request) {
             Ok(bytes) => encoded_intents.push(bytes),
             Err(e) => {
-                return rejected(
+                return rejected_by_agent(
                     records,
-                    RejectReason::Agent,
+                    answer,
                     format!("LLM request encoding failed: {e}"),
                 );
             }
@@ -416,7 +424,7 @@ fn classify<A: Agent>(
     cell: &AgentCell<A>,
     incoming: &Incoming,
 ) -> Result<Delivery<A::Command>, Refusal> {
-    match incoming.kind {
+    match &incoming.kind {
         IncomingKind::Command => {
             if incoming.codec != JsonCodec::NAME {
                 return Err(Refusal::Rejected(
@@ -428,9 +436,9 @@ fn classify<A: Agent>(
                 .map(Delivery::Command)
                 .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("command {e}")))
         }
-        IncomingKind::Unknown => Err(Refusal::Rejected(
+        IncomingKind::Unknown(name) => Err(Refusal::Rejected(
             RejectReason::UnknownKind,
-            "unsupported record kind".to_owned(),
+            format!("<unsupported kind {name:?}>"),
         )),
         IncomingKind::LlmResult | IncomingKind::LlmFailed => {
             let Some(call_id) = incoming.call_id.as_ref() else {
@@ -482,6 +490,40 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
         outputs: Vec::new(),
         effects: Vec::new(),
     }
+}
+
+/// A step whose input the agent rejected (or panicked on), with `detail` as
+/// the `InputRejected` payload. The failure of a pending call is terminal
+/// whatever the agent decides (decision 026): `InputReceived` and `LlmFailed`
+/// are recorded first, then `InputRejected`, and no records of the agent's.
+fn rejected_by_agent(
+    mut records: Records<'_>,
+    answer: Option<Answer>,
+    detail: String,
+) -> StepOutput {
+    let Some((Kind::LlmFailed, payload, call_id, reason)) = answer else {
+        return rejected(records, RejectReason::Agent, detail);
+    };
+    records.push_input(
+        Kind::InputReceived,
+        Vec::new(),
+        &records.incoming.codec,
+        None,
+    );
+    records.push(
+        Kind::LlmFailed,
+        payload,
+        TEXT_CODEC,
+        Some(&call_id),
+        reason.as_deref(),
+    );
+    records.push_input(
+        Kind::InputRejected,
+        detail.into_bytes(),
+        TEXT_CODEC,
+        Some(RejectReason::Agent.as_str()),
+    );
+    only(records.journal)
 }
 
 /// A step that records only `InputRejected`, with `reason` as its reason and
@@ -637,8 +679,13 @@ mod tests {
         fn on_llm_failed(
             _state: &TallyState,
             failure: LlmFailure,
-            _ctx: &mut Ctx,
+            ctx: &mut Ctx,
         ) -> Decision<TallyEvent> {
+            if failure.reason == "refuse" {
+                // Records of a rejected decision must not reach the journal.
+                ctx.emit(&"never");
+                return Decision::Reject("failure refused by tally".into());
+            }
             Decision::Accept(vec![TallyEvent::Failed(format!(
                 "{}: {}",
                 failure.call_id, failure.reason
@@ -1028,10 +1075,12 @@ mod tests {
     #[test]
     fn unknown_kind_is_rejected_with_reason() {
         let mut incoming = cmd(r#"{"Add":2}"#);
-        incoming.kind = IncomingKind::Unknown;
+        incoming.kind = IncomingKind::Unknown("timer".into());
         let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
         assert_eq!(kinds(&out), [Kind::InputRejected]);
         assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
+        let payload = String::from_utf8(out.journal[0].payload.clone()).unwrap();
+        assert!(payload.contains(r#""timer""#), "{payload}");
     }
 
     #[test]
@@ -1105,6 +1154,43 @@ mod tests {
         }
         let out = step::<Quiet>(&id(), &cell, llm_failed("acct-1:2", "down"));
         assert_eq!(kinds(&out), [Kind::InputReceived, Kind::LlmFailed]);
+    }
+
+    #[test]
+    fn rejecting_failure_hook_still_records_llm_failed() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_failed("acct-1:2", "refuse"));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LlmFailed, Kind::InputRejected]
+        );
+        assert_eq!(seqs(&out), [3, 4, 5]);
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+        assert_eq!(out.journal[1].reason.as_deref(), Some("refuse"));
+        assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+        assert_eq!(out.journal[2].payload, b"failure refused by tally");
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty());
+        assert!(cell.state.failures.is_empty());
+    }
+
+    #[test]
+    fn command_with_call_id_header_does_not_record_it() {
+        let cell = AgentCell::<Tally>::default();
+        for json in [r#"{"Add":2}"#, r#""Refuse""#, "not json"] {
+            let mut incoming = cmd(json);
+            incoming.call_id = Some(CallId::from("acct-1:1"));
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(out.journal[0].call_id, None, "{json}");
+        }
+        let mut unknown = cmd("{}");
+        unknown.kind = IncomingKind::Unknown("timer".into());
+        unknown.call_id = Some(CallId::from("acct-1:1"));
+        assert_eq!(
+            step::<Tally>(&id(), &cell, unknown).journal[0].call_id,
+            None
+        );
     }
 
     #[test]
