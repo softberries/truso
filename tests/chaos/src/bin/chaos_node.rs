@@ -5,13 +5,18 @@
 //! count from `TRUSO_PARTITIONS` (required) and the agent type names from
 //! `TRUSO_COUNTER_NAME` and `TRUSO_ECHO_LLM_NAME` (default `counter` and
 //! `echo-llm`). `TRUSO_FAILPOINT=<name>:<n>` aborts the process on the n-th
-//! hit of fail point `<name>`.
+//! hit of fail point `<name>`; `<name>:<n>:hold` blocks there instead until
+//! the file named by `TRUSO_FAILPOINT_RELEASE` exists.
 //!
 //! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
 //! killed with SIGKILL stays a group member until its session expires
 //! (librdkafka's default is 45 s), and no other node gets its partitions
 //! before that; the chaos tests shorten it so that each restart is quick.
 //! librdkafka applies it to every client and warns that producers ignore it.
+//!
+//! `TRUSO_TRANSACTION_TIMEOUT_MS` sets the producers' transaction timeout
+//! (librdkafka's default is 60 s): how long the broker lets a transaction stay
+//! open before it aborts it, which by itself fences a stalled writer.
 
 use std::sync::Arc;
 
@@ -39,11 +44,16 @@ struct Args {
     /// Consumer group session timeout in milliseconds; librdkafka's default if unset.
     #[arg(long, env = "TRUSO_SESSION_TIMEOUT_MS")]
     session_timeout_ms: Option<u32>,
+    /// Transaction timeout in milliseconds; librdkafka's default if unset.
+    #[arg(long, env = "TRUSO_TRANSACTION_TIMEOUT_MS")]
+    transaction_timeout_ms: Option<u32>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        // Logs go to files that tests read: no colour codes between fields.
+        .with_ansi(false)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
@@ -55,6 +65,11 @@ async fn main() -> anyhow::Result<()> {
             ("session.timeout.ms".to_owned(), ms.to_string()),
             ("heartbeat.interval.ms".to_owned(), heartbeat.to_string()),
         ]);
+    }
+    if let Some(ms) = args.transaction_timeout_ms {
+        kafka
+            .overrides
+            .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
     }
     let node = Node::builder()
         .kafka(kafka)

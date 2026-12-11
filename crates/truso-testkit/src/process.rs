@@ -108,6 +108,58 @@ impl ProcessCluster {
         child.wait().expect("wait for killed node");
     }
 
+    /// Stops the node with SIGSTOP: it keeps its sockets but runs no code, so
+    /// it sends no heartbeats, until [`ProcessCluster::resume`].
+    ///
+    /// # Panics
+    ///
+    /// If the signal cannot be sent.
+    pub fn pause(&mut self, node: &NodeHandle) {
+        self.signal(node, "STOP");
+    }
+
+    /// Continues a node stopped by [`ProcessCluster::pause`] with SIGCONT.
+    ///
+    /// # Panics
+    ///
+    /// If the signal cannot be sent.
+    pub fn resume(&mut self, node: &NodeHandle) {
+        self.signal(node, "CONT");
+    }
+
+    /// Whether the node is still running (stopped counts as running).
+    ///
+    /// # Panics
+    ///
+    /// If the process cannot be checked.
+    pub fn is_running(&mut self, node: &NodeHandle) -> bool {
+        let child = self.nodes.get_mut(&node.id).expect("node of this cluster");
+        child.try_wait().expect("check node status").is_none()
+    }
+
+    /// The node's output so far: the contents of its log file.
+    ///
+    /// # Panics
+    ///
+    /// If the log file cannot be read.
+    pub fn log(&self, node: &NodeHandle) -> String {
+        let bytes = std::fs::read(self.log_dir.join(format!("node-{}.log", node.id)))
+            .expect("read node log file");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Sends signal `name` (as `kill -<name>` spells it) to the node. The
+    /// standard library sends only SIGKILL, and `unsafe` is forbidden, so
+    /// this runs `kill`.
+    fn signal(&mut self, node: &NodeHandle, name: &str) {
+        let pid = self.nodes.get(&node.id).expect("node of this cluster").id();
+        let status = Command::new("kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{name} {pid} failed: {status}");
+    }
+
     /// Waits up to `timeout` for the node to exit by itself and returns how it ended.
     ///
     /// # Panics
@@ -156,7 +208,8 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     /// A cluster whose "node" is a shell script: it prints two variables,
-    /// then exits with `$CODE`, aborts, or sleeps, as `$MODE` says.
+    /// then exits with `$CODE`, aborts, sleeps, or prints `tick` every 20 ms,
+    /// as `$MODE` says.
     fn script_cluster() -> ProcessCluster {
         let cfg = KafkaConfig {
             bootstrap_servers: "127.0.0.1:9".into(),
@@ -166,7 +219,7 @@ mod tests {
         let script = c.log_dir().join("node.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho \"TRUSO_KAFKA_BOOTSTRAP=$TRUSO_KAFKA_BOOTSTRAP\"\necho \"TRUSO_TEST_MARKER=$TRUSO_TEST_MARKER\"\ncase \"$MODE\" in\n  abort) kill -ABRT $$ ;;\n  sleep) exec sleep 600 ;;\n  *) exit \"$CODE\" ;;\nesac\n",
+            "#!/bin/sh\necho \"TRUSO_KAFKA_BOOTSTRAP=$TRUSO_KAFKA_BOOTSTRAP\"\necho \"TRUSO_TEST_MARKER=$TRUSO_TEST_MARKER\"\ncase \"$MODE\" in\n  abort) kill -ABRT $$ ;;\n  sleep) exec sleep 600 ;;\n  tick) while :; do echo tick; sleep 0.02; done ;;\n  *) exit \"$CODE\" ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -222,6 +275,47 @@ mod tests {
         c.kill9(node);
         assert!(!exists(pid));
         assert!(c.nodes.is_empty());
+        remove(c);
+    }
+
+    #[test]
+    fn pause_stops_a_node_until_resume() {
+        let ticks = |c: &ProcessCluster, n: &NodeHandle| c.log(n).matches("tick").count();
+        // Waits up to 10 s until the node has printed more than `n` ticks.
+        let wait_ticks = |c: &ProcessCluster, n: &NodeHandle, more_than: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ticks(c, n) <= more_than {
+                assert!(Instant::now() < deadline, "no new tick: {}", c.log(n));
+                std::thread::sleep(EXIT_POLL);
+            }
+        };
+        let mut c = script_cluster();
+        let node = c.spawn(&[("MODE", "tick")]);
+        wait_ticks(&c, &node, 0);
+        c.pause(&node);
+        // Let output already written land, then expect none.
+        std::thread::sleep(Duration::from_millis(100));
+        let paused = ticks(&c, &node);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(ticks(&c, &node), paused, "a paused node wrote output");
+        assert!(c.is_running(&node));
+        c.resume(&node);
+        wait_ticks(&c, &node, paused);
+        assert!(c.is_running(&node));
+        c.kill9(node);
+        remove(c);
+    }
+
+    #[test]
+    fn is_running_turns_false_when_the_node_exits() {
+        let mut c = script_cluster();
+        let node = c.spawn(&[("CODE", "0")]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while c.is_running(&node) {
+            assert!(Instant::now() < deadline, "node did not exit");
+            std::thread::sleep(EXIT_POLL);
+        }
+        assert!(c.log(&node).contains("TRUSO_TEST_MARKER="));
         remove(c);
     }
 

@@ -1,16 +1,19 @@
-//! Fail points: named places where a test can make the process abort.
+//! Fail points: named places where a test can make the process abort or hold.
 //!
 //! With the `failpoints` feature, `TRUSO_FAILPOINT=<name>:<n>` makes the n-th
-//! call of `hit(<name>)` abort the process, as a crash would. Without the
-//! feature, [`hit`] compiles to nothing.
+//! call of `hit(<name>)` abort the process, as a crash would.
+//! `TRUSO_FAILPOINT=<name>:<n>:hold` makes it print `failpoint-hold <name>`
+//! to stderr instead, then block the calling thread until the file named by
+//! `TRUSO_FAILPOINT_RELEASE` exists. Without the feature, [`hit`] compiles to
+//! nothing.
 
-/// Marks the fail point `name`. Aborts the process on the hit selected by
+/// Marks the fail point `name`. Aborts or holds on the hit selected by
 /// `TRUSO_FAILPOINT` (feature `failpoints` only); otherwise does nothing.
 #[cfg(not(feature = "failpoints"))]
 #[inline(always)]
 pub fn hit(_name: &'static str) {}
 
-/// Marks the fail point `name`. Aborts the process on the hit selected by
+/// Marks the fail point `name`. Aborts or holds on the hit selected by
 /// `TRUSO_FAILPOINT` (feature `failpoints` only); otherwise does nothing.
 #[cfg(feature = "failpoints")]
 pub fn hit(name: &'static str) {
@@ -21,33 +24,75 @@ pub fn hit(name: &'static str) {
         let spec = std::env::var(ENV).ok()?;
         let trigger = Trigger::parse(&spec);
         if trigger.is_none() {
-            tracing::warn!(%spec, "ignoring malformed {ENV}, expected <name>:<n>");
+            tracing::warn!(
+                %spec,
+                "ignoring malformed {ENV}, expected <name>:<n> or <name>:<n>:hold"
+            );
         }
         trigger
     });
-    if trigger.as_ref().is_some_and(|t| t.hit(name)) {
-        std::process::abort();
+    match trigger.as_ref().filter(|t| t.hit(name)).map(|t| t.action) {
+        None => {}
+        Some(Action::Abort) => std::process::abort(),
+        Some(Action::Hold) => hold(name),
     }
 }
 
 /// Environment variable selecting the fail point.
 #[cfg(feature = "failpoints")]
 const ENV: &str = "TRUSO_FAILPOINT";
+/// Environment variable naming the file whose creation ends a hold.
+#[cfg(feature = "failpoints")]
+const RELEASE_ENV: &str = "TRUSO_FAILPOINT_RELEASE";
+/// How often a hold checks for its release file.
+#[cfg(feature = "failpoints")]
+const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The fail point selected by `TRUSO_FAILPOINT` and its hit count.
+/// Prints `failpoint-hold <name>` to stderr, then blocks the calling thread
+/// until the file named by `TRUSO_FAILPOINT_RELEASE` exists. Aborts if that
+/// variable is unset: the hold could never end.
+#[cfg(feature = "failpoints")]
+fn hold(name: &str) {
+    let Some(release) = std::env::var_os(RELEASE_ENV) else {
+        eprintln!("failpoint {name}: hold needs {RELEASE_ENV}; aborting");
+        std::process::abort();
+    };
+    let release = std::path::PathBuf::from(release);
+    eprintln!("failpoint-hold {name}");
+    while !release.exists() {
+        std::thread::sleep(RELEASE_POLL);
+    }
+}
+
+/// What a fail point does on its selected hit.
+#[cfg(feature = "failpoints")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Abort the process, as a crash would.
+    Abort,
+    /// Block the calling thread until the release file exists.
+    Hold,
+}
+
+/// The fail point selected by `TRUSO_FAILPOINT`, its action and hit count.
 #[cfg(feature = "failpoints")]
 #[derive(Debug)]
 struct Trigger {
     name: String,
     on_hit: u64,
+    action: Action,
     hits: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "failpoints")]
 impl Trigger {
-    /// Parses `<name>:<n>` with `n >= 1`.
+    /// Parses `<name>:<n>` or `<name>:<n>:hold`, with `n >= 1`.
     fn parse(spec: &str) -> Option<Trigger> {
-        let (name, n) = spec.rsplit_once(':')?;
+        let (rest, action) = match spec.rsplit_once(':') {
+            Some((rest, "hold")) => (rest, Action::Hold),
+            _ => (spec, Action::Abort),
+        };
+        let (name, n) = rest.rsplit_once(':')?;
         let on_hit: u64 = n.trim().parse().ok().filter(|n| *n >= 1)?;
         let name = name.trim();
         if name.is_empty() {
@@ -56,6 +101,7 @@ impl Trigger {
         Some(Trigger {
             name: name.to_owned(),
             on_hit,
+            action,
             hits: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -72,10 +118,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_name_and_count() {
+    fn parses_name_count_and_action() {
+        let t = Trigger::parse("x:3").unwrap();
+        assert_eq!(
+            (t.name.as_str(), t.on_hit, t.action),
+            ("x", 3, Action::Abort)
+        );
+        let t = Trigger::parse("x:3:hold").unwrap();
+        assert_eq!(
+            (t.name.as_str(), t.on_hit, t.action),
+            ("x", 3, Action::Hold)
+        );
         let t = Trigger::parse("after_send_before_commit:3").unwrap();
         assert_eq!((t.name.as_str(), t.on_hit), ("after_send_before_commit", 3));
-        for bad in ["", "x", "x:", ":2", "x:0", "x:-1", "x:y"] {
+        for bad in [
+            "",
+            "x",
+            "x:",
+            ":2",
+            "x:0",
+            "x:-1",
+            "x:y",
+            "x:3:other",
+            "x:3:",
+            "x:hold",
+            ":3:hold",
+            "x:0:hold",
+        ] {
             assert!(Trigger::parse(bad).is_none(), "{bad:?}");
         }
     }

@@ -494,6 +494,17 @@ async fn commit<W: TxnWrite>(
                 writer.abort().await?;
                 return Err(JournalError::RecordTooLarge);
             }
+            Ok(()) => {
+                tracing::debug!(
+                    node_id = cfg.node_id,
+                    agent_type = cfg.name,
+                    partition,
+                    offset = next_offset - 1,
+                    batch = batch.label(),
+                    "transaction committed"
+                );
+                return Ok(());
+            }
             other => return other,
         }
     }
