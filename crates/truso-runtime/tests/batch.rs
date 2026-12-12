@@ -114,10 +114,20 @@ struct Committed {
     dead: u64,
 }
 
-/// The `transaction committed` lines per agent type, read from the
-/// runner's debug log through a layer of the global subscriber.
+/// One `partitions revoked` line of the runner.
+#[derive(Clone, Debug)]
+struct Revoked {
+    node_id: String,
+    dropped: u64,
+}
+
+/// The `transaction committed` and `partitions revoked` lines per agent
+/// type, read from the runner's log through a layer of the global subscriber.
 #[derive(Clone, Default)]
-struct Commits(Arc<Mutex<BTreeMap<String, Vec<Committed>>>>);
+struct Commits {
+    committed: Arc<Mutex<BTreeMap<String, Vec<Committed>>>>,
+    revoked: Arc<Mutex<BTreeMap<String, Vec<Revoked>>>>,
+}
 
 impl Commits {
     /// The process-wide instance, installed as the global subscriber's only layer.
@@ -133,12 +143,22 @@ impl Commits {
 
     /// The transactions of agent type `name` committed so far.
     fn of(&self, name: &str) -> Vec<Committed> {
-        self.0
+        self.committed
             .lock()
             .unwrap()
             .get(name)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The revocations of agent type `name` that node `node_id` logged so far.
+    fn revoked(&self, name: &str, node_id: &str) -> Vec<Revoked> {
+        let map = self.revoked.lock().unwrap();
+        let all = map.get(name).map(Vec::as_slice).unwrap_or_default();
+        all.iter()
+            .filter(|r| r.node_id == node_id)
+            .cloned()
+            .collect()
     }
 }
 
@@ -147,13 +167,17 @@ impl Commits {
 struct LogLine {
     message: String,
     agent_type: Option<String>,
+    node_id: Option<String>,
     committed: Committed,
+    dropped: u64,
 }
 
 impl Visit for LogLine {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "agent_type" {
-            self.agent_type = Some(value.to_owned());
+        match field.name() {
+            "agent_type" => self.agent_type = Some(value.to_owned()),
+            "node_id" => self.node_id = Some(value.to_owned()),
+            _ => {}
         }
     }
 
@@ -161,13 +185,16 @@ impl Visit for LogLine {
         match field.name() {
             "commands" => self.committed.commands = value,
             "dead" => self.committed.dead = value,
+            "open_batch_commands_dropped" => self.dropped = value,
             _ => {}
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "node_id" => self.node_id = Some(format!("{value:?}").trim_matches('"').to_owned()),
+            _ => {}
         }
     }
 }
@@ -176,12 +203,23 @@ impl<S: tracing::Subscriber> Layer<S> for Commits {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let mut line = LogLine::default();
         event.record(&mut line);
-        if line.message != "transaction committed" {
-            return;
+        match line.message.as_str() {
+            "transaction committed" => {
+                let agent_type = line.agent_type.expect("committed line without agent_type");
+                let mut map = self.committed.lock().unwrap();
+                map.entry(agent_type).or_default().push(line.committed);
+            }
+            "partitions revoked" => {
+                let agent_type = line.agent_type.expect("revoked line without agent_type");
+                let node_id = line.node_id.expect("revoked line without node_id");
+                let mut map = self.revoked.lock().unwrap();
+                map.entry(agent_type).or_default().push(Revoked {
+                    node_id,
+                    dropped: line.dropped,
+                });
+            }
+            _ => {}
         }
-        let agent_type = line.agent_type.expect("committed line without agent_type");
-        let mut map = self.0.lock().unwrap();
-        map.entry(agent_type).or_default().push(line.committed);
     }
 }
 
@@ -333,42 +371,75 @@ async fn misplaced_command_shares_its_batch_transaction() {
 #[tokio::test]
 async fn revoked_batch_is_processed_once_by_the_new_owner() {
     const AGENTS: usize = 40;
-    const COMMANDS: usize = 400;
+    /// Commands sent before node 2 starts, and after node 1's revocation.
+    const ROUND: usize = 100;
+    /// Upper bound on the commands sent while waiting for the revocation.
+    const MAX_COMMANDS: usize = 20_000;
+    /// Batches close when full, long before their wait runs out, so a
+    /// partition nearly always has an open batch when it is revoked.
+    const REVOKE_BATCH: BatchOptions = BatchOptions {
+        max_commands: 16,
+        max_wait: Duration::from_secs(2),
+    };
+    let commits = Commits::global();
     let (cfg, name, client) = setup("batch-revoke").await;
+    let start = |node_id| {
+        let opts = AgentOptions::new(PARTITIONS).batch(REVOKE_BATCH);
+        start_with::<Counter>(&cfg, &name, node_id, opts, None)
+    };
     let mut reference: BTreeMap<String, AgentHarness<Counter>> = BTreeMap::new();
-    let node1 = start(&cfg, &name, "node-1");
+    let node1 = start("node-1");
     let mut node2 = None;
-    for n in 0..COMMANDS {
-        if n == COMMANDS / 4 {
-            // Joins while commands keep arriving: partitions move under
-            // batches being collected and committed.
-            node2 = Some(start(&cfg, &name, "node-2"));
+    let mut revoked_at = None;
+    let mut sent = 0;
+    // Commands keep arriving until node 1 has given partitions to node 2
+    // and for a round after: partitions move under batches being collected
+    // and committed.
+    while revoked_at.is_none_or(|at| sent < at + ROUND) {
+        if sent == ROUND {
+            // Node 1 holds every partition before node 2 starts; started
+            // together, node 2 may join the group first and node 1 never
+            // loses a partition.
+            assert_eq!(client.outputs::<Output>(ROUND, T).await.len(), ROUND);
+            node2 = Some(start("node-2"));
         }
-        let agent = format!("acct-{}", n % AGENTS);
+        if revoked_at.is_none() && !commits.revoked(&name, "node-1").is_empty() {
+            revoked_at = Some(sent);
+        }
+        assert!(
+            sent < MAX_COMMANDS,
+            "node 1 revoked nothing after {sent} commands"
+        );
+        let agent = format!("acct-{}", sent % AGENTS);
         let cmd = Cmd::Add {
-            amount: (n % 7) as i64 + 1,
+            amount: (sent % 7) as i64 + 1,
         };
         client.send_json(&agent, &cmd).await;
         reference
             .entry(agent.clone())
             .or_insert_with(|| AgentHarness::new(&agent))
             .send(cmd);
+        sent += 1;
     }
-    assert_eq!(client.outputs::<Output>(COMMANDS, T).await.len(), COMMANDS);
+    assert_eq!(client.outputs::<Output>(sent, T).await.len(), sent);
+    // Read before the nodes stop: stopping revokes every partition.
+    let revoked = commits.revoked(&name, "node-1");
     node1.stop().await;
     node2.expect("node 2 started").stop().await;
 
     assert_history_clean(&cfg, &name).await;
     let (count, finals) = final_values(&cfg, &name).await;
-    assert_eq!(
-        count, COMMANDS,
-        "an output is missing or was committed twice"
-    );
+    assert_eq!(count, sent, "an output is missing or was committed twice");
     let expected: BTreeMap<String, i64> = reference
         .iter()
         .map(|(a, h)| (a.clone(), h.state().value))
         .collect();
     assert_eq!(finals, expected);
+    eprintln!("{sent} commands; node 1 revocations while sending: {revoked:?}");
+    assert!(
+        revoked.iter().any(|r| r.dropped > 0),
+        "no revocation dropped an open batch: {revoked:?}"
+    );
 }
 
 #[tokio::test]
