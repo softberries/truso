@@ -53,11 +53,10 @@ const KILLS: usize = 6;
 /// until it expires. 6 s is the broker's default minimum.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long, beyond the session timeout, a partition may take to answer a
-/// probe sent at a kill. The planned value, not yet tightened: measured
-/// takeovers reached 10.75 s beyond the session timeout, because a node
-/// opens the partitions it is given one after another (see
-/// `docs/notes/m1.md`), so this bound fails on some runs.
-const TAKEOVER_BOUND: Duration = Duration::from_secs(10);
+/// probe sent at a kill: the next whole second above twice the worst value
+/// measured (2.16 s over four full runs on one machine, see
+/// `docs/notes/m1.md`).
+const TAKEOVER_BOUND: Duration = Duration::from_secs(5);
 /// Store used unless `TRUSO_STORE` names another (decision 027).
 const DEFAULT_STORE: &str = "redb";
 /// The stream lasts this long per kill, so that each kill, the takeover after
