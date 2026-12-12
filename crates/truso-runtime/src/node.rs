@@ -98,7 +98,7 @@ pub struct NodeBuilder {
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
     state_dir: Option<PathBuf>,
-    store_kind: StoreKind,
+    store_kind: Option<StoreKind>,
     store_factory: Option<StoreFactory>,
 }
 
@@ -148,11 +148,13 @@ impl NodeBuilder {
         self
     }
 
-    /// Sets the kind of the local state stores; defaults to
-    /// [`StoreKind::Memory`], which keeps nothing across a restart, so each
-    /// takeover replays the whole journal partition.
+    /// Sets the kind of the local state stores. Defaults to
+    /// [`StoreKind::Redb`] if a [state directory](NodeBuilder::state_dir) is
+    /// set (in a build without the `redb` feature, to [`StoreKind::Memory`]),
+    /// else to [`StoreKind::Memory`], which keeps nothing across a restart,
+    /// so each takeover replays the whole journal partition.
     pub fn store(mut self, kind: StoreKind) -> Self {
-        self.store_kind = kind;
+        self.store_kind = Some(kind);
         self
     }
 
@@ -200,7 +202,10 @@ impl NodeBuilder {
                 )));
             }
         }
-        let (kind, state_dir) = (self.store_kind, self.state_dir);
+        let state_dir = self.state_dir;
+        let kind = self
+            .store_kind
+            .unwrap_or_else(|| default_store(state_dir.is_some()));
         let store = self.store_factory.unwrap_or_else(|| {
             Arc::new(move |name: &str, partition: i32| {
                 let dir = state_dir
@@ -219,6 +224,17 @@ impl NodeBuilder {
             store,
         })
     }
+}
+
+/// The store kind used when none is named: redb with a state directory
+/// (decision 027), the in-memory store without one.
+fn default_store(has_state_dir: bool) -> StoreKind {
+    #[cfg(feature = "redb")]
+    if has_state_dir {
+        return StoreKind::Redb;
+    }
+    let _ = has_state_dir;
+    StoreKind::Memory
 }
 
 /// A Truso node: runs the processing loop of every registered agent type.
@@ -243,7 +259,7 @@ impl Node {
             llm: None,
             agents: Vec::new(),
             state_dir: None,
-            store_kind: StoreKind::default(),
+            store_kind: None,
             store_factory: None,
         }
     }
@@ -376,5 +392,37 @@ mod tests {
             .register::<Counter>(AgentOptions::new(1).name("counter"))
             .build();
         assert!(matches!(twice, Err(RuntimeError::Config(_))));
+    }
+
+    #[test]
+    fn store_defaults_to_redb_with_a_state_dir_else_memory() {
+        let build = |b: NodeBuilder| {
+            b.kafka(kafka())
+                .register::<Counter>(AgentOptions::new(1))
+                .build()
+                .unwrap()
+        };
+        // No directory: the in-memory store (a disk store would fail without one).
+        let memory = build(Node::builder());
+        assert!((memory.store)("counter", 0).is_ok());
+
+        let dir = std::env::temp_dir().join(format!("truso-node-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disk = build(Node::builder().state_dir(&dir));
+        drop((disk.store)("counter", 0).unwrap());
+        let files = std::fs::read_dir(dir.join("counter").join("0")).map(|d| d.count());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            files.is_ok_and(|n| n > 0),
+            "no redb store in the state directory"
+        );
+
+        // A named store wins over the default.
+        let named = build(Node::builder().state_dir(&dir).store(StoreKind::Memory));
+        assert!((named.store)("counter", 0).is_ok());
+        assert!(
+            !dir.exists(),
+            "the in-memory store wrote to the state directory"
+        );
     }
 }
