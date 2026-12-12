@@ -1,6 +1,7 @@
 //! Several nodes sharing an agent type, in one process, against a real Apache
 //! Kafka broker: partitions spread and move as nodes join and leave, and a
-//! node that loses a partition cancels the partition's running LLM calls.
+//! node that loses a partition cancels the partition's running LLM calls, and
+//! the cluster topic maps each partition to its node.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -19,7 +20,7 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Kind, LlmRequest};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
-use truso_journal::{JournalReader, KafkaConfig, ensure_topics, headers};
+use truso_journal::{ClusterMap, JournalReader, KafkaConfig, ensure_topics, headers};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture};
 
@@ -399,4 +400,115 @@ async fn revoked_partition_cancels_its_llm_calls() {
         .await
         .unwrap()
         .assert_clean();
+}
+
+/// The owners the cluster topic holds for agent type `name`, by partition,
+/// as (node id, address). The topic is shared by every test, so entries of
+/// other agent types are left out.
+async fn owners_of(cfg: &KafkaConfig, name: &str) -> BTreeMap<i32, (String, String)> {
+    ClusterMap::load(cfg)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|((n, _), _)| n == name)
+        .map(|((_, p), o)| (p, (o.node_id, o.address)))
+        .collect()
+}
+
+/// Polls the cluster topic every 200 ms until `done` holds for the owners of
+/// `name`, for at most `limit`; returns the owners last read.
+async fn owners_until(
+    cfg: &KafkaConfig,
+    name: &str,
+    limit: Duration,
+    done: impl Fn(&BTreeMap<i32, (String, String)>) -> bool,
+) -> Result<BTreeMap<i32, (String, String)>, BTreeMap<i32, (String, String)>> {
+    let polled = timeout(limit, async {
+        loop {
+            let owners = owners_of(cfg, name).await;
+            if done(&owners) {
+                return owners;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    match polled {
+        Ok(owners) => Ok(owners),
+        Err(_) => Err(owners_of(cfg, name).await),
+    }
+}
+
+/// Starts node `node_id` advertising `address`, running the counter as `name`.
+fn start_advertising(cfg: &KafkaConfig, name: &str, node_id: &str, address: &str) -> Running {
+    let node = Node::builder()
+        .kafka(cfg.clone())
+        .node_id(node_id)
+        .advertise(address)
+        .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+#[tokio::test]
+async fn map_lists_every_partition_after_start() {
+    let (cfg, name, _client) = setup("cluster-map").await;
+    let ids = ["node-1", "node-2", "node-3"];
+    let nodes: Vec<_> = ids
+        .iter()
+        .map(|id| start_advertising(&cfg, &name, id, &format!("http://{id}:7000")))
+        .collect();
+
+    // Each node publishes its partitions as it opens them; the map settles
+    // once every partition is listed and each of the three nodes owns one.
+    let all_nodes_listed = |owners: &BTreeMap<i32, (String, String)>| {
+        owners.len() == PARTITIONS as usize
+            && ids
+                .iter()
+                .all(|id| owners.values().any(|(node, _)| node == id))
+    };
+    let owners = owners_until(&cfg, &name, T, all_nodes_listed)
+        .await
+        .unwrap_or_else(|last| panic!("map did not list every partition and node: {last:?}"));
+    assert_eq!(
+        owners.keys().copied().collect::<Vec<_>>(),
+        (0..PARTITIONS).collect::<Vec<_>>()
+    );
+    for (node, address) in owners.values() {
+        assert_eq!(address, &format!("http://{node}:7000"));
+    }
+    for node in nodes {
+        stopped(node.request_stop()).await;
+    }
+}
+
+#[tokio::test]
+async fn map_converges_after_a_node_stops() {
+    let (cfg, name, _client) = setup("cluster-converge").await;
+    let node1 = start_advertising(&cfg, &name, "node-1", "http://node-1:7000");
+    let node2 = start_advertising(&cfg, &name, "node-2", "http://node-2:7000");
+    let both_listed = |owners: &BTreeMap<i32, (String, String)>| {
+        owners.len() == PARTITIONS as usize
+            && ["node-1", "node-2"]
+                .iter()
+                .all(|id| owners.values().any(|(node, _)| node == id))
+    };
+    owners_until(&cfg, &name, T, both_listed)
+        .await
+        .unwrap_or_else(|last| panic!("map did not list both nodes: {last:?}"));
+
+    // Nothing is published when node 1 leaves; node 2 overwrites the entries
+    // of the partitions it takes over.
+    stopped(node1.request_stop()).await;
+    let only_node2 = |owners: &BTreeMap<i32, (String, String)>| {
+        owners.len() == PARTITIONS as usize && owners.values().all(|(node, _)| node == "node-2")
+    };
+    let owners = owners_until(&cfg, &name, Duration::from_secs(20), only_node2).await;
+    assert!(owners.is_ok(), "stale entries stayed: {owners:?}");
+    stopped(node2.request_stop()).await;
 }

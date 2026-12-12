@@ -79,6 +79,8 @@ async fn counter_node(prefix: &str) -> (KafkaConfig, String, Running) {
     ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
     let node = Node::builder()
         .kafka(cfg.clone())
+        .node_id("cli-node")
+        .advertise("127.0.0.1:7000")
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
         .build()
         .unwrap();
@@ -286,4 +288,35 @@ async fn dead_for_unknown_agent_type_is_a_runtime_error() {
     let out = truso(&k.config(), &["dead", "no-such-type"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("no-such-type"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn owners_prints_the_node_of_each_partition_sorted() {
+    let (cfg, name, node) = counter_node("cli-owners").await;
+    let expected: String = (0..PARTITIONS)
+        .map(|p| format!("{p}  cli-node  127.0.0.1:7000\n"))
+        .collect();
+    // The node publishes as it opens each partition: poll until all are there.
+    let printed = timeout(T, async {
+        loop {
+            let out = truso(&cfg, &["owners", &name]).await;
+            assert!(out.status.success(), "stderr: {}", stderr(&out));
+            if stdout(&out).lines().count() == PARTITIONS as usize {
+                return stdout(&out);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("owners never listed every partition");
+    assert_eq!(printed, expected);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn owners_for_unknown_agent_type_is_a_runtime_error() {
+    let k = kafka().await;
+    let out = truso(&k.config(), &["owners", &k.unique_name("cli-no-such")]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("agent type"), "{}", stderr(&out));
 }

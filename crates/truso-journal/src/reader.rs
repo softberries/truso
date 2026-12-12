@@ -163,7 +163,7 @@ impl JournalReader {
 /// to the end, decoding each with `decode`. The end is the last stable offset
 /// (`read_committed`), signalled by partition EOF. Fails if `from_offset` is
 /// not in the partition's log.
-async fn read_to_end<T>(
+pub(crate) async fn read_to_end<T>(
     cfg: &KafkaConfig,
     name: &str,
     topic: &str,

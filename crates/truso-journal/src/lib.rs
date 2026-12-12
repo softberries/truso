@@ -1,9 +1,11 @@
 //! Kafka journal for Truso: topics, transactional writer, command consumer,
-//! journal reader, command producer, outputs tail and dead-letter records.
+//! journal reader, command producer, outputs tail, dead-letter records and
+//! the cluster map of partition owners.
 //!
 //! This is the only crate in the workspace that depends on `rdkafka`; no
 //! `rdkafka` type appears in its public API.
 
+mod cluster;
 mod config;
 mod consumer;
 mod dead;
@@ -14,6 +16,7 @@ mod reader;
 mod topics;
 mod writer;
 
+pub use cluster::{CLUSTER_TOPIC, ClusterMap, ClusterPublisher, Owner};
 pub use config::KafkaConfig;
 pub use consumer::{CommandConsumer, CommandRecord, ConsumerEvent, GroupMetadata};
 pub use dead::{DeadReason, DeadRecord};
@@ -21,7 +24,7 @@ pub use error::JournalError;
 pub use outputs::{OutputMessage, OutputTail};
 pub use producer::{CommandProducer, partition_for};
 pub use reader::JournalReader;
-pub use topics::{TopicSet, ensure_topics, partition_count};
+pub use topics::{TopicSet, ensure_cluster_topic, ensure_topics, partition_count};
 pub use writer::{CommitInfo, TxnWriter};
 
 /// Kafka header names and well-known values of command and output records.

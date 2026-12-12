@@ -20,8 +20,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_core::{Envelope, Kind};
 use truso_journal::{
-    CommandProducer, DeadRecord, JournalReader, KafkaConfig, OutputMessage, OutputTail, headers,
-    partition_count, partition_for,
+    ClusterMap, CommandProducer, DeadRecord, JournalReader, KafkaConfig, OutputMessage, OutputTail,
+    Owner, headers, partition_count, partition_for,
 };
 
 /// Poke at a locally running Truso node: send commands, follow outputs, print journals.
@@ -84,6 +84,14 @@ enum Command {
     /// Print the commands records the node could not process (the dead-letter
     /// topic), one line per record.
     Dead {
+        /// Agent type.
+        r#type: String,
+    },
+    /// Print which node owns each partition of an agent type, as the nodes
+    /// published it: one `partition  node_id  address` line per partition,
+    /// sorted by partition. A hint: a dead node stays listed until its
+    /// partition is taken over.
+    Owners {
         /// Agent type.
         r#type: String,
     },
@@ -155,6 +163,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             json,
         } => journal(&cfg, &r#type, &agent_id, json).await,
         Command::Dead { r#type } => dead(&cfg, &r#type).await,
+        Command::Owners { r#type } => owners(&cfg, &r#type).await,
     }
 }
 
@@ -261,6 +270,34 @@ async fn dead(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
         writeln!(out, "{}", dead_line(rec))?;
     }
     Ok(())
+}
+
+async fn owners(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
+    partition_count(cfg, name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let map = ClusterMap::load(cfg).await?;
+    let mut owned: Vec<_> = map
+        .into_iter()
+        .filter(|((n, _), _)| n == name)
+        .map(|((_, p), owner)| (p, owner))
+        .collect();
+    owned.sort_by_key(|(p, _)| *p);
+    let mut out = io::stdout().lock();
+    for (p, owner) in &owned {
+        writeln!(out, "{}", owner_line(*p, owner))?;
+    }
+    Ok(())
+}
+
+/// `<partition>  <node id>  <address>`, with `-` for an empty address.
+fn owner_line(partition: i32, owner: &Owner) -> String {
+    let address = if owner.address.is_empty() {
+        "-"
+    } else {
+        &owner.address
+    };
+    format!("{partition}  {}  {address}", owner.node_id)
 }
 
 /// `partition=<p> offset=<o> reason=<reason> key=<"key"|none> payload=<n> bytes`,
@@ -424,6 +461,18 @@ mod tests {
         env.reason = None;
         assert!(!journal_line(&env).unwrap().contains("reason"));
         assert!(journal_json(&env).unwrap()["reason"].is_null());
+    }
+
+    #[test]
+    fn owner_line_prints_a_dash_for_an_empty_address() {
+        let mut owner = Owner {
+            node_id: "n-1".into(),
+            address: "10.0.0.1:7000".into(),
+            since_ms: 0,
+        };
+        assert_eq!(owner_line(3, &owner), "3  n-1  10.0.0.1:7000");
+        owner.address.clear();
+        assert_eq!(owner_line(3, &owner), "3  n-1  -");
     }
 
     #[test]

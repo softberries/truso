@@ -93,6 +93,7 @@ struct Registration {
 pub struct NodeBuilder {
     kafka: Option<KafkaConfig>,
     node_id: Option<String>,
+    advertise: String,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
@@ -113,6 +114,14 @@ impl NodeBuilder {
     /// own, including several nodes in one process.
     pub fn node_id(mut self, id: impl Into<String>) -> Self {
         self.node_id = Some(id.into());
+        self
+    }
+
+    /// Sets the address the node publishes with each partition it owns, on
+    /// the `truso.cluster` topic, for readers that look an agent's owner up;
+    /// defaults to empty. Truso does not interpret it.
+    pub fn advertise(mut self, address: impl Into<String>) -> Self {
+        self.advertise = address.into();
         self
     }
 
@@ -203,6 +212,7 @@ impl NodeBuilder {
         Ok(Node {
             kafka,
             node_id: self.node_id.unwrap_or_else(default_node_id),
+            advertise: self.advertise,
             clock: self.clock,
             llm: self.llm,
             agents: self.agents,
@@ -215,6 +225,7 @@ impl NodeBuilder {
 pub struct Node {
     kafka: KafkaConfig,
     node_id: String,
+    advertise: String,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
     agents: Vec<Registration>,
@@ -227,6 +238,7 @@ impl Node {
         NodeBuilder {
             kafka: None,
             node_id: None,
+            advertise: String::new(),
             clock: Arc::new(SystemClock::new()),
             llm: None,
             agents: Vec::new(),
@@ -247,6 +259,7 @@ impl Node {
             let config = RunnerConfig {
                 kafka: self.kafka.clone(),
                 node_id: self.node_id.clone(),
+                advertise: self.advertise.clone(),
                 name: a.name,
                 partitions: a.partitions,
                 batch: a.batch,

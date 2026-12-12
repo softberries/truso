@@ -13,8 +13,9 @@ use truso_core::{
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
-    CommandConsumer, CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord,
-    JournalError, KafkaConfig, TxnWriter, ensure_topics, headers, partition_for,
+    ClusterPublisher, CommandConsumer, CommandRecord, CommitInfo, ConsumerEvent, DeadReason,
+    DeadRecord, JournalError, KafkaConfig, Owner, TxnWriter, ensure_cluster_topic, ensure_topics,
+    headers, partition_for,
 };
 
 use crate::RuntimeError;
@@ -35,8 +36,10 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 pub(crate) struct RunnerConfig {
     /// Kafka connection.
     pub kafka: KafkaConfig,
-    /// Id of the node, for logs.
+    /// Id of the node, for logs and the cluster map.
     pub node_id: String,
+    /// Address the node publishes as the owner of its partitions; may be empty.
+    pub advertise: String,
     /// Agent type name: the `<name>` in topic names.
     pub name: String,
     /// Partition count of the agent type's topics.
@@ -126,6 +129,8 @@ pub(crate) struct Runner<A: Agent, W = TxnWriter> {
     fenced: HashSet<i32>,
     /// Executes the effects of committed steps.
     dispatcher: Dispatcher,
+    /// Publishes this node as the owner of each partition it opens.
+    publisher: ClusterPublisher,
 }
 
 impl<A: Agent> Runner<A> {
@@ -138,6 +143,7 @@ impl<A: Agent> Runner<A> {
             self.config.name.as_str(),
         );
         let topics = ensure_topics(cfg, name, self.config.partitions).await?;
+        ensure_cluster_topic(cfg).await?;
         tracing::info!(node_id, agent_type = name, ?topics, "topics ensured");
         let consumer = CommandConsumer::new(cfg, name)?;
         tracing::info!(
@@ -223,6 +229,7 @@ impl<A: Agent> Runner<A> {
                 for (agent_id, effect) in pending {
                     self.hand_off(&agent_id, p, effect);
                 }
+                publish_owner(&self.publisher, &self.config, p).await;
                 Ok(())
             }
             Err(RuntimeError::Journal(JournalError::Fenced)) => {
@@ -243,11 +250,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &config.name,
             config.llm.clone(),
         )?;
+        let publisher = ClusterPublisher::new(&config.kafka)?;
         Ok(Runner {
             config,
             parts: HashMap::new(),
             fenced: HashSet::new(),
             dispatcher,
+            publisher,
         })
     }
 
@@ -550,6 +559,26 @@ fn route(open: bool, fenced: bool) -> Route {
         (_, true) => Route::SkipFenced,
         (true, false) => Route::Process,
         (false, false) => Route::SkipNotOwned,
+    }
+}
+
+/// Announces this node as the owner of partition `p` on the cluster topic. A
+/// failure is logged and does not stop the node: the entry is a hint, and the
+/// next open of a partition publishes again.
+async fn publish_owner(publisher: &ClusterPublisher, c: &RunnerConfig, p: i32) {
+    let owner = Owner {
+        node_id: c.node_id.clone(),
+        address: c.advertise.clone(),
+        since_ms: c.clock.now().as_millis(),
+    };
+    if let Err(e) = publisher.publish(&c.name, p, &owner).await {
+        tracing::warn!(
+            node_id = c.node_id,
+            agent_type = c.name,
+            partition = p,
+            error = %e,
+            "could not publish the partition owner; retrying at the next partition open"
+        );
     }
 }
 
@@ -891,6 +920,7 @@ mod tests {
                 overrides: Vec::new(),
             },
             node_id: "node-1".into(),
+            advertise: String::new(),
             name: "t".into(),
             partitions: PARTS,
             batch: BatchOptions::default(),

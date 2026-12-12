@@ -8,6 +8,7 @@ use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::types::RDKafkaRespErr;
 
 use crate::JournalError;
+use crate::cluster::CLUSTER_TOPIC;
 use crate::config::KafkaConfig;
 use crate::error::{blocking, kafka};
 
@@ -48,8 +49,8 @@ impl TopicSet {
     }
 
     /// Each topic with the configuration it is created with, in declaration order.
-    fn specs(&self) -> [(&str, &'static [(&'static str, &'static str)]); 6] {
-        [
+    fn specs(&self) -> Vec<TopicSpec<'_>> {
+        vec![
             (&self.commands, COMMANDS_CONFIG),
             (&self.journal, JOURNAL_CONFIG),
             (&self.snapshots, COMPACTED_CONFIG),
@@ -59,6 +60,12 @@ impl TopicSet {
         ]
     }
 }
+
+/// A topic with the configuration it is created with.
+type TopicSpec<'a> = (&'a str, &'static [(&'static str, &'static str)]);
+
+/// Configuration of the cluster topic: compacted, so it keeps the last owner of each partition.
+const CLUSTER_CONFIG: &[(&str, &str)] = &[("cleanup.policy", "compact")];
 
 /// Configuration of the commands topic.
 const COMMANDS_CONFIG: &[(&str, &str)] = &[
@@ -103,6 +110,26 @@ pub async fn ensure_topics(
         )));
     }
     let topics = TopicSet::new(name);
+    ensure_specs(cfg, &topics.specs(), partitions, Some(&topics.journal)).await?;
+    Ok(topics)
+}
+
+/// Creates the cluster topic `truso.cluster` (compacted, one partition), or
+/// accepts it if it exists with the same partition count and `cleanup.policy`.
+///
+/// Fails with [`JournalError::TopicMismatch`] otherwise.
+pub async fn ensure_cluster_topic(cfg: &KafkaConfig) -> Result<(), JournalError> {
+    ensure_specs(cfg, &[(CLUSTER_TOPIC, CLUSTER_CONFIG)], 1, None).await
+}
+
+/// Creates `specs` with `partitions` partitions each and verifies the topics
+/// that already existed; `journal` names the one whose retention is verified too.
+async fn ensure_specs(
+    cfg: &KafkaConfig,
+    specs: &[TopicSpec<'_>],
+    partitions: i32,
+    journal: Option<&str>,
+) -> Result<(), JournalError> {
     let admin: AdminClient<DefaultClientContext> = cfg.client_config().create().map_err(kafka)?;
 
     let brokers = {
@@ -120,7 +147,6 @@ pub async fn ensure_topics(
     };
     let replication = if brokers == 1 { 1 } else { 3 };
 
-    let specs = topics.specs();
     let requests: Vec<NewTopic<'_>> = specs
         .iter()
         .map(|(topic, configs)| {
@@ -143,7 +169,7 @@ pub async fn ensure_topics(
     }
 
     let deadline = Instant::now() + CREATE_PROPAGATION;
-    for (topic, _) in specs {
+    for &(topic, _) in specs {
         let actual = loop {
             match topic_partitions(cfg, topic).await? {
                 Some(n) => break n,
@@ -168,12 +194,12 @@ pub async fn ensure_topics(
     }
 
     let existing: Vec<_> = specs
-        .into_iter()
+        .iter()
         .filter(|(topic, _)| existing.iter().any(|e| e == topic))
         .collect();
     if existing.is_empty() {
         // The client refuses a describe request with no resources.
-        return Ok(topics);
+        return Ok(());
     }
     let resources: Vec<_> = existing
         .iter()
@@ -183,10 +209,10 @@ pub async fn ensure_topics(
         .describe_configs(&resources, &opts)
         .await
         .map_err(kafka)?;
-    for ((topic, configs), result) in existing.into_iter().zip(described) {
+    for (&&(topic, configs), result) in existing.iter().zip(described) {
         let resource = result
             .map_err(|code| JournalError::Fatal(format!("describe topic {topic}: {code}")))?;
-        let keys = if topic == topics.journal {
+        let keys = if journal == Some(topic) {
             [VERIFIED_KEYS, VERIFIED_JOURNAL_KEYS].concat()
         } else {
             VERIFIED_KEYS.to_vec()
@@ -211,7 +237,7 @@ pub async fn ensure_topics(
             }
         }
     }
-    Ok(topics)
+    Ok(())
 }
 
 /// Partition count of an existing agent type's topics (read from its
