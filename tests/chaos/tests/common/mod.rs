@@ -94,16 +94,17 @@ pub fn last_values(outs: &[OutputMessage]) -> BTreeMap<String, i64> {
     last.into_iter().map(|(a, (_, v))| (a, v)).collect()
 }
 
-/// Whether `TRUSO_STORE` (inherited by the nodes) names a disk store.
-pub fn disk_store() -> bool {
-    std::env::var("TRUSO_STORE").is_ok_and(|s| s != "memory")
+/// The state store the nodes use: `TRUSO_STORE` if set, else `default`.
+/// Nodes inherit `TRUSO_STORE` from the test unless it passes its own.
+pub fn store(default: &str) -> String {
+    std::env::var("TRUSO_STORE").unwrap_or_else(|_| default.to_owned())
 }
 
 /// With a disk store, checks that the nodes created a store per partition
 /// of agent type `name` in `state_dir`, so a run that silently fell back to
-/// memory does not pass.
-pub fn assert_store_used(state_dir: &str, name: &str) {
-    if disk_store() {
+/// memory does not pass. `store` is the kind the nodes were given.
+pub fn assert_store_used(store: &str, state_dir: &str, name: &str) {
+    if store != "memory" {
         let dir = Path::new(state_dir).join(name);
         let partitions = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("no state directory {}: {e}", dir.display()))
@@ -119,9 +120,10 @@ const STORE_WIPED: &str = "store wiped";
 /// restarted node trusted the store its previous run left, whatever point it
 /// was killed at. Stores are written atomically and durably, so a wipe here
 /// is a bug. Together with [`assert_store_used`], this shows the restarts
-/// recovered from the store rather than from the whole journal.
-pub fn assert_store_trusted(cluster: &ProcessCluster) {
-    if !disk_store() {
+/// recovered from the store rather than from the whole journal. `store` is
+/// the kind the nodes were given.
+pub fn assert_store_trusted(store: &str, cluster: &ProcessCluster) {
+    if store == "memory" {
         return;
     }
     let logs = std::fs::read_dir(cluster.log_dir()).expect("read node log directory");

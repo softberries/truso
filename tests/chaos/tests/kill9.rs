@@ -9,17 +9,20 @@
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, last_values,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka,
+    last_values, store,
 };
 use counter::Cmd;
+use rng::Rng;
 use tokio::sync::Mutex;
 use truso_journal::{KafkaConfig, ensure_topics};
 use truso_testkit::{CommandClient, JournalChecker, ProcessCluster};
 
 mod common;
+mod rng;
 
 const AGENTS: usize = 50;
 /// Commands of the random-point test. Few enough that kills spread over the
@@ -104,49 +107,6 @@ fn committed_lines(log: &str, name: &str) -> Vec<usize> {
                 .unwrap_or_else(|| panic!("no outputs field in {l:?}"))
         })
         .collect()
-}
-
-/// A small seeded PRNG (xorshift64*), so a failing run can be replayed.
-struct Rng {
-    state: u64,
-    /// The seed this generator started from.
-    seed: u64,
-}
-
-impl Rng {
-    /// Seeded from `TRUSO_CHAOS_SEED`, else from the clock; prints the seed.
-    fn new(test: &str) -> Rng {
-        let seed = std::env::var("TRUSO_CHAOS_SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos() as u64
-            });
-        eprintln!("{test}: TRUSO_CHAOS_SEED={seed}");
-        Rng::from_seed(seed)
-    }
-
-    fn from_seed(seed: u64) -> Rng {
-        Rng {
-            state: seed | 1,
-            seed,
-        }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        self.state.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    /// Uniform in `lo..hi`.
-    fn range(&mut self, lo: u64, hi: u64) -> u64 {
-        lo + self.next() % (hi - lo)
-    }
 }
 
 /// Sends `Add` to `agent` and records it in `model`.
@@ -239,8 +199,8 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
         .await;
 
     assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
-    assert_store_used(&state, &names.counter);
-    assert_store_trusted(&cluster);
+    assert_store_used(&store("memory"), &state, &names.counter);
+    assert_store_trusted(&store("memory"), &cluster);
     eprintln!(
         "kill9_at_random_points: {} commands, {} kills, {:.1} s",
         COMMANDS + 1,
@@ -329,8 +289,8 @@ async fn kill_at_every_fail_point() {
             add(&client, &mut model, "fp-agent-0", 1).await;
             outputs.wait_for(sent + 1, &spec).await;
             assert_counter_history(&cfg, &names.counter, &model, sent + 1).await;
-            assert_store_used(&state, &names.counter);
-            assert_store_trusted(&cluster);
+            assert_store_used(&store("memory"), &state, &names.counter);
+            assert_store_trusted(&store("memory"), &cluster);
         }
     }
     eprintln!(
@@ -400,8 +360,8 @@ async fn kill9_with_llm_calls_in_flight() {
         .await
         .unwrap()
         .assert_clean();
-    assert_store_used(&state, &names.echo);
-    assert_store_trusted(&cluster);
+    assert_store_used(&store("memory"), &state, &names.echo);
+    assert_store_trusted(&store("memory"), &cluster);
     eprintln!(
         "kill9_with_llm_calls_in_flight: {} asks, {KILLS} kills, {:.1} s",
         ASKS + 1,

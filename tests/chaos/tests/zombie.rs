@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, last_values,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka,
+    last_values, store,
 };
 use counter::Cmd;
 use truso_journal::ensure_topics;
@@ -286,9 +287,10 @@ async fn paused_owner_is_fenced_after_takeover() {
             _ => {}
         }
     }
-    assert_store_used(state_a, &counter);
-    assert_store_used(state_b, &counter);
-    assert_store_trusted(&cluster);
+    let store = store("memory");
+    assert_store_used(&store, state_a, &counter);
+    assert_store_used(&store, state_b, &counter);
+    assert_store_trusted(&store, &cluster);
     eprintln!(
         "paused_owner_is_fenced_after_takeover: held partition {held}, {:.1} s",
         started.elapsed().as_secs_f64()
