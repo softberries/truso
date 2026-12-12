@@ -402,14 +402,26 @@ async fn interleaved_stream_is_batched() {
     let warmup = PARTS as usize;
     assert_eq!(client.outputs::<Output>(warmup, T).await.len(), warmup);
 
-    // The stream: one command at a time, each sent once the last is
-    // acknowledged, to the agents in turn, so consecutive commands go to
-    // different partitions.
-    for n in 0..COMMANDS {
-        let agent = &agents[n % AGENTS];
-        let amount = (n % 7) as i64 + 1;
-        client.send_json(agent, &Cmd::Add { amount }).await;
-        sent.entry(agent).or_default().push(amount);
+    // The stream, in rounds: each round sends one command to an agent of
+    // every partition at once and waits for them to be acknowledged, so
+    // the commands of all partitions arrive interleaved, faster than one
+    // transaction per command would take them. Rounds are sequential, so
+    // each agent's commands are sent in order.
+    let client = Arc::new(client);
+    let mut by_partition: Vec<Vec<&str>> = vec![Vec::new(); PARTS as usize];
+    for agent in &agents {
+        by_partition[partition_for(agent, PARTS) as usize].push(agent);
+    }
+    for round in 0..COMMANDS / PARTS as usize {
+        let mut sends = tokio::task::JoinSet::new();
+        for agents in &by_partition {
+            let agent = agents[round % agents.len()];
+            let amount = (round % 7) as i64 + 1;
+            sent.entry(agent).or_default().push(amount);
+            let (client, agent) = (Arc::clone(&client), agent.to_owned());
+            sends.spawn(async move { client.send_json(&agent, &Cmd::Add { amount }).await });
+        }
+        sends.join_all().await;
     }
     let total = warmup + COMMANDS;
     let outs = client.outputs::<Output>(total, T).await;
