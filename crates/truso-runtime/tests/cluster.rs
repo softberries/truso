@@ -515,14 +515,17 @@ async fn map_converges_after_a_node_stops() {
     stopped(node2.request_stop()).await;
 }
 
-/// How long a gated store open waits for the others before giving up.
-/// Reached only when opens run one at a time.
-const GATE_WAIT: Duration = Duration::from_secs(2);
+/// How long the first gated store open waits for the others before the
+/// gate gives up. Reached only when opens run one at a time; well above the
+/// time a concurrent sibling takes to reach the gate (its writer is created
+/// first).
+const GATE_WAIT: Duration = Duration::from_secs(20);
 
 /// Counts the store opens of one node that are in flight at once. Each open
-/// waits until `want` opens have been in flight together, or [`GATE_WAIT`]
-/// has passed, so opens run one after another peak at 1 and concurrent ones
-/// reach `want`.
+/// waits until `want` opens have been in flight together. If an open waits
+/// [`GATE_WAIT`] in vain, the gate gives up and no later open waits, so
+/// opens run one after another peak at 1 (after one wait) and concurrent
+/// ones reach `want`.
 #[derive(Clone, Default)]
 struct OpenGate(Arc<(Mutex<GateCounts>, Condvar)>);
 
@@ -531,6 +534,7 @@ struct GateCounts {
     in_flight: usize,
     peak: usize,
     done: usize,
+    gave_up: bool,
 }
 
 impl OpenGate {
@@ -541,9 +545,13 @@ impl OpenGate {
         c.in_flight += 1;
         c.peak = c.peak.max(c.in_flight);
         changed.notify_all();
-        let (mut c, _) = changed
-            .wait_timeout_while(c, GATE_WAIT, |c| c.peak < want)
+        let (mut c, waited) = changed
+            .wait_timeout_while(c, GATE_WAIT, |c| c.peak < want && !c.gave_up)
             .unwrap();
+        if waited.timed_out() {
+            c.gave_up = true;
+            changed.notify_all();
+        }
         c.in_flight -= 1;
         c.done += 1;
         Ok(Box::new(MemoryStore::default()))
