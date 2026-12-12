@@ -259,6 +259,12 @@ impl TxnWriter {
         // ~105 of the ~115 ms of a one-command transaction. A failed delivery
         // is not reported here: the transaction then fails to commit, and
         // the commit's error says why.
+        //
+        // These awaits are bounded by the transaction timeout: for a
+        // producer with a `transactional.id`, librdkafka adjusts
+        // `message.timeout.ms` to `transaction.timeout.ms`, and refuses an
+        // explicit value above it (librdkafka CONFIGURATION.md), so every
+        // record's delivery report arrives, as success or error, within it.
         let pending = std::mem::take(&mut *self.deliveries());
         let mut journal = Vec::with_capacity(pending.len());
         for record in pending {
