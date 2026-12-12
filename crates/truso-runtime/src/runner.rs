@@ -18,7 +18,7 @@ use truso_journal::{
 };
 
 use crate::RuntimeError;
-use crate::batch::{BatchOptions, Disposition, collect, disposition};
+use crate::batch::{BatchOptions, Disposition, collect, disposition, next_event};
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
@@ -148,20 +148,10 @@ impl<A: Agent> Runner<A> {
         // The event that ended the last batch, handled before polling again.
         let mut carried: Option<ConsumerEvent> = None;
         loop {
-            let event = match carried.take() {
-                Some(event) => event,
-                None => {
-                    let stopped = async {
-                        // An error means the node is gone: stop as well.
-                        let _ = stop.wait_for(|s| *s).await;
-                    };
-                    tokio::select! {
-                        biased;
-                        () = stopped => break,
-                        event = consumer.next() => event?,
-                    }
-                }
+            let Some(event) = next_event(&mut &consumer, &mut carried, &mut stop).await else {
+                break;
             };
+            let event = event?;
             match event {
                 ConsumerEvent::Assigned(partitions) => {
                     tracing::info!(

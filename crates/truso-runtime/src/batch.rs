@@ -11,6 +11,7 @@ use std::future::Future;
 use std::str::FromStr;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use truso_journal::{CommandConsumer, CommandRecord, ConsumerEvent, JournalError};
 
 /// How many commands of one partition the runner commits in one transaction.
@@ -113,6 +114,34 @@ pub(crate) async fn collect(
     })
 }
 
+/// The runner's next event: the event carried from the last batch, else the
+/// next event of `src`. `None` once `stop` is true (or its sender is gone),
+/// checked before every event: under load spread over partitions almost
+/// every batch ends with a carried event, so a check only before polling
+/// would never be reached. A carried event is dropped on stop; a carried
+/// command is uncommitted, so the partition's next owner processes it.
+pub(crate) async fn next_event(
+    src: &mut impl EventSource,
+    carried: &mut Option<ConsumerEvent>,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Result<ConsumerEvent, JournalError>> {
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return None;
+    }
+    if let Some(event) = carried.take() {
+        return Some(Ok(event));
+    }
+    let stopped = async {
+        // An error means the node is gone: stop as well.
+        let _ = stop.wait_for(|s| *s).await;
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        event = src.next() => Some(event),
+    }
+}
+
 /// What the runner does with a [`Collected`] batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Disposition {
@@ -182,6 +211,48 @@ mod tests {
 
     fn offsets(c: &Collected) -> Vec<i64> {
         c.commands.iter().map(|r| r.offset).collect()
+    }
+
+    /// Commands of partitions 0, 1, 2 in turn: every batch ends with a
+    /// carried command of the next partition.
+    fn interleaved(n: i64) -> Script {
+        script((0..n).map(|o| ConsumerEvent::Command(cmd((o % 3) as i32, o / 3))))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_is_seen_while_events_are_carried() {
+        let (tx, mut stop) = watch::channel(false);
+        let mut src = interleaved(300);
+        let mut carried = None;
+        let mut batches = 0;
+        while let Some(event) = next_event(&mut src, &mut carried, &mut stop).await {
+            let ConsumerEvent::Command(first) = event.unwrap() else {
+                panic!("only commands are scripted");
+            };
+            let batch = collect(&mut src, first, &opts(16, 20)).await.unwrap();
+            assert!(
+                batch.carry.is_some(),
+                "interleaved batches end with a carry"
+            );
+            carried = batch.carry;
+            batches += 1;
+            if batches == 3 {
+                tx.send(true).unwrap();
+            }
+            assert!(batches < 50, "stop not seen after {batches} batches");
+        }
+        assert_eq!(batches, 3, "no batch is collected after stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carried_event_is_handled_before_polling() {
+        let (_tx, mut stop) = watch::channel(false);
+        let mut src = interleaved(2);
+        let mut carried = Some(ConsumerEvent::Assigned(vec![4]));
+        let first = next_event(&mut src, &mut carried, &mut stop).await;
+        assert_eq!(first.unwrap().unwrap(), ConsumerEvent::Assigned(vec![4]));
+        assert_eq!(carried, None);
+        assert_eq!(src.0.len(), 2, "nothing polled while an event was carried");
     }
 
     #[tokio::test(start_paused = true)]

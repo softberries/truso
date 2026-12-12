@@ -16,9 +16,9 @@
 //! application installs a recorder.
 //!
 //! Each owned partition has a local state store ([`StateStore`]), a cache of
-//! its journal: after each committed transaction, the changed agent's state,
-//! the journal offsets of its new records and the next journal offset to
-//! apply are written to it. Taking over a partition loads the store and
+//! its journal: after each committed transaction, the state of every agent
+//! the transaction changed, the journal offsets of their new records and the
+//! next journal offset to apply are written to it, in one write. Taking over a partition loads the store and
 //! replays only the journal from that offset on; a store that does not match
 //! the journal is wiped and rebuilt from the whole journal.
 //!
