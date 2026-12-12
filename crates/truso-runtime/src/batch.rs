@@ -74,11 +74,21 @@ pub(crate) trait EventSource {
     /// The next event; must be cancel safe, as [`next`] drops it when a
     /// batch's wait runs out or the node stops.
     fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, JournalError>> + Send;
+
+    /// A rebalance event already queued, without waiting; `None` if there
+    /// is none. Taking it does not reorder commands: rebalance events are
+    /// queued apart from them, and [`EventSource::next`] yields a queued
+    /// rebalance event before any command as well.
+    fn try_rebalance(&mut self) -> Option<ConsumerEvent>;
 }
 
 impl EventSource for &CommandConsumer {
     fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, JournalError>> + Send {
         CommandConsumer::next(self)
+    }
+
+    fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
+        CommandConsumer::try_rebalance(self)
     }
 }
 
@@ -207,9 +217,9 @@ impl Batches {
     }
 }
 
-/// What the runner handles next: a held event, a batch whose wait ran out
-/// (the earliest first), or the result of the next event of `src`, which
-/// may fill a batch. Waits for events no longer than until the earliest
+/// What the runner handles next: a rebalance event `src` already queued, a
+/// held event, a batch whose wait ran out (the earliest first), or the
+/// result of the next event of `src`, which may fill a batch. Waits for events no longer than until the earliest
 /// deadline of the open batches.
 ///
 /// `None` once `stop` is true (or its sender is gone), checked before every
@@ -224,6 +234,15 @@ pub(crate) async fn next(
     loop {
         if *stop.borrow() || stop.has_changed().is_err() {
             return None;
+        }
+        // A rebalance the consumer's last poll queued while a batch's wait
+        // ran out is read first: a revocation drops the partition's open
+        // batch before that batch could be handed out and committed by a
+        // node that no longer owns the partition.
+        if let Some(event) = src.try_rebalance()
+            && let Some(next) = batches.on_event(event, clock.monotonic())
+        {
+            return Some(Ok(next));
         }
         if let Some(held) = batches.held.pop_front() {
             return Some(Ok(held));
@@ -296,12 +315,17 @@ mod tests {
         Event(ConsumerEvent),
         /// Move the clock forward, then go on.
         Advance(Duration),
+        /// Queue this rebalance event, as the consumer's poll does when it
+        /// runs a rebalance callback, then go on: it is not yielded by
+        /// `next`, only by `try_rebalance`.
+        Queue(ConsumerEvent),
     }
 
     /// Yields scripted events, moving its clock where scripted, then waits forever.
     struct Script {
         steps: VecDeque<Step>,
         clock: TestClock,
+        queued: VecDeque<ConsumerEvent>,
     }
 
     impl EventSource for Script {
@@ -310,9 +334,14 @@ mod tests {
                 match self.steps.pop_front() {
                     Some(Step::Event(event)) => return Ok(event),
                     Some(Step::Advance(by)) => self.clock.advance(by),
+                    Some(Step::Queue(event)) => self.queued.push_back(event),
                     None => std::future::pending().await,
                 }
             }
+        }
+
+        fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
+            self.queued.pop_front()
         }
     }
 
@@ -321,6 +350,7 @@ mod tests {
             Script {
                 steps: steps.into_iter().collect(),
                 clock: TestClock::default(),
+                queued: VecDeque::new(),
             }
         }
 
@@ -470,6 +500,30 @@ mod tests {
         assert!(batches.open.is_empty(), "partition 0's commands were kept");
     }
 
+    /// The consumer's poll queues a revocation and returns nothing in the
+    /// round in which partition 0's wait runs out. The revocation is read
+    /// before any batch is handed out, so partition 0's batch is dropped,
+    /// not committed by a node that no longer owns the partition.
+    #[tokio::test(start_paused = true)]
+    async fn queued_revoke_drops_a_due_batch_before_it_is_handed_out() {
+        let mut src = Script::new([
+            command(0, 0),
+            command(0, 1),
+            Step::Queue(ConsumerEvent::Revoked(vec![0])),
+            Step::Advance(Duration::from_millis(20)),
+        ]);
+        let mut batches = Batches::new(opts(16, 20));
+        assert_eq!(
+            next_of(&mut src, &mut batches).await,
+            Next::Revoked {
+                partitions: vec![0],
+                dropped: 2
+            }
+        );
+        assert!(batches.open.is_empty(), "partition 0's commands were kept");
+        assert!(src.queued.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dead_record_closes_its_partitions_batch_first() {
         let mut src = Script::new([
@@ -579,6 +633,10 @@ mod tests {
         impl EventSource for Failing {
             async fn next(&mut self) -> Result<ConsumerEvent, JournalError> {
                 Err(JournalError::Fatal("gone".into()))
+            }
+
+            fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
+                None
             }
         }
         let (_tx, mut stop) = watch::channel(false);

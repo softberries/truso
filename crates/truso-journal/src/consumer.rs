@@ -169,6 +169,13 @@ impl CommandConsumer {
         }
     }
 
+    /// A rebalance notification already queued, without waiting; `None` if
+    /// there is none (or [`CommandConsumer::next`] is running). Commands are
+    /// not touched, so their order is unchanged.
+    pub fn try_rebalance(&self) -> Option<ConsumerEvent> {
+        self.events.try_lock().ok()?.try_recv().ok()
+    }
+
     /// The group metadata to pass to [`crate::TxnWriter::commit`].
     pub fn group_metadata(&self) -> Result<GroupMetadata, JournalError> {
         self.consumer
