@@ -13,13 +13,13 @@ use truso_core::{
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
-    ClusterPublisher, CommandConsumer, CommandRecord, CommitInfo, ConsumerEvent, DeadReason,
-    DeadRecord, JournalError, KafkaConfig, Owner, TxnWriter, ensure_cluster_topic, ensure_topics,
-    headers, partition_for,
+    ClusterPublisher, CommandConsumer, CommandRecord, CommitInfo, DeadReason, DeadRecord,
+    JournalError, KafkaConfig, Owner, TxnWriter, ensure_cluster_topic, ensure_topics, headers,
+    partition_for,
 };
 
 use crate::RuntimeError;
-use crate::batch::{BatchOptions, Disposition, collect, disposition, next_event};
+use crate::batch::{BatchOptions, Batches, Next, next};
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
@@ -151,19 +151,21 @@ impl<A: Agent> Runner<A> {
             agent_type = name,
             "runner started; polling commands"
         );
-        // The event that ended the last batch, handled before polling again.
-        let mut carried: Option<ConsumerEvent> = None;
+        // Open batches, one per partition; dropped uncommitted on stop.
+        let mut batches = Batches::new(self.config.batch);
+        let clock = Arc::clone(&self.config.clock);
         loop {
-            let Some(event) = next_event(&mut &consumer, &mut carried, &mut stop).await else {
+            let Some(next) = next(&mut &consumer, &mut batches, clock.as_ref(), &mut stop).await
+            else {
                 break;
             };
-            let event = event?;
-            match event {
-                ConsumerEvent::Assigned(partitions) => {
+            match next? {
+                Next::Assigned { partitions, stale } => {
                     tracing::info!(
                         node_id = self.config.node_id,
                         agent_type = self.config.name,
                         ?partitions,
+                        stale_commands_dropped = stale,
                         "partitions assigned"
                     );
                     for p in partitions {
@@ -173,36 +175,26 @@ impl<A: Agent> Runner<A> {
                         }
                     }
                 }
-                ConsumerEvent::Revoked(partitions) => {
+                Next::Revoked {
+                    partitions,
+                    dropped,
+                } => {
                     tracing::info!(
                         node_id = self.config.node_id,
                         agent_type = self.config.name,
                         ?partitions,
+                        open_batch_commands_dropped = dropped,
+                        // Uncommitted: the next owner processes them.
                         "partitions revoked"
                     );
                     for p in partitions {
                         self.release(p).await;
                     }
                 }
-                ConsumerEvent::Command(first) => {
-                    let batch = collect(&mut &consumer, first, &self.config.batch).await?;
-                    match disposition(&batch) {
-                        Disposition::Process => {
-                            self.process(&consumer, &topics.commands, batch.commands)
-                                .await?;
-                        }
-                        Disposition::Drop => tracing::info!(
-                            node_id = self.config.node_id,
-                            agent_type = self.config.name,
-                            partition = batch.commands[0].partition,
-                            commands = batch.commands.len(),
-                            "partition revoked while a batch was collected; \
-                             its next owner processes the batch's commands"
-                        ),
-                    }
-                    carried = batch.carry;
+                Next::Batch(commands) => {
+                    self.process(&consumer, &topics.commands, commands).await?;
                 }
-                ConsumerEvent::Dead(rec) => {
+                Next::Dead(rec) => {
                     if self.owns(rec.partition, rec.offset) {
                         self.dead_letter(&consumer, &topics.commands, rec).await?;
                     }

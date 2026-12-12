@@ -44,12 +44,17 @@ const BATCH: BatchOptions = BatchOptions {
 /// Creates the topics, so commands sent before a node starts do not
 /// auto-create them, with a 6 s group session timeout (the broker's minimum).
 async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
+    setup_with(prefix, PARTITIONS).await
+}
+
+/// [`setup`] with `partitions` partitions.
+async fn setup_with(prefix: &str, partitions: i32) -> (KafkaConfig, String, CommandClient) {
     let k = kafka().await;
     let mut cfg = k.config();
     cfg.overrides
         .push(("session.timeout.ms".into(), "6000".into()));
     let name = k.unique_name(prefix);
-    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
+    ensure_topics(&cfg, &name, partitions).await.unwrap();
     let client = CommandClient::new(cfg.clone(), &name);
     (cfg, name, client)
 }
@@ -73,7 +78,7 @@ impl Running {
 }
 
 /// Starts node `node_id` running agent `A` as agent type `name` with
-/// `opts` (batching on) and, if given, `clock`.
+/// `opts` and, if given, `clock`.
 fn start_with<A: Agent>(
     cfg: &KafkaConfig,
     name: &str,
@@ -84,7 +89,7 @@ fn start_with<A: Agent>(
     let mut builder = Node::builder()
         .kafka(cfg.clone())
         .node_id(node_id)
-        .register::<A>(opts.name(name).batch(BATCH));
+        .register::<A>(opts.name(name));
     if let Some(clock) = clock {
         builder = builder.clock(clock);
     }
@@ -98,7 +103,8 @@ fn start_with<A: Agent>(
 
 /// Starts node `node_id` running the counter as agent type `name`, batching on.
 fn start(cfg: &KafkaConfig, name: &str, node_id: &str) -> Running {
-    start_with::<Counter>(cfg, name, node_id, AgentOptions::new(PARTITIONS), None)
+    let opts = AgentOptions::new(PARTITIONS).batch(BATCH);
+    start_with::<Counter>(cfg, name, node_id, opts, None)
 }
 
 /// One `transaction committed` line of the runner.
@@ -180,7 +186,11 @@ impl<S: tracing::Subscriber> Layer<S> for Commits {
 }
 
 async fn assert_history_clean(cfg: &KafkaConfig, name: &str) {
-    timeout(T, JournalChecker::check(cfg, name, PARTITIONS))
+    assert_history_clean_with(cfg, name, PARTITIONS).await;
+}
+
+async fn assert_history_clean_with(cfg: &KafkaConfig, name: &str, partitions: i32) {
+    timeout(T, JournalChecker::check(cfg, name, partitions))
         .await
         .expect("check did not finish")
         .unwrap()
@@ -361,6 +371,84 @@ async fn revoked_batch_is_processed_once_by_the_new_owner() {
     assert_eq!(finals, expected);
 }
 
+#[tokio::test]
+async fn interleaved_stream_is_batched() {
+    const PARTS: i32 = 8;
+    const AGENTS: usize = 200;
+    const COMMANDS: usize = 1_600;
+    let commits = Commits::global();
+    let (cfg, name, client) = setup_with("batch-interleaved", PARTS).await;
+    let node = start_with::<Counter>(
+        &cfg,
+        &name,
+        "node-1",
+        AgentOptions::new(PARTS).batch(BATCH),
+        None,
+    );
+    let agents: Vec<String> = (0..AGENTS).map(|i| format!("acct-{i}")).collect();
+    let mut sent: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    // One command per partition, sent and processed before the stream, so
+    // the stream does not pile up while the node opens its partitions.
+    let mut warm = vec![false; PARTS as usize];
+    for agent in &agents {
+        let p = partition_for(agent, PARTS) as usize;
+        if !warm[p] {
+            warm[p] = true;
+            client.send_json(agent, &Cmd::Add { amount: 1 }).await;
+            sent.entry(agent).or_default().push(1);
+        }
+    }
+    assert!(warm.iter().all(|w| *w), "agents cover every partition");
+    let warmup = PARTS as usize;
+    assert_eq!(client.outputs::<Output>(warmup, T).await.len(), warmup);
+
+    // The stream: one command at a time, each sent once the last is
+    // acknowledged, to the agents in turn, so consecutive commands go to
+    // different partitions.
+    for n in 0..COMMANDS {
+        let agent = &agents[n % AGENTS];
+        let amount = (n % 7) as i64 + 1;
+        client.send_json(agent, &Cmd::Add { amount }).await;
+        sent.entry(agent).or_default().push(amount);
+    }
+    let total = warmup + COMMANDS;
+    let outs = client.outputs::<Output>(total, T).await;
+    assert_eq!(outs.len(), total);
+    node.stop().await;
+
+    // Each agent's outputs, in the order committed, are the running sums
+    // of its commands in the order sent: none lost, repeated or reordered.
+    let mut seen: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for (agent, _, out) in &outs {
+        seen.entry(agent.as_str()).or_default().push(out.value);
+    }
+    let expected: BTreeMap<&str, Vec<i64>> = sent
+        .iter()
+        .map(|(agent, amounts)| {
+            let sums = amounts
+                .iter()
+                .scan(0, |sum, a| {
+                    *sum += a;
+                    Some(*sum)
+                })
+                .collect();
+            (*agent, sums)
+        })
+        .collect();
+    assert_eq!(seen, expected);
+    assert_history_clean_with(&cfg, &name, PARTS).await;
+
+    let committed = commits.of(&name);
+    let commands: u64 = committed.iter().map(|c| c.commands).sum();
+    assert_eq!(commands, total as u64);
+    let average = commands as f64 / committed.len() as f64;
+    assert!(
+        average >= 4.0,
+        "{} transactions for {commands} commands: {average:.2} commands each",
+        committed.len()
+    );
+}
+
 /// The clock of the slow agent's node; its `handle` moves it forward.
 static SLOW_CLOCK: OnceLock<ManualClock> = OnceLock::new();
 
@@ -397,6 +485,8 @@ async fn slow_handle_is_counted() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     let clock = SLOW_CLOCK.get_or_init(ManualClock::new).clone();
     let (cfg, name, client) = setup("batch-slow").await;
+    // Batching off: an open batch closes when the node's clock passes its
+    // deadline, and this clock moves only in `handle`.
     let opts = AgentOptions::new(PARTITIONS).slow_handle(Duration::from_millis(1));
     let node = start_with::<Slow>(&cfg, &name, "node-1", opts, Some(clock));
     client.send_json("s", &()).await;
