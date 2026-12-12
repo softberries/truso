@@ -174,13 +174,16 @@ async fn paused_owner_is_fenced_after_takeover() {
     ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
     let partitions = PARTITIONS.to_string();
     let mut cluster = ProcessCluster::new(Path::new(NODE), &cfg);
-    // Each node has a state directory of its own (used only if `TRUSO_STORE`,
-    // inherited from the test, names a disk store).
+    // Each node has a state directory of its own, used only if the store is
+    // a disk store. The store is passed explicitly: with a state directory
+    // and no store named, a node would use the library default (redb).
+    let store = store("memory");
     let state_a = cluster.state_dir("a");
     let state_b = cluster.state_dir("b");
     let state_a = state_a.to_str().expect("UTF-8 state dir");
     let state_b = state_b.to_str().expect("UTF-8 state dir");
     let env = vec![
+        ("TRUSO_STORE", store.as_str()),
         ("TRUSO_PARTITIONS", partitions.as_str()),
         // A stopped node holds its partitions until its group session
         // expires; 6 s is the broker's default minimum.
@@ -289,7 +292,6 @@ async fn paused_owner_is_fenced_after_takeover() {
             _ => {}
         }
     }
-    let store = store("memory");
     assert_store_used(&store, state_a, &counter);
     assert_store_used(&store, state_b, &counter);
     assert_store_trusted(&store, &cluster);

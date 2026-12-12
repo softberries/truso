@@ -45,13 +45,18 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 struct Names {
     counter: String,
     echo: String,
+    /// The state store the nodes are given: `TRUSO_STORE` if set, else memory.
+    store: String,
 }
 
 impl Names {
     /// Environment for a node running both types.
     fn env<'a>(&'a self, state_dir: &'a str) -> Vec<(&'a str, &'a str)> {
         vec![
-            // Used only if `TRUSO_STORE` (inherited from the test) names a disk store.
+            // Passed explicitly: with a state directory and no store named,
+            // a node would use the library default (redb).
+            ("TRUSO_STORE", &self.store),
+            // Used only if the store is a disk store.
             ("TRUSO_STATE_DIR", state_dir),
             ("TRUSO_PARTITIONS", "8"),
             // A killed node holds its partitions until its group session
@@ -72,6 +77,7 @@ async fn setup(prefix: &str) -> (KafkaConfig, Names) {
     let names = Names {
         counter: k.unique_name(prefix),
         echo: k.unique_name(&format!("{prefix}-echo")),
+        store: store("memory"),
     };
     ensure_topics(&cfg, &names.counter, PARTITIONS)
         .await
@@ -200,8 +206,8 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
         .await;
 
     assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
-    assert_store_used(&store("memory"), &state, &names.counter);
-    assert_store_trusted(&store("memory"), &cluster);
+    assert_store_used(&names.store, &state, &names.counter);
+    assert_store_trusted(&names.store, &cluster);
     eprintln!(
         "kill9_at_random_points: {} commands, {} kills, {:.1} s",
         COMMANDS + 1,
@@ -290,8 +296,8 @@ async fn kill_at_every_fail_point() {
             add(&client, &mut model, "fp-agent-0", 1).await;
             outputs.wait_for(sent + 1, &spec).await;
             assert_counter_history(&cfg, &names.counter, &model, sent + 1).await;
-            assert_store_used(&store("memory"), &state, &names.counter);
-            assert_store_trusted(&store("memory"), &cluster);
+            assert_store_used(&names.store, &state, &names.counter);
+            assert_store_trusted(&names.store, &cluster);
         }
     }
     eprintln!(
@@ -361,8 +367,8 @@ async fn kill9_with_llm_calls_in_flight() {
         .await
         .unwrap()
         .assert_clean();
-    assert_store_used(&store("memory"), &state, &names.echo);
-    assert_store_trusted(&store("memory"), &cluster);
+    assert_store_used(&names.store, &state, &names.echo);
+    assert_store_trusted(&names.store, &cluster);
     eprintln!(
         "kill9_with_llm_calls_in_flight: {} asks, {KILLS} kills, {:.1} s",
         ASKS + 1,

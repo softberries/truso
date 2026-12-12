@@ -8,9 +8,10 @@
 //! hit of fail point `<name>`; `<name>:<n>:hold` blocks there instead until
 //! the file named by `TRUSO_FAILPOINT_RELEASE` exists.
 //!
-//! `TRUSO_STORE` (`memory`, the default, `redb`, or `rocksdb` if built with
-//! that feature) and `TRUSO_STATE_DIR` choose the local state store; each node
-//! needs a directory of its own. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
+//! `TRUSO_STORE` (`memory`, `redb`, or `rocksdb` if built with that feature)
+//! and `TRUSO_STATE_DIR` choose the local state store; each node needs a
+//! directory of its own. Without `TRUSO_STORE` the library default applies:
+//! redb with a state directory, memory without. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
 //! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
 //!
 //! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
@@ -53,9 +54,11 @@ struct Args {
     /// Transaction timeout in milliseconds; librdkafka's default if unset.
     #[arg(long, env = "TRUSO_TRANSACTION_TIMEOUT_MS")]
     transaction_timeout_ms: Option<u32>,
-    /// Local state store: `memory`, `redb`, or `rocksdb` if built with that feature.
-    #[arg(long, env = "TRUSO_STORE", default_value = "memory")]
-    store: StoreKind,
+    /// Local state store: `memory`, `redb`, or `rocksdb` if built with that
+    /// feature; the library default if unset (redb with a state directory,
+    /// else memory).
+    #[arg(long, env = "TRUSO_STORE")]
+    store: Option<StoreKind>,
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
@@ -73,8 +76,11 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    if args.store != StoreKind::Memory && args.state_dir.is_none() {
-        anyhow::bail!("TRUSO_STATE_DIR is required for the {:?} store", args.store);
+    if let Some(store) = args.store
+        && store != StoreKind::Memory
+        && args.state_dir.is_none()
+    {
+        anyhow::bail!("TRUSO_STATE_DIR is required for the {store:?} store");
     }
     let mut kafka = KafkaConfig::from_env()?;
     if let Some(ms) = args.session_timeout_ms {
@@ -103,8 +109,10 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(args.echo_llm_name)
                 .batch(batch),
-        )
-        .store(args.store);
+        );
+    if let Some(store) = args.store {
+        builder = builder.store(store);
+    }
     if let Some(dir) = args.state_dir {
         builder = builder.state_dir(dir);
     }
