@@ -514,12 +514,19 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// Drops partition `p`: its writer was fenced, so another node owns it
     /// now. Its writer is not re-created, which would fence the new owner,
     /// and its running LLM calls are cancelled: the new owner runs them.
+    ///
+    /// A fence also follows a transaction the broker aborted on timeout,
+    /// with no other owner; the partition then stays unprocessed until it
+    /// is assigned again (an open question). The partition was open, so
+    /// no revocation of it has been seen: this is logged as an error.
     async fn mark_fenced(&mut self, p: i32) {
-        tracing::warn!(
+        tracing::error!(
             node_id = self.config.node_id,
             agent_type = self.config.name,
             partition = p,
-            "writer fenced: another node owns the partition; dropping it"
+            "writer fenced (another node took the partition, or the broker aborted a \
+             transaction on timeout); this node no longer processes the partition \
+             until it is assigned again"
         );
         self.parts.remove(&p);
         self.fenced.insert(p);
