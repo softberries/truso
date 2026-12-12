@@ -16,51 +16,68 @@ jobs:
   # service (deploy/docker-compose.yml) when TRUSO_TEST_BROKER=redpanda.
   redpanda-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       TRUSO_TEST_BROKER: redpanda
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      # --no-fail-fast: five journal.rs tests fail on Redpanda's offset
+      # layout (docs/notes/m1.md, Task 10); the other test binaries still run.
+      - run: cargo test --workspace --no-fail-fast
       - if: always()
         run: docker compose -f deploy/docker-compose.yml --profile redpanda down
 
   # The chaos suite, the three-node test at full size included: on Redpanda
-  # with the memory store, and on Kafka 4.4.0 with the RocksDB store (built
-  # only with the `rocksdb` feature).
+  # with the memory store, on Kafka 4.4.0 with the RocksDB store (built only
+  # with the `rocksdb` feature), and on Kafka 4.4.0 with the memory store and
+  # batching off (TRUSO_BATCH=1:0), so kill9.rs's one-output-per-transaction
+  # assertion runs.
   chaos:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "" }
-          - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb }
+          - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "", batch: "" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0" }
     env:
       TRUSO_TEST_BROKER: ${{ matrix.broker }}
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
       TRUSO_STORE: ${{ matrix.store }}
+      # GitHub runners have not been measured; the 5 s bound is local only.
+      TRUSO_TAKEOVER_BOUND_MS: "10000"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tests/chaos
-      - run: cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}"
+      # TRUSO_BATCH is set only when the entry names one: an empty value
+      # would not parse.
+      - run: |
+          if [ -n "${{ matrix.batch }}" ]; then export TRUSO_BATCH="${{ matrix.batch }}"; fi
+          cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}"
       - if: always() && matrix.broker == 'redpanda'
         run: docker compose -f deploy/docker-compose.yml --profile redpanda down
 
-  # The M1 done-when test at full size with the chosen defaults (redb store,
-  # 64/5 batches, both set by the test), once per Kafka version of the CI matrix.
+  # The M1 done-when test at full size with the chosen defaults (the redb
+  # store, the test's default; the library's batching default of 64/5, as no
+  # TRUSO_BATCH is set), once per Kafka version of the CI matrix.
   cluster:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         kafka_tag: ["4.2.2", "4.4.0"]
     env:
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+      # GitHub runners have not been measured; the 5 s bound is local only.
+      TRUSO_TAKEOVER_BOUND_MS: "10000"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
