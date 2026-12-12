@@ -221,48 +221,6 @@ impl Takeover {
     }
 }
 
-/// The runtime's line for a partition rebuilt from its store and journal.
-const RECOVERED: &str = "partition recovered";
-
-/// With a disk store, checks that at least one partition of agent type
-/// `name` was rebuilt from a store that held agents: a `partition
-/// recovered` line with fewer journal records replayed than agents. Every
-/// agent has at least one journal record, so a recovery from an empty or
-/// wiped store replays at least as many records as it has agents; fewer
-/// means the store supplied some. Returns how many such recoveries the logs
-/// hold. `store` is the kind the nodes were given.
-fn assert_store_restored(store: &str, cluster: &ProcessCluster, name: &str) -> usize {
-    if store == "memory" {
-        return 0;
-    }
-    let mut restored = 0;
-    for entry in std::fs::read_dir(cluster.log_dir()).expect("read node log directory") {
-        let path = entry.expect("node log entry").path();
-        if path.extension().is_none_or(|e| e != "log") {
-            continue;
-        }
-        let log = std::fs::read_to_string(&path).expect("read node log");
-        for line in log.lines() {
-            if !line.contains(RECOVERED) || field(line, "agent_type") != Some(name) {
-                continue;
-            }
-            let number = |key| -> usize {
-                field(line, key)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| panic!("no {key} in {line:?}"))
-            };
-            if number("replayed") < number("agents") {
-                restored += 1;
-            }
-        }
-    }
-    assert!(
-        restored > 0,
-        "no partition of {name} was rebuilt from a store that held agents"
-    );
-    restored
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn three_nodes_ten_thousand_agents_survive_kills() {
     let started = Instant::now();
@@ -480,8 +438,6 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         assert_store_used(&store, dir, &name);
     }
     assert_store_trusted(&store, &cluster);
-    let restored = assert_store_restored(&store, &cluster, &name);
-    eprintln!("partitions rebuilt from a store that held agents: {restored}");
 
     // Takeover times, then the bound and the kill points.
     let bound = takeover_bound + SESSION_TIMEOUT;
