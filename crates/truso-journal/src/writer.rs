@@ -64,8 +64,16 @@ pub struct TxnWriter {
     producer: Arc<TxnProducer>,
     topics: TopicSet,
     partition: i32,
-    /// Delivery futures of the open transaction's journal records, in call order.
-    journal_deliveries: Mutex<Vec<DeliveryFuture>>,
+    /// Delivery futures of the open transaction's records, in call order.
+    deliveries: Mutex<Vec<Pending>>,
+}
+
+/// A record of the open transaction whose delivery report is awaited.
+struct Pending {
+    /// Whether it is a journal record, whose offset [`CommitInfo`] reports.
+    journal: bool,
+    /// Its delivery report.
+    delivery: DeliveryFuture,
 }
 
 impl TxnWriter {
@@ -79,9 +87,7 @@ impl TxnWriter {
             // send_offsets_to_transaction took a median 108 ms per command
             // with the default 100 ms retry backoff, and 15 ms with this one.
             .set("retry.backoff.ms", "10")
-            // The records of a step are sent at once, so they are usually
-            // delivered before commit_transaction's flush, which otherwise
-            // waits in steps of 100 ms.
+            // The records of a step are sent at once.
             .set("linger.ms", "0");
         let producer: Arc<TxnProducer> = Arc::new(c.create().map_err(kafka)?);
         let p = Arc::clone(&producer);
@@ -94,14 +100,14 @@ impl TxnWriter {
             producer,
             topics: TopicSet::new(name),
             partition,
-            journal_deliveries: Mutex::new(Vec::new()),
+            deliveries: Mutex::new(Vec::new()),
         })
     }
 
-    /// The delivery futures of the open transaction's journal records.
-    fn deliveries(&self) -> std::sync::MutexGuard<'_, Vec<DeliveryFuture>> {
+    /// The delivery futures of the open transaction's records.
+    fn deliveries(&self) -> std::sync::MutexGuard<'_, Vec<Pending>> {
         // A panic while the lock was held cannot leave the list half-changed.
-        self.journal_deliveries
+        self.deliveries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -129,7 +135,10 @@ impl TxnWriter {
             .producer
             .send_result(record)
             .map_err(|(e, _)| txn_error(&self.producer, e))?;
-        self.deliveries().push(delivery);
+        self.deliveries().push(Pending {
+            journal: true,
+            delivery,
+        });
         Ok(())
     }
 
@@ -151,11 +160,15 @@ impl TxnWriter {
             .key(agent_id)
             .payload(&out.payload)
             .headers(headers);
-        // Its delivery is checked by the commit; the future is not needed.
-        self.producer
+        let delivery = self
+            .producer
             .send_result(record)
-            .map(drop)
-            .map_err(|(e, _)| txn_error(&self.producer, e))
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
     }
 
     /// Adds a dead-lettered commands record to the open transaction: to the
@@ -206,10 +219,15 @@ impl TxnWriter {
             .payload(&rec.payload)
             .headers(headers);
         record.key = rec.key.as_deref();
-        self.producer
+        let delivery = self
+            .producer
             .send_result(record)
-            .map(drop)
-            .map_err(|(e, _)| txn_error(&self.producer, e))
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
     }
 
     /// Adds the consumer offset `next_command_offset` of this writer's commands
@@ -234,6 +252,21 @@ impl TxnWriter {
                 Offset::Offset(next_command_offset),
             )
             .map_err(kafka)?;
+        // Wait for every record's delivery report first. rdkafka's
+        // `commit_transaction` flushes before committing, and its flush
+        // sleeps 100 ms whenever a record is still in flight, as one usually
+        // is right after `send_offsets_to_transaction`: measured, this took
+        // ~105 of the ~115 ms of a one-command transaction. A failed delivery
+        // is not reported here: the transaction then fails to commit, and
+        // the commit's error says why.
+        let pending = std::mem::take(&mut *self.deliveries());
+        let mut journal = Vec::with_capacity(pending.len());
+        for record in pending {
+            let report = record.delivery.await;
+            if record.journal {
+                journal.push(report);
+            }
+        }
         let (p, group) = (Arc::clone(&self.producer), group.shared());
         blocking(move || {
             p.send_offsets_to_transaction(&offsets, &group, TXN_TIMEOUT)
@@ -242,11 +275,9 @@ impl TxnWriter {
                 .map_err(|e| txn_error(&p, e))
         })
         .await?;
-        // The commit flushed every record, so each delivery report is in.
-        let deliveries = std::mem::take(&mut *self.deliveries());
-        let mut journal_offsets = Vec::with_capacity(deliveries.len());
-        for delivery in deliveries {
-            let offset = match delivery.await {
+        let mut journal_offsets = Vec::with_capacity(journal.len());
+        for report in journal {
+            let offset = match report {
                 Ok(Ok(d)) => d.offset,
                 Ok(Err((e, _))) => {
                     return Err(JournalError::Fatal(format!(
