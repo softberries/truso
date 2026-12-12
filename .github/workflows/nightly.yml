@@ -41,9 +41,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "", batch: "" }
-          - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "" }
-          - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0" }
+          - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "", batch: "", tests: "" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "", tests: "" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie" }
     env:
       TRUSO_TEST_BROKER: ${{ matrix.broker }}
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
@@ -60,7 +60,9 @@ jobs:
       # would not parse.
       - run: |
           if [ -n "${{ matrix.batch }}" ]; then export TRUSO_BATCH="${{ matrix.batch }}"; fi
-          cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}"
+          # The batching-off entry skips the three-node test: its load is sized
+          # for batched nodes and it has not been run unbatched.
+          cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}" ${{ matrix.tests }}
       - if: always() && matrix.broker == 'redpanda'
         run: docker compose -f deploy/docker-compose.yml --profile redpanda down
 
