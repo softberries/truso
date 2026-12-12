@@ -1,14 +1,15 @@
 //! Several nodes sharing an agent type, in one process, against a real Apache
 //! Kafka broker: partitions spread and move as nodes join and leave, and a
-//! node that loses a partition cancels the partition's running LLM calls, and
-//! the cluster topic maps each partition to its node.
+//! node that loses a partition cancels the partition's running LLM calls, the
+//! cluster topic maps each partition to its node, and a node opens the
+//! partitions of one assignment at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
@@ -22,6 +23,7 @@ use truso_core::{Agent, Kind, LlmRequest};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
 use truso_journal::{ClusterMap, JournalReader, KafkaConfig, ensure_topics, headers};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_state::{MemoryStore, StateError, StateStore};
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
@@ -511,4 +513,75 @@ async fn map_converges_after_a_node_stops() {
     let owners = owners_until(&cfg, &name, Duration::from_secs(20), only_node2).await;
     assert!(owners.is_ok(), "stale entries stayed: {owners:?}");
     stopped(node2.request_stop()).await;
+}
+
+/// How long a gated store open waits for the others before giving up.
+/// Reached only when opens run one at a time.
+const GATE_WAIT: Duration = Duration::from_secs(2);
+
+/// Counts the store opens of one node that are in flight at once. Each open
+/// waits until `want` opens have been in flight together, or [`GATE_WAIT`]
+/// has passed, so opens run one after another peak at 1 and concurrent ones
+/// reach `want`.
+#[derive(Clone, Default)]
+struct OpenGate(Arc<(Mutex<GateCounts>, Condvar)>);
+
+#[derive(Default)]
+struct GateCounts {
+    in_flight: usize,
+    peak: usize,
+    done: usize,
+}
+
+impl OpenGate {
+    /// The store factory's body: waits at the gate, then opens an in-memory store.
+    fn open(&self, want: usize) -> Result<Box<dyn StateStore>, StateError> {
+        let (counts, changed) = &*self.0;
+        let mut c = counts.lock().unwrap();
+        c.in_flight += 1;
+        c.peak = c.peak.max(c.in_flight);
+        changed.notify_all();
+        let (mut c, _) = changed
+            .wait_timeout_while(c, GATE_WAIT, |c| c.peak < want)
+            .unwrap();
+        c.in_flight -= 1;
+        c.done += 1;
+        Ok(Box::new(MemoryStore::default()))
+    }
+
+    /// The most opens seen in flight at once, and how many finished.
+    fn counts(&self) -> (usize, usize) {
+        let c = self.0.0.lock().unwrap();
+        (c.peak, c.done)
+    }
+}
+
+/// A node given every partition in one assignment opens them all at once,
+/// so a takeover does not take the sum of the partitions' open times.
+#[tokio::test]
+async fn assigned_partitions_open_concurrently() {
+    let (cfg, name, _client) = setup("cluster-open").await;
+    let gate = OpenGate::default();
+    let factory_gate = gate.clone();
+    let node = Node::builder()
+        .kafka(cfg.clone())
+        .node_id("node-1")
+        .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
+        .store_factory(move |_, _| factory_gate.open(PARTITIONS as usize))
+        .build()
+        .unwrap();
+    let (stop, stopped_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped_rx.await;
+    }));
+    wait_until("every partition's store is opened", || {
+        gate.counts().1 == PARTITIONS as usize
+    })
+    .await;
+    let (peak, _) = gate.counts();
+    assert_eq!(
+        peak, PARTITIONS as usize,
+        "store opens in flight at once: {peak} of {PARTITIONS}"
+    );
+    stopped(Running { stop, handle }.request_stop()).await;
 }

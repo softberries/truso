@@ -6,6 +6,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::join_all;
 use tokio::sync::watch;
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, EffectRequest, Envelope, Incoming, IncomingKind,
@@ -168,12 +169,10 @@ impl<A: Agent> Runner<A> {
                         stale_commands_dropped = stale,
                         "partitions assigned"
                     );
-                    for p in partitions {
-                        self.fenced.remove(&p);
-                        if !self.parts.contains_key(&p) {
-                            self.open(p).await?;
-                        }
+                    for p in &partitions {
+                        self.fenced.remove(p);
                     }
+                    self.open(&partitions).await?;
                 }
                 Next::Revoked {
                     partitions,
@@ -209,27 +208,48 @@ impl<A: Agent> Runner<A> {
         Ok(())
     }
 
-    /// Takes over partition `p` and hands on the effects its journal left pending.
-    async fn open(&mut self, p: i32) -> Result<(), RuntimeError> {
+    /// Takes over the partitions in `partitions` that this node does not
+    /// hold yet and hands on the effects their journals left pending.
+    ///
+    /// The partitions are opened at once, so a takeover costs about one
+    /// partition's open, not the sum of all. Their results are then handled
+    /// in partition order: a partition whose writer was fenced while opening
+    /// is marked fenced, any other error stops the runner. The owners of the
+    /// opened partitions are published at once too, after all are held.
+    async fn open(&mut self, partitions: &[i32]) -> Result<(), RuntimeError> {
+        let mut new: Vec<i32> = partitions
+            .iter()
+            .copied()
+            .filter(|p| !self.parts.contains_key(p))
+            .collect();
+        new.sort_unstable();
+        new.dedup();
         let c = &self.config;
-        let opened =
+        let opened = join_all(new.iter().map(|&p| {
             PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, c.clock.as_ref(), &c.store)
-                .await;
-        match opened {
-            Ok((state, pending)) => {
-                self.parts.insert(p, state);
-                for (agent_id, effect) in pending {
-                    self.hand_off(&agent_id, p, effect);
+        }))
+        .await;
+        let mut held = Vec::with_capacity(new.len());
+        for (p, opened) in new.into_iter().zip(opened) {
+            match opened {
+                Ok((state, pending)) => {
+                    self.parts.insert(p, state);
+                    for (agent_id, effect) in pending {
+                        self.hand_off(&agent_id, p, effect);
+                    }
+                    held.push(p);
                 }
-                publish_owner(&self.publisher, &self.config, p).await;
-                Ok(())
+                Err(RuntimeError::Journal(JournalError::Fenced)) => self.mark_fenced(p).await,
+                Err(e) => return Err(e),
             }
-            Err(RuntimeError::Journal(JournalError::Fenced)) => {
-                self.mark_fenced(p).await;
-                Ok(())
-            }
-            Err(e) => Err(e),
         }
+        let (publisher, config) = (&self.publisher, &self.config);
+        join_all(
+            held.into_iter()
+                .map(|p| publish_owner(publisher, config, p)),
+        )
+        .await;
+        Ok(())
     }
 }
 
