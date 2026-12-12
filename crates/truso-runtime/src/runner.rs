@@ -131,7 +131,7 @@ pub(crate) struct Runner<A: Agent, W = TxnWriter> {
     /// Executes the effects of committed steps.
     dispatcher: Dispatcher,
     /// Publishes this node as the owner of each partition it opens.
-    publisher: ClusterPublisher,
+    publisher: Arc<ClusterPublisher>,
 }
 
 impl<A: Agent> Runner<A> {
@@ -215,7 +215,9 @@ impl<A: Agent> Runner<A> {
     /// partition's open, not the sum of all. Their results are then handled
     /// in partition order: a partition whose writer was fenced while opening
     /// is marked fenced, any other error stops the runner. The owners of the
-    /// opened partitions are published at once too, after all are held.
+    /// opened partitions are published after all are held, on a task of
+    /// their own, so a slow or missing cluster topic delays neither the
+    /// takeover nor a stop.
     async fn open(&mut self, partitions: &[i32]) -> Result<(), RuntimeError> {
         let mut new: Vec<i32> = partitions
             .iter()
@@ -243,12 +245,7 @@ impl<A: Agent> Runner<A> {
                 Err(e) => return Err(e),
             }
         }
-        let (publisher, config) = (&self.publisher, &self.config);
-        join_all(
-            held.into_iter()
-                .map(|p| publish_owner(publisher, config, p)),
-        )
-        .await;
+        self.publish_owners(held);
         Ok(())
     }
 }
@@ -262,7 +259,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &config.name,
             config.llm.clone(),
         )?;
-        let publisher = ClusterPublisher::new(&config.kafka)?;
+        let publisher = Arc::new(ClusterPublisher::new(&config.kafka)?);
         Ok(Runner {
             config,
             parts: HashMap::new(),
@@ -270,6 +267,41 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             dispatcher,
             publisher,
         })
+    }
+
+    /// Announces this node as the owner of `partitions` on the cluster
+    /// topic, on a detached task. A failure is logged and does not stop the
+    /// node: the entry is a hint, and the next open of a partition
+    /// publishes again.
+    fn publish_owners(&self, partitions: Vec<i32>) {
+        if partitions.is_empty() {
+            return;
+        }
+        let c = &self.config;
+        let publisher = Arc::clone(&self.publisher);
+        let (name, node_id) = (c.name.clone(), c.node_id.clone());
+        let owner = Owner {
+            node_id: c.node_id.clone(),
+            address: c.advertise.clone(),
+            since_ms: c.clock.now().as_millis(),
+        };
+        tokio::spawn(async move {
+            join_all(partitions.into_iter().map(|p| {
+                let (publisher, name, node_id, owner) = (&publisher, &name, &node_id, &owner);
+                async move {
+                    if let Err(e) = publisher.publish(name, p, owner).await {
+                        tracing::warn!(
+                            node_id,
+                            agent_type = name,
+                            partition = p,
+                            error = %e,
+                            "could not publish the partition owner; retrying at the next partition open"
+                        );
+                    }
+                }
+            }))
+            .await;
+        });
     }
 
     /// Whether this node processes the record at `offset` of commands
@@ -578,26 +610,6 @@ fn route(open: bool, fenced: bool) -> Route {
         (_, true) => Route::SkipFenced,
         (true, false) => Route::Process,
         (false, false) => Route::SkipNotOwned,
-    }
-}
-
-/// Announces this node as the owner of partition `p` on the cluster topic. A
-/// failure is logged and does not stop the node: the entry is a hint, and the
-/// next open of a partition publishes again.
-async fn publish_owner(publisher: &ClusterPublisher, c: &RunnerConfig, p: i32) {
-    let owner = Owner {
-        node_id: c.node_id.clone(),
-        address: c.advertise.clone(),
-        since_ms: c.clock.now().as_millis(),
-    };
-    if let Err(e) = publisher.publish(&c.name, p, &owner).await {
-        tracing::warn!(
-            node_id = c.node_id,
-            agent_type = c.name,
-            partition = p,
-            error = %e,
-            "could not publish the partition owner; retrying at the next partition open"
-        );
     }
 }
 
