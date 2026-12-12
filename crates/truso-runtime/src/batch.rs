@@ -28,7 +28,9 @@ use crate::clock::Clock;
 
 /// How many commands of one partition the runner commits in one transaction.
 ///
-/// The default, one command and no wait, turns batching off.
+/// The default is at most 64 commands, waiting at most 5 ms for more
+/// (decision 027). `max_commands: 1` (`1:0` when parsed) turns batching
+/// off: each command is committed in a transaction of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchOptions {
     /// Most commands in one transaction; at least 1.
@@ -42,8 +44,8 @@ pub struct BatchOptions {
 impl Default for BatchOptions {
     fn default() -> Self {
         BatchOptions {
-            max_commands: 1,
-            max_wait: Duration::ZERO,
+            max_commands: 64,
+            max_wait: Duration::from_millis(5),
         }
     }
 }
@@ -526,7 +528,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn batching_off_hands_out_each_command_at_once() {
         let mut src = interleaved(3);
-        let mut batches = Batches::new(BatchOptions::default());
+        let mut batches = Batches::new(opts(1, 0));
         let started = tokio::time::Instant::now();
         for expected in [(0, 0), (1, 0), (2, 0)] {
             assert_eq!(batch(next_of(&mut src, &mut batches).await), [expected]);
@@ -591,7 +593,8 @@ mod tests {
     #[test]
     fn parses_max_commands_and_wait() {
         assert_eq!("16:20".parse(), Ok(opts(16, 20)));
-        assert_eq!(" 1 : 0 ".parse(), Ok(BatchOptions::default()));
+        assert_eq!(" 1 : 0 ".parse(), Ok(opts(1, 0)));
+        assert_eq!("64:5".parse(), Ok(BatchOptions::default()));
         for bad in ["", "16", "16:", ":20", "0:20", "x:20", "16:-1", "16:20:1"] {
             assert!(bad.parse::<BatchOptions>().is_err(), "{bad:?}");
         }

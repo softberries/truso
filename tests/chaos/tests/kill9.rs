@@ -91,9 +91,10 @@ fn state_dir(cluster: &ProcessCluster) -> String {
     dir.to_str().expect("UTF-8 state dir").to_owned()
 }
 
-/// Whether `TRUSO_BATCH` (inherited by the nodes) turns batching on.
+/// Whether the nodes batch: they do by default, unless `TRUSO_BATCH`
+/// (inherited by the nodes) is `1:0`.
 fn batching() -> bool {
-    std::env::var("TRUSO_BATCH").is_ok_and(|b| b.trim() != "1:0")
+    std::env::var("TRUSO_BATCH").map_or(true, |b| b.trim() != "1:0")
 }
 
 /// The outputs of each `transaction committed` line of agent type `name`

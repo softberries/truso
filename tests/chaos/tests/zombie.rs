@@ -19,13 +19,15 @@ mod common;
 
 const AGENTS: usize = 20;
 const PARTITIONS: i32 = 4;
-/// Commands sent before the held node resumes.
-const FIRST: usize = 200;
+/// Commands sent before the held node resumes: a transaction holds at most
+/// 64 commands (the batching default), so these take at least [`HOLD_AT`]
+/// transactions.
+const FIRST: usize = 64 * HOLD_AT;
 /// Commands sent after it resumed.
 const SECOND: usize = 40;
-/// The held node stops inside its 10th transaction attempt. With batching
-/// (`TRUSO_BATCH`, at most 16 commands per transaction) the [`FIRST`]
-/// commands take at least 13 transactions, so the hold is reached either way.
+/// The held node stops inside its 10th transaction attempt, which the
+/// [`FIRST`] commands reach whether batching is on (at most 64 commands per
+/// transaction) or off.
 const HOLD_AT: usize = 10;
 /// The node binary: `chaos_node`, built with the runtime's fail points.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");

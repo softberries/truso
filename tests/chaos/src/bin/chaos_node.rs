@@ -11,7 +11,7 @@
 //! `TRUSO_STORE` (`memory`, the default, `redb`, or `rocksdb` if built with
 //! that feature) and `TRUSO_STATE_DIR` choose the local state store; each node
 //! needs a directory of its own. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
-//! (for example `16:20`) turns batched transactions on for both agent types.
+//! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
 //!
 //! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
 //! killed with SIGKILL stays a group member until its session expires
@@ -59,8 +59,8 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
-    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; `1:0`
-    /// (one command per transaction) if unset.
+    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; the
+    /// library default `64:5` if unset, `1:0` for one command per transaction.
     #[arg(long, env = "TRUSO_BATCH")]
     batch: Option<BatchOptions>,
 }

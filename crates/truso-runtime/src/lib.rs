@@ -3,9 +3,10 @@
 //!
 //! Commands are processed in Kafka transactions that append the steps'
 //! journal records and outputs and commit the command offset. A transaction
-//! holds one command, or with [`BatchOptions`] several commands of one
-//! partition; it commits or aborts as a whole, and in-memory state changes
-//! only after it commits.
+//! holds the commands of one partition that arrived together, up to the
+//! limits of [`BatchOptions`] (by default 64 commands or 5 ms; one command
+//! per transaction when batching is off); it commits or aborts as a whole,
+//! and in-memory state changes only after it commits.
 //!
 //! Metrics, through the `metrics` crate facade: `truso_step_seconds`
 //! (histogram of each step's duration, label `agent_type`),

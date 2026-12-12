@@ -64,8 +64,8 @@ impl AgentOptions {
     }
 
     /// Sets how many commands of one partition are committed in one
-    /// transaction; defaults to [`BatchOptions::default`], one command per
-    /// transaction.
+    /// transaction; defaults to [`BatchOptions::default`], at most 64
+    /// commands or 5 ms.
     pub fn batch(mut self, opts: BatchOptions) -> Self {
         self.batch = opts;
         self

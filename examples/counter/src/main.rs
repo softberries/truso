@@ -4,8 +4,9 @@
 //! count from `TRUSO_PARTITIONS` (required) and an optional agent type name
 //! from `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, the default, `redb`, or
 //! `rocksdb` if built with that feature) and `TRUSO_STATE_DIR` choose the
-//! local state store. `TRUSO_BATCH=<max_commands>:<max_wait_ms>` (for
-//! example `16:20`) commits several commands of a partition per transaction.
+//! local state store. `TRUSO_BATCH=<max_commands>:<max_wait_ms>` sets how
+//! many commands of a partition are committed per transaction (default
+//! `64:5`; `1:0` turns batching off).
 
 use std::path::PathBuf;
 
@@ -31,8 +32,8 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
-    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; `1:0`
-    /// (one command per transaction) if unset.
+    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; the
+    /// library default `64:5` if unset, `1:0` for one command per transaction.
     #[arg(long, env = "TRUSO_BATCH")]
     batch: Option<BatchOptions>,
 }

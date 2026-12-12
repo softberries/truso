@@ -3,12 +3,11 @@
 //! and replaced. No command may be lost or applied twice, and every partition
 //! of a killed node must be taken over within a bound.
 //!
-//! Store and batching are the chosen defaults: the redb store, with a state
-//! directory per node (decision 027; `TRUSO_STORE` overrides it, so the
-//! nightly RocksDB run covers that store), and batches of at most 64 commands
-//! or 5 ms (`TRUSO_BATCH=64:5`, set here explicitly: the library default is
-//! still one command per transaction, and 64/5 is the recommendation awaiting
-//! the owner). The group session timeout is 6 s.
+//! Store and batching are the defaults (decision 027): the redb store, with a
+//! state directory per node (`TRUSO_STORE` overrides it, so the nightly
+//! RocksDB run covers that store), and the library's batching default of at
+//! most 64 commands or 5 ms (`TRUSO_BATCH`, inherited by the nodes, overrides
+//! it). The group session timeout is 6 s.
 //!
 //! A replacement node is a new process with a new node id. After an odd
 //! numbered kill it opens the killed node's state directory, so it exercises
@@ -61,8 +60,6 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 const TAKEOVER_BOUND: Duration = Duration::from_secs(10);
 /// Store used unless `TRUSO_STORE` names another (decision 027).
 const DEFAULT_STORE: &str = "redb";
-/// Commands per transaction and longest wait for a batch to fill.
-const BATCH: &str = "64:5";
 /// The stream lasts this long per kill, so that each kill, the takeover after
 /// it and the wait for the cluster to settle fit in its share of the stream.
 const STREAM_PER_KILL: Duration = Duration::from_secs(25);
@@ -230,7 +227,8 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let total = agents * COMMANDS_PER_AGENT;
     let store = store(DEFAULT_STORE);
     let mut rng = Rng::new("three_nodes_ten_thousand_agents_survive_kills");
-    eprintln!("{agents} agents, {total} commands, {kills} kills, store {store}, batch {BATCH}");
+    let batch = std::env::var("TRUSO_BATCH").unwrap_or_else(|_| "default (64:5)".into());
+    eprintln!("{agents} agents, {total} commands, {kills} kills, store {store}, batch {batch}");
 
     let k = kafka().await;
     let cfg = k.config();
@@ -283,7 +281,6 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
             ("TRUSO_SESSION_TIMEOUT_MS", session_ms.as_str()),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", state_dir),
-            ("TRUSO_BATCH", BATCH),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

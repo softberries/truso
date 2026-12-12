@@ -499,7 +499,12 @@ async fn slow_handle_is_counted() {
     let (cfg, name, client) = setup("batch-slow").await;
     // Batching off: an open batch closes when the node's clock passes its
     // deadline, and this clock moves only in `handle`.
-    let opts = AgentOptions::new(PARTITIONS).slow_handle(Duration::from_millis(1));
+    let opts = AgentOptions::new(PARTITIONS)
+        .batch(BatchOptions {
+            max_commands: 1,
+            max_wait: Duration::ZERO,
+        })
+        .slow_handle(Duration::from_millis(1));
     let node = start_with::<Slow>(&cfg, &name, "node-1", opts, Some(clock));
     client.send_json("s", &()).await;
     assert_eq!(client.outputs::<()>(1, T).await.len(), 1);
