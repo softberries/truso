@@ -15,7 +15,9 @@
 //! it rebuilds its partitions from the journal.
 //!
 //! `TRUSO_CHAOS_AGENTS` (default 10,000) and `TRUSO_CHAOS_KILLS` (default 6)
-//! shrink the test; the pull request workflow runs it with 1,000 and 2. Set
+//! shrink the test; the pull request workflow runs it with 1,000 and 2.
+//! `TRUSO_TAKEOVER_BOUND_MS` replaces the takeover bound beyond the session
+//! timeout (default 5,000 ms); the workflows loosen it on runners. Set
 //! `TRUSO_CHAOS_SEED` to replay a run's random choices; the test prints the
 //! seed it used.
 
@@ -55,7 +57,8 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long, beyond the session timeout, a partition may take to answer a
 /// probe sent at a kill: the next whole second above twice the worst value
 /// measured (2.16 s over four full runs on one machine, see
-/// `docs/notes/m1.md`).
+/// `docs/notes/m1.md`). `TRUSO_TAKEOVER_BOUND_MS` replaces it, for machines
+/// it was not measured on.
 const TAKEOVER_BOUND: Duration = Duration::from_secs(5);
 /// Store used unless `TRUSO_STORE` names another (decision 027).
 const DEFAULT_STORE: &str = "redb";
@@ -218,16 +221,65 @@ impl Takeover {
     }
 }
 
+/// The runtime's line for a partition rebuilt from its store and journal.
+const RECOVERED: &str = "partition recovered";
+
+/// With a disk store, checks that at least one partition of agent type
+/// `name` was rebuilt from a store that held agents: a `partition
+/// recovered` line with fewer journal records replayed than agents. Every
+/// agent has at least one journal record, so a recovery from an empty or
+/// wiped store replays at least as many records as it has agents; fewer
+/// means the store supplied some. Returns how many such recoveries the logs
+/// hold. `store` is the kind the nodes were given.
+fn assert_store_restored(store: &str, cluster: &ProcessCluster, name: &str) -> usize {
+    if store == "memory" {
+        return 0;
+    }
+    let mut restored = 0;
+    for entry in std::fs::read_dir(cluster.log_dir()).expect("read node log directory") {
+        let path = entry.expect("node log entry").path();
+        if path.extension().is_none_or(|e| e != "log") {
+            continue;
+        }
+        let log = std::fs::read_to_string(&path).expect("read node log");
+        for line in log.lines() {
+            if !line.contains(RECOVERED) || field(line, "agent_type") != Some(name) {
+                continue;
+            }
+            let number = |key| -> usize {
+                field(line, key)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| panic!("no {key} in {line:?}"))
+            };
+            if number("replayed") < number("agents") {
+                restored += 1;
+            }
+        }
+    }
+    assert!(
+        restored > 0,
+        "no partition of {name} was rebuilt from a store that held agents"
+    );
+    restored
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_nodes_ten_thousand_agents_survive_kills() {
     let started = Instant::now();
     let agents = env_usize("TRUSO_CHAOS_AGENTS", AGENTS);
     let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
+    let takeover_bound = std::env::var("TRUSO_TAKEOVER_BOUND_MS").map_or(TAKEOVER_BOUND, |_| {
+        Duration::from_millis(env_usize("TRUSO_TAKEOVER_BOUND_MS", 0) as u64)
+    });
     let total = agents * COMMANDS_PER_AGENT;
     let store = store(DEFAULT_STORE);
     let mut rng = Rng::new("three_nodes_ten_thousand_agents_survive_kills");
     let batch = std::env::var("TRUSO_BATCH").unwrap_or_else(|_| "default (64:5)".into());
-    eprintln!("{agents} agents, {total} commands, {kills} kills, store {store}, batch {batch}");
+    eprintln!(
+        "{agents} agents, {total} commands, {kills} kills, store {store}, batch {batch}, \
+         takeover bound {} ms beyond the session timeout",
+        takeover_bound.as_millis()
+    );
 
     let k = kafka().await;
     let cfg = k.config();
@@ -428,9 +480,11 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         assert_store_used(&store, dir, &name);
     }
     assert_store_trusted(&store, &cluster);
+    let restored = assert_store_restored(&store, &cluster, &name);
+    eprintln!("partitions rebuilt from a store that held agents: {restored}");
 
     // Takeover times, then the bound and the kill points.
-    let bound = TAKEOVER_BOUND + SESSION_TIMEOUT;
+    let bound = takeover_bound + SESSION_TIMEOUT;
     for t in &takeovers {
         let mut ms: Vec<u128> = t.answered.iter().map(Duration::as_millis).collect();
         ms.sort_unstable();
