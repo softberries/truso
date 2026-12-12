@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{OutputCount, T, all_outputs, kafka, last_values};
+use common::{
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, last_values,
+};
 use counter::Cmd;
 use truso_journal::ensure_topics;
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
@@ -20,8 +22,10 @@ const PARTITIONS: i32 = 4;
 const FIRST: usize = 200;
 /// Commands sent after it resumed.
 const SECOND: usize = 40;
-/// The held node stops inside its 25th transaction attempt.
-const HOLD_AT: usize = 25;
+/// The held node stops inside its 10th transaction attempt. With batching
+/// (`TRUSO_BATCH`, at most 16 commands per transaction) the [`FIRST`]
+/// commands take at least 13 transactions, so the hold is reached either way.
+const HOLD_AT: usize = 10;
 /// The node binary: `chaos_node`, built with the runtime's fail points.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
 /// Transaction timeout of the held node, well above `T`. The broker aborts a
@@ -69,19 +73,6 @@ async fn wait_log(
         );
         tokio::time::sleep(LOG_POLL).await;
     }
-}
-
-/// Value of field `key` in a log line of the fmt subscriber (`key=value`,
-/// quotes removed), if present.
-fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let start = line.find(&format!(" {key}="))? + key.len() + 2;
-    let rest = &line[start..];
-    let value = if let Some(list) = rest.strip_prefix('[') {
-        &list[..list.find(']')?]
-    } else {
-        rest.split(' ').next()?
-    };
-    Some(value.trim_matches('"'))
 }
 
 /// One line of a runner's log that this test reads.
@@ -295,6 +286,9 @@ async fn paused_owner_is_fenced_after_takeover() {
             _ => {}
         }
     }
+    assert_store_used(state_a, &counter);
+    assert_store_used(state_b, &counter);
+    assert_store_trusted(&cluster);
     eprintln!(
         "paused_owner_is_fenced_after_takeover: held partition {held}, {:.1} s",
         started.elapsed().as_secs_f64()

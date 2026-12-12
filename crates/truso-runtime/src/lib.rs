@@ -1,9 +1,19 @@
 //! Truso node runtime: consumer-group membership, partition lifecycle and the
 //! transactional consume-process-produce loop.
 //!
-//! Each command is processed in one Kafka transaction that appends the step's
-//! journal records and outputs and commits the command offset. In-memory state
-//! changes only after that transaction commits.
+//! Commands are processed in Kafka transactions that append the steps'
+//! journal records and outputs and commit the command offset. A transaction
+//! holds one command, or with [`BatchOptions`] several commands of one
+//! partition; it commits or aborts as a whole, and in-memory state changes
+//! only after it commits.
+//!
+//! Metrics, through the `metrics` crate facade: `truso_step_seconds`
+//! (histogram of each step's duration, label `agent_type`),
+//! `truso_commit_seconds` (histogram of each transaction's commit, retries
+//! included), `truso_batch_commands` (histogram of the commands per
+//! transaction) and `truso_slow_handle_total` (counter of steps slower than
+//! [`AgentOptions::slow_handle`]). They are recorded only if the embedding
+//! application installs a recorder.
 //!
 //! Each owned partition has a local state store ([`StateStore`]), a cache of
 //! its journal: after each committed transaction, the changed agent's state,
@@ -21,6 +31,7 @@
 //! and their results come back as commands. Calls still pending when a
 //! partition is taken over are run again.
 
+mod batch;
 mod clock;
 mod dispatch;
 pub mod failpoint;
@@ -30,6 +41,7 @@ mod recovery;
 mod runner;
 mod store;
 
+pub use batch::BatchOptions;
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
 pub use truso_state::{StateError, StateStore, StoreKind};

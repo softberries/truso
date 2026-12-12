@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*"]
+members = ["crates/*", "examples/*", "benches"]
 # Own workspace: its `failpoints` feature must not be unified into the examples.
 exclude = ["tests/chaos"]
 

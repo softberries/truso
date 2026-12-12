@@ -7,7 +7,7 @@ use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
 use truso_journal::{JournalReader, KafkaConfig};
 
 use crate::RuntimeError;
-use crate::store::{PartitionStore, Restored};
+use crate::store::{BlockingStore, Restored};
 
 /// The state of one partition, as of the end of its journal.
 pub(crate) struct Recovered<A: Agent> {
@@ -34,13 +34,19 @@ pub(crate) async fn recover<A: Agent>(
     cfg: &KafkaConfig,
     name: &str,
     partition: i32,
-    store: &mut PartitionStore,
+    store: &BlockingStore,
 ) -> Result<Recovered<A>, RuntimeError> {
     let (start, end) = JournalReader::offsets(cfg, name, partition).await?;
-    let mut restored = store.restore::<A>(start, end)?;
-    let mut records =
-        JournalReader::read_partition(cfg, name, partition, restored.read_from()).await?;
-    let held = match store.check_tail(&mut restored, &records)? {
+    let restored = store.run(move |s| s.restore::<A>(start, end)).await?;
+    let records = JournalReader::read_partition(cfg, name, partition, restored.read_from()).await?;
+    let (restored, mut records, held) = store
+        .run(move |s| {
+            let mut restored = restored;
+            let held = s.check_tail(&mut restored, &records)?;
+            Ok((restored, records, held))
+        })
+        .await?;
+    let held = match held {
         Some(held) => held,
         None => {
             // Wiped: the journal is read again from the start.
@@ -48,16 +54,20 @@ pub(crate) async fn recover<A: Agent>(
             0
         }
     };
-    let Restored {
-        mut cells, wiped, ..
-    } = restored;
-    let tail = &records[held..];
-    store.catch_up(&mut cells, tail)?;
+    let Restored { cells, wiped, .. } = restored;
+    let replayed = records.len() - held;
+    let cells = store
+        .run(move |s| {
+            let mut cells = cells;
+            s.catch_up(&mut cells, &records[held..])?;
+            Ok(cells)
+        })
+        .await?;
     let pending = pending_calls(&cells);
     Ok(Recovered {
         cells,
         pending,
-        replayed: tail.len(),
+        replayed,
         wiped,
     })
 }

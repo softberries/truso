@@ -11,7 +11,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{OutputCount, T, all_outputs, kafka, last_values};
+use common::{
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, last_values,
+};
 use counter::Cmd;
 use tokio::sync::Mutex;
 use truso_journal::{KafkaConfig, ensure_topics};
@@ -79,24 +81,29 @@ fn cluster(cfg: &KafkaConfig) -> ProcessCluster {
     ProcessCluster::new(Path::new(NODE), cfg)
 }
 
-/// With a disk store (`TRUSO_STORE`), checks that the nodes created a store
-/// per partition of the counter type, so a run that silently fell back to
-/// memory does not pass.
-fn assert_store_used(state_dir: &str, counter: &str) {
-    if std::env::var("TRUSO_STORE").is_ok_and(|s| s != "memory") {
-        let dir = Path::new(state_dir).join(counter);
-        let partitions = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("no state directory {}: {e}", dir.display()))
-            .count();
-        assert!(partitions > 0, "{} holds no partition store", dir.display());
-    }
-}
-
 /// The state directory of the cluster's one logical node: every run of the
 /// node, killed or not, opens the same one, as a restarted process would.
 fn state_dir(cluster: &ProcessCluster) -> String {
     let dir = cluster.state_dir("node");
     dir.to_str().expect("UTF-8 state dir").to_owned()
+}
+
+/// Whether `TRUSO_BATCH` (inherited by the nodes) turns batching on.
+fn batching() -> bool {
+    std::env::var("TRUSO_BATCH").is_ok_and(|b| b.trim() != "1:0")
+}
+
+/// The outputs of each `transaction committed` line of agent type `name`
+/// in `log`, in order. The line is the runner's debug log.
+fn committed_lines(log: &str, name: &str) -> Vec<usize> {
+    log.lines()
+        .filter(|l| l.contains(" transaction committed ") && field(l, "agent_type") == Some(name))
+        .map(|l| {
+            field(l, "outputs")
+                .and_then(|o| o.parse().ok())
+                .unwrap_or_else(|| panic!("no outputs field in {l:?}"))
+        })
+        .collect()
 }
 
 /// A small seeded PRNG (xorshift64*), so a failing run can be replayed.
@@ -233,6 +240,7 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
 
     assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
     assert_store_used(&state, &names.counter);
+    assert_store_trusted(&cluster);
     eprintln!(
         "kill9_at_random_points: {} commands, {} kills, {:.1} s",
         COMMANDS + 1,
@@ -244,7 +252,11 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_at_every_fail_point() {
     let _turn = ONE_AT_A_TIME.lock().await;
+    /// Commands sent to the node that aborts, at least.
     const SENT: usize = 20;
+    /// With batching, commands keep coming until the node aborts, up to this
+    /// many: a transaction holds several, so 20 may not reach the 7th.
+    const MAX_SENT: usize = 1_000;
     let started = Instant::now();
     let mut rng = Rng::new("kill_at_every_fail_point");
     for fp in [
@@ -261,42 +273,64 @@ async fn kill_at_every_fail_point() {
             let spec = format!("{fp}:{n}");
             let mut env = names.env(&state);
             env.push(("TRUSO_FAILPOINT", &spec));
+            // The runner's `transaction committed` lines tell how many
+            // outputs each transaction committed (more than one if batched).
+            env.push(("RUST_LOG", "info,truso_runtime=debug"));
 
             let node = cluster.spawn(&env);
             let mut model = BTreeMap::new();
-            for i in 0..SENT {
+            let mut sent = 0;
+            while sent < SENT || (batching() && sent < MAX_SENT && cluster.is_running(&node)) {
                 add(
                     &client,
                     &mut model,
-                    &format!("fp-agent-{}", i % 3),
+                    &format!("fp-agent-{}", sent % 3),
                     rng.range(1, 10) as i64,
                 )
                 .await;
+                sent += 1;
+                if batching() {
+                    // Spreads the commands over many transactions.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
+            let log_file = cluster.log_dir().join(format!("node-{}.log", node.id()));
             let status = cluster.wait_exit(node, T);
             assert_eq!(
                 status.signal(),
                 Some(SIGABRT),
                 "{spec}: node did not abort: {status:?}"
             );
-            // Each command commits one output; the n-th command's transaction
-            // committed only if the node aborted after its commit.
-            let committed = if fp == "after_commit_before_apply" {
+            let log = std::fs::read_to_string(&log_file).expect("read node log");
+            // The n-th transaction committed only if the node aborted after its commit.
+            let transactions = if fp == "after_commit_before_apply" {
                 n
             } else {
                 n - 1
             };
+            let committed = committed_lines(&log, &names.counter);
+            assert_eq!(
+                committed.len(),
+                transactions,
+                "{spec}: transactions committed before the abort:\n{log}"
+            );
+            let logged: usize = committed.iter().sum();
             assert_eq!(
                 all_outputs(&cfg, &names.counter, PARTITIONS).await.len(),
-                committed,
+                logged,
                 "{spec}: outputs committed before the abort"
             );
+            if !batching() {
+                assert_eq!(logged, transactions, "{spec}: one output per transaction");
+            }
 
             let _node = cluster.spawn(&names.env(&state));
-            outputs.wait_for(SENT, &spec).await;
+            outputs.wait_for(sent, &spec).await;
             add(&client, &mut model, "fp-agent-0", 1).await;
-            outputs.wait_for(SENT + 1, &spec).await;
-            assert_counter_history(&cfg, &names.counter, &model, SENT + 1).await;
+            outputs.wait_for(sent + 1, &spec).await;
+            assert_counter_history(&cfg, &names.counter, &model, sent + 1).await;
+            assert_store_used(&state, &names.counter);
+            assert_store_trusted(&cluster);
         }
     }
     eprintln!(
@@ -366,6 +400,8 @@ async fn kill9_with_llm_calls_in_flight() {
         .await
         .unwrap()
         .assert_clean();
+    assert_store_used(&state, &names.echo);
+    assert_store_trusted(&cluster);
     eprintln!(
         "kill9_with_llm_calls_in_flight: {} asks, {KILLS} kills, {:.1} s",
         ASKS + 1,

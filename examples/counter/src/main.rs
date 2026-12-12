@@ -4,7 +4,8 @@
 //! count from `TRUSO_PARTITIONS` (required) and an optional agent type name
 //! from `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, the default, `redb`, or
 //! `rocksdb` if built with that feature) and `TRUSO_STATE_DIR` choose the
-//! local state store.
+//! local state store. `TRUSO_BATCH=<max_commands>:<max_wait_ms>` (for
+//! example `16:20`) commits several commands of a partition per transaction.
 
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ use clap::Parser;
 use counter::Counter;
 use tracing_subscriber::EnvFilter;
 use truso_journal::KafkaConfig;
-use truso_runtime::{AgentOptions, Node, StoreKind};
+use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter agent until Ctrl-C.
 #[derive(Parser)]
@@ -30,6 +31,10 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; `1:0`
+    /// (one command per transaction) if unset.
+    #[arg(long, env = "TRUSO_BATCH")]
+    batch: Option<BatchOptions>,
 }
 
 #[tokio::main]
@@ -41,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
     if args.store != StoreKind::Memory && args.state_dir.is_none() {
         anyhow::bail!("TRUSO_STATE_DIR is required for the {:?} store", args.store);
     }
-    let mut opts = AgentOptions::new(args.partitions);
+    let mut opts = AgentOptions::new(args.partitions).batch(args.batch.unwrap_or_default());
     if let Some(name) = args.name {
         opts = opts.name(name);
     }

@@ -1,14 +1,16 @@
 //! Helpers shared by the chaos test files: the Kafka fixture, an output
-//! counter and readers of committed counter outputs.
+//! counter, readers of committed counter outputs, node log fields and checks
+//! that a disk state store was used and trusted.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use counter::Output;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
 use truso_journal::{JournalReader, KafkaConfig, OutputMessage, OutputTail};
-use truso_testkit::KafkaFixture;
+use truso_testkit::{KafkaFixture, ProcessCluster};
 
 /// Upper bound on any wait for a node or the broker.
 pub const T: Duration = Duration::from_secs(180);
@@ -90,4 +92,71 @@ pub fn last_values(outs: &[OutputMessage]) -> BTreeMap<String, i64> {
         }
     }
     last.into_iter().map(|(a, (_, v))| (a, v)).collect()
+}
+
+/// Whether `TRUSO_STORE` (inherited by the nodes) names a disk store.
+pub fn disk_store() -> bool {
+    std::env::var("TRUSO_STORE").is_ok_and(|s| s != "memory")
+}
+
+/// With a disk store, checks that the nodes created a store per partition
+/// of agent type `name` in `state_dir`, so a run that silently fell back to
+/// memory does not pass.
+pub fn assert_store_used(state_dir: &str, name: &str) {
+    if disk_store() {
+        let dir = Path::new(state_dir).join(name);
+        let partitions = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("no state directory {}: {e}", dir.display()))
+            .count();
+        assert!(partitions > 0, "{} holds no partition store", dir.display());
+    }
+}
+
+/// The runtime's warning when it finds a store it cannot trust.
+const STORE_WIPED: &str = "store wiped";
+
+/// With a disk store, checks that no node of `cluster` wiped a store: each
+/// restarted node trusted the store its previous run left, whatever point it
+/// was killed at. Stores are written atomically and durably, so a wipe here
+/// is a bug. Together with [`assert_store_used`], this shows the restarts
+/// recovered from the store rather than from the whole journal.
+pub fn assert_store_trusted(cluster: &ProcessCluster) {
+    if !disk_store() {
+        return;
+    }
+    let logs = std::fs::read_dir(cluster.log_dir()).expect("read node log directory");
+    let mut read = 0;
+    for entry in logs {
+        let path = entry.expect("node log entry").path();
+        let is_log = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("node-") && n.ends_with(".log"));
+        if !is_log {
+            continue;
+        }
+        let log = std::fs::read_to_string(&path).expect("read node log");
+        read += 1;
+        let wiped: Vec<&str> = log.lines().filter(|l| l.contains(STORE_WIPED)).collect();
+        assert!(
+            wiped.is_empty(),
+            "{} wiped a store:\n{}",
+            path.display(),
+            wiped.join("\n")
+        );
+    }
+    assert!(read > 0, "no node log in {}", cluster.log_dir().display());
+}
+
+/// Value of field `key` in a log line of the fmt subscriber (`key=value`,
+/// quotes removed), if present.
+pub fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(&format!(" {key}="))? + key.len() + 2;
+    let rest = &line[start..];
+    let value = if let Some(list) = rest.strip_prefix('[') {
+        &list[..list.find(']')?]
+    } else {
+        rest.split(' ').next()?
+    };
+    Some(value.trim_matches('"'))
 }

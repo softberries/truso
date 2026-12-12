@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -14,6 +15,7 @@ use truso_journal::KafkaConfig;
 use truso_state::{StateError, StateStore, StoreKind};
 
 use crate::RuntimeError;
+use crate::batch::BatchOptions;
 use crate::clock::{Clock, SystemClock};
 use crate::runner::{Runner, RunnerConfig};
 
@@ -31,11 +33,16 @@ fn start_runner<A: Agent>(config: RunnerConfig, stop: watch::Receiver<bool>) -> 
     Box::pin(async move { Runner::<A>::new(config)?.run(stop).await })
 }
 
+/// Default [`AgentOptions::slow_handle`] threshold.
+const DEFAULT_SLOW_HANDLE: Duration = Duration::from_millis(50);
+
 /// How a registered agent type is deployed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentOptions {
     partitions: i32,
     name: Option<String>,
+    batch: BatchOptions,
+    slow_handle: Duration,
 }
 
 impl AgentOptions {
@@ -45,6 +52,8 @@ impl AgentOptions {
         AgentOptions {
             partitions,
             name: None,
+            batch: BatchOptions::default(),
+            slow_handle: DEFAULT_SLOW_HANDLE,
         }
     }
 
@@ -53,12 +62,30 @@ impl AgentOptions {
         self.name = Some(name.into());
         self
     }
+
+    /// Sets how many commands of one partition are committed in one
+    /// transaction; defaults to [`BatchOptions::default`], one command per
+    /// transaction.
+    pub fn batch(mut self, opts: BatchOptions) -> Self {
+        self.batch = opts;
+        self
+    }
+
+    /// Sets the duration above which a step (the agent's `handle`) is
+    /// reported as slow, with a warning and the `truso_slow_handle_total`
+    /// counter; defaults to 50 ms. Measured on the node's [`Clock`].
+    pub fn slow_handle(mut self, threshold: Duration) -> Self {
+        self.slow_handle = threshold;
+        self
+    }
 }
 
 /// One registered agent type.
 struct Registration {
     name: String,
     partitions: i32,
+    batch: BatchOptions,
+    slow_handle: Duration,
     start: StartFn,
 }
 
@@ -139,6 +166,8 @@ impl NodeBuilder {
         self.agents.push(Registration {
             name: opts.name.unwrap_or_else(|| A::TYPE.to_owned()),
             partitions: opts.partitions,
+            batch: opts.batch,
+            slow_handle: opts.slow_handle,
             start: start_runner::<A>,
         });
         self
@@ -198,7 +227,7 @@ impl Node {
         NodeBuilder {
             kafka: None,
             node_id: None,
-            clock: Arc::new(SystemClock),
+            clock: Arc::new(SystemClock::new()),
             llm: None,
             agents: Vec::new(),
             state_dir: None,
@@ -220,6 +249,8 @@ impl Node {
                 node_id: self.node_id.clone(),
                 name: a.name,
                 partitions: a.partitions,
+                batch: a.batch,
+                slow_handle: a.slow_handle,
                 clock: Arc::clone(&self.clock),
                 llm: self.llm.clone(),
                 store: Arc::clone(&self.store),

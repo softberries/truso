@@ -8,8 +8,10 @@
 //! hit of fail point `<name>`; `<name>:<n>:hold` blocks there instead until
 //! the file named by `TRUSO_FAILPOINT_RELEASE` exists.
 //!
-//! `TRUSO_STORE` (`memory`, the default, or `redb`) and `TRUSO_STATE_DIR` choose
-//! the local state store; each node needs a directory of its own.
+//! `TRUSO_STORE` (`memory`, the default, `redb`, or `rocksdb` if built with
+//! that feature) and `TRUSO_STATE_DIR` choose the local state store; each node
+//! needs a directory of its own. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
+//! (for example `16:20`) turns batched transactions on for both agent types.
 //!
 //! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
 //! killed with SIGKILL stays a group member until its session expires
@@ -31,7 +33,7 @@ use echo_llm::EchoLlm;
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
 use truso_journal::KafkaConfig;
-use truso_runtime::{AgentOptions, Node, StoreKind};
+use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.
 #[derive(Parser)]
@@ -57,6 +59,10 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Commands per transaction, `<max_commands>:<max_wait_ms>`; `1:0`
+    /// (one command per transaction) if unset.
+    #[arg(long, env = "TRUSO_BATCH")]
+    batch: Option<BatchOptions>,
 }
 
 #[tokio::main]
@@ -84,11 +90,20 @@ async fn main() -> anyhow::Result<()> {
             .overrides
             .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
     }
+    let batch = args.batch.unwrap_or_default();
     let mut builder = Node::builder()
         .kafka(kafka)
         .llm(Arc::new(FakeLlm::new()))
-        .register::<Counter>(AgentOptions::new(args.partitions).name(args.counter_name))
-        .register::<EchoLlm>(AgentOptions::new(args.partitions).name(args.echo_llm_name))
+        .register::<Counter>(
+            AgentOptions::new(args.partitions)
+                .name(args.counter_name)
+                .batch(batch),
+        )
+        .register::<EchoLlm>(
+            AgentOptions::new(args.partitions)
+                .name(args.echo_llm_name)
+                .batch(batch),
+        )
         .store(args.store);
     if let Some(dir) = args.state_dir {
         builder = builder.state_dir(dir);

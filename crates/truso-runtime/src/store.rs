@@ -21,6 +21,7 @@
 //! `m/applied` and `m/last` are always written in the same batch.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{Agent, AgentCell, AgentId, CallId, Envelope, LlmRequest, apply_journal};
@@ -210,7 +211,8 @@ impl PartitionStore {
         self.store.scan_prefix(prefix).map_err(|e| self.failed(e))
     }
 
-    fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), RuntimeError> {
+    /// Applies `batch` atomically.
+    pub fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), RuntimeError> {
         self.store.write(batch).map_err(|e| self.failed(e))
     }
 
@@ -395,7 +397,11 @@ impl PartitionStore {
             }
             let mut batch = Vec::with_capacity(touched.len() + index.len() + 2);
             for agent_id in &touched {
-                batch.push(self.cell_op(agent_id, &cells[agent_id])?);
+                batch.push(cell_op(
+                    &self.identity.agent_type,
+                    agent_id,
+                    &cells[agent_id],
+                )?);
             }
             batch.extend(index);
             if let Some((offset, env)) = chunk.last() {
@@ -405,48 +411,79 @@ impl PartitionStore {
         }
         Ok(())
     }
+}
 
-    /// Writes a committed step of `agent_id`: its cell after the step, the
-    /// index entries of the step's `journal` records, written at `offsets`,
-    /// and the last of them as the last record applied.
-    pub fn record_step<A: Agent>(
-        &mut self,
-        agent_id: &AgentId,
-        cell: &AgentCell<A>,
-        journal: &[Envelope],
-        offsets: &[i64],
-    ) -> Result<(), RuntimeError> {
-        if journal.len() != offsets.len() {
-            return Err(RuntimeError::Journal(JournalError::Fatal(format!(
-                "commit reported {} journal offsets for {} journal records",
-                offsets.len(),
-                journal.len()
-            ))));
-        }
-        let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
-            return Ok(());
-        };
-        let mut batch = Vec::with_capacity(journal.len() + 3);
-        batch.push(self.cell_op(agent_id, cell)?);
-        for (env, offset) in journal.iter().zip(offsets) {
-            batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
-        }
-        batch.extend(applied_ops(&LastApplied::of(*last_offset, last_env)));
-        self.write(batch)
+/// The write of `agent_id`'s cell, an agent of type `agent_type`.
+fn cell_op<A: Agent>(
+    agent_type: &str,
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+) -> Result<WriteOp, RuntimeError> {
+    let value = encode_cell(cell).map_err(|e| RuntimeError::StateEncode {
+        agent_type: agent_type.to_owned(),
+        agent: agent_id.to_string(),
+        reason: e.to_string(),
+    })?;
+    Ok(put(cell_key(agent_id.as_str()), value))
+}
+
+/// The writes that record a committed transaction of agent type
+/// `agent_type` in its partition's store: the cell of each agent in `cells`
+/// (as of the commit), the index entries of the transaction's `journal`
+/// records, in append order, written at `offsets`, and the last of them as
+/// the last record applied. Empty if the transaction has no journal records.
+pub(crate) fn commit_ops<'a, A: Agent>(
+    agent_type: &str,
+    cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
+    journal: &[&Envelope],
+    offsets: &[i64],
+) -> Result<Vec<WriteOp>, RuntimeError> {
+    if journal.len() != offsets.len() {
+        return Err(RuntimeError::Journal(JournalError::Fatal(format!(
+            "commit reported {} journal offsets for {} journal records",
+            offsets.len(),
+            journal.len()
+        ))));
+    }
+    let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
+        return Ok(Vec::new());
+    };
+    let mut batch = Vec::with_capacity(journal.len() + 8);
+    for (agent_id, cell) in cells {
+        batch.push(cell_op(agent_type, agent_id, cell)?);
+    }
+    for (env, offset) in journal.iter().zip(offsets) {
+        batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
+    }
+    batch.extend(applied_ops(&LastApplied::of(*last_offset, last_env)));
+    Ok(batch)
+}
+
+/// A partition's store as the async runtime uses it: every call runs on
+/// tokio's blocking thread pool, so a disk store's read or fsync never blocks
+/// an async worker thread. Works on a current-thread runtime too, unlike
+/// `block_in_place`.
+pub(crate) struct BlockingStore(Arc<Mutex<PartitionStore>>);
+
+impl BlockingStore {
+    /// Wraps `store`.
+    pub fn new(store: PartitionStore) -> Self {
+        BlockingStore(Arc::new(Mutex::new(store)))
     }
 
-    /// The write of `agent_id`'s cell.
-    fn cell_op<A: Agent>(
+    /// Runs `f` on the store, on the blocking thread pool, and returns its result.
+    pub async fn run<T: Send + 'static>(
         &self,
-        agent_id: &AgentId,
-        cell: &AgentCell<A>,
-    ) -> Result<WriteOp, RuntimeError> {
-        let value = encode_cell(cell).map_err(|e| RuntimeError::StateEncode {
-            agent_type: self.identity.agent_type.clone(),
-            agent: agent_id.to_string(),
-            reason: e.to_string(),
-        })?;
-        Ok(put(cell_key(agent_id.as_str()), value))
+        f: impl FnOnce(&mut PartitionStore) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            // A panic in an earlier call already stopped the runner.
+            let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&mut store)
+        })
+        .await
+        .map_err(|e| RuntimeError::Runner(format!("state store task failed: {e}")))?
     }
 }
 
@@ -588,9 +625,9 @@ mod tests {
             }
             self.next_offset += 1;
             if persist {
-                self.store
-                    .record_step(&agent_id, &working, &out.journal, &offsets)
-                    .unwrap();
+                let journal: Vec<&Envelope> = out.journal.iter().collect();
+                let ops = commit_ops::<A>("t", [(&agent_id, &working)], &journal, &offsets);
+                self.store.write(ops.unwrap()).unwrap();
             }
             self.cells.insert(agent_id, working);
         }
@@ -669,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn record_step_writes_cell_index_and_applied_in_one_batch() {
+    fn committed_step_writes_cell_index_and_applied_in_one_batch() {
         let mut sim = Sim::<Counter>::new();
         let before = sim.disk.batches.lock().unwrap().len();
         sim.step("a", add(3), true);
@@ -693,23 +730,90 @@ mod tests {
     }
 
     #[test]
-    fn record_step_rejects_offsets_that_do_not_match_the_journal() {
-        let mut sim = Sim::<Counter>::new();
+    fn commit_of_several_steps_writes_each_cell_once_and_the_last_record() {
+        let (a, b) = (AgentId::from("a"), AgentId::from("b"));
+        let mut cells: HashMap<AgentId, AgentCell<Counter>> = HashMap::new();
+        let mut journal = Vec::new();
+        // a, b, a: the transaction's records in append order.
+        for (agent, n) in [(&a, 1), (&b, 2), (&a, 3)] {
+            let cell = cells.entry(agent.clone()).or_default();
+            let out = step(agent, cell, add(n));
+            for env in &out.journal {
+                apply_journal(cell, env).unwrap();
+            }
+            journal.extend(out.journal);
+        }
+        let refs: Vec<&Envelope> = journal.iter().collect();
+        let offsets: Vec<i64> = (10..10 + journal.len() as i64).collect();
+        let touched = [(&a, &cells[&a]), (&b, &cells[&b])];
+        let ops = commit_ops::<Counter>("t", touched, &refs, &offsets).unwrap();
+
+        let keys: Vec<&[u8]> = ops.iter().map(|op| op.key()).collect();
+        let cell_keys: Vec<&[u8]> = keys
+            .iter()
+            .copied()
+            .filter(|k| k.starts_with(b"c/"))
+            .collect();
+        assert_eq!(cell_keys, [&b"c/a"[..], b"c/b"]);
+        let index = keys.iter().filter(|k| k.starts_with(b"i/")).count();
+        assert_eq!(index, journal.len());
+        let last = ops.iter().find(|op| op.key() == KEY_LAST).unwrap();
+        let WriteOp::Put { value, .. } = last else {
+            panic!("last applied is a put")
+        };
+        let last: LastApplied = serde_json::from_slice(value).unwrap();
+        assert_eq!(
+            last,
+            LastApplied::of(*offsets.last().unwrap(), journal.last().unwrap())
+        );
+        let applied = ops.iter().find(|op| op.key() == KEY_APPLIED).unwrap();
+        assert_eq!(
+            applied,
+            &put(KEY_APPLIED, (offsets.last().unwrap() + 1).to_be_bytes())
+        );
+        // Decoded, the cells are those after the whole transaction.
+        let a_cell = ops.iter().find(|op| op.key() == b"c/a").unwrap();
+        let WriteOp::Put { value, .. } = a_cell else {
+            panic!("cell is a put")
+        };
+        assert_eq!(decode_cell::<Counter>(value).unwrap(), cells[&a]);
+    }
+
+    #[test]
+    fn commit_without_journal_records_writes_nothing() {
+        let ops = commit_ops::<Counter>("t", [], &[], &[]).unwrap();
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn commit_ops_reject_offsets_that_do_not_match_the_journal() {
         let agent_id = AgentId::from("a");
         let out = step(&agent_id, &AgentCell::<Counter>::default(), add(1));
-        let err = sim
-            .store
-            .record_step(
-                &agent_id,
-                &AgentCell::<Counter>::default(),
-                &out.journal,
-                &[7],
-            )
-            .unwrap_err();
+        let refs: Vec<&Envelope> = out.journal.iter().collect();
+        let cell = AgentCell::<Counter>::default();
+        let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7]).unwrap_err();
         assert!(
             matches!(err, RuntimeError::Journal(JournalError::Fatal(_))),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn blocking_store_runs_on_a_current_thread_runtime() {
+        let disk = Shared::default();
+        let store = BlockingStore::new(disk.open());
+        let restored = store.run(|s| s.restore::<Counter>(0, 0)).await.unwrap();
+        assert!(restored.wiped.is_none());
+        let caller = std::thread::current().id();
+        let ran_on = store
+            .run(|s| {
+                s.write(vec![put(b"k", b"v")])?;
+                Ok(std::thread::current().id())
+            })
+            .await
+            .unwrap();
+        assert_ne!(ran_on, caller, "store I/O ran on the async thread");
+        assert_eq!(disk.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
     }
 
     #[test]

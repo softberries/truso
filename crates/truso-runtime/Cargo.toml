@@ -19,6 +19,7 @@ rocksdb = ["truso-state/rocksdb"]
 failpoints = []
 
 [dependencies]
+metrics = "0.25.1"
 serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: floats in stored agent state decode to the exact value encoded.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
@@ -33,6 +34,7 @@ truso-state = { version = "0.0.0", path = "../truso-state", default-features = f
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
 echo-llm = { path = "../../examples/echo-llm" }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 proptest = "1.12.0"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }

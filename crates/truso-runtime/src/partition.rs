@@ -1,6 +1,7 @@
 //! The state a node holds for one owned partition.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
 use truso_journal::{KafkaConfig, TxnWriter};
@@ -9,7 +10,7 @@ use crate::RuntimeError;
 use crate::clock::Clock;
 use crate::node::StoreFactory;
 use crate::recovery::{Recovered, recover};
-use crate::store::PartitionStore;
+use crate::store::{BlockingStore, PartitionStore};
 
 /// An owned partition: its transactional writer, the agents it holds and its
 /// local state store. The writer is a [`TxnWriter`] except in unit tests of
@@ -21,7 +22,7 @@ pub(crate) struct PartitionState<A: Agent, W = TxnWriter> {
     pub cells: HashMap<AgentId, AgentCell<A>>,
     /// The cells, offset index and applied offset, written after each
     /// committed transaction; may lag `cells` by a crash.
-    pub store: PartitionStore,
+    pub store: BlockingStore,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -39,18 +40,28 @@ impl<A: Agent> PartitionState<A> {
     ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
         let started = clock.now();
         let writer = TxnWriter::new(cfg, name, partition).await?;
-        let store = make_store(name, partition).map_err(|source| RuntimeError::State {
-            agent_type: name.to_owned(),
+        // Opening a disk store reads it: off the async threads, as every store call.
+        let (open, owned_name) = (Arc::clone(make_store), name.to_owned());
+        let store = tokio::task::spawn_blocking(move || open(&owned_name, partition))
+            .await
+            .map_err(|e| RuntimeError::Runner(format!("state store task failed: {e}")))?
+            .map_err(|source| RuntimeError::State {
+                agent_type: name.to_owned(),
+                partition,
+                source,
+            })?;
+        let store = BlockingStore::new(PartitionStore::new(
+            store,
+            name,
             partition,
-            source,
-        })?;
-        let mut store = PartitionStore::new(store, name, partition, A::SCHEMA_VERSION);
+            A::SCHEMA_VERSION,
+        ));
         let Recovered {
             cells,
             pending,
             replayed,
             wiped,
-        } = recover::<A>(cfg, name, partition, &mut store).await?;
+        } = recover::<A>(cfg, name, partition, &store).await?;
         if let Some(reason) = &wiped {
             tracing::warn!(
                 node_id,
