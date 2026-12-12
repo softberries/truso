@@ -2763,6 +2763,8 @@ name = "truso-journal"
 version = "0.0.0"
 dependencies = [
  "rdkafka",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "truso-core",

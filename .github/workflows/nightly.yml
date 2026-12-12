@@ -1,0 +1,50 @@
+name: Nightly
+
+# Runs too slow or too costly for every pull request (decision 014): the
+# workspace and chaos suites on Redpanda, and chaos with the RocksDB store.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Workspace tests on Redpanda. The fixture starts the Compose `redpanda`
+  # service (deploy/docker-compose.yml) when TRUSO_TEST_BROKER=redpanda.
+  redpanda-test:
+    runs-on: ubuntu-latest
+    env:
+      TRUSO_TEST_BROKER: redpanda
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - if: always()
+        run: docker compose -f deploy/docker-compose.yml --profile redpanda down
+
+  # Kill -9 and zombie tests: on Redpanda with the memory store, and on Kafka
+  # 4.4.0 with the RocksDB store (built only with the `rocksdb` feature).
+  chaos:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb }
+    env:
+      TRUSO_TEST_BROKER: ${{ matrix.broker }}
+      TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+      TRUSO_STORE: ${{ matrix.store }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/chaos
+      - run: cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}"
+      - if: always() && matrix.broker == 'redpanda'
+        run: docker compose -f deploy/docker-compose.yml --profile redpanda down

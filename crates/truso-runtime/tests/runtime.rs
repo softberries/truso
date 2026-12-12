@@ -209,12 +209,15 @@ async fn journal_seq_is_contiguous_per_agent() {
     let node = start(&cfg, &name);
     let agents = ["c1", "c2", "c3", "c4", "c5"];
     for i in 0..6 {
-        for a in agents {
-            client.send_json(a, &add(i)).await;
-        }
+        // The undecodable command goes first: an output of the same agent
+        // follows it in the partition, so once all 30 outputs are read every
+        // rejection is journaled too.
         client
             .send_raw(agents[i as usize % agents.len()], b"{")
             .await;
+        for a in agents {
+            client.send_json(a, &add(i)).await;
+        }
     }
     assert_eq!(client.outputs::<Output>(30, T).await.len(), 30);
     stop(node).await;

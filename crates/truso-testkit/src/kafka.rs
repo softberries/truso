@@ -1,4 +1,4 @@
-//! A single-broker Apache Kafka container for integration tests.
+//! A single-broker Kafka (or Redpanda) for integration tests.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,8 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 use truso_journal::{CommandProducer, KafkaConfig, OutputTail};
 
+/// Environment variable selecting the broker: `kafka` (default) or `redpanda`.
+const BROKER_ENV: &str = "TRUSO_TEST_BROKER";
 /// Environment variable selecting the `apache/kafka` image tag.
 const TAG_ENV: &str = "TRUSO_TEST_KAFKA_TAG";
 /// Image tag used when `TRUSO_TEST_KAFKA_TAG` is unset: the newest supported Kafka.
@@ -27,30 +29,78 @@ const ATTEMPT_LABEL: &str = "truso.testkit.attempt";
 /// Bootstrap address of the broker's internal listener, from inside its container.
 const INTERNAL_BOOTSTRAP: &str = "localhost:9093";
 
+/// Docker Compose file holding the `redpanda` service (profile `redpanda`).
+/// Its image tag comes from `TRUSO_TEST_REDPANDA_TAG`, read by Compose.
+const COMPOSE_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../deploy/docker-compose.yml"
+);
+/// Container name of the Compose `redpanda` service.
+const REDPANDA_CONTAINER: &str = "truso-redpanda";
+/// Address the Compose `redpanda` service advertises, from the host and from
+/// inside its container.
+const REDPANDA_BOOTSTRAP: &str = "127.0.0.1:19092";
+
+/// Redpanda's `topic_partitions_per_shard`, set by the fixture (default 1000).
+const REDPANDA_PARTITIONS_PER_CORE: &str = "20000";
+
 /// Counter making [`KafkaFixture::unique_name`] unique within the process.
 static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 
-/// A running single-broker KRaft Kafka (official `apache/kafka` image) that
-/// accepts transactions.
+/// A running single broker that accepts transactions: by default a KRaft
+/// Kafka (official `apache/kafka` image), or Redpanda when
+/// `TRUSO_TEST_BROKER=redpanda`.
 ///
 /// Starting one is slow: share one per test binary (for example in a
 /// `tokio::sync::OnceCell`) and isolate tests with [`KafkaFixture::unique_name`].
-/// The container is removed when the fixture is dropped or, for a fixture held
-/// in a `static`, shortly after the test process exits.
+/// A Kafka container is removed when the fixture is dropped or, for a fixture
+/// held in a `static`, shortly after the test process exits. Redpanda runs as
+/// the `redpanda` service of `deploy/docker-compose.yml`, recreated by each
+/// fixture and left running after the tests; stop it with
+/// `docker compose -f deploy/docker-compose.yml --profile redpanda down`.
 pub struct KafkaFixture {
-    container: ContainerAsync<Kafka>,
+    broker: Broker,
     bootstrap_servers: String,
     run_id: u128,
 }
 
+/// The broker behind a [`KafkaFixture`].
+enum Broker {
+    /// An `apache/kafka` container owned by this fixture.
+    Kafka(Box<ContainerAsync<Kafka>>),
+    /// The shared Compose `redpanda` service.
+    Redpanda,
+}
+
 impl KafkaFixture {
-    /// Starts the container (image tag from `TRUSO_TEST_KAFKA_TAG`, default
-    /// `4.4.0`) and waits until the broker is up.
+    /// Starts the broker selected by `TRUSO_TEST_BROKER` and waits until it is
+    /// up. Kafka: a container with image tag `TRUSO_TEST_KAFKA_TAG` (default
+    /// `4.4.0`). Redpanda: the Compose `redpanda` service, image tag
+    /// `TRUSO_TEST_REDPANDA_TAG` (default in the Compose file), recreated
+    /// empty.
     ///
     /// # Panics
     ///
-    /// If Docker is unavailable or the broker does not start.
+    /// If `TRUSO_TEST_BROKER` holds another value, Docker is unavailable or
+    /// the broker does not start.
     pub async fn start() -> KafkaFixture {
+        let run_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let broker = std::env::var(BROKER_ENV).unwrap_or_else(|_| "kafka".to_owned());
+        match broker.as_str() {
+            "kafka" => {}
+            "redpanda" => {
+                start_redpanda();
+                return KafkaFixture {
+                    broker: Broker::Redpanda,
+                    bootstrap_servers: REDPANDA_BOOTSTRAP.to_owned(),
+                    run_id,
+                };
+            }
+            other => panic!("{BROKER_ENV}={other}: expected `kafka` or `redpanda`"),
+        }
         let tag = std::env::var(TAG_ENV).unwrap_or_else(|_| DEFAULT_TAG.to_owned());
         let mut last_failure = String::new();
         let mut started = None;
@@ -74,12 +124,8 @@ impl KafkaFixture {
             .await
             .expect("Kafka host port");
         remove_after_exit(container.id());
-        let run_id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
         KafkaFixture {
-            container,
+            broker: Broker::Kafka(Box::new(container)),
             bootstrap_servers: format!("127.0.0.1:{port}"),
             run_id,
         }
@@ -94,17 +140,20 @@ impl KafkaFixture {
     }
 
     /// Sets the configuration `key=value` on an existing `topic`, with the
-    /// broker's own `kafka-configs.sh` (for settings the journal crate does
-    /// not expose, such as `max.message.bytes`). Blocks until the tool exits.
+    /// broker's own tool (`kafka-configs.sh`, or `rpk` on Redpanda), for
+    /// settings the journal crate does not expose, such as
+    /// `max.message.bytes`. Blocks until the tool exits.
     ///
     /// # Panics
     ///
     /// If `docker exec` cannot run or the tool fails.
     pub fn alter_topic_config(&self, topic: &str, key: &str, value: &str) {
-        let out = Command::new("docker")
-            .args([
-                "exec",
-                self.container.id(),
+        let setting = format!("{key}={value}");
+        let mut cmd = Command::new("docker");
+        cmd.arg("exec");
+        match &self.broker {
+            Broker::Kafka(container) => cmd.args([
+                container.id(),
                 "/opt/kafka/bin/kafka-configs.sh",
                 "--bootstrap-server",
                 INTERNAL_BOOTSTRAP,
@@ -114,14 +163,24 @@ impl KafkaFixture {
                 topic,
                 "--alter",
                 "--add-config",
-                &format!("{key}={value}"),
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .expect("run docker exec");
+                &setting,
+            ]),
+            Broker::Redpanda => cmd.args([
+                REDPANDA_CONTAINER,
+                "rpk",
+                "topic",
+                "alter-config",
+                topic,
+                "--set",
+                &setting,
+                "-X",
+                &format!("brokers={REDPANDA_BOOTSTRAP}"),
+            ]),
+        };
+        let out = cmd.stdin(Stdio::null()).output().expect("run docker exec");
         assert!(
             out.status.success(),
-            "kafka-configs.sh failed: {}{}",
+            "alter topic config failed: {}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -210,6 +269,79 @@ impl CommandClient {
         }
         outputs
     }
+}
+
+/// (Re)creates the Compose `redpanda` service and waits until its health check
+/// passes. Blocks until Compose exits.
+///
+/// Recreating gives each test binary an empty broker (the service keeps its
+/// data on a tmpfs), as on Kafka. Then raises Redpanda's partition limit
+/// (`topic_partitions_per_shard`). Test binaries on Redpanda must not run at the same time (`cargo test`
+/// runs them one after another).
+///
+/// # Panics
+///
+/// If Compose cannot run or the service does not become healthy.
+fn start_redpanda() {
+    let out = Command::new("docker")
+        .args([
+            "compose",
+            "-f",
+            COMPOSE_FILE,
+            "--profile",
+            "redpanda",
+            "up",
+            "--detach",
+            "--wait",
+            "--force-recreate",
+            "--quiet-pull",
+            "redpanda",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run docker compose");
+    if !out.status.success() {
+        let logs = Command::new("docker")
+            .args(["logs", REDPANDA_CONTAINER])
+            .output()
+            .map(|o| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        panic!(
+            "start Redpanda failed: {}{}\ndocker logs {REDPANDA_CONTAINER}:\n{logs}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Redpanda refuses topics past 1000 partitions per core; one chaos test
+    // binary creates about twice that (Kafka has no such limit).
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            REDPANDA_CONTAINER,
+            "rpk",
+            "cluster",
+            "config",
+            "set",
+            "topic_partitions_per_shard",
+            REDPANDA_PARTITIONS_PER_CORE,
+            "-X",
+            &format!("brokers={REDPANDA_BOOTSTRAP}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run docker exec");
+    assert!(
+        out.status.success(),
+        "raise Redpanda partition limit failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Starts one Kafka container with image tag `tag` and waits until it is ready.
