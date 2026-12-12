@@ -44,7 +44,7 @@ const FENCE_WAIT: Duration = Duration::from_secs(30);
 const LOG_POLL: Duration = Duration::from_millis(100);
 /// What the fail point prints when it starts holding.
 const HOLD_LINE: &str = "failpoint-hold after_send_before_commit";
-/// Message of the runner's warning for a fenced writer.
+/// Message of the runner's error line for a fenced writer.
 const FENCED: &str = "writer fenced";
 /// Message of the runner's debug line for a committed transaction.
 const COMMITTED: &str = "transaction committed";
@@ -83,8 +83,8 @@ async fn wait_log(
 enum Event {
     /// The fail point started holding.
     Hold,
-    /// A transaction of `partition` committed.
-    Committed { partition: i32 },
+    /// A transaction of `partition` committed, with `outputs` output records.
+    Committed { partition: i32, outputs: usize },
     /// The writer of `partition` was fenced.
     Fenced { partition: i32 },
     /// The consumer was assigned `partitions`.
@@ -121,6 +121,9 @@ fn events(log: &str, agent_type: &str) -> Vec<Event> {
             } else if line.contains(&format!(" {COMMITTED} ")) {
                 Some(Event::Committed {
                     partition: partition(line),
+                    outputs: field(line, "outputs")
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or_else(|| panic!("no outputs in {line:?}")),
                 })
             } else {
                 None
@@ -138,13 +141,16 @@ fn held_partition(events: &[Event]) -> Option<i32> {
     })
 }
 
-/// How many transactions committed before the hold line.
-fn committed_before_hold(events: &[Event]) -> usize {
+/// How many transactions committed before the hold line, and how many
+/// output records they hold together.
+fn committed_before_hold(events: &[Event]) -> (usize, usize) {
     events
         .iter()
         .take_while(|e| **e != Event::Hold)
-        .filter(|e| matches!(e, Event::Committed { .. }))
-        .count()
+        .fold((0, 0), |(txns, outs), e| match e {
+            Event::Committed { outputs, .. } => (txns + 1, outs + outputs),
+            _ => (txns, outs),
+        })
 }
 
 /// Sends `count` Adds, the i-th to `agent-<(offset + i) % AGENTS>` with
@@ -196,7 +202,7 @@ async fn paused_owner_is_fenced_after_takeover() {
     let release_str = release.to_str().expect("UTF-8 log dir").to_owned();
     let hold_spec = format!("after_send_before_commit:{HOLD_AT}:hold");
 
-    // 1. Node A holds inside the transaction of its 25th command.
+    // 1. Node A holds inside its HOLD_AT-th transaction attempt.
     let mut a_env = env.clone();
     a_env.extend([
         ("TRUSO_STATE_DIR", state_a),
@@ -213,17 +219,19 @@ async fn paused_owner_is_fenced_after_takeover() {
     // 2. Once A holds, stop it. Its commits before the hold become visible.
     let log = wait_log(&cluster, &a, T, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
     cluster.pause(&a);
-    let committed_before = committed_before_hold(&events(&log, &counter));
-    // The fail point counts transaction attempts, not commands: an abortable
-    // error retried before the hold uses up a hit, so A may have committed
-    // fewer than HOLD_AT - 1 commands. The proof is in the output count and
-    // the checker below, not in this number.
+    let (committed_before, outputs_before) = committed_before_hold(&events(&log, &counter));
+    // The fail point counts transaction attempts, not transactions: an
+    // abortable error retried before the hold uses up a hit, so A may have
+    // committed fewer than HOLD_AT - 1 transactions. The proof is in the
+    // output count and the checker below, not in this number.
     assert!(
         (1..HOLD_AT).contains(&committed_before),
         "{committed_before} committed lines before the hold:\n{log}"
     );
+    // The outputs of those transactions, whatever their batch sizes, are
+    // visible before B starts.
     outputs
-        .wait_for(committed_before, "node A before the hold")
+        .wait_for(outputs_before, "node A before the hold")
         .await;
 
     // 3. B takes over once A's session expires and commits every command,
@@ -285,7 +293,7 @@ async fn paused_owner_is_fenced_after_takeover() {
     for e in &events[fence..] {
         match e {
             Event::Assigned { partitions } if partitions.contains(&held) => break,
-            Event::Committed { partition } => assert_ne!(
+            Event::Committed { partition, .. } => assert_ne!(
                 *partition, held,
                 "node A committed on fenced partition {held} before it was assigned again:\n{log}"
             ),
