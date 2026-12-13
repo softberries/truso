@@ -3,7 +3,7 @@ name = "truso-testkit"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
-description = "Test support for Truso: in-memory agent harness and Kafka container fixture"
+description = "Test support for Truso: in-memory agent harness, Kafka container fixture and HTTP tool server"
 publish = false
 
 [lints]
@@ -13,6 +13,8 @@ workspace = true
 # The test tool server: HTTP/1 on tokio, query strings parsed; no JSON,
 # form, tracing or tower-log features.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
+# Decodes the ids in `HttpTool`'s headers.
+percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # `aws-lc-rs`, not the default `ring`: `truso-effects`' reqwest uses rustls

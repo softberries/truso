@@ -13,6 +13,7 @@ use axum::http::header::{CONTENT_TYPE, LOCATION};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -22,9 +23,9 @@ use tokio::task::JoinHandle;
 pub struct Invocation {
     /// Name of the tool called.
     pub tool: String,
-    /// The call's `Truso-Call-Id` header.
+    /// The call's `Truso-Call-Id` header, percent-decoded.
     pub call_id: String,
-    /// The call's `Idempotency-Key` header.
+    /// The call's `Idempotency-Key` header, percent-decoded.
     pub idempotency_key: String,
 }
 
@@ -70,8 +71,10 @@ type SharedState = Arc<Mutex<Shared>>;
 /// `{"status":"done","result":…}` for a call id it has a result for, else
 /// `{"status":"not_done"}`.
 ///
-/// A request without an `Idempotency-Key` or `Truso-Call-Id` header, or
-/// whose body is not JSON, is answered `400` and not executed.
+/// The `Idempotency-Key` and `Truso-Call-Id` headers are percent-decoded
+/// (the wire protocol of `HttpTool`); [`Invocation`] holds the decoded ids.
+/// A request without either header, with one that does not decode to
+/// UTF-8, or whose body is not JSON, is answered `400` and not executed.
 pub struct ToolServer {
     addr: SocketAddr,
     shared: SharedState,
@@ -155,11 +158,13 @@ async fn call(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // `HttpTool` sends ids percent-encoded; the log holds them decoded.
     let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
+        let value = headers.get(name)?.to_str().ok()?;
+        percent_decode_str(value)
+            .decode_utf8()
+            .ok()
+            .map(|id| id.into_owned())
     };
     let (Some(idempotency_key), Some(call_id)) =
         (header("idempotency-key"), header("truso-call-id"))

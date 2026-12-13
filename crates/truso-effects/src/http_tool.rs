@@ -5,8 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{StatusCode, Url};
+use reqwest::{Response, StatusCode, Url};
 
 use crate::registry::truncate_reason;
 use crate::tool::{Semantics, Tool, ToolCall, ToolError, ToolStatus};
@@ -14,6 +15,24 @@ use crate::tool::{Semantics, Tool, ToolCall, ToolError, ToolStatus};
 /// The most bytes of a response body quoted in a [`ToolError::Failed`]
 /// reason, after the status code.
 const MAX_FAILED_TEXT: usize = 1024;
+
+/// The bytes of an error answer's body read: [`MAX_FAILED_TEXT`] and room
+/// for the last character to be complete.
+const MAX_FAILED_READ: usize = MAX_FAILED_TEXT + 4;
+
+/// Bytes of an id sent as they are in a header: unreserved ASCII
+/// (`A-Z a-z 0-9 - . _ ~`) and `:`. Every other byte is `%XX`.
+const ID_KEPT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b':');
+
+/// The most bytes of a response body an [`HttpTool`] reads: a longer
+/// successful call answer is [`ToolError::Failed`] (`response_too_large`),
+/// a longer status answer [`ToolStatus::Unknown`]. Not configurable.
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// The timeout of an [`HttpTool`] unless [`HttpTool::timeout`] sets one;
 /// the default of [`Tool::timeout`].
@@ -43,21 +62,28 @@ pub enum HttpToolError {
 /// **Call.** `POST <url>`; the body is the call's arguments as JSON (any
 /// JSON value, not only an object), with the headers
 /// `Content-Type: application/json`, `Idempotency-Key: <call id>`,
-/// `Truso-Call-Id: <call id>` and `Truso-Agent-Id: <agent id>`. The answer
-/// maps to the call's outcome:
+/// `Truso-Call-Id: <call id>` and `Truso-Agent-Id: <agent id>`.
+///
+/// Ids in headers are percent-encoded UTF-8: every byte except unreserved
+/// ASCII (`A-Z a-z 0-9 - . _ ~`) and `:` is sent as `%XX` (`%` itself
+/// included), so `agent-1:44` travels unchanged and `zamówienie-7` as
+/// `zam%C3%B3wienie-7`. A receiver percent-decodes the header to get the
+/// id. `Idempotency-Key` carries the same encoded value as `Truso-Call-Id`.
+///
+/// The answer maps to the call's outcome:
 ///
 /// | Answer | Outcome |
 /// |---|---|
 /// | `2xx` with a JSON body | `Ok(body)` |
 /// | `2xx` with an empty body | `Ok(null)` |
 /// | `2xx` with any other body | [`ToolError::Ambiguous`] |
+/// | `2xx` with a body over [`MAX_RESPONSE_BYTES`] | [`ToolError::Failed`]`("response_too_large: over 1048576 bytes; the tool ran")`; reading stops at the limit |
 /// | `429` | [`ToolError::NotExecuted`] |
-/// | `3xx` (never followed), other `4xx` | [`ToolError::Failed`]`("<status> <body>")`, the body cut to its first 1 KiB |
+/// | `3xx` (never followed), other `4xx` | [`ToolError::Failed`]`("<status> <body>")`, the body cut to its first 1 KiB (no more is read) |
 /// | `5xx`, any other status | [`ToolError::Ambiguous`] |
 /// | no answer within the timeout | [`ToolError::Ambiguous`] |
 /// | connection refused, DNS failure, any failure to connect | [`ToolError::NotExecuted`] |
 /// | the connection failing once the request may have left | [`ToolError::Ambiguous`] |
-/// | ids that are not valid header values | [`ToolError::Failed`]; nothing is sent |
 ///
 /// **Status** (asked for a [`Semantics::Queryable`] tool's call whose
 /// outcome was not recorded). `GET <status url>?call_id=<call id>`. A `200`
@@ -65,7 +91,8 @@ pub enum HttpToolError {
 /// `{"status":"failed","error":"<text>"}` or `{"status":"not_done"}` maps to
 /// [`ToolStatus::Done`]`(Ok(value))`, [`ToolStatus::Done`]`(Err(text))` or
 /// [`ToolStatus::NotDone`]; any other answer, or none, is
-/// [`ToolStatus::Unknown`].
+/// [`ToolStatus::Unknown`], a body over [`MAX_RESPONSE_BYTES`] included.
+/// The `call_id` parameter is form-urlencoded like any query parameter.
 ///
 /// The server must honour [`Semantics`]: an `Idempotent` tool drops a
 /// repeated `Idempotency-Key`; a `Queryable` tool answers the status
@@ -138,27 +165,21 @@ impl HttpTool {
 
     /// Sends the call and maps the answer to its outcome.
     async fn post(&self, call: &ToolCall) -> Result<serde_json::Value, ToolError> {
-        let key = call.idempotency_key();
+        let call_id = encode_id(call.call_id.as_str());
         let sent = self
             .client
             .post(self.url.clone())
             .timeout(self.timeout)
             .header(CONTENT_TYPE, "application/json")
-            .header("Idempotency-Key", key)
-            .header("Truso-Call-Id", call.call_id.as_str())
-            .header("Truso-Agent-Id", call.agent_id.as_str())
+            .header("Idempotency-Key", &call_id)
+            .header("Truso-Call-Id", &call_id)
+            .header("Truso-Agent-Id", encode_id(call.agent_id.as_str()))
             .body(call.args.to_string())
             .send()
             .await;
-        let response = match sent {
+        let mut response = match sent {
             Ok(response) => response,
             Err(e) if e.is_timeout() => return Err(self.timed_out()),
-            Err(e) if e.is_builder() => {
-                return Err(ToolError::Failed(format!(
-                    "invalid request: {}",
-                    describe(e)
-                )));
-            }
             Err(e) if e.is_connect() => return Err(ToolError::NotExecuted(describe(e))),
             Err(e) => return Err(ToolError::Ambiguous(describe(e))),
         };
@@ -166,12 +187,24 @@ impl HttpTool {
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(ToolError::NotExecuted(status.as_u16().to_string()));
         }
-        let body = match response.bytes().await {
+        // A successful answer is the result: whole or nothing. Of an error
+        // answer only the start is quoted.
+        let read = if status.is_success() {
+            read_body(&mut response, MAX_RESPONSE_BYTES, true).await
+        } else {
+            read_body(&mut response, MAX_FAILED_READ, false).await
+        };
+        let body = match read {
             Ok(body) => body,
             Err(e) if e.is_timeout() => return Err(self.timed_out()),
             Err(e) => return Err(ToolError::Ambiguous(describe(e))),
         };
         if status.is_success() {
+            let Body::Whole(body) = body else {
+                return Err(ToolError::Failed(format!(
+                    "response_too_large: over {MAX_RESPONSE_BYTES} bytes; the tool ran"
+                )));
+            };
             if body.is_empty() {
                 return Ok(serde_json::Value::Null);
             }
@@ -182,7 +215,7 @@ impl HttpTool {
                 ))
             });
         }
-        let text = status_and_text(status, &body);
+        let text = status_and_text(status, body.bytes());
         if status.is_redirection() || status.is_client_error() {
             Err(ToolError::Failed(text))
         } else {
@@ -201,7 +234,7 @@ impl HttpTool {
         };
         url.query_pairs_mut()
             .append_pair("call_id", call.call_id.as_str());
-        let response = match self.client.get(url).timeout(self.timeout).send().await {
+        let mut response = match self.client.get(url).timeout(self.timeout).send().await {
             Ok(response) => response,
             Err(e) => return ToolStatus::Unknown(describe(e)),
         };
@@ -209,8 +242,9 @@ impl HttpTool {
         if status != StatusCode::OK {
             return ToolStatus::Unknown(format!("status endpoint answered {}", status.as_u16()));
         }
-        let body = match response.bytes().await {
-            Ok(body) => body,
+        let body = match read_body(&mut response, MAX_RESPONSE_BYTES, true).await {
+            Ok(Body::Whole(body)) => body,
+            Ok(Body::Cut(_)) => return ToolStatus::Unknown("status response too large".to_owned()),
             Err(e) => return ToolStatus::Unknown(describe(e)),
         };
         match serde_json::from_slice::<serde_json::Value>(&body) {
@@ -291,6 +325,58 @@ fn client() -> Result<reqwest::Client, String> {
         .retry(reqwest::retry::never())
         .build()
         .map_err(describe)
+}
+
+/// `id` as it is sent in a header: percent-encoded UTF-8, see the wire
+/// protocol on [`HttpTool`].
+fn encode_id(id: &str) -> String {
+    utf8_percent_encode(id, ID_KEPT).to_string()
+}
+
+/// A response body read up to a limit.
+enum Body {
+    /// The whole body, at most the limit.
+    Whole(Vec<u8>),
+    /// The body is longer than the limit: its first bytes, at most the
+    /// limit (none if its `Content-Length` already said it was longer).
+    Cut(Vec<u8>),
+}
+
+impl Body {
+    /// The bytes read.
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Body::Whole(bytes) | Body::Cut(bytes) => bytes,
+        }
+    }
+}
+
+/// Reads `response`'s body, chunk by chunk, stopping once more than `limit`
+/// bytes have arrived; with `skip_long`, a body whose `Content-Length` is
+/// over `limit` is not read at all. Dropping the response then closes the
+/// connection.
+async fn read_body(
+    response: &mut Response,
+    limit: usize,
+    skip_long: bool,
+) -> Result<Body, reqwest::Error> {
+    if skip_long
+        && response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(Body::Cut(Vec::new()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok(Body::Cut(body));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Body::Whole(body))
 }
 
 /// `e` and its sources, without the URL.

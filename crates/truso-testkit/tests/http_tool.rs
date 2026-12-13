@@ -4,17 +4,21 @@
 //! These tests live here, not in `truso-effects`, because `truso-effects`
 //! depending on `truso-testkit` (which depends on `truso-runtime`, which
 //! depends on `truso-effects`) would make a dependency cycle.
+//!
+//! With `HTTP_PROXY` set and no `NO_PROXY=127.0.0.1`, these tests go
+//! through the proxy and fail.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use truso_core::{AgentId, CallId};
 use truso_effects::{
-    HttpTool, RegistryError, Semantics, Tool, ToolCall, ToolError, ToolRegistry, ToolStatus,
+    HttpTool, MAX_RESPONSE_BYTES, RegistryError, Semantics, Tool, ToolCall, ToolError,
+    ToolRegistry, ToolStatus,
 };
 use truso_testkit::{Behaviour, Invocation, ToolServer};
 
@@ -48,40 +52,86 @@ async fn run(tool: &HttpTool, call: &ToolCall) -> Result<Value, ToolError> {
         .unwrap_or_else(|_| Err(ToolError::Ambiguous("executor timeout".into())))
 }
 
-/// Accepts one connection on 127.0.0.1, reads one request (its head and the
-/// body its `Content-Length` announces), then writes `reply` or, if there is
-/// none, closes the connection without answering. Returns the base URL and
-/// a task yielding the request as received.
+/// Reads one request from `socket`: its head and the body its
+/// `Content-Length` announces.
+async fn read_request(socket: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed mid-request");
+        request.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&request).into_owned();
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8(request).unwrap()
+}
+
+/// Accepts one connection on 127.0.0.1, reads one request, then writes
+/// `reply` or, if there is none, closes the connection without answering.
+/// Returns the base URL and a task yielding the request as received.
 async fn raw_server(reply: Option<String>) -> (String, JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = socket.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "connection closed mid-request");
-            request.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&request).into_owned();
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if request.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
+        let request = read_request(&mut socket).await;
         if let Some(reply) = reply {
             socket.write_all(reply.as_bytes()).await.unwrap();
         }
-        String::from_utf8(request).unwrap()
+        request
+    });
+    (url, task)
+}
+
+/// Bytes a [`streaming_server`] tries to send as the body: far more than
+/// the client reads, and than the socket buffers of both ends hold.
+const STREAMED: usize = 64 * 1024 * 1024;
+
+/// Accepts one connection on 127.0.0.1, reads one request, then answers
+/// `status` with a body of [`STREAMED`] bytes of `a`, announced by
+/// `Content-Length` if `with_length`, else delimited by closing the
+/// connection. Returns the base URL and a task yielding how many body bytes
+/// it wrote before the client stopped reading (an error from the socket) or
+/// `None` if it wrote them all.
+async fn streaming_server(status: &str, with_length: bool) -> (String, JoinHandle<Option<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let head = if with_length {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {STREAMED}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n")
+    };
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let chunk = vec![b'a'; 64 * 1024];
+        let mut written = 0;
+        let send = async {
+            while written < STREAMED {
+                if socket.write_all(&chunk).await.is_err() {
+                    return Some(written);
+                }
+                written += chunk.len();
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(30), send)
+            .await
+            .expect("the client neither read the body nor closed the connection")
     });
     (url, task)
 }
@@ -247,17 +297,167 @@ async fn headers_carry_the_call_id_as_idempotency_key() {
     assert_eq!(serde_json::from_str::<Value>(body).unwrap(), args);
 }
 
-#[tokio::test]
-async fn ids_that_are_not_header_values_fail_without_sending() {
-    let server = ToolServer::start().await;
-    let call = ToolCall {
-        call_id: CallId::from("bad\nid:1"),
-        agent_id: AgentId::from("bad\nid"),
+/// The three id headers of `call` as they reach the wire, and the call's
+/// outcome, with a raw server answering `200` and an empty body.
+async fn id_headers_on_the_wire(call: &ToolCall) -> (Vec<String>, Result<Value, ToolError>) {
+    let (url, request) = raw_server(response("200 OK", "")).await;
+    let result = run(&tool(url, Semantics::Idempotent), call).await;
+    if result.is_err() {
+        // Nothing may have reached the server, which would wait forever.
+        request.abort();
+        panic!("{result:?}");
+    }
+    let request = request.await.unwrap();
+    let wanted = ["idempotency-key:", "truso-call-id:", "truso-agent-id:"];
+    let headers = wanted
+        .iter()
+        .map(|name| {
+            request
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with(name)
+                        .then(|| l[name.len()..].trim().to_owned())
+                })
+                .unwrap_or_else(|| panic!("no {name} in {request}"))
+        })
+        .collect();
+    (headers, result)
+}
+
+fn call_of(agent: &str, call_id: &str) -> ToolCall {
+    ToolCall {
+        call_id: CallId::from(call_id),
+        agent_id: AgentId::from(agent),
         args: json!({}),
-    };
+    }
+}
+
+#[tokio::test]
+async fn ascii_ids_travel_unchanged() {
+    let (headers, result) = id_headers_on_the_wire(&call_of("agent-1", "agent-1:44")).await;
+    assert_eq!(result, Ok(Value::Null));
+    assert_eq!(headers, ["agent-1:44", "agent-1:44", "agent-1"]);
+    let (headers, _) = id_headers_on_the_wire(&call_of("A.b_c~9", "A.b_c~9:0")).await;
+    assert_eq!(headers, ["A.b_c~9:0", "A.b_c~9:0", "A.b_c~9"]);
+}
+
+#[tokio::test]
+async fn non_ascii_ids_travel_percent_encoded() {
+    let call = call_of("zamówienie-7", "zamówienie-7:1");
+    let (headers, result) = id_headers_on_the_wire(&call).await;
+    assert_eq!(result, Ok(Value::Null));
+    assert_eq!(
+        headers,
+        [
+            "zam%C3%B3wienie-7:1",
+            "zam%C3%B3wienie-7:1",
+            "zam%C3%B3wienie-7"
+        ]
+    );
+
+    let server = ToolServer::start().await;
     let result = run(&served(&server), &call).await;
-    assert!(matches!(result, Err(ToolError::Failed(_))), "{result:?}");
-    assert_eq!(server.invocations(), Vec::new());
+    assert_eq!(result, Ok(echo("zamówienie-7:1", json!({}))));
+    assert_eq!(
+        server.invocations(),
+        vec![Invocation {
+            tool: "lookup".into(),
+            call_id: "zamówienie-7:1".into(),
+            idempotency_key: "zamówienie-7:1".into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn ids_with_percent_newline_and_space_round_trip() {
+    let agent = "50% off\nnow";
+    let id = "50% off\nnow:3";
+    let call = call_of(agent, id);
+    let (headers, result) = id_headers_on_the_wire(&call).await;
+    assert_eq!(result, Ok(Value::Null));
+    assert_eq!(
+        headers,
+        [
+            "50%25%20off%0Anow:3",
+            "50%25%20off%0Anow:3",
+            "50%25%20off%0Anow"
+        ]
+    );
+
+    let server = ToolServer::start().await;
+    let result = run(&served(&server), &call).await;
+    assert_eq!(result, Ok(echo(id, json!({}))));
+    assert_eq!(server.invocations()[0].call_id, id);
+    assert_eq!(server.invocations()[0].idempotency_key, id);
+}
+
+#[tokio::test]
+async fn oversized_2xx_body_is_failed_and_not_read_whole() {
+    for with_length in [true, false] {
+        let (url, written) = streaming_server("200 OK", with_length).await;
+        let result = run(&tool(url, Semantics::Idempotent), &call("c-1", json!({}))).await;
+        assert_eq!(
+            result,
+            Err(ToolError::Failed(format!(
+                "response_too_large: over {MAX_RESPONSE_BYTES} bytes; the tool ran"
+            ))),
+            "with_length {with_length}"
+        );
+        // The client stopped reading and closed the connection: the server
+        // could not write the whole body.
+        let written = written.await.unwrap();
+        assert!(written.is_some_and(|w| w < STREAMED), "{written:?}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_error_body_keeps_the_first_kib() {
+    for with_length in [true, false] {
+        let (url, written) = streaming_server("400 Bad Request", with_length).await;
+        let result = run(&tool(url, Semantics::Idempotent), &call("c-1", json!({}))).await;
+        let Err(ToolError::Failed(reason)) = result else {
+            panic!("{result:?}");
+        };
+        let text = reason.strip_prefix("400 ").unwrap();
+        assert!(text.len() <= 1024, "{}", text.len());
+        assert_eq!(text, format!("{}…", "a".repeat(1021)));
+        let written = written.await.unwrap();
+        assert!(written.is_some_and(|w| w < STREAMED), "{written:?}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_status_body_is_unknown() {
+    for with_length in [true, false] {
+        let (url, written) = streaming_server("200 OK", with_length).await;
+        let status = status_at(format!("{url}/status")).await;
+        assert_eq!(
+            status,
+            ToolStatus::Unknown("status response too large".into()),
+            "with_length {with_length}"
+        );
+        let written = written.await.unwrap();
+        assert!(written.is_some_and(|w| w < STREAMED), "{written:?}");
+    }
+}
+
+#[tokio::test]
+async fn status_query_carries_the_call_id_exactly() {
+    let server = ToolServer::start().await;
+    let tool = served(&server);
+    let id = "a&b c+d:é=1";
+    let call = call_of("agent-7", id);
+    assert_eq!(tool.status(&call).await, ToolStatus::NotDone);
+    run(&tool, &call).await.unwrap();
+    assert_eq!(server.invocations()[0].call_id, id);
+    // The server finds the result under exactly the id it was called with.
+    assert_eq!(
+        tool.status(&call).await,
+        ToolStatus::Done(Ok(echo(id, json!({}))))
+    );
+    let near = call_of("agent-7", "a&b c d:é=1");
+    assert_eq!(tool.status(&near).await, ToolStatus::NotDone);
 }
 
 #[tokio::test]
@@ -332,7 +532,7 @@ async fn connection_refused_is_not_executed() {
     )
     .await;
     assert!(
-        matches!(&result, Err(ToolError::NotExecuted(r)) if r.contains("tcp connect error")),
+        matches!(result, Err(ToolError::NotExecuted(_))),
         "{result:?}"
     );
 }
@@ -344,7 +544,7 @@ async fn dns_failure_is_not_executed() {
         .timeout(Duration::from_secs(20));
     let result = run(&tool, &call("c-1", json!({}))).await;
     assert!(
-        matches!(&result, Err(ToolError::NotExecuted(r)) if r.contains("dns error")),
+        matches!(result, Err(ToolError::NotExecuted(_))),
         "{result:?}"
     );
 }

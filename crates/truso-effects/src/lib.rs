@@ -13,7 +13,7 @@ mod registry;
 mod tool;
 
 pub use fake_llm::FakeLlm;
-pub use http_tool::{HttpTool, HttpToolError};
+pub use http_tool::{HttpTool, HttpToolError, MAX_RESPONSE_BYTES};
 pub use llm::{LlmError, LlmProvider, LlmResponse};
 pub use registry::{
     AllowList, MAX_REJECTION_REASON, RegistryError, RejectedCall, ToolRegistry, truncate_reason,
