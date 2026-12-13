@@ -58,6 +58,31 @@ const FAIL_POINTS: [&str; 5] = [
     "before_tool_call",
     "after_tool_call_before_outcome_send",
 ];
+/// The cells of the done-when matrix (docs/notes/m2a.md) where the call
+/// the fail point catches cannot have run under node A, so the new owner
+/// must take a recovery path: (tool, fail point, the record that path
+/// journals). `amo`: at `before_tool_call` the 7th call is caught before
+/// it is made; at `after_tool_call_before_outcome_send` after it ran but
+/// before its outcome is sent; at `after_commit_before_apply` the 7th
+/// transaction (a `Run` command's, since each run's command and outcome
+/// transactions alternate) has committed an intent that was never
+/// dispatched. Each is found pending by B and resolved `ToolUnknown`. For
+/// `query`, the two points where the call was never made: B finds it not
+/// done and orders a `ToolRetry`.
+const RECOVERY_PATHS: [(&str, &str, Kind); 5] = [
+    ("amo", "after_commit_before_apply", Kind::ToolUnknown),
+    ("amo", "before_tool_call", Kind::ToolUnknown),
+    (
+        "amo",
+        "after_tool_call_before_outcome_send",
+        Kind::ToolUnknown,
+    ),
+    ("query", "after_commit_before_apply", Kind::ToolRetry),
+    ("query", "before_tool_call", Kind::ToolRetry),
+];
+/// The reason of the `ToolUnknown` a new owner journals for an at-most-once
+/// call it found pending.
+const OWNER_CHANGED: &str = "owner_changed";
 /// Message of the line logged when a partition has been opened.
 const RECOVERED: &str = "partition recovered";
 /// What the fail point prints when it starts holding.
@@ -329,6 +354,15 @@ fn calls(journal: &[Envelope]) -> BTreeMap<String, Call> {
     calls
 }
 
+/// The reasons of the `ToolUnknown` records of `journal`.
+fn unknown_reasons(journal: &[Envelope]) -> Vec<Option<String>> {
+    journal
+        .iter()
+        .filter(|e| e.kind() == Kind::ToolUnknown)
+        .map(|e| e.reason.clone())
+        .collect()
+}
+
 /// Whether a journal holds a record of `kind`.
 fn has(kind: Kind) -> impl Fn(&[Envelope]) -> bool {
     move |journal| journal.iter().any(|e| e.kind() == kind)
@@ -400,6 +434,16 @@ async fn crash_around(tool: &str, fail_point: &str) {
             "{tool} at {spec}: call {call_id} ended in {terminal:?}: {calls:#?}"
         );
     }
+    let total = |kind| calls.values().map(|c| c.count(kind)).sum::<usize>();
+    for (_, _, kind) in RECOVERY_PATHS
+        .iter()
+        .filter(|(t, point, _)| *t == tool && *point == fail_point)
+    {
+        assert!(
+            total(*kind) >= 1,
+            "{tool} at {spec}: no {kind:?}, so no recovery path was exercised: {calls:#?}"
+        );
+    }
     if tool == "query" {
         let expected: BTreeMap<&str, usize> = calls.keys().map(|c| (c.as_str(), 1)).collect();
         assert_eq!(
@@ -416,7 +460,6 @@ async fn crash_around(tool: &str, fail_point: &str) {
             .entry(format!("{:?}", call.terminal().expect("resolved")))
             .or_default() += 1;
     }
-    let total = |kind| calls.values().map(|c| c.count(kind)).sum::<usize>();
     let repeated = per_call.values().filter(|n| **n > 1).count();
     eprintln!(
         "tools: {tool} at {spec}: terminal {terminals:?}, LateResult {}, ToolRetry {}, \
@@ -487,6 +530,11 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
         s.outcomes("late-1").await,
         [Outcome::Unknown, Outcome::LateOk]
     );
+    // B resolved it as a call found pending at takeover.
+    assert_eq!(
+        unknown_reasons(&s.journal().await),
+        [Some(OWNER_CHANGED.to_owned())]
+    );
     s.assert_clean().await;
     let a_running = s.cluster.is_running(&a);
     eprintln!(
@@ -541,15 +589,14 @@ async fn paused_owner_does_not_start_a_queryable_tool_past_its_window() {
             .values()
             .all(|c| c.terminal() == Some(Kind::ToolResult))
     );
+    // B ordered exactly one run again; anything A sent later is a duplicate.
+    let retries: usize = calls.values().map(|c| c.count(Kind::ToolRetry)).sum();
+    assert_eq!(retries, 1, "ToolRetry records: {calls:#?}");
     s.assert_clean().await;
     let a_running = s.cluster.is_running(&a);
     eprintln!(
         "paused_owner_does_not_start_a_queryable_tool_past_its_window: node A running at the \
-         end: {a_running}; ToolRetry {}; {:.1} s",
-        calls
-            .values()
-            .map(|c| c.count(Kind::ToolRetry))
-            .sum::<usize>(),
+         end: {a_running}; ToolRetry {retries}; {:.1} s",
         started.elapsed().as_secs_f64()
     );
 }
@@ -595,6 +642,8 @@ async fn sigstop_during_a_hanging_at_most_once_call() {
             .count(),
         1
     );
+    // B resolved it as a call found pending at takeover, not by a timeout.
+    assert_eq!(unknown_reasons(&journal), [Some(OWNER_CHANGED.to_owned())]);
     s.assert_clean().await;
     let a_running = s.cluster.is_running(&a);
     eprintln!(

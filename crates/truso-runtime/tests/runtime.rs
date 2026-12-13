@@ -1687,6 +1687,18 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     // record only afterwards, through a fetch of its own consumer.
     // A status question that times out on the gate counts as unknown and is
     // asked again, so the number of questions is not fixed.
+    //
+    // Residual order race, not closed by this test: the record is readable
+    // (read_committed) once the broker has written the commit markers, which
+    // can be before the node's commit call returns, and the node writes its
+    // store between that return and the dispatch. If the test read the
+    // record, released the gate, and the recovery got `NotDone` and released
+    // its claim, all before the node dispatched retry 1, the recovery would
+    // order retry 1 (journaled as a duplicate) and the node would run retry
+    // 1 itself: the call is still resolved and run once more, but the
+    // counts below (two `ToolRetry`, no duplicate) would differ. The test's
+    // own fetch takes far longer than the node's remaining in-memory work,
+    // so this is not seen in practice; the assertions are left exact.
     await_journal_kind(&cfg, &name, "a1", Kind::ToolRetry, 1).await;
     gate.add_permits(64);
     let outs = client.outputs::<CallerOutput>(1, T).await;
