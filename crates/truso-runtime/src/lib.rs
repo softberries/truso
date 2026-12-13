@@ -88,6 +88,20 @@ pub enum RuntimeError {
         /// What went wrong.
         reason: String,
     },
+    /// A partition's writer was fenced and the partition was neither revoked
+    /// nor assigned again within the grace period (decision 029): no other
+    /// node took it over, for example because the broker aborted a
+    /// transaction on timeout. The node stops so that the group reassigns
+    /// its partitions.
+    #[error(
+        "{agent_type} partition {partition} was fenced and not taken over within the grace period"
+    )]
+    FencedWithoutTakeover {
+        /// Agent type name.
+        agent_type: String,
+        /// The fenced partition.
+        partition: i32,
+    },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]
     Config(String),

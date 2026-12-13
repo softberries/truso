@@ -118,6 +118,8 @@ pub(crate) enum Next {
     /// A record to dead-letter. Its partition's open batch, if any, was
     /// handed out before it.
     Dead(DeadRecord),
+    /// The `wake` time given to [`next`] has come; nothing else to handle.
+    Wake,
 }
 
 /// An open batch.
@@ -218,9 +220,11 @@ impl Batches {
 }
 
 /// What the runner handles next: a rebalance event `src` already queued, a
-/// held event, a batch whose wait ran out (the earliest first), or the
-/// result of the next event of `src`, which may fill a batch. Waits for events no longer than until the earliest
-/// deadline of the open batches.
+/// held event, a batch whose wait ran out (the earliest first),
+/// [`Next::Wake`] once the [`Clock::monotonic`] time `wake` has come, or the
+/// result of the next event of `src`, which may fill a batch. Waits for
+/// events no longer than until the earliest deadline of the open batches
+/// or `wake`, whichever is earlier.
 ///
 /// `None` once `stop` is true (or its sender is gone), checked before every
 /// event and while waiting; the open batches and held events are then left
@@ -229,6 +233,7 @@ pub(crate) async fn next(
     src: &mut impl EventSource,
     batches: &mut Batches,
     clock: &dyn Clock,
+    wake: Option<Duration>,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<Result<Next, JournalError>> {
     loop {
@@ -251,7 +256,15 @@ pub(crate) async fn next(
         if let Some(batch) = batches.take_due(now) {
             return Some(Ok(Next::Batch(batch)));
         }
-        let wait = batches.next_deadline().map(|d| d.saturating_sub(now));
+        if wake.is_some_and(|w| w <= now) {
+            return Some(Ok(Next::Wake));
+        }
+        let wait = batches
+            .next_deadline()
+            .into_iter()
+            .chain(wake)
+            .min()
+            .map(|d| d.saturating_sub(now));
         let deadline = async {
             match wait {
                 Some(wait) => tokio::time::sleep(wait).await,
@@ -408,7 +421,7 @@ mod tests {
     async fn next_of(src: &mut Script, batches: &mut Batches) -> Next {
         let (_tx, mut stop) = watch::channel(false);
         let clock = src.clock.clone();
-        next(src, batches, &clock, &mut stop)
+        next(src, batches, &clock, None, &mut stop)
             .await
             .unwrap()
             .unwrap()
@@ -597,7 +610,7 @@ mod tests {
         let clock = src.clock.clone();
         let mut batches = Batches::new(opts(16, 20));
         let mut handed_out = 0;
-        while let Some(next) = next(&mut src, &mut batches, &clock, &mut stop).await {
+        while let Some(next) = next(&mut src, &mut batches, &clock, None, &mut stop).await {
             assert!(matches!(next.unwrap(), Next::Batch(_)));
             handed_out += 1;
             if handed_out == 3 {
@@ -621,10 +634,39 @@ mod tests {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            next = next(&mut src, &mut batches, &clock, &mut stop) => assert!(next.is_none()),
+            next = next(&mut src, &mut batches, &clock, None, &mut stop) => assert!(next.is_none()),
             () = stopper => unreachable!(),
         }
         assert_eq!(batches.open.len(), 1, "the open batch is left uncommitted");
+    }
+
+    /// A `wake` time earlier than every batch deadline returns to the
+    /// caller once the clock reaches it, and not before; the open batch
+    /// stays open.
+    #[tokio::test(start_paused = true)]
+    async fn wake_returns_at_its_time_before_a_later_batch_deadline() {
+        let (_tx, mut stop) = watch::channel(false);
+        let mut src = Script::new([command(0, 0)]);
+        let clock = src.clock.clone();
+        let mut batches = Batches::new(opts(16, 60_000));
+        let wake = Some(Duration::from_millis(20));
+        let started = tokio::time::Instant::now();
+        let advance = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            clock.advance(Duration::from_millis(20));
+            std::future::pending::<()>().await;
+        };
+        let woken = tokio::select! {
+            next = next(&mut src, &mut batches, &clock, wake, &mut stop) => next,
+            () = advance => unreachable!(),
+        };
+        assert_eq!(woken.unwrap().unwrap(), Next::Wake);
+        assert!(started.elapsed() >= Duration::from_secs(5), "woke early");
+        assert_eq!(ids(&batches.open[&0].commands), [(0, 0)]);
+
+        // A wake time already passed returns at once.
+        let again = next(&mut src, &mut batches, &clock, wake, &mut stop).await;
+        assert_eq!(again.unwrap().unwrap(), Next::Wake);
     }
 
     #[tokio::test]
@@ -641,10 +683,16 @@ mod tests {
         }
         let (_tx, mut stop) = watch::channel(false);
         let mut batches = Batches::new(opts(4, 20));
-        let err = next(&mut Failing, &mut batches, &TestClock::default(), &mut stop)
-            .await
-            .unwrap()
-            .unwrap_err();
+        let err = next(
+            &mut Failing,
+            &mut batches,
+            &TestClock::default(),
+            None,
+            &mut stop,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(matches!(err, JournalError::Fatal(m) if m == "gone"));
     }
 

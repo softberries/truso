@@ -1,6 +1,6 @@
 //! The processing loop of one agent type.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -32,6 +32,10 @@ use crate::store::commit_ops;
 const MAX_TXN_ATTEMPTS: u32 = 5;
 /// Pause before retrying an aborted transaction, multiplied by the attempt number.
 const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// How long a fenced partition may stay assigned to this node before the
+/// node stops (decision 029): a revocation normally follows a fence well
+/// within it.
+const FENCE_GRACE: Duration = Duration::from_secs(10);
 
 /// Settings of one registered agent type.
 pub(crate) struct RunnerConfig {
@@ -125,9 +129,11 @@ pub(crate) struct Runner<A: Agent, W = TxnWriter> {
     config: RunnerConfig,
     /// Owned partitions with their writer and state.
     parts: HashMap<i32, PartitionState<A, W>>,
-    /// Partitions whose writer was fenced: another node owns them now. Their
-    /// commands are skipped until the partition is revoked or assigned again.
-    fenced: HashSet<i32>,
+    /// Partitions whose writer was fenced, with the [`Clock::monotonic`]
+    /// time of the fence. Their commands are skipped until the partition is
+    /// revoked or assigned again; if neither happens within [`FENCE_GRACE`],
+    /// [`Runner::check_fences`] stops the runner.
+    fenced: HashMap<i32, Duration>,
     /// Executes the effects of committed steps.
     dispatcher: Dispatcher,
     /// Publishes this node as the owner of each partition it opens.
@@ -156,11 +162,22 @@ impl<A: Agent> Runner<A> {
         let mut batches = Batches::new(self.config.batch);
         let clock = Arc::clone(&self.config.clock);
         loop {
-            let Some(next) = next(&mut &consumer, &mut batches, clock.as_ref(), &mut stop).await
+            self.check_fences()?;
+            let wake = self.fence_deadline();
+            let Some(next) = next(
+                &mut &consumer,
+                &mut batches,
+                clock.as_ref(),
+                wake,
+                &mut stop,
+            )
+            .await
             else {
                 break;
             };
             match next? {
+                // A fence mark may have run out: checked at the top of the loop.
+                Next::Wake => {}
                 Next::Assigned { partitions, stale } => {
                     tracing::info!(
                         node_id = self.config.node_id,
@@ -169,9 +186,7 @@ impl<A: Agent> Runner<A> {
                         stale_commands_dropped = stale,
                         "partitions assigned"
                     );
-                    for p in &partitions {
-                        self.fenced.remove(p);
-                    }
+                    self.unfence(&partitions);
                     self.open(&partitions).await?;
                 }
                 Next::Revoked {
@@ -263,7 +278,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         Ok(Runner {
             config,
             parts: HashMap::new(),
-            fenced: HashSet::new(),
+            fenced: HashMap::new(),
             dispatcher,
             publisher,
         })
@@ -307,7 +322,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// Whether this node processes the record at `offset` of commands
     /// partition `p`: it holds the partition and its writer is not fenced.
     fn owns(&self, p: i32, offset: i64) -> bool {
-        match route(self.parts.contains_key(&p), self.fenced.contains(&p)) {
+        match route(self.parts.contains_key(&p), self.fenced.contains_key(&p)) {
             Route::Process => true,
             Route::SkipFenced => false,
             Route::SkipNotOwned => {
@@ -548,21 +563,58 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// and its running LLM calls are cancelled: the new owner runs them.
     ///
     /// A fence also follows a transaction the broker aborted on timeout,
-    /// with no other owner; the partition then stays unprocessed until it
-    /// is assigned again (an open question). The partition was open, so
-    /// no revocation of it has been seen: this is logged as an error.
+    /// with no other owner. If the partition is neither revoked nor assigned
+    /// again within [`FENCE_GRACE`], [`Runner::check_fences`] stops the
+    /// runner (decision 029). The partition was open, so no revocation of it
+    /// has been seen: this is logged as an error.
     async fn mark_fenced(&mut self, p: i32) {
         tracing::error!(
             node_id = self.config.node_id,
             agent_type = self.config.name,
             partition = p,
             "writer fenced (another node took the partition, or the broker aborted a \
-             transaction on timeout); this node no longer processes the partition \
-             until it is assigned again"
+             transaction on timeout); this node no longer processes the partition, \
+             and stops if it is not revoked or assigned again within {FENCE_GRACE:?}"
         );
         self.parts.remove(&p);
-        self.fenced.insert(p);
+        self.fenced
+            .entry(p)
+            .or_insert(self.config.clock.monotonic());
         self.dispatcher.cancel_partition(p).await;
+    }
+
+    /// Fails with [`RuntimeError::FencedWithoutTakeover`] if a partition was
+    /// fenced [`FENCE_GRACE`] or longer ago and has been neither revoked nor
+    /// assigned again since.
+    fn check_fences(&self) -> Result<(), RuntimeError> {
+        let now = self.config.clock.monotonic();
+        let expired = self
+            .fenced
+            .iter()
+            .filter(|&(_, &at)| now.saturating_sub(at) >= FENCE_GRACE)
+            .map(|(&p, _)| p)
+            .min();
+        match expired {
+            Some(partition) => Err(RuntimeError::FencedWithoutTakeover {
+                agent_type: self.config.name.clone(),
+                partition,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// When the earliest fence mark runs out, in [`Clock::monotonic`] time;
+    /// `None` if no partition is fenced.
+    fn fence_deadline(&self) -> Option<Duration> {
+        self.fenced.values().min().map(|&at| at + FENCE_GRACE)
+    }
+
+    /// Clears the fence marks of `partitions`, assigned again: the group
+    /// gave them back to this node, which opens them anew.
+    fn unfence(&mut self, partitions: &[i32]) {
+        for p in partitions {
+            self.fenced.remove(p);
+        }
     }
 
     /// Drops revoked partition `p`: its writer, its agents' state and its
@@ -1004,7 +1056,7 @@ mod tests {
             .process(&(), "t.commands", vec![add_one(p, 0)])
             .await
             .unwrap();
-        assert!(runner.fenced.contains(&p));
+        assert!(runner.fenced.contains_key(&p));
         assert!(!runner.parts.contains_key(&p), "fenced writer kept");
         assert!(!runner.owns(p, 1));
 
@@ -1259,6 +1311,78 @@ mod tests {
         // Restoring the store as a takeover would gives what the runner
         // holds, with nothing left to replay.
         assert_store_matches(&runner, p).await;
+    }
+
+    /// A clock that moves only when advanced; clones share one time.
+    #[derive(Clone, Default)]
+    struct TestClock(Arc<Mutex<Duration>>);
+
+    impl TestClock {
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(0)
+        }
+
+        fn monotonic(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// A counter runner on a [`TestClock`] whose partition `p` was just
+    /// fenced by a commit; returns it with `p` and the clock.
+    async fn fenced_runner() -> (Runner<Counter, FakeWriter>, i32, TestClock) {
+        let (mut runner, p) = fake_runner(FakeWriter::new([Err(JournalError::Fenced)])).await;
+        let clock = TestClock::default();
+        runner.config.clock = Arc::new(clock.clone());
+        runner
+            .process(&(), "t.commands", vec![add_one(p, 0)])
+            .await
+            .unwrap();
+        assert!(runner.fenced.contains_key(&p));
+        runner.check_fences().unwrap();
+        (runner, p, clock)
+    }
+
+    #[tokio::test]
+    async fn fence_without_revocation_stops_the_runner_after_the_grace() {
+        let (runner, p, clock) = fenced_runner().await;
+        clock.advance(FENCE_GRACE - Duration::from_millis(1));
+        runner.check_fences().unwrap();
+
+        clock.advance(Duration::from_millis(1));
+        let err = runner.check_fences().unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::FencedWithoutTakeover { agent_type, partition }
+                if agent_type == "t" && *partition == p),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_followed_by_revocation_keeps_the_runner() {
+        let (mut runner, p, clock) = fenced_runner().await;
+        clock.advance(FENCE_GRACE / 2);
+        runner.release(p).await;
+
+        clock.advance(FENCE_GRACE * 2);
+        runner.check_fences().unwrap();
+        assert!(runner.fenced.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fence_followed_by_reassignment_clears_the_mark() {
+        let (mut runner, p, clock) = fenced_runner().await;
+        clock.advance(FENCE_GRACE / 2);
+        runner.unfence(&[p]);
+
+        clock.advance(FENCE_GRACE * 2);
+        runner.check_fences().unwrap();
+        assert!(runner.fenced.is_empty());
     }
 
     /// Asserts that restoring the store of partition `p` as a takeover
