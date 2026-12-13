@@ -296,14 +296,23 @@ async fn committed_records_are_readable_in_order() {
     assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
     assert!(records.windows(2).all(|w| w[0].0 < w[1].0));
     assert_eq!(records[0].1, env(1));
-    // The commit reports where each journal record was written: the first
-    // transaction's commit marker sits between offsets 2 and 4.
+    // The commit reports where each journal record was written. The exact
+    // layout is broker-specific (Redpanda writes one more record before each
+    // transaction), so only relations are asserted.
     let offsets: Vec<i64> = records.iter().map(|(o, _)| *o).collect();
     assert_eq!(reported, offsets);
-    assert_eq!(offsets, [0, 1, 2, 4, 5]);
-    // The end is past the second commit marker.
+    assert!(offsets[0] >= 0);
+    // Strictly increasing, and the first transaction's commit marker leaves a
+    // gap of at least one offset before the second transaction's records.
+    assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+    assert!(offsets[3] - offsets[2] >= 2, "no marker gap in {offsets:?}");
+    // The end is past the last record (and its commit marker).
     let (start, end) = JournalReader::offsets(&cfg, &name, 0).await.unwrap();
-    assert_eq!((start, end), (0, 7));
+    assert_eq!(start, 0);
+    assert!(
+        end > offsets[4],
+        "end {end} not past last record {offsets:?}"
+    );
 }
 
 #[tokio::test]
@@ -319,6 +328,10 @@ async fn replay_of_a_truncated_journal_is_an_error() {
         w.append_journal(&env(seq)).unwrap();
     }
     w.commit(0, &group).await.unwrap();
+    let records = JournalReader::read_partition(&cfg, &name, 0, 0)
+        .await
+        .unwrap();
+    let last = records.last().unwrap().0;
 
     // Delete the first two records: the log now starts at offset 2.
     let mut tpl = TopicPartitionList::new();
@@ -331,9 +344,11 @@ async fn replay_of_a_truncated_journal_is_an_error() {
     let elem = deleted.find_partition(&topics.journal, 0).unwrap();
     elem.error().unwrap();
     assert_eq!(elem.offset(), Offset::Offset(2), "log start after deletion");
-    // Three records and a commit marker; the log now starts at 2.
-    let bounds = JournalReader::offsets(&cfg, &name, 0).await.unwrap();
-    assert_eq!(bounds, (2, 4));
+    // The log starts where it was cut and ends past the last record (and its
+    // commit marker).
+    let (start, end) = JournalReader::offsets(&cfg, &name, 0).await.unwrap();
+    assert_eq!(start, 2);
+    assert!(end > last, "end {end} not past last record {last}");
 
     let result = timeout(WAIT, JournalReader::read_partition(&cfg, &name, 0, 0))
         .await
@@ -366,9 +381,11 @@ async fn aborted_records_are_invisible() {
         .unwrap();
     let seqs: Vec<u64> = records.iter().map(|(_, e)| e.seq).collect();
     assert_eq!(seqs, vec![3]);
-    // Offsets 0, 1: aborted records; 2: abort marker. The aborted records were
-    // in the log and filtered by the reader, not dropped before sending.
-    assert_eq!(records[0].0, 3);
+    // Two aborted records and the abort marker precede the committed record:
+    // they were in the log and filtered by the reader, not dropped before
+    // sending. (Redpanda adds one more record per transaction, so a lower
+    // bound.)
+    assert!(records[0].0 >= 3, "committed record at {}", records[0].0);
 }
 
 #[tokio::test]
@@ -391,9 +408,10 @@ async fn second_writer_fences_the_first() {
             .unwrap()
             .is_empty()
     );
-    // A's record reached the log (offset 0) and was aborted (marker at 1).
+    // A's record reached the log and was aborted (marker after it): at least
+    // the record and the marker.
     let journal = TopicSet::new(&name).journal;
-    assert_eq!(high_watermark(&cfg, &journal, 0), 2);
+    assert!(high_watermark(&cfg, &journal, 0) >= 2);
 }
 
 #[tokio::test]
@@ -911,8 +929,8 @@ async fn output_tail_sees_committed_outputs_only() {
     assert_eq!(msg.payload, b"out-2");
     assert_eq!(msg.codec, "json");
     assert_eq!(msg.partition, 1);
-    // Offset 0: aborted output; 1: abort marker.
-    assert_eq!(msg.offset, 2);
+    // The aborted output and the abort marker precede it.
+    assert!(msg.offset >= 2, "output at {}", msg.offset);
     assert!(
         timeout(Duration::from_secs(3), tail.next()).await.is_err(),
         "tail yielded more than the committed output"
