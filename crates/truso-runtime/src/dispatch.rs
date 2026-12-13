@@ -11,9 +11,10 @@
 //! An LLM call's response goes back as an `llm_result` command. A call that
 //! fails for good (a permanent error, or transient errors on every attempt)
 //! goes back as an `llm_failed` command carrying the error as its
-//! `truso-reason`. An LLM call is executed at least once: a call still pending
-//! when a partition is recovered is run again, and `step` ignores any result
-//! or failure after the first.
+//! `truso-reason`, cut to [`tools::MAX_OUTCOME_REASON`] bytes. An LLM call
+//! is executed at least once: a call still pending when a partition is
+//! recovered is run again, and `step` ignores any result or failure after
+//! the first.
 //!
 //! Tool calls run by their tool's declared semantics; see [`crate::tools`].
 //!
@@ -32,6 +33,7 @@ use tracing::Instrument;
 use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC, ToolRequest};
 use truso_effects::{
     AllowList, LlmError, LlmProvider, LlmResponse, Semantics, ToolCall, ToolRegistry,
+    truncate_reason,
 };
 use truso_journal::{CommandProducer, JournalError, KafkaConfig, headers};
 
@@ -397,7 +399,9 @@ async fn run_llm_call<S: OutcomeSink>(
     send_outcome(llm.sink.as_ref(), agent_id, partition, call_id, outcome).await;
 }
 
-/// Sends the outcome of call `call_id` to `sink`.
+/// Sends the outcome of call `call_id` to `sink`. A failure's reason is cut
+/// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
+/// for its reason.
 async fn send_outcome(
     sink: &impl OutcomeSink,
     agent_id: &AgentId,
@@ -409,7 +413,8 @@ async fn send_outcome(
         Ok(response) => (headers::KIND_LLM_RESULT, response.text.into_bytes(), None),
         Err(e) => {
             tracing::warn!(error = %e, "LLM call failed; sending the failure to the agent");
-            (headers::KIND_LLM_FAILED, Vec::new(), Some(e.to_string()))
+            let reason = truncate_reason(&e.to_string(), tools::MAX_OUTCOME_REASON).into_owned();
+            (headers::KIND_LLM_FAILED, Vec::new(), Some(reason))
         }
     };
     let mut record_headers = vec![
@@ -637,6 +642,26 @@ mod tests {
             header(&sent[0], headers::REASON),
             Some("permanent LLM error: bad")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_llm_failure_reason_is_truncated() {
+        let error = "é".repeat(512 * 1024);
+        let p = Scripted::new([Err(LlmError::Permanent(error))]);
+        let sent = outcome_of(&p).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            header(&sent[0], headers::KIND),
+            Some(headers::KIND_LLM_FAILED)
+        );
+        let reason = header(&sent[0], headers::REASON).unwrap();
+        assert!(
+            reason.len() <= tools::MAX_OUTCOME_REASON,
+            "{}",
+            reason.len()
+        );
+        assert!(reason.starts_with("permanent LLM error: éé"), "{reason}");
+        assert!(reason.ends_with('…'));
     }
 
     #[tokio::test(start_paused = true)]
