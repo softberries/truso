@@ -2,6 +2,7 @@
 //! tool call passes before it runs (decisions 010, 031, 034).
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::sync::Arc;
 
 use truso_core::ToolRequest;
@@ -27,21 +28,46 @@ impl AllowList {
     }
 }
 
+/// The most bytes the reason of a [`RejectedCall`] (its `Display` text,
+/// prefix included) can take; a longer one is cut and ends in `…`.
+pub const MAX_REJECTION_REASON: usize = 512;
+
 /// Why a tool call is refused without running. Its `Display` is the reason
-/// journaled with the rejection.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+/// journaled with the rejection: a prefix naming the variant, then its text,
+/// cut so the whole is at most [`MAX_REJECTION_REASON`] bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RejectedCall {
-    /// No tool of this name is registered.
-    #[error("unregistered_tool: {0}")]
+    /// No tool of this name is registered; holds the requested name.
     Unregistered(String),
-    /// The tool is registered but not on the agent type's allow-list.
-    #[error("tool_not_allowed: {0}")]
+    /// The tool is registered but not on the agent type's allow-list; holds
+    /// its name.
     NotAllowed(String),
-    /// The arguments do not satisfy the tool's schema: the failing location
-    /// and what failed there.
-    #[error("invalid_arguments: {0}")]
+    /// The arguments do not satisfy the tool's schema. Holds the location of
+    /// the first failure (a JSON Pointer built from argument keys and array
+    /// indices) and the validator's message, which can name argument keys and
+    /// operands of the schema, never an argument value.
     InvalidArguments(String),
 }
+
+impl fmt::Display for RejectedCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MARKER: char = '…';
+        let (prefix, text) = match self {
+            RejectedCall::Unregistered(t) => ("unregistered_tool: ", t),
+            RejectedCall::NotAllowed(t) => ("tool_not_allowed: ", t),
+            RejectedCall::InvalidArguments(t) => ("invalid_arguments: ", t),
+        };
+        f.write_str(prefix)?;
+        if prefix.len() + text.len() <= MAX_REJECTION_REASON {
+            return f.write_str(text);
+        }
+        let room = MAX_REJECTION_REASON - prefix.len() - MARKER.len_utf8();
+        f.write_str(&text[..text.floor_char_boundary(room)])?;
+        write!(f, "{MARKER}")
+    }
+}
+
+impl std::error::Error for RejectedCall {}
 
 /// Failure to register a tool.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -110,10 +136,12 @@ impl ToolRegistry {
     /// Checks a call before it runs: the tool is registered, on `allowed`,
     /// and the arguments satisfy its schema. Returns the tool to run.
     ///
-    /// An [`RejectedCall::InvalidArguments`] reason names the first failing
-    /// location in the arguments (a JSON Pointer, empty for the whole
-    /// value) and what failed there, with the argument value itself
-    /// replaced by `value`.
+    /// A rejection's reason can contain the requested tool name, argument
+    /// keys (in the failing location, a JSON Pointer that is empty for the
+    /// whole value, and in messages such as one listing unexpected
+    /// properties) and operands of the schema; argument values are replaced
+    /// by `value`. Only the first failure is reported, and the reason is
+    /// bounded by [`MAX_REJECTION_REASON`].
     pub fn check(
         &self,
         allowed: &AllowList,
@@ -326,5 +354,124 @@ mod tests {
         );
         assert!(!r.contains("bad"));
         assert!(!r.contains("remote"));
+    }
+
+    #[test]
+    fn rejection_reason_never_contains_the_argument_value() {
+        let r = registry();
+        let sentinel = "SENTINEL-4c1f-secret";
+        let reason = r
+            .check(
+                &AllowList::All,
+                &request("transfer", json!({"to": sentinel, "amount": sentinel})),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(reason.starts_with("invalid_arguments: "), "{reason}");
+        assert!(reason.contains("/amount"), "{reason}");
+        assert!(!reason.contains(sentinel), "{reason}");
+    }
+
+    /// An oversized tool name of multi-byte characters.
+    fn long_name() -> String {
+        "ü".repeat(1_000)
+    }
+
+    /// A registry holding `strict`, which takes only an `a` property,
+    /// `ints`, whose properties must all be integers, and a tool named
+    /// [`long_name`].
+    fn strict_registry() -> ToolRegistry {
+        let mut r = ToolRegistry::default();
+        r.register(Arc::new(Echo {
+            name: "strict",
+            schema: json!({
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": false
+            }),
+        }))
+        .unwrap();
+        r.register(Arc::new(Echo {
+            name: "ints",
+            schema: json!({"type": "object", "additionalProperties": {"type": "integer"}}),
+        }))
+        .unwrap();
+        r.register(Arc::new(Echo {
+            name: long_name().leak(),
+            schema: json!({}),
+        }))
+        .unwrap();
+        r
+    }
+
+    /// An oversized key, starting with `b` then multi-byte characters.
+    fn long_key() -> String {
+        format!("b{}", "é€".repeat(400))
+    }
+
+    /// Arguments with one oversized key, which sorts first and so is the
+    /// one reported, and many short keys.
+    fn oversized_args() -> Value {
+        let mut args = serde_json::Map::new();
+        args.insert(long_key(), json!(1));
+        for i in 0..200 {
+            args.insert(format!("k{i}"), json!(i));
+        }
+        Value::Object(args)
+    }
+
+    #[test]
+    fn rejection_reason_is_bounded() {
+        let r = strict_registry();
+        let long_name = long_name();
+        let cases = [
+            (
+                r.check(&AllowList::All, &request("strict", oversized_args())),
+                "invalid_arguments: ",
+            ),
+            (
+                r.check(&AllowList::All, &request("ints", json!({long_key(): "x"}))),
+                "invalid_arguments: ",
+            ),
+            (
+                r.check(
+                    &AllowList::All,
+                    &request(&format!("x{long_name}"), json!({})),
+                ),
+                "unregistered_tool: ",
+            ),
+            (
+                r.check(&only(&[]), &request(&long_name, json!({}))),
+                "tool_not_allowed: ",
+            ),
+        ];
+        for (result, prefix) in cases {
+            let reason = result.err().unwrap().to_string();
+            assert!(reason.len() <= MAX_REJECTION_REASON, "{}", reason.len());
+            assert!(reason.starts_with(prefix), "{reason}");
+            // The oversized key or name is cut, with the marker, at the last
+            // character boundary that fits: slicing a `str` inside a
+            // multi-byte character would have panicked.
+            assert!(reason.ends_with('…'), "{reason}");
+            assert!(reason.len() > MAX_REJECTION_REASON - 4, "{}", reason.len());
+        }
+        // A reason within the limit is not cut.
+        assert_eq!(
+            RejectedCall::Unregistered("x".into()).to_string(),
+            "unregistered_tool: x"
+        );
+    }
+
+    #[test]
+    fn rejection_reason_is_deterministic() {
+        let r = strict_registry();
+        let reason = || {
+            r.check(&AllowList::All, &request("strict", oversized_args()))
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(reason(), reason());
     }
 }
