@@ -24,18 +24,27 @@
 //!   `ToolFailed`, `ToolRejected` and `ToolUnknown` (counted together). A
 //!   `LateResult` comes after a `ToolUnknown` of its call, and a call has at
 //!   most one. A call has at most [`MAX_TOOL_RETRIES`] `ToolRetry` records.
+//! - **C5** Tool calls against what the tool server executed
+//!   ([`JournalChecker::check_tools`], given the server's log): every
+//!   invocation has a `ToolIntent` of that tool with its call id; a call of a
+//!   tool that is not idempotent is invoked at most once; every invocation of
+//!   an idempotent tool carries the call id as its idempotency key; a call
+//!   with a `ToolResult` was invoked at least once, and a call with a
+//!   `ToolRejected` never.
 //! - **C6** Every `OutputEmitted` record has exactly one output record with the
 //!   same agent, seq and payload, and every output record has its `OutputEmitted`.
 //!
 //! That the state equals the fold of the journal is checked by tests against
-//! a model; C5 belongs to M2.
+//! a model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES};
+use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
 use truso_journal::{
     CommandRecord, DeadRecord, JournalError, JournalReader, KafkaConfig, OutputMessage,
 };
+
+use crate::tool_server::Invocation;
 
 /// One broken invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +161,49 @@ pub enum Violation {
         /// Number of `ToolRetry` records found.
         count: usize,
     },
+    /// C5: the tool server executed a call that no `ToolIntent` of that tool
+    /// orders.
+    InvocationWithoutIntent {
+        /// The tool invoked.
+        tool: String,
+        /// The call id of the invocation.
+        call_id: String,
+    },
+    /// C5: a call of a tool that is not idempotent was invoked more than once.
+    InvokedMoreThanOnce {
+        /// The tool.
+        tool: String,
+        /// The call id.
+        call_id: String,
+        /// Number of invocations logged.
+        count: usize,
+    },
+    /// C5: an invocation of an idempotent tool carried an idempotency key
+    /// other than its call id.
+    WrongIdempotencyKey {
+        /// The tool.
+        tool: String,
+        /// The call id of the invocation.
+        call_id: String,
+        /// The idempotency key it carried.
+        key: String,
+    },
+    /// C5: a tool call has a `ToolResult` but was never invoked.
+    ResultWithoutInvocation {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+    },
+    /// C5: a tool call has a `ToolRejected` but was invoked.
+    RejectedCallInvoked {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+        /// Number of invocations logged.
+        count: usize,
+    },
     /// C6: the `OutputEmitted` record and the outputs topic disagree for this
     /// agent and seq: the output is missing, duplicated, has another payload,
     /// or has no `OutputEmitted` record.
@@ -227,6 +279,91 @@ impl JournalChecker {
         }
         history.dead = JournalReader::read_dead(cfg, name).await?;
         Ok(check_history(&history))
+    }
+
+    /// Checks C5: the tool calls of `journal` (journal records of one or
+    /// more agent types, in any order) against `invocations`, every call a
+    /// tool server executed. `idempotent_tools` names the tools whose calls
+    /// may be invoked more than once.
+    ///
+    /// A call is identified by its call id, which is unique across agents
+    /// (it starts with the agent id). A `ToolIntent` whose payload does not
+    /// decode as a tool request names no tool, so an invocation of its call
+    /// id is reported as having no intent.
+    pub fn check_tools(
+        journal: &[Envelope],
+        invocations: &[Invocation],
+        idempotent_tools: &BTreeSet<String>,
+    ) -> Vec<Violation> {
+        let mut violations = Vec::new();
+        // The tool each intent names, by call id.
+        let intents: BTreeMap<&str, String> = journal
+            .iter()
+            .filter(|e| e.kind() == Kind::ToolIntent)
+            .filter_map(|e| {
+                let call_id = e.call_id.as_deref()?;
+                let request = serde_json::from_slice::<ToolRequest>(&e.payload).ok()?;
+                Some((call_id, request.tool))
+            })
+            .collect();
+        let mut invoked: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for inv in invocations {
+            *invoked
+                .entry((inv.tool.as_str(), inv.call_id.as_str()))
+                .or_default() += 1;
+            if idempotent_tools.contains(&inv.tool) && inv.idempotency_key != inv.call_id {
+                violations.push(Violation::WrongIdempotencyKey {
+                    tool: inv.tool.clone(),
+                    call_id: inv.call_id.clone(),
+                    key: inv.idempotency_key.clone(),
+                });
+            }
+        }
+        for (&(tool, call_id), &count) in &invoked {
+            if intents.get(call_id).map(String::as_str) != Some(tool) {
+                violations.push(Violation::InvocationWithoutIntent {
+                    tool: tool.to_owned(),
+                    call_id: call_id.to_owned(),
+                });
+            }
+            if count > 1 && !idempotent_tools.contains(tool) {
+                violations.push(Violation::InvokedMoreThanOnce {
+                    tool: tool.to_owned(),
+                    call_id: call_id.to_owned(),
+                    count,
+                });
+            }
+        }
+        // Invocations of a call: of the tool its intent names.
+        let invocations_of = |call_id: &str| {
+            intents
+                .get(call_id)
+                .and_then(|tool| invoked.get(&(tool.as_str(), call_id)))
+                .copied()
+                .unwrap_or(0)
+        };
+        for env in journal {
+            let Some(call_id) = env.call_id.as_deref() else {
+                continue;
+            };
+            match env.kind() {
+                Kind::ToolResult if invocations_of(call_id) == 0 => {
+                    violations.push(Violation::ResultWithoutInvocation {
+                        agent: env.agent_id.clone(),
+                        call_id: call_id.to_owned(),
+                    });
+                }
+                Kind::ToolRejected if invocations_of(call_id) > 0 => {
+                    violations.push(Violation::RejectedCallInvoked {
+                        agent: env.agent_id.clone(),
+                        call_id: call_id.to_owned(),
+                        count: invocations_of(call_id),
+                    });
+                }
+                _ => {}
+            }
+        }
+        violations
     }
 }
 
@@ -551,7 +688,7 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use truso_core::{Cause, MAX_TOOL_RETRIES};
+    use truso_core::{Cause, MAX_TOOL_RETRIES, ToolRequest};
     use truso_journal::DeadReason;
 
     const COMMANDS: &str = "truso.t.commands";
@@ -1361,6 +1498,189 @@ mod tests {
                 agent: "t".into(),
                 call_id,
                 count: 2
+            }]
+        );
+    }
+
+    /// A command whose step calls `tool`; returns the call id. The intent's
+    /// payload names the tool, as the runtime writes it.
+    fn call_of(b: &mut Builder, agent: &str, tool: &str) -> String {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let call_id = format!("{agent}:{}", b.next_seq[agent]);
+        let request = serde_json::to_vec(&ToolRequest {
+            tool: tool.into(),
+            args: serde_json::json!({"n": 1}),
+        })
+        .unwrap();
+        b.record(0, o, agent, Kind::ToolIntent, Some(&call_id), &request);
+        call_id
+    }
+
+    /// An invocation of `tool` for `call_id`, with the call id as its key.
+    fn invocation(tool: &str, call_id: &str) -> Invocation {
+        Invocation {
+            tool: tool.into(),
+            call_id: call_id.into(),
+            idempotency_key: call_id.into(),
+        }
+    }
+
+    /// The tools C5 treats as idempotent in these tests.
+    fn idempotent() -> BTreeSet<String> {
+        BTreeSet::from(["idem".to_owned()])
+    }
+
+    #[test]
+    fn tool_calls_matching_the_invocations_are_clean() {
+        let mut b = Builder::default();
+        // An idempotent call run three times, the last run's result recorded.
+        let idem = call_of(&mut b, "t", "idem");
+        tool_answer(&mut b, "t", &idem, "tool_result", Kind::ToolResult);
+        // An at-most-once call run once whose outcome was unknown, and one
+        // never run (unknown at takeover).
+        let amo = call_of(&mut b, "t", "amo");
+        tool_answer(&mut b, "t", &amo, "tool_unknown", Kind::ToolUnknown);
+        tool_answer(&mut b, "t", &amo, "tool_result", Kind::LateResult);
+        let never = call_of(&mut b, "t", "amo");
+        tool_answer(&mut b, "t", &never, "tool_unknown", Kind::ToolUnknown);
+        let rejected = call_of(&mut b, "t", "nope");
+        tool_answer(&mut b, "t", &rejected, "tool_rejected", Kind::ToolRejected);
+        let invocations = [
+            invocation("idem", &idem),
+            invocation("idem", &idem),
+            invocation("idem", &idem),
+            invocation("amo", &amo),
+        ];
+        let journal = &b.h.journal;
+        assert_eq!(
+            JournalChecker::check_tools(journal, &invocations, &idempotent()),
+            []
+        );
+    }
+
+    #[test]
+    fn detects_invocation_without_intent() {
+        let mut b = Builder::default();
+        let call = call_of(&mut b, "t", "amo");
+        // Another tool under an existing call id, and an unknown call id.
+        let invocations = [invocation("query", &call), invocation("amo", "t:99")];
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
+            [
+                Violation::InvocationWithoutIntent {
+                    tool: "amo".into(),
+                    call_id: "t:99".into()
+                },
+                Violation::InvocationWithoutIntent {
+                    tool: "query".into(),
+                    call_id: call
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_non_idempotent_call_invoked_twice() {
+        let mut b = Builder::default();
+        let amo = call_of(&mut b, "t", "amo");
+        let query = call_of(&mut b, "t", "query");
+        let idem = call_of(&mut b, "t", "idem");
+        let invocations = [
+            invocation("amo", &amo),
+            invocation("amo", &amo),
+            invocation("query", &query),
+            invocation("query", &query),
+            invocation("query", &query),
+            // Allowed: idempotent.
+            invocation("idem", &idem),
+            invocation("idem", &idem),
+        ];
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
+            [
+                Violation::InvokedMoreThanOnce {
+                    tool: "amo".into(),
+                    call_id: amo,
+                    count: 2
+                },
+                Violation::InvokedMoreThanOnce {
+                    tool: "query".into(),
+                    call_id: query,
+                    count: 3
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_idempotent_invocation_with_another_key() {
+        let mut b = Builder::default();
+        let idem = call_of(&mut b, "t", "idem");
+        let mut wrong = invocation("idem", &idem);
+        wrong.idempotency_key = "t:other".into();
+        let invocations = [invocation("idem", &idem), wrong];
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
+            [Violation::WrongIdempotencyKey {
+                tool: "idem".into(),
+                call_id: idem,
+                key: "t:other".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_result_without_invocation() {
+        let mut b = Builder::default();
+        let call = call_of(&mut b, "t", "query");
+        tool_answer(&mut b, "t", &call, "tool_result", Kind::ToolResult);
+        // An invocation of another tool under its call id does not count.
+        let invocations = [invocation("amo", &call)];
+        let violations = JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent());
+        assert!(
+            violations.contains(&Violation::ResultWithoutInvocation {
+                agent: "t".into(),
+                call_id: call.clone()
+            }),
+            "{violations:?}"
+        );
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &[], &idempotent()),
+            [Violation::ResultWithoutInvocation {
+                agent: "t".into(),
+                call_id: call
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_rejected_call_that_was_invoked() {
+        let mut b = Builder::default();
+        let call = call_of(&mut b, "t", "amo");
+        tool_answer(&mut b, "t", &call, "tool_rejected", Kind::ToolRejected);
+        let invocations = [invocation("amo", &call)];
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
+            [Violation::RejectedCallInvoked {
+                agent: "t".into(),
+                call_id: call,
+                count: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn intent_that_names_no_tool_has_no_invocations() {
+        let mut b = Builder::default();
+        // `tool_call` writes an intent whose payload is not a tool request.
+        let call = tool_call(&mut b, "t");
+        let invocations = [invocation("amo", &call)];
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
+            [Violation::InvocationWithoutIntent {
+                tool: "amo".into(),
+                call_id: call
             }]
         );
     }
