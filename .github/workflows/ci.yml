@@ -11,13 +11,19 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A cold RocksDB build takes about 18 minutes on a runner, and the two
+    # workspaces each build it once; the cache covers both afterwards.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tests/chaos
       - run: cargo fmt --check
       # --all-features lints the RocksDB store and the fail points too.
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
