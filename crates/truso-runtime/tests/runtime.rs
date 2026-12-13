@@ -1489,12 +1489,29 @@ impl Tool for Takeover {
 /// tool blocks, drops that node while the call runs (its intent journaled,
 /// no result), and starts a second node on the same topics with an instance
 /// that works. Returns the second node, both instances and the call's id.
+///
+/// Per-node instances with different timeouts are a test device (the first
+/// node's call is dropped with its dispatcher), not a model for deployments,
+/// where a tool's `timeout()` must be the same contract on every node.
 async fn take_over(
     cfg: &KafkaConfig,
     name: &str,
     client: &CommandClient,
     semantics: Semantics,
     effect: &Arc<Effect>,
+) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
+    take_over_with(cfg, name, client, semantics, effect, |_| async {}).await
+}
+
+/// [`take_over`], running `before_second` with the call's id before the
+/// second node starts.
+async fn take_over_with<F: Future<Output = ()>>(
+    cfg: &KafkaConfig,
+    name: &str,
+    client: &CommandClient,
+    semantics: Semantics,
+    effect: &Arc<Effect>,
+    before_second: impl FnOnce(String) -> F,
 ) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
     let first = Takeover::blocking(semantics, effect);
     let node = start_caller_with(cfg, name, [Arc::clone(&first) as Arc<dyn Tool>], &["t"]);
@@ -1508,6 +1525,7 @@ async fn take_over(
     let j = journal_for(cfg, name, "a1").await;
     assert_eq!(kinds(&j), [Kind::InputReceived, Kind::ToolIntent]);
     let call_id = j[1].call_id.clone().unwrap();
+    before_second(call_id.clone()).await;
 
     let second = Takeover::working(semantics, effect);
     let node = start_caller_with(cfg, name, [Arc::clone(&second) as Arc<dyn Tool>], &["t"]);
@@ -1593,6 +1611,10 @@ async fn late_result_after_unknown_reaches_handle() {
     let (node, _first, second, call_id) =
         take_over(&cfg, &name, &client, Semantics::AtMostOnce, &effect).await;
     await_journal_kind(&cfg, &name, "a1", Kind::ToolUnknown, 1).await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(outs[0].2.outcome, r#"Unknown("owner_changed")"#);
 
     send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("paid")).await;
     let outs = client.outputs::<CallerOutput>(2, T).await;
@@ -1609,5 +1631,60 @@ async fn late_result_after_unknown_reaches_handle() {
     assert_eq!(outs.len(), 2, "handle saw the second result");
     stop(node).await;
     assert_eq!(second.calls(), 0);
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
+    let (cfg, name, client) = setup("takeover-stale-retry").await;
+    let effect = Arc::new(Effect::default());
+    // The previous owner's order for retry 1, produced but not yet journaled
+    // when it lost the partition.
+    let stale_order = |call_id: String| {
+        let cfg = cfg.clone();
+        let name = name.clone();
+        async move {
+            let producer = CommandProducer::new(&cfg, &name).unwrap();
+            producer
+                .send(
+                    "a1",
+                    b"",
+                    &[
+                        (headers::KIND, headers::KIND_TOOL_RETRY),
+                        (headers::CALL_ID, &call_id),
+                        (headers::CODEC, TEXT_CODEC),
+                        (headers::RETRY, "1"),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let (node, first, second, call_id) = take_over_with(
+        &cfg,
+        &name,
+        &client,
+        Semantics::Queryable,
+        &effect,
+        stale_order,
+    )
+    .await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1, "the call was stranded");
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(outs[0].2.outcome, r#"Ok(Object {"done": Number(1)})"#);
+    stop(node).await;
+
+    // Two calls in all: the intent's run on the first node (dropped with it)
+    // and the run of retry 2. Retry 1 was journaled while the recovery held
+    // the call, so its run was refused and nobody executed it.
+    assert_eq!(effect.started.load(Ordering::SeqCst), 2);
+    assert_eq!((first.calls(), second.calls()), (1, 1));
+    assert_eq!(effect.done.load(Ordering::SeqCst), 1);
+    assert_eq!(effect.asked.load(Ordering::SeqCst), 1);
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(count_kind(&j, Kind::ToolRetry), 2);
+    assert_eq!(count_kind(&j, Kind::ToolResult), 1);
+    assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 0);
     assert_history_clean(&cfg, &name).await;
 }

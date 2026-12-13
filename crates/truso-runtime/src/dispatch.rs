@@ -23,7 +23,7 @@
 //! its new owner deals with them. `AtMostOnce` tool calls are not: they
 //! finish and send their outcome (decision 034).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -243,7 +243,14 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
     ) {
         let exec = Arc::clone(&self.tool_exec);
         let Some(claim) = self.in_flight.claim(&call_id) else {
+            // A `ToolRetry` committed while the call runs (for one, while a
+            // recovery waits): its order is spent, so the running task's own
+            // `tool_retry`, if any, must order the retry after it.
+            if matches!(origin, Origin::Committed { .. }) {
+                self.in_flight.overtaken(&call_id, retries);
+            }
             tracing::debug!(
+                retries,
                 node_id = self.node_id,
                 agent_type = self.agent_type,
                 partition,
@@ -456,26 +463,50 @@ async fn complete_with_retry(
     }
 }
 
-/// The ids of the calls running in this process.
+/// The ids of the calls running in this process, each with the highest
+/// `retries` of a `Committed` dispatch of it refused while it ran.
 #[derive(Clone, Default)]
-struct InFlight(Arc<Mutex<HashSet<CallId>>>);
+struct InFlight(Arc<Mutex<HashMap<CallId, u32>>>);
 
 impl InFlight {
     /// Marks `call_id` as running until the returned guard is dropped, or
     /// returns `None` if it is already running.
     fn claim(&self, call_id: &CallId) -> Option<InFlightGuard> {
         let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        ids.insert(call_id.clone()).then(|| InFlightGuard {
+        if ids.contains_key(call_id) {
+            return None;
+        }
+        ids.insert(call_id.clone(), 0);
+        Some(InFlightGuard {
             set: self.clone(),
             call_id: call_id.clone(),
         })
     }
+
+    /// Records that a `Committed` dispatch of running call `call_id`, with
+    /// `retries`, was refused.
+    fn overtaken(&self, call_id: &CallId, retries: u32) {
+        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(highest) = ids.get_mut(call_id) {
+            *highest = (*highest).max(retries);
+        }
+    }
 }
 
-/// Keeps a call marked as running; dropping it clears the mark.
+/// Keeps a call marked as running; dropping it clears the mark and the
+/// record of refused dispatches.
 pub(crate) struct InFlightGuard {
     set: InFlight,
     call_id: CallId,
+}
+
+impl InFlightGuard {
+    /// The highest `retries` of a `Committed` dispatch of this call refused
+    /// while this claim was held; 0 if none.
+    pub(crate) fn overtaken_retries(&self) -> u32 {
+        let ids = self.set.0.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.get(&self.call_id).copied().unwrap_or(0)
+    }
 }
 
 impl Drop for InFlightGuard {

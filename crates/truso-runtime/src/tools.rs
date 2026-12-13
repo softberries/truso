@@ -30,7 +30,8 @@
 //! as `Unknown`). A task releases its claim on the call before it sends
 //! `tool_retry`, so the call can start again as soon as the `ToolRetry`
 //! record commits. The `tool_retry` names the retry it orders (header
-//! `truso-retry`, one more than the retries of the run that sends it), so a
+//! `truso-retry`, one more than the retries of the run that sends it, or of
+//! a later retry whose run was refused while this one held the call), so a
 //! resent copy is journaled as a duplicate rather than run again.
 //!
 //! A call ordered to run again (`retries > 0`) whose tool is not
@@ -244,11 +245,30 @@ pub(crate) async fn execute<S: OutcomeSink>(
             Some(reason),
         ),
         Outcome::Retry => {
+            // A `Committed` dispatch of a later retry refused while this
+            // task held the claim (an order from the previous owner,
+            // journaled while a recovery waited) spent that retry: `step`
+            // takes only the one after it. Safe: the tool still runs only
+            // in a `Committed` run of a journaled `ToolRetry`, inside its own
+            // fresh start window, after the `NotDone` seen here past the
+            // recovery deadline; the spent order was never executed by
+            // anyone (its dispatch was refused). It costs one retry of the
+            // budget; at the limit the order sent is the one `step` fails
+            // with `retries_exhausted`.
+            let overtaken = claim.overtaken_retries();
+            if overtaken > retries {
+                tracing::info!(
+                    retries,
+                    overtaken,
+                    "a later retry of this call was ordered while it ran; ordering the one after it"
+                );
+            }
+            let ordered = retries.max(overtaken) + 1;
             // Released first: the `ToolRetry` record this send leads to
             // orders the call to start again, possibly before the send
             // returns.
             drop(claim);
-            retry = Some(retries + 1);
+            retry = Some(ordered);
             (headers::KIND_TOOL_RETRY, Vec::new(), TEXT_CODEC, None)
         }
     };
@@ -1733,6 +1753,81 @@ mod tests {
             assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
             assert_eq!(tool.call_count(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_overtaken_by_a_committed_retry_asks_for_the_next_ordinal() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .timeout(Duration::from_secs(1))
+                .statuses([ToolStatus::NotDone]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        // Retry 1, ordered by the previous owner, is journaled while the
+        // recovery waits: its run is refused, the claim being held.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = f.now();
+        f.call_retried(CALL, "t", json!({}), 1, now);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RETRY);
+        // Retry 1 is spent: the order is for retry 2, the one `step` takes next.
+        assert_eq!(a.header(headers::RETRY), Some("2"));
+        assert_eq!(
+            tool.call_count(),
+            0,
+            "a call while the recovery held the claim"
+        );
+        assert_eq!(tool.asked().len(), 1);
+        f.assert_silent().await;
+        // The `ToolRetry` of retry 2 runs the tool once.
+        let now = f.now();
+        f.call_retried(CALL, "t", json!({}), 2, now);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        assert_eq!(tool.call_count(), 1);
+        f.assert_silent().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overtaken_recovery_at_the_retry_limit_orders_the_exhausting_retry() {
+        // Recovered with 2 retries; retry 3, the last `step` grants, is
+        // refused while the recovery waits. The order sent is retry 4, which
+        // `step` takes as the next one and fails with `retries_exhausted`.
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::Queryable).statuses([ToolStatus::NotDone]));
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call_retried(CALL, "t", json!({}), 2, origin);
+        let now = f.now();
+        f.call_retried(CALL, "t", json!({}), truso_core::MAX_TOOL_RETRIES, now);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RETRY);
+        let expected = (truso_core::MAX_TOOL_RETRIES + 1).to_string();
+        assert_eq!(a.header(headers::RETRY), Some(expected.as_str()));
+        assert_eq!(tool.call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_retry_is_forgotten_when_the_claim_is_released() {
+        // A recovery overtaken by retry 1 ends with a result; a later
+        // recovery of the same call id asks for retry 1 again.
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .statuses([ToolStatus::Done(Ok(json!("found"))), ToolStatus::NotDone]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        let now = f.now();
+        f.call_retried(CALL, "t", json!({}), 1, now);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RETRY);
+        assert_eq!(a.header(headers::RETRY), Some("1"));
+        assert_eq!(tool.call_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
