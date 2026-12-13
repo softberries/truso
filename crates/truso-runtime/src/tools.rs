@@ -255,7 +255,12 @@ pub(crate) async fn execute<S: OutcomeSink>(
             // anyone (its dispatch was refused). It costs one retry of the
             // budget; at the limit the order sent is the one `step` fails
             // with `retries_exhausted`.
-            let overtaken = claim.overtaken_retries();
+            // Read and released under one lock: a refusal just before the
+            // release is counted, a dispatch just after it runs by itself.
+            // Released first: the `ToolRetry` record this send leads to
+            // orders the call to start again, possibly before the send
+            // returns.
+            let overtaken = claim.release();
             if overtaken > retries {
                 tracing::info!(
                     retries,
@@ -263,12 +268,7 @@ pub(crate) async fn execute<S: OutcomeSink>(
                     "a later retry of this call was ordered while it ran; ordering the one after it"
                 );
             }
-            let ordered = retries.max(overtaken) + 1;
-            // Released first: the `ToolRetry` record this send leads to
-            // orders the call to start again, possibly before the send
-            // returns.
-            drop(claim);
-            retry = Some(ordered);
+            retry = Some(retries.max(overtaken) + 1);
             (headers::KIND_TOOL_RETRY, Vec::new(), TEXT_CODEC, None)
         }
     };

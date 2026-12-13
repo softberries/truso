@@ -480,6 +480,7 @@ impl InFlight {
         Some(InFlightGuard {
             set: self.clone(),
             call_id: call_id.clone(),
+            released: false,
         })
     }
 
@@ -498,19 +499,29 @@ impl InFlight {
 pub(crate) struct InFlightGuard {
     set: InFlight,
     call_id: CallId,
+    /// Whether [`InFlightGuard::release`] already cleared the mark.
+    released: bool,
 }
 
 impl InFlightGuard {
-    /// The highest `retries` of a `Committed` dispatch of this call refused
-    /// while this claim was held; 0 if none.
-    pub(crate) fn overtaken_retries(&self) -> u32 {
-        let ids = self.set.0.lock().unwrap_or_else(PoisonError::into_inner);
-        ids.get(&self.call_id).copied().unwrap_or(0)
+    /// Clears the mark and returns the highest `retries` of a `Committed`
+    /// dispatch of this call refused while it was held (0 if none), under
+    /// one lock: a dispatch refused before this is counted, and one after
+    /// it finds the call free and runs.
+    pub(crate) fn release(mut self) -> u32 {
+        let mut ids = self.set.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let overtaken = ids.remove(&self.call_id).unwrap_or(0);
+        drop(ids);
+        self.released = true;
+        overtaken
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let mut ids = self.set.0.lock().unwrap_or_else(PoisonError::into_inner);
         ids.remove(&self.call_id);
     }
@@ -790,5 +801,27 @@ mod tests {
         assert!(in_flight.claim(&b).is_some());
         drop(guard);
         assert!(in_flight.claim(&a).is_some());
+    }
+
+    #[test]
+    fn release_returns_the_refused_retries_and_frees_the_call() {
+        let in_flight = InFlight::default();
+        let a = CallId::from("a:2");
+        let guard = in_flight.claim(&a).unwrap();
+        in_flight.overtaken(&a, 2);
+        in_flight.overtaken(&a, 1);
+        assert_eq!(guard.release(), 2);
+        // Free, and the record starts from 0.
+        let guard = in_flight.claim(&a).expect("claim after release");
+        assert_eq!(guard.release(), 0);
+        // A refusal recorded after the release records nothing.
+        in_flight.overtaken(&a, 5);
+        let guard = in_flight.claim(&a).unwrap();
+        assert_eq!(guard.release(), 0);
+        // Dropping still frees the call and forgets its record.
+        let guard = in_flight.claim(&a).unwrap();
+        in_flight.overtaken(&a, 3);
+        drop(guard);
+        assert_eq!(in_flight.claim(&a).unwrap().release(), 0);
     }
 }

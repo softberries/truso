@@ -1381,6 +1381,9 @@ struct Effect {
     keys: Mutex<Vec<String>>,
     /// Notified at each call started.
     called: Notify,
+    /// If set, each status question waits for a permit before it reads the
+    /// effect.
+    status_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A tool named `t`. The instance of the first node blocks in every call
@@ -1474,8 +1477,12 @@ impl Tool for Takeover {
         _call: &'a ToolCall,
     ) -> Pin<Box<dyn Future<Output = truso_effects::ToolStatus> + Send + 'a>> {
         self.effect.asked.fetch_add(1, Ordering::SeqCst);
-        let done = self.effect.done.load(Ordering::SeqCst);
+        let effect = &self.effect;
         Box::pin(async move {
+            if let Some(gate) = &effect.status_gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+            let done = effect.done.load(Ordering::SeqCst);
             if done > 0 {
                 truso_effects::ToolStatus::Done(Ok(serde_json::json!({ "done": done })))
             } else {
@@ -1637,7 +1644,11 @@ async fn late_result_after_unknown_reaches_handle() {
 #[tokio::test]
 async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     let (cfg, name, client) = setup("takeover-stale-retry").await;
-    let effect = Arc::new(Effect::default());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let effect = Arc::new(Effect {
+        status_gate: Some(Arc::clone(&gate)),
+        ..Effect::default()
+    });
     // The previous owner's order for retry 1, produced but not yet journaled
     // when it lost the partition.
     let stale_order = |call_id: String| {
@@ -1669,6 +1680,15 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
         stale_order,
     )
     .await;
+    // What orders the stale `ToolRetry` 1 before the recovery's status
+    // answer: the status function answers only once the test has read that
+    // record in the journal. The node dispatches (and refuses) its run in
+    // the same task, straight after the commit returns; the test sees the
+    // record only afterwards, through a fetch of its own consumer.
+    // A status question that times out on the gate counts as unknown and is
+    // asked again, so the number of questions is not fixed.
+    await_journal_kind(&cfg, &name, "a1", Kind::ToolRetry, 1).await;
+    gate.add_permits(64);
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1, "the call was stranded");
     assert_eq!(outs[0].2.call, call_id);
@@ -1681,7 +1701,7 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     assert_eq!(effect.started.load(Ordering::SeqCst), 2);
     assert_eq!((first.calls(), second.calls()), (1, 1));
     assert_eq!(effect.done.load(Ordering::SeqCst), 1);
-    assert_eq!(effect.asked.load(Ordering::SeqCst), 1);
+    assert!(effect.asked.load(Ordering::SeqCst) >= 1);
     let j = journal_for(&cfg, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolRetry), 2);
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
