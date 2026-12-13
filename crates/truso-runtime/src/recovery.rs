@@ -86,9 +86,10 @@ fn pending_calls<A: Agent>(
                         call_id,
                         request: request.clone(),
                     },
-                    PendingCall::Tool { request, .. } => EffectRequest::Tool {
+                    PendingCall::Tool { request, retries } => EffectRequest::Tool {
                         call_id,
                         request: request.clone(),
+                        retries: *retries,
                     },
                 };
                 (agent_id.clone(), effect)
@@ -282,7 +283,8 @@ mod tests {
                 AgentId::from("a"),
                 EffectRequest::Tool {
                     call_id: call,
-                    request
+                    request,
+                    retries: 1
                 }
             )]
         );

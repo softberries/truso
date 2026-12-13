@@ -20,7 +20,8 @@ failpoints = []
 
 [dependencies]
 # `join_all`: the partitions of one assignment are opened at once.
-futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
+# `std`: `FutureExt::catch_unwind`, so a panicking tool call gets an outcome.
+futures = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
 metrics = "0.25.1"
 serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: floats in stored agent state decode to the exact value encoded.

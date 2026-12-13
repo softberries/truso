@@ -40,6 +40,11 @@ pub mod headers {
     /// outcome, on an `llm_failed`, `tool_failed`, `tool_rejected` or
     /// `tool_unknown` command.
     pub const REASON: &str = "truso-reason";
+    /// Header of a [`KIND_TOOL_RETRY`] command carrying which retry of the
+    /// call it orders, counted from 1, in decimal: one more than the
+    /// retries the call had when the order was sent. An order whose value is
+    /// not the call's next retry is ignored as a duplicate.
+    pub const RETRY: &str = "truso-retry";
     /// Header carrying a caller-chosen command id.
     pub const COMMAND_ID: &str = "truso-command-id";
     /// Header carrying an output's journal seq.
@@ -75,6 +80,6 @@ pub mod headers {
     /// empty and [`REASON`] says why.
     pub const KIND_TOOL_REJECTED: &str = "tool_rejected";
     /// [`KIND`] of an order to run a pending tool call again; the payload
-    /// is empty.
+    /// is empty and [`RETRY`] says which retry it orders.
     pub const KIND_TOOL_RETRY: &str = "tool_retry";
 }

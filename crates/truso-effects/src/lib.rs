@@ -13,5 +13,7 @@ mod tool;
 
 pub use fake_llm::FakeLlm;
 pub use llm::{LlmError, LlmProvider, LlmResponse};
-pub use registry::{AllowList, MAX_REJECTION_REASON, RegistryError, RejectedCall, ToolRegistry};
+pub use registry::{
+    AllowList, MAX_REJECTION_REASON, RegistryError, RejectedCall, ToolRegistry, truncate_reason,
+};
 pub use tool::{Semantics, Tool, ToolCall, ToolError, ToolStatus};

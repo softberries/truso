@@ -891,7 +891,12 @@ fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
         headers::KIND_TOOL_FAILED => (IncomingKind::ToolFailed, text()),
         headers::KIND_TOOL_UNKNOWN => (IncomingKind::ToolUnknown, text()),
         headers::KIND_TOOL_REJECTED => (IncomingKind::ToolRejected, text()),
-        headers::KIND_TOOL_RETRY => (IncomingKind::ToolRetry, text()),
+        headers::KIND_TOOL_RETRY => (
+            IncomingKind::ToolRetry {
+                ordinal: retry_ordinal(rec),
+            },
+            text(),
+        ),
         other => (IncomingKind::Unknown(other.to_owned()), rec.codec.clone()),
     };
     Incoming {
@@ -908,6 +913,17 @@ fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
         },
         timestamp: Timestamp::from_millis(rec.timestamp_ms),
     }
+}
+
+/// The retry a `tool_retry` command orders: its last [`headers::RETRY`]
+/// header as a decimal `u32`; `None` if there is none or it does not parse.
+fn retry_ordinal(rec: &CommandRecord) -> Option<u32> {
+    let (_, value) = rec
+        .headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k == headers::RETRY)?;
+    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -1572,7 +1588,11 @@ mod tests {
             ("tool_failed", IncomingKind::ToolFailed, "text"),
             ("tool_unknown", IncomingKind::ToolUnknown, "text"),
             ("tool_rejected", IncomingKind::ToolRejected, "text"),
-            ("tool_retry", IncomingKind::ToolRetry, "text"),
+            (
+                "tool_retry",
+                IncomingKind::ToolRetry { ordinal: None },
+                "text",
+            ),
         ] {
             let mut rec = record(kind, "cbor");
             rec.reason = Some("why".into());
@@ -1582,6 +1602,25 @@ mod tests {
             assert_eq!(i.call_id, Some(CallId::from("a:2")), "{kind}");
             assert_eq!(i.reason.as_deref(), Some("why"), "{kind}");
         }
+    }
+
+    #[test]
+    fn tool_retry_carries_its_ordinal() {
+        let ordinal = |values: &[&[u8]]| {
+            let mut rec = record("tool_retry", "text");
+            for v in values {
+                rec.headers.push((headers::RETRY.to_owned(), v.to_vec()));
+            }
+            incoming("t", &rec).kind
+        };
+        let retry = |ordinal| IncomingKind::ToolRetry { ordinal };
+        assert_eq!(ordinal(&[b"2"]), retry(Some(2)));
+        // The last header wins, as for the other headers.
+        assert_eq!(ordinal(&[b"1", b"3"]), retry(Some(3)));
+        for bad in [&b""[..], b"x", b"-1", b"4294967296", b"\xff"] {
+            assert_eq!(ordinal(&[bad]), retry(None), "{bad:?}");
+        }
+        assert_eq!(ordinal(&[]), retry(None));
     }
 
     #[test]

@@ -125,8 +125,15 @@ pub enum IncomingKind {
     ToolUnknown,
     /// A tool call the runtime refused to run; [`Incoming::reason`] says why.
     ToolRejected,
-    /// An order to run a pending tool call again.
-    ToolRetry,
+    /// An order to run a pending tool call again. `ordinal` is the retry
+    /// it asks for (`truso-retry` header): accepted only if it is one more
+    /// than the retries the call already had, so a repeated or stray order
+    /// is a duplicate. `None` if the header is missing or not a decimal
+    /// `u32`.
+    ToolRetry {
+        /// Which retry of the call this order asks for, counted from 1.
+        ordinal: Option<u32>,
+    },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
@@ -205,12 +212,17 @@ pub enum EffectRequest {
     },
     /// Call a tool; deliver its outcome as a `ToolResult`, `ToolFailed`,
     /// `ToolUnknown` or `ToolRejected` incoming record with `call_id`, or
-    /// order it to run again with a `ToolRetry` one.
+    /// order it to run again with a `ToolRetry` one whose ordinal is
+    /// `retries + 1`.
     Tool {
         /// Id of the call, as recorded in the `ToolIntent` record.
         call_id: CallId,
         /// The request.
         request: ToolRequest,
+        /// How many times the call had been ordered to run again when this
+        /// effect was produced: 0 for its `ToolIntent`, `n` for its `n`-th
+        /// `ToolRetry`.
+        retries: u32,
     },
 }
 
@@ -304,7 +316,7 @@ impl<'a> Records<'a> {
             | IncomingKind::ToolFailed
             | IncomingKind::ToolUnknown
             | IncomingKind::ToolRejected
-            | IncomingKind::ToolRetry => self.incoming.call_id.clone(),
+            | IncomingKind::ToolRetry { .. } => self.incoming.call_id.clone(),
             IncomingKind::Command | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
@@ -428,8 +440,8 @@ enum Refusal {
     /// pending LLM call.
     KindMismatch,
     /// An order to run a pending tool call again, below the retry limit:
-    /// the call and its request.
-    Retry(CallId, ToolRequest),
+    /// the call, its request and its retries counting this one.
+    Retry(CallId, ToolRequest, u32),
     /// The record cannot be decoded: reason and detail.
     Rejected(RejectReason, String),
 }
@@ -444,7 +456,8 @@ enum Refusal {
 /// The `InputReceived` record of an outcome carries the call id and an empty
 /// payload; a result is in the answer record. A `tool_retry` below
 /// [`MAX_TOOL_RETRIES`] records `InputReceived`, `ToolRetry` and runs the
-/// call again without calling the agent.
+/// call again without calling the agent. A `tool_retry` whose ordinal is not
+/// the call's next retry (a resent or stray order) is a duplicate.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
@@ -461,7 +474,7 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         }
         Err(Refusal::UnknownCall) => return result_rejected(records, UNKNOWN_CALL),
         Err(Refusal::KindMismatch) => return result_rejected(records, KIND_MISMATCH),
-        Err(Refusal::Retry(call_id, request)) => {
+        Err(Refusal::Retry(call_id, request, retries)) => {
             records.push_input(Kind::InputReceived, Vec::new(), &incoming.codec, None);
             records.push(
                 Kind::ToolRetry,
@@ -473,7 +486,11 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
             return StepOutput {
                 journal: records.journal,
                 outputs: Vec::new(),
-                effects: vec![EffectRequest::Tool { call_id, request }],
+                effects: vec![EffectRequest::Tool {
+                    call_id,
+                    request,
+                    retries,
+                }],
             };
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
@@ -630,7 +647,7 @@ fn classify<A: Agent>(
         | IncomingKind::ToolFailed
         | IncomingKind::ToolUnknown
         | IncomingKind::ToolRejected
-        | IncomingKind::ToolRetry => {
+        | IncomingKind::ToolRetry { .. } => {
             let Some(call_id) = incoming.call_id.as_ref() else {
                 return Err(Refusal::UnknownCall);
             };
@@ -659,10 +676,19 @@ fn classify_tool<C>(
         IncomingKind::ToolFailed => ToolOutcome::Failed(reason(incoming)),
         IncomingKind::ToolUnknown => ToolOutcome::Unknown(reason(incoming)),
         IncomingKind::ToolRejected => ToolOutcome::Rejected(reason(incoming)),
-        IncomingKind::ToolRetry if retries < MAX_TOOL_RETRIES => {
-            return Err(Refusal::Retry(call_id.clone(), request.clone()));
+        // Only the next retry is accepted: a repeated order (a resent
+        // `tool_retry`) or a stray one would run the call once more.
+        IncomingKind::ToolRetry { ordinal } if ordinal != Some(retries + 1) => {
+            return Err(Refusal::Duplicate);
         }
-        IncomingKind::ToolRetry => ToolOutcome::Failed(RETRIES_EXHAUSTED.to_owned()),
+        IncomingKind::ToolRetry { .. } if retries < MAX_TOOL_RETRIES => {
+            return Err(Refusal::Retry(
+                call_id.clone(),
+                request.clone(),
+                retries + 1,
+            ));
+        }
+        IncomingKind::ToolRetry { .. } => ToolOutcome::Failed(RETRIES_EXHAUSTED.to_owned()),
         IncomingKind::Command
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
@@ -1658,8 +1684,9 @@ mod tests {
         tool_in(kind, call_id, b"", Some(reason))
     }
 
-    fn tool_retry(call_id: &str) -> Incoming {
-        tool_in(IncomingKind::ToolRetry, call_id, b"", None)
+    /// An order to run `call_id` again, asking for retry `ordinal`.
+    fn tool_retry(call_id: &str, ordinal: Option<u32>) -> Incoming {
+        tool_in(IncomingKind::ToolRetry { ordinal }, call_id, b"", None)
     }
 
     fn lookup_request() -> ToolRequest {
@@ -1697,7 +1724,7 @@ mod tests {
             tool_reason(IncomingKind::ToolFailed, call_id, "down"),
             tool_reason(IncomingKind::ToolUnknown, call_id, "timed out"),
             tool_reason(IncomingKind::ToolRejected, call_id, "not allowed"),
-            tool_retry(call_id),
+            tool_retry(call_id, Some(1)),
         ]
     }
 
@@ -1734,6 +1761,7 @@ mod tests {
             [EffectRequest::Tool {
                 call_id: CallId::from(TOOL_CALL),
                 request: lookup_request(),
+                retries: 0,
             }]
         );
         let mut cell = cell;
@@ -1860,7 +1888,7 @@ mod tests {
     fn tool_retry_below_the_limit_runs_the_call_again() {
         let mut cell = with_pending_tool();
         for n in 1..=MAX_TOOL_RETRIES {
-            let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL));
+            let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL, Some(n)));
             assert_eq!(kinds(&out), [Kind::InputReceived, Kind::ToolRetry]);
             assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL)]);
             assert!(out.journal.iter().all(|e| e.payload.is_empty()));
@@ -1869,6 +1897,7 @@ mod tests {
                 [EffectRequest::Tool {
                     call_id: CallId::from(TOOL_CALL),
                     request: lookup_request(),
+                    retries: n,
                 }]
             );
             assert!(out.outputs.is_empty());
@@ -1887,10 +1916,14 @@ mod tests {
     #[test]
     fn tool_retry_past_the_limit_fails_the_call() {
         let mut cell = with_pending_tool();
-        for _ in 0..MAX_TOOL_RETRIES {
-            step_and_fold(&mut cell, tool_retry(TOOL_CALL));
+        for n in 1..=MAX_TOOL_RETRIES {
+            step_and_fold(&mut cell, tool_retry(TOOL_CALL, Some(n)));
         }
-        let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL));
+        let out = step::<Tally>(
+            &id(),
+            &cell,
+            tool_retry(TOOL_CALL, Some(MAX_TOOL_RETRIES + 1)),
+        );
         assert_eq!(
             kinds(&out),
             [Kind::InputReceived, Kind::ToolFailed, Kind::Event]
@@ -1904,6 +1937,48 @@ mod tests {
             cell.state.tools,
             ["acct-1:2:lookup:Failed(\"retries_exhausted\")"]
         );
+    }
+
+    #[test]
+    fn repeated_tool_retry_with_the_same_ordinal_is_a_duplicate() {
+        let mut cell = with_pending_tool();
+        step_and_fold(&mut cell, tool_retry(TOOL_CALL, Some(1)));
+        // A resent order for retry 1, and orders that skip or go back.
+        for ordinal in [1, 3, 0, u32::MAX] {
+            let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL, Some(ordinal)));
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored], "{ordinal}");
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+            assert!(out.effects.is_empty(), "{ordinal}");
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+        // The next retry is still accepted.
+        let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL, Some(2)));
+        assert_eq!(kinds(&out), [Kind::InputReceived, Kind::ToolRetry]);
+        assert_eq!(
+            out.effects,
+            [EffectRequest::Tool {
+                call_id: CallId::from(TOOL_CALL),
+                request: lookup_request(),
+                retries: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn tool_retry_without_an_ordinal_is_a_duplicate() {
+        let cell = with_pending_tool();
+        let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL, None));
+        assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+        assert!(out.effects.is_empty());
+        assert_fold_only_advances_seq(&cell, &out);
+        // Past the limit too: no ordinal never fails the call.
+        let mut cell = with_pending_tool();
+        for n in 1..=MAX_TOOL_RETRIES {
+            step_and_fold(&mut cell, tool_retry(TOOL_CALL, Some(n)));
+        }
+        let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL, None));
+        assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+        assert_fold_only_advances_seq(&cell, &out);
     }
 
     #[test]
@@ -1941,7 +2016,7 @@ mod tests {
         for incoming in [
             tool_reason(IncomingKind::ToolUnknown, TOOL_CALL, "again"),
             tool_reason(IncomingKind::ToolRejected, TOOL_CALL, "no"),
-            tool_retry(TOOL_CALL),
+            tool_retry(TOOL_CALL, Some(1)),
         ] {
             let what = incoming.kind.clone();
             let out = step::<Tally>(&id(), &cell, incoming);

@@ -9,7 +9,8 @@
 //! call the registry refuses (an unregistered tool, one not on the agent
 //! type's allow-list, arguments that fail its schema) is not run: its
 //! rejection is sent. Every call of a tool runs under the tool's timeout; a
-//! call that does not end within it is treated as [`ToolError::Ambiguous`].
+//! call that does not end within it, or that panics, is treated as
+//! [`ToolError::Ambiguous`].
 //!
 //! A call ordered by a commit of this process ([`Origin::Committed`]):
 //!
@@ -25,23 +26,36 @@
 //! running has ended, then asks [`Tool::status`] up to [`MAX_TOOL_ATTEMPTS`]
 //! times while it answers `Unknown`: `Done` gives `tool_result` or
 //! `tool_failed`, `NotDone` gives `tool_retry`, and `Unknown` to the end
-//! gives `tool_unknown`. A task releases its claim on the call before it
-//! sends `tool_retry`, so the call can start again as soon as the
-//! `ToolRetry` record commits.
+//! gives `tool_unknown` (a status question that times out or panics counts
+//! as `Unknown`). A task releases its claim on the call before it sends
+//! `tool_retry`, so the call can start again as soon as the `ToolRetry`
+//! record commits. The `tool_retry` names the retry it orders (header
+//! `truso-retry`, one more than the retries of the run that sends it), so a
+//! resent copy is journaled as a duplicate rather than run again.
+//!
+//! A call ordered to run again (`retries > 0`) whose tool is not
+//! `Queryable` is a stray order: the tool is not called and `tool_failed`
+//! with reason `retry_not_supported` is sent.
 //!
 //! A call found pending at recovery ([`Origin::Recovered`]) is run again if
 //! its tool is `Idempotent`; any other is left pending.
 //!
 //! A result whose JSON encoding is larger than the client's record limit
-//! minus room for the envelope is sent as `tool_failed`. An outcome send is
-//! attempted up to [`MAX_TOOL_ATTEMPTS`] times; if every attempt fails the
-//! call stays pending.
+//! minus room for the envelope is sent as `tool_failed`. Every reason sent
+//! is cut to [`MAX_OUTCOME_REASON`] bytes. An outcome send is attempted up
+//! to [`MAX_TOOL_ATTEMPTS`] times; if every attempt fails the call stays
+//! pending.
 
+use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use truso_core::{AgentId, CallId, Codec, JsonCodec, TEXT_CODEC};
-use truso_effects::{RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus};
+use truso_effects::{
+    RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus, truncate_reason,
+};
 use truso_journal::{KafkaConfig, headers};
 
 use crate::clock::Clock;
@@ -56,6 +70,13 @@ pub(crate) const TOOL_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// How long after the commit that orders it a `Queryable` call may start,
 /// on this process's monotonic clock (decision 034).
 pub(crate) const START_WINDOW: Duration = Duration::from_secs(2);
+/// The most bytes of a reason sent with an outcome; a longer one is cut
+/// ([`truncate_reason`]), so an outcome is never too large for its reason.
+pub(crate) const MAX_OUTCOME_REASON: usize = 2048;
+/// Reason of the `tool_failed` sent for a `ToolRetry` of a tool that is not
+/// `Queryable`: only `Queryable` calls are ever ordered to run again, so the
+/// order is a stray, and running the call again could repeat its effect.
+const RETRY_NOT_SUPPORTED: &str = "retry_not_supported";
 /// The client's `message.max.bytes` if not overridden (librdkafka's default).
 const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 /// Room left in a record for the envelope around a tool result.
@@ -128,19 +149,32 @@ enum Outcome {
     Retry,
 }
 
-/// Runs `call` of `tool`, dispatched as `origin`, then sends its outcome to
-/// commands partition `partition`. `claim` marks the call as running in
-/// this process until the outcome is sent, or until just before a
-/// `tool_retry` is sent.
+/// Runs `call` of `tool`, ordered to run again `retries` times so far and
+/// dispatched as `origin`, then sends its outcome to commands partition
+/// `partition`. `claim` marks the call as running in this process until the
+/// outcome is sent, or until just before a `tool_retry` is sent.
 pub(crate) async fn execute<S: OutcomeSink>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
     call: &ToolCall,
     partition: i32,
+    retries: u32,
     origin: Origin,
     claim: InFlightGuard,
 ) {
     let outcome = match (origin, tool.semantics()) {
+        // Only a `Queryable` call is ever ordered to run again (by the
+        // status procedure); a `ToolRetry` of any other is a stray order.
+        (Origin::Committed { .. }, semantics)
+            if retries > 0 && semantics != Semantics::Queryable =>
+        {
+            tracing::warn!(
+                retries,
+                ?semantics,
+                "tool call ordered to run again, which its semantics do not allow; not called"
+            );
+            Outcome::Failed(RETRY_NOT_SUPPORTED.to_owned())
+        }
         (Origin::Committed { at }, Semantics::Queryable) => {
             run_queryable(exec.clock.as_ref(), tool, call, at).await
         }
@@ -159,6 +193,7 @@ pub(crate) async fn execute<S: OutcomeSink>(
             return;
         }
     };
+    let mut retry = None;
     let (kind, payload, codec, reason) = match outcome {
         Outcome::Result(value) => match serde_json::to_vec(&value) {
             Ok(json) if json.len() <= exec.max_result => {
@@ -197,6 +232,7 @@ pub(crate) async fn execute<S: OutcomeSink>(
             // orders the call to start again, possibly before the send
             // returns.
             drop(claim);
+            retry = Some(retries + 1);
             (headers::KIND_TOOL_RETRY, Vec::new(), TEXT_CODEC, None)
         }
     };
@@ -206,6 +242,7 @@ pub(crate) async fn execute<S: OutcomeSink>(
         payload: &payload,
         codec,
         reason: reason.as_deref(),
+        retry,
     };
     send(
         exec.sink.as_ref(),
@@ -236,6 +273,7 @@ pub(crate) async fn reject<S: OutcomeSink>(
         payload: &[],
         codec: TEXT_CODEC,
         reason: Some(&reason),
+        retry: None,
     };
     send(exec.sink.as_ref(), agent_id, partition, call_id, &record).await;
 }
@@ -310,13 +348,22 @@ async fn run_queryable(
     status_procedure(tool, call).await
 }
 
-/// Calls the tool once, under its timeout; a timeout is an ambiguous
-/// failure, and the call's future is dropped.
+/// Calls the tool once, under its timeout. A timeout (the call's future is
+/// dropped) or a panic is an ambiguous failure.
 async fn call_once(tool: &dyn Tool, call: &ToolCall) -> Result<serde_json::Value, ToolError> {
     let limit = tool.timeout();
-    tokio::time::timeout(limit, tool.call(call))
-        .await
-        .unwrap_or_else(|_| Err(ToolError::Ambiguous(format!("timed out after {limit:?}"))))
+    match tokio::time::timeout(limit, unless_panicked(|| tool.call(call))).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(ToolError::Ambiguous("tool panicked".to_owned())),
+        Err(_) => Err(ToolError::Ambiguous(format!("timed out after {limit:?}"))),
+    }
+}
+
+/// Makes a future with `make` and runs it; `None` if making or polling it
+/// panicked.
+async fn unless_panicked<F: Future>(make: impl FnOnce() -> F) -> Option<F::Output> {
+    let future = panic::catch_unwind(AssertUnwindSafe(make)).ok()?;
+    AssertUnwindSafe(future).catch_unwind().await.ok()
 }
 
 /// Waits the tool's timeout, so that any call of it that may still be
@@ -328,15 +375,18 @@ async fn status_procedure(tool: &dyn Tool, call: &ToolCall) -> Outcome {
 
 /// Asks [`Tool::status`], under the tool's timeout, up to
 /// [`MAX_TOOL_ATTEMPTS`] times with backoff while it answers `Unknown` (a
-/// timeout counts as `Unknown`).
+/// timeout or a panic counts as `Unknown`).
 async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
     let limit = tool.timeout();
     let mut pause = TOOL_RETRY_BACKOFF;
     let mut attempt = 1;
     loop {
-        let status = tokio::time::timeout(limit, tool.status(call))
-            .await
-            .unwrap_or_else(|_| ToolStatus::Unknown(format!("status timed out after {limit:?}")));
+        let status = match tokio::time::timeout(limit, unless_panicked(|| tool.status(call))).await
+        {
+            Ok(Some(status)) => status,
+            Ok(None) => ToolStatus::Unknown("status panicked".to_owned()),
+            Err(_) => ToolStatus::Unknown(format!("status timed out after {limit:?}")),
+        };
         match status {
             ToolStatus::Done(Ok(value)) => return Outcome::Result(value),
             ToolStatus::Done(Err(reason)) => return Outcome::Failed(reason),
@@ -354,17 +404,20 @@ async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
     }
 }
 
-/// An outcome as sent: its kind, payload, payload codec and reason.
+/// An outcome as sent: its kind, payload, payload codec, reason, and for a
+/// `tool_retry` the retry it orders.
 struct OutcomeRecord<'a> {
     kind: &'static str,
     payload: &'a [u8],
     codec: &'static str,
     reason: Option<&'a str>,
+    retry: Option<u32>,
 }
 
 /// Sends `record`, the outcome of call `call_id` of `agent_id`, to commands
 /// partition `partition` of `sink`, attempting up to [`MAX_TOOL_ATTEMPTS`]
-/// times with backoff. If every attempt fails, the call stays pending.
+/// times with backoff. If every attempt fails, the call stays pending. The
+/// reason is cut to [`MAX_OUTCOME_REASON`] bytes.
 async fn send(
     sink: &impl OutcomeSink,
     agent_id: &AgentId,
@@ -377,8 +430,15 @@ async fn send(
         (headers::CALL_ID, call_id.as_str()),
         (headers::CODEC, record.codec),
     ];
-    if let Some(reason) = record.reason {
+    let reason = record
+        .reason
+        .map(|r| truncate_reason(r, MAX_OUTCOME_REASON));
+    if let Some(reason) = &reason {
         record_headers.push((headers::REASON, reason));
+    }
+    let retry = record.retry.map(|n| n.to_string());
+    if let Some(retry) = &retry {
+        record_headers.push((headers::RETRY, retry));
     }
     let kind = record.kind;
     let mut pause = TOOL_RETRY_BACKOFF;
@@ -445,6 +505,56 @@ mod tests {
         Wait(Arc<Semaphore>, Result<Value, ToolError>),
         /// Never returns.
         Hang,
+        /// Panics with [`BOOM`] when polled.
+        Panic,
+        /// Panics with [`BOOM`] when the call is made, before any future.
+        PanicNow,
+    }
+
+    /// The message of every panic a [`Scripted`] tool raises.
+    const BOOM: &str = "tool boom";
+
+    /// Silences panics with the message [`BOOM`] while held, passing every
+    /// other panic to the previous hook, which is restored on drop. Holders
+    /// are serialized: the hook is global to the test process.
+    /// A panic hook, as `panic::take_hook` returns it.
+    type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send>;
+
+    struct BoomSilenced {
+        previous: Option<Arc<Hook>>,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn silence_boom() -> BoomSilenced {
+        static HOOK: Mutex<()> = Mutex::new(());
+        let serial = HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = Arc::new(panic::take_hook());
+        let delegate = Arc::clone(&previous);
+        panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            if message != Some(BOOM) {
+                delegate(info);
+            }
+        }));
+        BoomSilenced {
+            previous: Some(previous),
+            _serial: serial,
+        }
+    }
+
+    impl Drop for BoomSilenced {
+        fn drop(&mut self) {
+            let _ = panic::take_hook();
+            if let Some(Ok(hook)) = self.previous.take().map(Arc::try_unwrap) {
+                panic::set_hook(hook);
+            }
+        }
     }
 
     /// Counts one running call until dropped.
@@ -474,6 +584,8 @@ mod tests {
         running: Arc<AtomicU32>,
         /// Notified at each call.
         called: Notify,
+        /// How many of the next status questions panic.
+        status_panics: Mutex<u32>,
     }
 
     impl Scripted {
@@ -489,7 +601,13 @@ mod tests {
                 asked: Mutex::default(),
                 running: Arc::default(),
                 called: Notify::new(),
+                status_panics: Mutex::new(0),
             }
+        }
+
+        fn status_panics(self, n: u32) -> Self {
+            *self.status_panics.lock().unwrap() = n;
+            self
         }
 
         fn acts(self, acts: impl IntoIterator<Item = Act>) -> Self {
@@ -553,6 +671,9 @@ mod tests {
             self.calls.lock().unwrap().push(call.clone());
             self.called.notify_one();
             let act = self.acts.lock().unwrap().pop_front();
+            if matches!(act, Some(Act::PanicNow)) {
+                panic!("{BOOM}");
+            }
             self.running.fetch_add(1, Ordering::SeqCst);
             let running = Running(Arc::clone(&self.running));
             Box::pin(async move {
@@ -569,6 +690,7 @@ mod tests {
                         r
                     }
                     Some(Act::Hang) => std::future::pending().await,
+                    Some(Act::Panic | Act::PanicNow) => panic!("{BOOM}"),
                 }
             })
         }
@@ -581,8 +703,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((call.clone(), tokio::time::Instant::now()));
-            let status = self.statuses.lock().unwrap().pop_front();
-            Box::pin(async move { status.unwrap_or(ToolStatus::Unknown("no answer".into())) })
+            let panics = {
+                let mut left = self.status_panics.lock().unwrap();
+                let panics = *left > 0;
+                *left = left.saturating_sub(1);
+                panics
+            };
+            let status = if panics {
+                None
+            } else {
+                self.statuses.lock().unwrap().pop_front()
+            };
+            Box::pin(async move {
+                if panics {
+                    panic!("{BOOM}");
+                }
+                status.unwrap_or(ToolStatus::Unknown("no answer".into()))
+            })
         }
     }
 
@@ -716,7 +853,7 @@ mod tests {
             max_result: opts.max_result,
         };
         Fixture {
-            d: Dispatcher::with_sink("node-1", "t", None, Some(Arc::new(sink)), setup),
+            d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup),
             attempts: rx,
             clock,
         }
@@ -730,14 +867,28 @@ mod tests {
             }
         }
 
-        /// Dispatches call `call_id` of `tool` with `args`.
+        /// Dispatches call `call_id` of `tool` with `args`, from its intent.
         fn call(&mut self, call_id: &str, tool: &str, args: Value, origin: Origin) {
+            self.call_retried(call_id, tool, args, 0, origin);
+        }
+
+        /// Dispatches call `call_id` of `tool` with `args`, ordered to run
+        /// again `retries` times so far.
+        fn call_retried(
+            &mut self,
+            call_id: &str,
+            tool: &str,
+            args: Value,
+            retries: u32,
+            origin: Origin,
+        ) {
             let effect = EffectRequest::Tool {
                 call_id: CallId::from(call_id),
                 request: ToolRequest {
                     tool: tool.to_owned(),
                     args,
                 },
+                retries,
             };
             self.d.dispatch(&AgentId::from(AGENT), P, effect, origin);
         }
@@ -1162,9 +1313,157 @@ mod tests {
         assert_sent(&a, headers::KIND_TOOL_RETRY);
         assert!(a.payload.is_empty());
         assert_eq!(a.header(headers::REASON), None);
+        assert_eq!(a.header(headers::RETRY), Some("1"));
         assert_eq!(tool.call_count(), 1);
         f.assert_silent().await;
         assert_eq!(tool.call_count(), 1, "the tool was called again by itself");
+
+        // A run ordered by retry 2 asks for retry 3.
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([ambiguous()])
+                .statuses([ToolStatus::NotDone]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.now();
+        f.call_retried(CALL, "t", json!({}), 2, origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RETRY);
+        assert_eq!(a.header(headers::RETRY), Some("3"));
+        assert_eq!(tool.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resent_tool_retry_carries_the_same_ordinal() {
+        // The first send fails as far as the executor knows, although the
+        // record may have been written: the resend must be recognisable as
+        // the same order.
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([ambiguous()])
+                .statuses([ToolStatus::NotDone]),
+        );
+        let opts = Options {
+            fail_first: 1,
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        let (first, second) = (f.next().await, f.next().await);
+        assert!(!first.ok);
+        assert_sent(&second, headers::KIND_TOOL_RETRY);
+        assert_eq!(first.kind(), headers::KIND_TOOL_RETRY);
+        assert_eq!(first.header(headers::RETRY), Some("1"));
+        assert_eq!(first.headers, second.headers);
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_of_a_non_queryable_tool_is_refused_and_never_called() {
+        for semantics in [Semantics::Idempotent, Semantics::AtMostOnce] {
+            let tool = Arc::new(Scripted::new("t", semantics));
+            let mut f = fixture(&[&tool]);
+            let origin = f.now();
+            f.call_retried(CALL, "t", json!({}), 1, origin);
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_FAILED);
+            assert_eq!(a.reason(), "retry_not_supported");
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 0, "{semantics:?}");
+        }
+        // A `Queryable` call ordered to run again is run.
+        let tool = Arc::new(Scripted::new("t", Semantics::Queryable));
+        let mut f = fixture(&[&tool]);
+        let origin = f.now();
+        f.call_retried(CALL, "t", json!({}), 1, origin);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        assert_eq!(tool.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_tool_reason_is_truncated_and_the_outcome_is_sent() {
+        let reason = "é".repeat(512 * 1024);
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::AtMostOnce)
+                .acts([Act::Return(Err(ToolError::Failed(reason)))]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert!(
+            a.reason().len() <= MAX_OUTCOME_REASON,
+            "{}",
+            a.reason().len()
+        );
+        assert!(a.reason().starts_with("tool failed: éé"));
+        assert!(a.reason().ends_with('…'));
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicking_at_most_once_tool_gives_unknown_and_one_call() {
+        let _quiet = silence_boom();
+        for act in [Act::Panic, Act::PanicNow] {
+            let tool = Arc::new(Scripted::new("t", Semantics::AtMostOnce).acts([act]));
+            let mut f = fixture(&[&tool]);
+            f.call_now("t");
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
+            assert_eq!(a.reason(), "tool call outcome unknown: tool panicked");
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 1);
+            assert_eq!(tool.running(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicking_idempotent_tool_is_retried() {
+        let _quiet = silence_boom();
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent).acts([
+            Act::Panic,
+            Act::PanicNow,
+            ok(json!("fine")),
+        ]));
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!("fine"));
+        assert_eq!(tool.call_count(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicking_queryable_tool_and_status_count_as_unknown() {
+        let _quiet = silence_boom();
+        // The call panics: the status procedure; the first status question
+        // panics too: asked again.
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([Act::Panic])
+                .status_panics(1)
+                .statuses([ToolStatus::Done(Ok(json!("found")))]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!("found"));
+        assert_eq!(tool.call_count(), 1);
+        assert_eq!(tool.asked().len(), 2);
+        // Every status question panics: unknown.
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([ambiguous()])
+                .status_panics(MAX_TOOL_ATTEMPTS),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
+        assert_eq!(a.reason(), "status panicked");
     }
 
     #[tokio::test(start_paused = true)]

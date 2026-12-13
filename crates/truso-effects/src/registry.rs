@@ -1,6 +1,7 @@
 //! The tools of a node, the allow-list of an agent type, and the check a
 //! tool call passes before it runs (decisions 010, 031, 034).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -51,20 +52,33 @@ pub enum RejectedCall {
 
 impl fmt::Display for RejectedCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const MARKER: char = '…';
         let (prefix, text) = match self {
             RejectedCall::Unregistered(t) => ("unregistered_tool: ", t),
             RejectedCall::NotAllowed(t) => ("tool_not_allowed: ", t),
             RejectedCall::InvalidArguments(t) => ("invalid_arguments: ", t),
         };
-        f.write_str(prefix)?;
-        if prefix.len() + text.len() <= MAX_REJECTION_REASON {
-            return f.write_str(text);
-        }
-        let room = MAX_REJECTION_REASON - prefix.len() - MARKER.len_utf8();
-        f.write_str(&text[..text.floor_char_boundary(room)])?;
-        write!(f, "{MARKER}")
+        f.write_str(&truncate_reason(
+            &format!("{prefix}{text}"),
+            MAX_REJECTION_REASON,
+        ))
     }
+}
+
+/// `reason` cut to at most `max` bytes: unchanged if it fits, otherwise cut
+/// at the last character boundary that leaves room for a trailing `…` (3
+/// bytes) and ended with it. With `max` under 3 bytes the cut text has no
+/// marker.
+pub fn truncate_reason(reason: &str, max: usize) -> Cow<'_, str> {
+    const MARKER: char = '…';
+    if reason.len() <= max {
+        return Cow::Borrowed(reason);
+    }
+    let Some(room) = max.checked_sub(MARKER.len_utf8()) else {
+        return Cow::Borrowed(&reason[..reason.floor_char_boundary(max)]);
+    };
+    let mut cut = reason[..reason.floor_char_boundary(room)].to_owned();
+    cut.push(MARKER);
+    Cow::Owned(cut)
 }
 
 impl std::error::Error for RejectedCall {}
@@ -75,6 +89,9 @@ pub enum RegistryError {
     /// A tool of this name is already registered.
     #[error("tool {0:?} registered twice")]
     Duplicate(String),
+    /// The tool's [`Tool::timeout`] is zero: no call could ever finish.
+    #[error("tool {0:?} has a zero timeout")]
+    ZeroTimeout(String),
     /// The tool's argument schema does not compile.
     #[error("schema of tool {tool:?} does not compile: {reason}")]
     InvalidSchema {
@@ -101,7 +118,8 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     /// Registers `tool`, compiling its schema. Fails if a tool of the same
-    /// name is registered or the schema does not compile.
+    /// name is registered, its timeout is zero or the schema does not
+    /// compile.
     ///
     /// The schema's draft is read from its `$schema` keyword, Draft 2020-12
     /// if it has none. Nothing is fetched: a `$ref` to anything but the
@@ -110,6 +128,9 @@ impl ToolRegistry {
         let name = tool.name().to_owned();
         if self.tools.contains_key(&name) {
             return Err(RegistryError::Duplicate(name));
+        }
+        if tool.timeout().is_zero() {
+            return Err(RegistryError::ZeroTimeout(name));
         }
         let schema = jsonschema::options()
             .offline()
@@ -131,11 +152,6 @@ impl ToolRegistry {
     /// Whether a tool named `name` is registered.
     pub fn contains(&self, name: &str) -> bool {
         self.tools.contains_key(name)
-    }
-
-    /// Whether no tool is registered.
-    pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
     }
 
     /// Checks a call before it runs: the tool is registered, on `allowed`,
@@ -249,8 +265,6 @@ mod tests {
         assert_eq!(err.to_string(), "unregistered_tool: delete_all");
         assert!(!r.contains("delete_all"));
         assert!(r.contains("transfer"));
-        assert!(!r.is_empty());
-        assert!(ToolRegistry::default().is_empty());
     }
 
     #[test]
@@ -333,6 +347,58 @@ mod tests {
             r.check(&AllowList::All, &request("lookup", json!({})))
                 .is_ok()
         );
+    }
+
+    /// A tool named `slow` whose calls may take `timeout`.
+    struct Timed(std::time::Duration);
+
+    impl Tool for Timed {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn semantics(&self) -> Semantics {
+            Semantics::AtMostOnce
+        }
+        fn schema(&self) -> Value {
+            json!({})
+        }
+        fn timeout(&self) -> std::time::Duration {
+            self.0
+        }
+        fn call<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send + 'a>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    #[test]
+    fn zero_timeout_is_an_error() {
+        let mut r = ToolRegistry::default();
+        let err = r
+            .register(Arc::new(Timed(std::time::Duration::ZERO)))
+            .unwrap_err();
+        assert_eq!(err, RegistryError::ZeroTimeout("slow".into()));
+        assert!(!r.contains("slow"));
+        r.register(Arc::new(Timed(std::time::Duration::from_nanos(1))))
+            .unwrap();
+        assert!(r.contains("slow"));
+    }
+
+    #[test]
+    fn truncate_reason_cuts_on_a_char_boundary_with_a_marker() {
+        assert_eq!(truncate_reason("short", 5), "short");
+        assert!(matches!(truncate_reason("short", 5), Cow::Borrowed(_)));
+        assert_eq!(truncate_reason("abcdef", 5), "ab…");
+        // "é" is 2 bytes: 7 bytes of room for text holds three of them.
+        let cut = truncate_reason("éééééé", 10);
+        assert_eq!(cut, "ééé…");
+        assert!(cut.len() <= 10);
+        // No room for the marker.
+        assert_eq!(truncate_reason("éé", 3), "…");
+        assert_eq!(truncate_reason("éé", 2), "é");
+        assert_eq!(truncate_reason("abc", 0), "");
     }
 
     #[test]

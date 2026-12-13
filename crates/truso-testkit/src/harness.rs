@@ -168,7 +168,15 @@ impl<A: Agent> AgentHarness<A> {
     ///
     /// Panics if `handle` is not deterministic.
     pub fn retry_tool(&mut self, call_id: &CallId) -> &mut Self {
-        self.tool_outcome(IncomingKind::ToolRetry, call_id, None)
+        // The order the runtime sends: for the call's next retry.
+        let retries = match self.cell.pending_calls.get(call_id) {
+            Some(PendingCall::Tool { retries, .. }) => *retries,
+            _ => 0,
+        };
+        let kind = IncomingKind::ToolRetry {
+            ordinal: Some(retries + 1),
+        };
+        self.tool_outcome(kind, call_id, None)
     }
 
     /// Moves the timestamp given to later steps forward by `by` (millisecond resolution).

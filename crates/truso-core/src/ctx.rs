@@ -102,6 +102,7 @@ impl Ctx {
                     tool: tool.to_owned(),
                     args,
                 },
+                retries: 0,
             }),
             Err(e) => {
                 self.encode_error.get_or_insert_with(|| {

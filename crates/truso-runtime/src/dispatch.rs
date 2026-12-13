@@ -54,9 +54,8 @@ pub(crate) struct Dispatcher<S = CommandProducer> {
     /// The provider and the sink its results go to; `None` if the node has
     /// no LLM provider.
     llm: Option<LlmExecutor<S>>,
-    /// What tool calls run with; `None` if the node has neither an LLM
-    /// provider nor a tool, and so no sink.
-    tool_exec: Option<Arc<ToolExecutor<S>>>,
+    /// What tool calls run with.
+    tool_exec: Arc<ToolExecutor<S>>,
     /// The node's tools.
     tools: ToolRegistry,
     /// The tools the agent type may call.
@@ -75,8 +74,6 @@ pub(crate) struct Dispatcher<S = CommandProducer> {
     kept: JoinSet<()>,
     /// Whether the missing provider has been reported.
     reported_no_provider: bool,
-    /// Whether the missing sink for tool outcomes has been reported.
-    reported_no_sink: bool,
 }
 
 /// What an LLM call task needs.
@@ -98,8 +95,8 @@ impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
     /// outcomes to its commands topic. The agent type may call the tools of
     /// `tools` that are on `allowed`; `clock` times the start window of
-    /// `Queryable` tool calls. The commands producer is created only if the
-    /// node has an LLM provider or at least one tool.
+    /// `Queryable` tool calls. The commands producer is always created: a
+    /// node without tools still sends the rejection of a tool call.
     pub fn new(
         kafka: &KafkaConfig,
         node_id: &str,
@@ -109,11 +106,7 @@ impl Dispatcher {
         allowed: AllowList,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, RuntimeError> {
-        let sink = if provider.is_some() || !tools.is_empty() {
-            Some(Arc::new(CommandProducer::new(kafka, agent_type)?))
-        } else {
-            None
-        };
+        let sink = Arc::new(CommandProducer::new(kafka, agent_type)?);
         let setup = ToolSetup {
             registry: tools,
             allowed,
@@ -139,20 +132,19 @@ pub(crate) struct ToolSetup {
 }
 
 impl<S: OutcomeSink + 'static> Dispatcher<S> {
-    /// A dispatcher sending outcomes to `sink`; with no sink, calls stay
-    /// pending.
+    /// A dispatcher sending outcomes to `sink`.
     pub(crate) fn with_sink(
         node_id: &str,
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
-        sink: Option<Arc<S>>,
+        sink: Arc<S>,
         tools: ToolSetup,
     ) -> Self {
-        let llm = provider
-            .zip(sink.clone())
-            .map(|(provider, sink)| LlmExecutor { provider, sink });
-        let tool_exec =
-            sink.map(|sink| Arc::new(ToolExecutor::new(sink, tools.clock, tools.max_result)));
+        let llm = provider.map(|provider| LlmExecutor {
+            provider,
+            sink: Arc::clone(&sink),
+        });
+        let tool_exec = Arc::new(ToolExecutor::new(sink, tools.clock, tools.max_result));
         Dispatcher {
             node_id: node_id.to_owned(),
             agent_type: agent_type.to_owned(),
@@ -164,7 +156,6 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
             tasks: HashMap::new(),
             kept: JoinSet::new(),
             reported_no_provider: false,
-            reported_no_sink: false,
         }
     }
 
@@ -183,8 +174,12 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
         self.reap();
         let (call_id, request) = match effect {
             EffectRequest::Llm { call_id, request } => (call_id, request),
-            EffectRequest::Tool { call_id, request } => {
-                self.dispatch_tool(agent_id, partition, call_id, request, origin);
+            EffectRequest::Tool {
+                call_id,
+                request,
+                retries,
+            } => {
+                self.dispatch_tool(agent_id, partition, call_id, request, retries, origin);
                 return;
             }
         };
@@ -231,9 +226,9 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
         );
     }
 
-    /// Starts tool call `call_id` of `agent_id`: checks it against the
-    /// registry and the allow-list, then runs it, or sends its rejection, in
-    /// a task. An `AtMostOnce` call's task is kept apart, so that
+    /// Starts tool call `call_id` of `agent_id`, ordered to run again
+    /// `retries` times so far: checks it against the registry and the
+    /// allow-list, then runs it, or sends its rejection, in a task. An `AtMostOnce` call's task is kept apart, so that
     /// [`Dispatcher::cancel_partition`] does not abort it.
     fn dispatch_tool(
         &mut self,
@@ -241,24 +236,10 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
         partition: i32,
         call_id: CallId,
         request: ToolRequest,
+        retries: u32,
         origin: Origin,
     ) {
-        let Some(exec) = self.tool_exec.clone() else {
-            if !self.reported_no_sink {
-                self.reported_no_sink = true;
-                tracing::error!(
-                    node_id = self.node_id,
-                    agent_type = self.agent_type,
-                    partition,
-                    agent = %agent_id,
-                    %call_id,
-                    tool = request.tool,
-                    "the node has no tools and no LLM provider, so no producer for \
-                     outcomes; tool calls stay pending"
-                );
-            }
-            return;
-        };
+        let exec = Arc::clone(&self.tool_exec);
         let Some(claim) = self.in_flight.claim(&call_id) else {
             tracing::debug!(
                 node_id = self.node_id,
@@ -306,7 +287,16 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
         };
         tasks.spawn(
             async move {
-                tools::execute(&exec, tool.as_ref(), &call, partition, origin, claim).await;
+                tools::execute(
+                    &exec,
+                    tool.as_ref(),
+                    &call,
+                    partition,
+                    retries,
+                    origin,
+                    claim,
+                )
+                .await;
             }
             .instrument(span),
         );

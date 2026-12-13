@@ -1194,3 +1194,153 @@ async fn result_for_a_call_never_made_is_rejected() {
     stop(node).await;
     assert_eq!(pay.calls(), 0);
 }
+
+#[tokio::test]
+async fn tool_call_on_a_node_without_tools_is_rejected() {
+    let (cfg, name, client) = setup("tool-none").await;
+    // No tools and no LLM provider.
+    let node = start_caller(&cfg, &name, &[], &[]);
+    client
+        .send_json("a1", &call_tool("lookup", serde_json::json!({})))
+        .await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1, "the rejection never reached the agent");
+    stop(node).await;
+
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(
+        kinds(&j)[..4],
+        [
+            Kind::InputReceived,
+            Kind::ToolIntent,
+            Kind::InputReceived,
+            Kind::ToolRejected
+        ]
+    );
+    assert_eq!(j[3].reason.as_deref(), Some("unregistered_tool: lookup"));
+    assert_history_clean(&cfg, &name).await;
+}
+
+/// A `Queryable` tool whose first call has an unknown outcome, whose status
+/// function then answers "not done" (and "done" after that), and whose
+/// second call waits for a permit of `gate` before it succeeds. Its timeout
+/// is long enough for the gate to open well before it.
+struct Rerun {
+    calls: AtomicU32,
+    asked: AtomicU32,
+    second_started: Notify,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Tool for Rerun {
+    fn name(&self) -> &str {
+        "rerun"
+    }
+
+    fn semantics(&self) -> Semantics {
+        Semantics::Queryable
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+
+    fn call<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move {
+            if n == 1 {
+                return Err(ToolError::Ambiguous("connection reset".into()));
+            }
+            self.second_started.notify_one();
+            let _permit = self.gate.acquire().await.unwrap();
+            Ok(serde_json::json!({ "run": n }))
+        })
+    }
+
+    fn status<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = truso_effects::ToolStatus> + Send + 'a>> {
+        let first = self.asked.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first {
+                truso_effects::ToolStatus::NotDone
+            } else {
+                truso_effects::ToolStatus::Done(Ok(serde_json::json!("late")))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
+    let (cfg, name, client) = setup("tool-retry-dup").await;
+    let tool = Arc::new(Rerun {
+        calls: AtomicU32::new(0),
+        asked: AtomicU32::new(0),
+        second_started: Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let node = {
+        let node = Node::builder()
+            .kafka(cfg.clone())
+            .tool(tool.clone())
+            .register::<Caller>(AgentOptions::new(PARTITIONS).name(&name).tools(["rerun"]))
+            .build()
+            .unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(node.run(async move {
+            let _ = stopped.await;
+        }));
+        Running { stop, handle }
+    };
+    client
+        .send_json("a1", &call_tool("rerun", serde_json::json!({})))
+        .await;
+    // Retry 1 is journaled and its run has started: the call is pending.
+    timeout(T, tool.second_started.notified())
+        .await
+        .expect("the retry never ran");
+    let j = await_journal_kind(&cfg, &name, "a1", Kind::ToolRetry, 1).await;
+    let call_id = j[1].call_id.clone().unwrap();
+
+    // A second copy of the order for retry 1, as a resent send would make.
+    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    producer
+        .send(
+            "a1",
+            b"",
+            &[
+                (headers::KIND, headers::KIND_TOOL_RETRY),
+                (headers::CALL_ID, &call_id),
+                (headers::CODEC, TEXT_CODEC),
+                (headers::RETRY, "1"),
+            ],
+        )
+        .await
+        .unwrap();
+    await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    tool.gate.add_permits(1);
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    stop(node).await;
+
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(count_kind(&j, Kind::ToolRetry), 1);
+    assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 1);
+    assert_eq!(count_kind(&j, Kind::ToolResult), 1);
+    assert_eq!(
+        tool.calls.load(Ordering::SeqCst),
+        2,
+        "the call and its one retry"
+    );
+    assert_eq!(tool.asked.load(Ordering::SeqCst), 1);
+    assert_history_clean(&cfg, &name).await;
+}
