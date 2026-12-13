@@ -20,10 +20,11 @@
 //!   C3 covers LLM calls only.
 //! - **C4** Every `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
 //!   `ToolRetry` and `LateResult` record has a `ToolIntent` of the same agent
-//!   with its call id. No tool call has more than one of `ToolResult`,
-//!   `ToolFailed`, `ToolRejected` and `ToolUnknown` (counted together). A
-//!   `LateResult` comes after a `ToolUnknown` of its call, and a call has at
-//!   most one. A call has at most [`MAX_TOOL_RETRIES`] `ToolRetry` records.
+//!   with its call id, before it. No tool call has more than one of
+//!   `ToolResult`, `ToolFailed`, `ToolRejected` and `ToolUnknown` (counted
+//!   together), and no `ToolRetry` follows that record. A `LateResult` comes
+//!   after a `ToolUnknown` of its call, and a call has at most one. A call
+//!   has at most [`MAX_TOOL_RETRIES`] `ToolRetry` records.
 //! - **C5** Tool calls against what the tool server executed
 //!   ([`JournalChecker::check_tools`], given the server's log): every
 //!   invocation has a `ToolIntent` of that tool with its call id; a call of a
@@ -125,6 +126,26 @@ pub enum Violation {
         call_id: String,
         /// The kind of the record.
         kind: Kind,
+    },
+    /// C4: a `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
+    /// `ToolRetry` or `LateResult` record comes before the `ToolIntent` with
+    /// its call id.
+    ToolRecordBeforeIntent {
+        /// The agent.
+        agent: String,
+        /// The call id of the record.
+        call_id: String,
+        /// The kind of the record.
+        kind: Kind,
+    },
+    /// C4: a `ToolRetry` record follows the `ToolResult`, `ToolFailed`,
+    /// `ToolRejected` or `ToolUnknown` record of its call: a resolved call
+    /// was ordered to run again.
+    ToolRetryAfterOutcome {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
     },
     /// C4: a tool call has more than one `ToolResult`, `ToolFailed`,
     /// `ToolRejected` or `ToolUnknown` record.
@@ -567,6 +588,10 @@ fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
         intent: bool,
         /// Kinds of the call's records other than its intent, in order.
         records: Vec<Kind>,
+        /// Kinds of the records before its intent, in order.
+        before_intent: Vec<Kind>,
+        /// Whether a `ToolRetry` follows an outcome.
+        retry_after_outcome: bool,
         outcomes: usize,
         unknown_seen: bool,
         late_results: usize,
@@ -599,6 +624,9 @@ fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
             continue;
         }
         call.records.push(kind);
+        if !call.intent {
+            call.before_intent.push(kind);
+        }
         match kind {
             Kind::ToolResult | Kind::ToolFailed | Kind::ToolRejected => call.outcomes += 1,
             Kind::ToolUnknown => {
@@ -609,12 +637,23 @@ fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
                 call.late_results += 1;
                 call.late_before_unknown |= !call.unknown_seen;
             }
-            Kind::ToolRetry => call.retries += 1,
+            Kind::ToolRetry => {
+                call.retries += 1;
+                call.retry_after_outcome |= call.outcomes > 0;
+            }
             _ => {}
         }
     }
     for ((agent, call_id), call) in calls {
-        if !call.intent {
+        if call.intent {
+            violations.extend(call.before_intent.iter().map(|&kind| {
+                Violation::ToolRecordBeforeIntent {
+                    agent: agent.clone(),
+                    call_id: call_id.clone(),
+                    kind,
+                }
+            }));
+        } else {
             violations.extend(call.records.iter().map(|&kind| {
                 Violation::ToolRecordWithoutIntent {
                     agent: agent.clone(),
@@ -622,6 +661,12 @@ fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
                     kind,
                 }
             }));
+        }
+        if call.retry_after_outcome {
+            violations.push(Violation::ToolRetryAfterOutcome {
+                agent: agent.clone(),
+                call_id: call_id.clone(),
+            });
         }
         if call.outcomes > 1 {
             violations.push(Violation::ToolIntentWithMultipleOutcomes {
@@ -1462,6 +1507,61 @@ mod tests {
                 }],
                 "{second:?}"
             );
+        }
+    }
+
+    #[test]
+    fn detects_tool_retry_after_the_calls_outcome() {
+        for outcome in [
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolRejected,
+            Kind::ToolUnknown,
+        ] {
+            let mut b = Builder::default();
+            let call_id = tool_call(&mut b, "t");
+            tool_answer(&mut b, "t", &call_id, "tool_retry", Kind::ToolRetry);
+            tool_answer(&mut b, "t", &call_id, "tool_result", outcome);
+            tool_answer(&mut b, "t", &call_id, "tool_retry", Kind::ToolRetry);
+            assert_eq!(
+                b.check().violations,
+                [Violation::ToolRetryAfterOutcome {
+                    agent: "t".into(),
+                    call_id,
+                }],
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_tool_record_before_its_intent() {
+        let kinds = [
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolUnknown,
+            Kind::ToolRejected,
+            Kind::ToolRetry,
+            Kind::LateResult,
+        ];
+        for kind in kinds {
+            let mut b = Builder::default();
+            // The call id the intent below takes.
+            let call_id = "t:4".to_owned();
+            tool_answer(&mut b, "t", &call_id, "tool_result", kind);
+            assert_eq!(tool_call(&mut b, "t"), call_id);
+            let mut expected = vec![Violation::ToolRecordBeforeIntent {
+                agent: "t".into(),
+                call_id: call_id.clone(),
+                kind,
+            }];
+            if kind == Kind::LateResult {
+                expected.push(Violation::LateResultWithoutUnknown {
+                    agent: "t".into(),
+                    call_id,
+                });
+            }
+            assert_eq!(b.check().violations, expected, "{kind:?}");
         }
     }
 
