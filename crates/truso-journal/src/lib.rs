@@ -33,9 +33,12 @@ pub mod headers {
     pub const KIND: &str = "truso-kind";
     /// Header carrying the payload codec (default `json`).
     pub const CODEC: &str = "truso-codec";
-    /// Header carrying the LLM call id an `llm_result` or `llm_failed` command answers.
+    /// Header carrying the id of the LLM or tool call an outcome command
+    /// (`llm_result`, `llm_failed` or a `tool_*` kind) answers.
     pub const CALL_ID: &str = "truso-call-id";
-    /// Header carrying why an LLM call failed, on an `llm_failed` command.
+    /// Header carrying why a call failed, was rejected or has an unknown
+    /// outcome, on an `llm_failed`, `tool_failed`, `tool_rejected` or
+    /// `tool_unknown` command.
     pub const REASON: &str = "truso-reason";
     /// Header carrying a caller-chosen command id.
     pub const COMMAND_ID: &str = "truso-command-id";
@@ -59,4 +62,19 @@ pub mod headers {
     /// [`KIND`] of an LLM call that ended without a result; the payload is
     /// empty and [`REASON`] says why.
     pub const KIND_LLM_FAILED: &str = "llm_failed";
+    /// [`KIND`] of a tool call's result; the payload is the returned value
+    /// as JSON ([`CODEC`] `json`).
+    pub const KIND_TOOL_RESULT: &str = "tool_result";
+    /// [`KIND`] of a tool call that failed for good; the payload is empty
+    /// and [`REASON`] says why.
+    pub const KIND_TOOL_FAILED: &str = "tool_failed";
+    /// [`KIND`] of a tool call whose outcome is not known; the payload is
+    /// empty and [`REASON`] says why.
+    pub const KIND_TOOL_UNKNOWN: &str = "tool_unknown";
+    /// [`KIND`] of a tool call the runtime refused to run; the payload is
+    /// empty and [`REASON`] says why.
+    pub const KIND_TOOL_REJECTED: &str = "tool_rejected";
+    /// [`KIND`] of an order to run a pending tool call again; the payload
+    /// is empty.
+    pub const KIND_TOOL_RETRY: &str = "tool_retry";
 }

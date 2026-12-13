@@ -1,6 +1,9 @@
 //! The pure processing step and journal folding.
 
-use crate::agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult, ToolRequest};
+use crate::agent::{
+    Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, ToolOutcome,
+    ToolRequest, ToolResult,
+};
 use crate::codec::{Codec, CodecError, JsonCodec};
 use crate::ctx::Ctx;
 use crate::envelope::{Cause, Envelope, Kind};
@@ -14,8 +17,19 @@ use std::panic::{self, AssertUnwindSafe};
 /// rejection reason.
 pub const TEXT_CODEC: &str = "text";
 
-/// `reason` of a `ResultRejected` record.
+/// How many times a pending tool call may be ordered to run again
+/// (`tool_retry`). The `tool_retry` after that many fails the call with
+/// reason `retries_exhausted`.
+pub const MAX_TOOL_RETRIES: u32 = 3;
+
+/// `reason` of a `ResultRejected` record for a call this agent never made.
 const UNKNOWN_CALL: &str = "unknown_call";
+/// `reason` of a `ResultRejected` record for a pending call of the other
+/// kind: a tool outcome for an LLM call, or an LLM answer for a tool call.
+const KIND_MISMATCH: &str = "kind_mismatch";
+/// `reason` of the `ToolFailed` record of a `tool_retry` past
+/// [`MAX_TOOL_RETRIES`].
+const RETRIES_EXHAUSTED: &str = "retries_exhausted";
 
 /// A call with a recorded intent and no recorded answer yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -103,6 +117,16 @@ pub enum IncomingKind {
     LlmResult,
     /// An LLM call that ended without a result; [`Incoming::reason`] says why.
     LlmFailed,
+    /// The result of a tool call; the payload is the returned value as JSON.
+    ToolResult,
+    /// A tool call that failed for good; [`Incoming::reason`] says why.
+    ToolFailed,
+    /// A tool call whose outcome is not known; [`Incoming::reason`] says why.
+    ToolUnknown,
+    /// A tool call the runtime refused to run; [`Incoming::reason`] says why.
+    ToolRejected,
+    /// An order to run a pending tool call again.
+    ToolRetry,
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
@@ -143,11 +167,13 @@ pub struct Incoming {
     pub payload: Vec<u8>,
     /// Name of the payload codec.
     pub codec: String,
-    /// Id of the LLM call a result or failure answers. Ignored for other kinds.
+    /// Id of the call an LLM or tool outcome answers. Ignored for commands.
     pub call_id: Option<CallId>,
     /// Idempotency id of the command.
     pub command_id: Option<String>,
-    /// Why an LLM call failed, for [`IncomingKind::LlmFailed`].
+    /// Why a call failed, was rejected or has an unknown outcome, for
+    /// [`IncomingKind::LlmFailed`], [`IncomingKind::ToolFailed`],
+    /// [`IncomingKind::ToolRejected`] and [`IncomingKind::ToolUnknown`].
     pub reason: Option<String>,
     /// Position of the record in the commands topic.
     pub cause: Cause,
@@ -167,7 +193,7 @@ pub struct OutputRecord {
 }
 
 /// An effect to execute after the step commits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EffectRequest {
     /// Call an LLM; deliver the result as an `LlmResult` incoming record with
     /// `call_id`, or an `LlmFailed` one if the call fails for good.
@@ -176,6 +202,15 @@ pub enum EffectRequest {
         call_id: CallId,
         /// The request.
         request: LlmRequest,
+    },
+    /// Call a tool; deliver its outcome as a `ToolResult`, `ToolFailed`,
+    /// `ToolUnknown` or `ToolRejected` incoming record with `call_id`, or
+    /// order it to run again with a `ToolRetry` one.
+    Tool {
+        /// Id of the call, as recorded in the `ToolIntent` record.
+        call_id: CallId,
+        /// The request.
+        request: ToolRequest,
     },
 }
 
@@ -204,7 +239,7 @@ pub enum ReplayError {
     /// The record has a kind, codec or shape this version cannot fold.
     #[error("unsupported journal record: {0}")]
     Unsupported(String),
-    /// An event or LLM request payload could not be decoded.
+    /// An event, LLM request or tool request payload could not be decoded.
     #[error("journal payload decode failed: {0}")]
     Decode(#[from] CodecError),
 }
@@ -260,10 +295,16 @@ impl<'a> Records<'a> {
     }
 
     /// Appends the record that stands for the incoming input itself. It
-    /// carries the incoming call id only if the input is a result or failure.
+    /// carries the incoming call id only if the input is an LLM or tool outcome.
     fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, reason: Option<&str>) {
         let call_id = match self.incoming.kind {
-            IncomingKind::LlmResult | IncomingKind::LlmFailed => self.incoming.call_id.clone(),
+            IncomingKind::LlmResult
+            | IncomingKind::LlmFailed
+            | IncomingKind::ToolResult
+            | IncomingKind::ToolFailed
+            | IncomingKind::ToolUnknown
+            | IncomingKind::ToolRejected
+            | IncomingKind::ToolRetry => self.incoming.call_id.clone(),
             IncomingKind::Command | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
@@ -274,22 +315,121 @@ impl<'a> Records<'a> {
 enum Delivery<C> {
     /// A command, for [`Agent::handle`].
     Command(C),
-    /// The result of a pending call, for [`Agent::handle`].
-    Result(LlmResult),
-    /// The failure of a pending call, for [`Agent::on_llm_failed`].
-    Failure(LlmFailure),
+    /// The result of a pending LLM call, for [`Agent::handle`].
+    LlmResult(LlmResult),
+    /// The failure of a pending LLM call, for [`Agent::on_llm_failed`].
+    LlmFailure(LlmFailure),
+    /// The outcome of a pending tool call, for [`Agent::handle`].
+    ToolResult(ToolResult),
+    /// The outcome of a tool call resolved as unknown, for [`Agent::handle`].
+    LateResult(LateResult),
 }
 
-/// The record of the call an input answers: kind (`LlmResult` or
-/// `LlmFailed`), payload, call id, reason.
-type Answer = (Kind, Vec<u8>, CallId, Option<String>);
+/// The journal record of the call an input answers.
+struct Answer {
+    /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
+    /// `ToolRejected` or `LateResult`.
+    kind: Kind,
+    /// The result: response text, or a tool's value as JSON; empty if the
+    /// call did not return one.
+    payload: Vec<u8>,
+    /// Codec of `payload`.
+    codec: &'static str,
+    /// The call answered.
+    call_id: CallId,
+    /// Why the call did not return a result, if it did not.
+    reason: Option<String>,
+}
+
+impl Answer {
+    /// The answer record of `delivery`, if it answers a call. `incoming` is
+    /// the record delivered: a tool's value is journaled as it arrived.
+    fn of<C>(delivery: &Delivery<C>, incoming: &Incoming) -> Option<Answer> {
+        let (kind, payload, codec, call_id, reason) = match delivery {
+            Delivery::Command(_) => return None,
+            Delivery::LlmResult(r) => (
+                Kind::LlmResult,
+                r.text.clone().into_bytes(),
+                TEXT_CODEC,
+                &r.call_id,
+                None,
+            ),
+            Delivery::LlmFailure(f) => (
+                Kind::LlmFailed,
+                Vec::new(),
+                TEXT_CODEC,
+                &f.call_id,
+                Some(&f.reason),
+            ),
+            Delivery::ToolResult(r) => {
+                let (kind, reason) = match &r.outcome {
+                    ToolOutcome::Ok(_) => (Kind::ToolResult, None),
+                    ToolOutcome::Failed(reason) => (Kind::ToolFailed, Some(reason)),
+                    ToolOutcome::Rejected(reason) => (Kind::ToolRejected, Some(reason)),
+                    ToolOutcome::Unknown(reason) => (Kind::ToolUnknown, Some(reason)),
+                };
+                match reason {
+                    None => (
+                        kind,
+                        incoming.payload.clone(),
+                        JsonCodec::NAME,
+                        &r.call_id,
+                        None,
+                    ),
+                    Some(reason) => (kind, Vec::new(), TEXT_CODEC, &r.call_id, Some(reason)),
+                }
+            }
+            Delivery::LateResult(r) => match &r.outcome {
+                Ok(_) => (
+                    Kind::LateResult,
+                    incoming.payload.clone(),
+                    JsonCodec::NAME,
+                    &r.call_id,
+                    None,
+                ),
+                Err(reason) => (
+                    Kind::LateResult,
+                    Vec::new(),
+                    TEXT_CODEC,
+                    &r.call_id,
+                    Some(reason),
+                ),
+            },
+        };
+        Some(Answer {
+            kind,
+            payload,
+            codec,
+            call_id: call_id.clone(),
+            reason: reason.cloned(),
+        })
+    }
+
+    /// Appends the answer record.
+    fn push(self, records: &mut Records<'_>) {
+        records.push(
+            self.kind,
+            self.payload,
+            self.codec,
+            Some(&self.call_id),
+            self.reason.as_deref(),
+        );
+    }
+}
 
 /// An incoming record that does not reach the agent.
 enum Refusal {
-    /// A result or failure for a call this agent made that is no longer pending.
+    /// An outcome for a call this agent made that is no longer pending (or,
+    /// for a tool call resolved as unknown, one that is not a late result).
     Duplicate,
-    /// A result or failure for a call this agent never made.
+    /// An outcome for a call this agent never made.
     UnknownCall,
+    /// An LLM outcome for a pending tool call, or a tool outcome for a
+    /// pending LLM call.
+    KindMismatch,
+    /// An order to run a pending tool call again, below the retry limit:
+    /// the call and its request.
+    Retry(CallId, ToolRequest),
     /// The record cannot be decoded: reason and detail.
     Rejected(RejectReason, String),
 }
@@ -298,9 +438,13 @@ enum Refusal {
 ///
 /// Pure: does not mutate the cell, reads no clock, and never panics outward
 /// (a panic in the agent becomes an `InputRejected` record). Record order is
-/// `InputReceived`, [`LlmResult` | `LlmFailed`], `LlmIntent`*, `Event`*,
-/// `OutputEmitted`*. The `InputReceived` record of a result or failure carries
-/// the call id and an empty payload; the text is in the `LlmResult` record.
+/// `InputReceived`, [answer], (`LlmIntent` | `ToolIntent`)* in call order,
+/// `Event`*, `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
+/// `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`, `LateResult`.
+/// The `InputReceived` record of an outcome carries the call id and an empty
+/// payload; a result is in the answer record. A `tool_retry` below
+/// [`MAX_TOOL_RETRIES`] records `InputReceived`, `ToolRetry` and runs the
+/// call again without calling the agent.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
@@ -315,32 +459,26 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
             );
             return only(records.journal);
         }
-        Err(Refusal::UnknownCall) => {
-            records.push_input(
-                Kind::ResultRejected,
-                incoming.payload.clone(),
-                &incoming.codec,
-                Some(UNKNOWN_CALL),
+        Err(Refusal::UnknownCall) => return result_rejected(records, UNKNOWN_CALL),
+        Err(Refusal::KindMismatch) => return result_rejected(records, KIND_MISMATCH),
+        Err(Refusal::Retry(call_id, request)) => {
+            records.push_input(Kind::InputReceived, Vec::new(), &incoming.codec, None);
+            records.push(
+                Kind::ToolRetry,
+                Vec::new(),
+                TEXT_CODEC,
+                Some(&call_id),
+                None,
             );
-            return only(records.journal);
+            return StepOutput {
+                journal: records.journal,
+                outputs: Vec::new(),
+                effects: vec![EffectRequest::Tool { call_id, request }],
+            };
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
-    let answer: Option<Answer> = match &delivery {
-        Delivery::Command(_) => None,
-        Delivery::Result(r) => Some((
-            Kind::LlmResult,
-            r.text.clone().into_bytes(),
-            r.call_id.clone(),
-            None,
-        )),
-        Delivery::Failure(f) => Some((
-            Kind::LlmFailed,
-            Vec::new(),
-            f.call_id.clone(),
-            Some(f.reason.clone()),
-        )),
-    };
+    let answer = Answer::of(&delivery, &incoming);
 
     let first_intent_seq = cell.next_seq + 1 + u64::from(answer.is_some());
     let mut ctx = Ctx::new(
@@ -354,8 +492,10 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     let decision = panic::catch_unwind(AssertUnwindSafe(|| {
         let decision = match delivery {
             Delivery::Command(c) => A::handle(&cell.state, Input::Command(c), &mut ctx),
-            Delivery::Result(r) => A::handle(&cell.state, Input::LlmResult(r), &mut ctx),
-            Delivery::Failure(f) => A::on_llm_failed(&cell.state, f, &mut ctx),
+            Delivery::LlmResult(r) => A::handle(&cell.state, Input::LlmResult(r), &mut ctx),
+            Delivery::LlmFailure(f) => A::on_llm_failed(&cell.state, f, &mut ctx),
+            Delivery::ToolResult(r) => A::handle(&cell.state, Input::ToolResult(r), &mut ctx),
+            Delivery::LateResult(r) => A::handle(&cell.state, Input::LateResult(r), &mut ctx),
         };
         match decision {
             Decision::Accept(events) => events
@@ -376,21 +516,23 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
             );
         }
     };
-    if let Some(detail) = ctx.emit_error.take() {
+    if let Some(detail) = ctx.encode_error.take() {
         return rejected_by_agent(records, answer, detail);
     }
 
-    let mut encoded_intents = Vec::with_capacity(ctx.llm_calls.len());
-    for (_, request) in &ctx.llm_calls {
-        match JsonCodec::encode(request) {
-            Ok(bytes) => encoded_intents.push(bytes),
-            Err(e) => {
-                return rejected_by_agent(
-                    records,
-                    answer,
-                    format!("LLM request encoding failed: {e}"),
-                );
-            }
+    let mut encoded_intents = Vec::with_capacity(ctx.calls.len());
+    for call in &ctx.calls {
+        let encoded = match call {
+            EffectRequest::Llm { request, .. } => JsonCodec::encode(request)
+                .map(|bytes| (Kind::LlmIntent, bytes))
+                .map_err(|e| format!("LLM request encoding failed: {e}")),
+            EffectRequest::Tool { request, .. } => JsonCodec::encode(request)
+                .map(|bytes| (Kind::ToolIntent, bytes))
+                .map_err(|e| format!("tool request encoding failed: {e}")),
+        };
+        match encoded {
+            Ok(encoded) => encoded_intents.push(encoded),
+            Err(detail) => return rejected_by_agent(records, answer, detail),
         }
     }
     let input_payload = if answer.is_some() {
@@ -399,21 +541,17 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         incoming.payload.clone()
     };
     records.push_input(Kind::InputReceived, input_payload, &incoming.codec, None);
-    if let Some((kind, payload, call_id, reason)) = answer {
-        records.push(kind, payload, TEXT_CODEC, Some(&call_id), reason.as_deref());
+    if let Some(answer) = answer {
+        answer.push(&mut records);
     }
-    let mut effects = Vec::with_capacity(ctx.llm_calls.len());
-    for ((call_id, request), bytes) in ctx.llm_calls.into_iter().zip(encoded_intents) {
-        let seq = records.push(
-            Kind::LlmIntent,
-            bytes,
-            JsonCodec::NAME,
-            Some(&call_id),
-            None,
-        );
-        debug_assert_eq!(call_id, CallId::derive(agent_id, seq));
-        effects.push(EffectRequest::Llm { call_id, request });
+    for (call, (kind, bytes)) in ctx.calls.iter().zip(encoded_intents) {
+        let call_id = match call {
+            EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => call_id,
+        };
+        let seq = records.push(kind, bytes, JsonCodec::NAME, Some(call_id), None);
+        debug_assert_eq!(*call_id, CallId::derive(agent_id, seq));
     }
+    let effects = ctx.calls;
     for bytes in encoded_events {
         records.push(Kind::Event, bytes, JsonCodec::NAME, None, None);
     }
@@ -466,17 +604,15 @@ fn classify<A: Agent>(
             let Some(call_id) = incoming.call_id.as_ref() else {
                 return Err(Refusal::UnknownCall);
             };
-            if !cell.pending_calls.contains_key(call_id) {
-                return Err(if issued_before(agent_id, cell.next_seq, call_id) {
-                    Refusal::Duplicate
-                } else {
-                    Refusal::UnknownCall
-                });
+            match cell.pending_calls.get(call_id) {
+                Some(PendingCall::Llm(_)) => {}
+                Some(PendingCall::Tool { .. }) => return Err(Refusal::KindMismatch),
+                None => return Err(not_pending(agent_id, cell.next_seq, call_id)),
             }
             if incoming.kind == IncomingKind::LlmFailed {
-                return Ok(Delivery::Failure(LlmFailure {
+                return Ok(Delivery::LlmFailure(LlmFailure {
                     call_id: call_id.clone(),
-                    reason: incoming.reason.clone().unwrap_or_default(),
+                    reason: reason(incoming),
                 }));
             }
             let text = String::from_utf8(incoming.payload.clone()).map_err(|e| {
@@ -485,17 +621,98 @@ fn classify<A: Agent>(
                     format!("LLM result is not valid UTF-8: {e}"),
                 )
             })?;
-            Ok(Delivery::Result(LlmResult {
+            Ok(Delivery::LlmResult(LlmResult {
                 call_id: call_id.clone(),
                 text,
             }))
         }
+        IncomingKind::ToolResult
+        | IncomingKind::ToolFailed
+        | IncomingKind::ToolUnknown
+        | IncomingKind::ToolRejected
+        | IncomingKind::ToolRetry => {
+            let Some(call_id) = incoming.call_id.as_ref() else {
+                return Err(Refusal::UnknownCall);
+            };
+            match cell.pending_calls.get(call_id) {
+                Some(PendingCall::Tool { request, retries }) => {
+                    classify_tool(incoming, call_id, request, *retries)
+                }
+                Some(PendingCall::Llm(_)) => Err(Refusal::KindMismatch),
+                None if cell.unknown_calls.contains(call_id) => classify_late(incoming, call_id),
+                None => Err(not_pending(agent_id, cell.next_seq, call_id)),
+            }
+        }
+    }
+}
+
+/// Classifies a tool outcome for the pending tool call `call_id`, which made
+/// `request` and was retried `retries` times.
+fn classify_tool<C>(
+    incoming: &Incoming,
+    call_id: &CallId,
+    request: &ToolRequest,
+    retries: u32,
+) -> Result<Delivery<C>, Refusal> {
+    let outcome = match incoming.kind {
+        IncomingKind::ToolResult => ToolOutcome::Ok(tool_value(incoming)?),
+        IncomingKind::ToolFailed => ToolOutcome::Failed(reason(incoming)),
+        IncomingKind::ToolUnknown => ToolOutcome::Unknown(reason(incoming)),
+        IncomingKind::ToolRejected => ToolOutcome::Rejected(reason(incoming)),
+        IncomingKind::ToolRetry if retries < MAX_TOOL_RETRIES => {
+            return Err(Refusal::Retry(call_id.clone(), request.clone()));
+        }
+        IncomingKind::ToolRetry => ToolOutcome::Failed(RETRIES_EXHAUSTED.to_owned()),
+        IncomingKind::Command
+        | IncomingKind::Unknown(_)
+        | IncomingKind::LlmResult
+        | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
+    };
+    Ok(Delivery::ToolResult(ToolResult {
+        call_id: call_id.clone(),
+        tool: request.tool.clone(),
+        outcome,
+    }))
+}
+
+/// Classifies a tool outcome for `call_id`, a tool call resolved as unknown:
+/// a result or failure is its late result; anything else is a duplicate.
+fn classify_late<C>(incoming: &Incoming, call_id: &CallId) -> Result<Delivery<C>, Refusal> {
+    let outcome = match incoming.kind {
+        IncomingKind::ToolResult => Ok(tool_value(incoming)?),
+        IncomingKind::ToolFailed => Err(reason(incoming)),
+        _ => return Err(Refusal::Duplicate),
+    };
+    Ok(Delivery::LateResult(LateResult {
+        call_id: call_id.clone(),
+        outcome,
+    }))
+}
+
+/// The value of a `tool_result` record, decoded from JSON.
+fn tool_value(incoming: &Incoming) -> Result<serde_json::Value, Refusal> {
+    JsonCodec::decode(&incoming.payload)
+        .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("tool result {e}")))
+}
+
+/// The reason an incoming outcome carries; empty if it carries none.
+fn reason(incoming: &Incoming) -> String {
+    incoming.reason.clone().unwrap_or_default()
+}
+
+/// How an outcome for `call_id`, a call that is not pending (nor unknown),
+/// is refused.
+fn not_pending(agent_id: &AgentId, next_seq: u64, call_id: &CallId) -> Refusal {
+    if issued_before(agent_id, next_seq, call_id) {
+        Refusal::Duplicate
+    } else {
+        Refusal::UnknownCall
     }
 }
 
 /// Whether `call_id` is `CallId::derive(agent_id, n)` for a seq `n` this agent
 /// has already used. The cell does not keep completed call ids, so this holds
-/// for any such seq, not only the seqs of `LlmIntent` records.
+/// for any such seq, not only the seqs of intent records.
 fn issued_before(agent_id: &AgentId, next_seq: u64, call_id: &CallId) -> bool {
     call_id
         .as_str()
@@ -514,6 +731,19 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
     }
 }
 
+/// A step that records only `ResultRejected`, with `reason` as its reason
+/// and the incoming payload.
+fn result_rejected(mut records: Records<'_>, reason: &str) -> StepOutput {
+    let incoming = records.incoming;
+    records.push_input(
+        Kind::ResultRejected,
+        incoming.payload.clone(),
+        &incoming.codec,
+        Some(reason),
+    );
+    only(records.journal)
+}
+
 /// A step whose input the agent rejected (or panicked on), with `detail` as
 /// the `InputRejected` payload. The answer to a pending call resolves it
 /// whatever the agent decides (decisions 026 and 030): `InputReceived` and
@@ -524,7 +754,7 @@ fn rejected_by_agent(
     answer: Option<Answer>,
     detail: String,
 ) -> StepOutput {
-    let Some((kind, payload, call_id, reason)) = answer else {
+    let Some(answer) = answer else {
         return rejected(records, RejectReason::Agent, detail);
     };
     records.push_input(
@@ -533,7 +763,7 @@ fn rejected_by_agent(
         &records.incoming.codec,
         None,
     );
-    records.push(kind, payload, TEXT_CODEC, Some(&call_id), reason.as_deref());
+    answer.push(&mut records);
     records.push_input(
         Kind::InputRejected,
         detail.into_bytes(),
@@ -588,8 +818,38 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.pending_calls
                 .insert(call_id, PendingCall::Llm(request));
         }
-        Kind::LlmResult | Kind::LlmFailed => {
+        Kind::LlmResult
+        | Kind::LlmFailed
+        | Kind::ToolResult
+        | Kind::ToolFailed
+        | Kind::ToolRejected => {
             cell.pending_calls.remove(&record_call_id(env)?);
+        }
+        Kind::ToolIntent => {
+            let call_id = record_call_id(env)?;
+            let request: ToolRequest = decode_json(env, "tool intent")?;
+            cell.pending_calls.insert(
+                call_id,
+                PendingCall::Tool {
+                    request,
+                    retries: 0,
+                },
+            );
+        }
+        Kind::ToolRetry => {
+            if let Some(PendingCall::Tool { retries, .. }) =
+                cell.pending_calls.get_mut(&record_call_id(env)?)
+            {
+                *retries += 1;
+            }
+        }
+        Kind::ToolUnknown => {
+            let call_id = record_call_id(env)?;
+            cell.pending_calls.remove(&call_id);
+            cell.unknown_calls.insert(call_id);
+        }
+        Kind::LateResult => {
+            cell.unknown_calls.remove(&record_call_id(env)?);
         }
         Kind::InputReceived
         | Kind::InputRejected
@@ -598,17 +858,6 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         | Kind::OutputEmitted => {}
         Kind::Unspecified => {
             return Err(ReplayError::Unsupported("unspecified kind".to_owned()));
-        }
-        Kind::ToolIntent
-        | Kind::ToolResult
-        | Kind::ToolFailed
-        | Kind::ToolUnknown
-        | Kind::ToolRejected
-        | Kind::LateResult
-        | Kind::ToolRetry => {
-            return Err(ReplayError::Unsupported(format!(
-                "{kind:?} record: tool calls are not folded yet"
-            )));
         }
     }
     cell.next_seq += 1;
@@ -629,7 +878,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(
     Ok(JsonCodec::decode(&env.payload)?)
 }
 
-/// The call id of an `LlmIntent`, `LlmResult` or `LlmFailed` record.
+/// The call id of a record of an LLM or tool call.
 fn record_call_id(env: &Envelope) -> Result<CallId, ReplayError> {
     env.call_id
         .as_deref()
@@ -653,6 +902,7 @@ mod tests {
         answers: Vec<String>,
         failures: Vec<String>,
         stamps: Vec<(i64, u64, u64)>,
+        tools: Vec<String>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -662,6 +912,18 @@ mod tests {
         Boom,
         Refuse,
         Stamp,
+        Use(String),
+        Mixed,
+        BadArgs,
+    }
+
+    /// Tool arguments that never encode.
+    struct Unencodable;
+
+    impl Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("unencodable arguments"))
+        }
     }
 
     #[derive(Serialize, Deserialize)]
@@ -670,6 +932,7 @@ mod tests {
         Answered(String),
         Failed(String),
         Stamped(i64, u64, u64),
+        Tooled(String),
     }
 
     impl Agent for Tally {
@@ -708,6 +971,44 @@ mod tests {
                 }
                 Input::LlmResult(r) if r.text == "boom" => panic!("{BOOM}"),
                 Input::LlmResult(r) => Decision::Accept(vec![TallyEvent::Answered(r.text)]),
+                Input::Command(TallyCmd::Use(tool)) => {
+                    ctx.call_tool(&tool, &serde_json::json!({ "n": 1 }));
+                    ctx.emit(&tool);
+                    Decision::Accept(vec![TallyEvent::Added(1)])
+                }
+                Input::Command(TallyCmd::Mixed) => {
+                    let request = LlmRequest {
+                        model: "fake".into(),
+                        prompt: "p".into(),
+                    };
+                    ctx.call_llm(request.clone());
+                    ctx.call_tool("lookup", &7);
+                    ctx.call_llm(request);
+                    Decision::Accept(vec![])
+                }
+                Input::Command(TallyCmd::BadArgs) => {
+                    ctx.call_tool("lookup", &Unencodable);
+                    Decision::Accept(vec![])
+                }
+                Input::ToolResult(r) if r.outcome == ToolOutcome::Ok("refuse".into()) => {
+                    // Records of a rejected decision must not reach the journal.
+                    ctx.emit(&"never");
+                    Decision::Reject("tool result refused by tally".into())
+                }
+                Input::ToolResult(r) if r.outcome == ToolOutcome::Ok("boom".into()) => {
+                    panic!("{BOOM}")
+                }
+                Input::ToolResult(r) => Decision::Accept(vec![TallyEvent::Tooled(format!(
+                    "{}:{}:{:?}",
+                    r.call_id, r.tool, r.outcome
+                ))]),
+                Input::LateResult(r) if r.outcome == Ok("refuse".into()) => {
+                    Decision::Reject("late result refused by tally".into())
+                }
+                Input::LateResult(r) => Decision::Accept(vec![TallyEvent::Tooled(format!(
+                    "late {}:{:?}",
+                    r.call_id, r.outcome
+                ))]),
             }
         }
 
@@ -733,6 +1034,7 @@ mod tests {
                 TallyEvent::Answered(t) => state.answers.push(t.clone()),
                 TallyEvent::Failed(f) => state.failures.push(f.clone()),
                 TallyEvent::Stamped(now, a, b) => state.stamps.push((*now, *a, *b)),
+                TallyEvent::Tooled(t) => state.tools.push(t.clone()),
             }
         }
     }
@@ -892,8 +1194,13 @@ mod tests {
     }
 
     /// Runs `f` with a panic hook that silences the `BOOM` panic and passes every
-    /// other panic to the previous hook, which is restored afterwards.
+    /// other panic to the previous hook, which is restored afterwards. Calls
+    /// are serialized: the hook is global to the test process.
     fn with_boom_silenced<R>(f: impl FnOnce() -> R) -> R {
+        static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = Arc::new(panic::take_hook());
         let delegate = previous.clone();
         panic::set_hook(Box::new(move |info| {
@@ -1029,31 +1336,6 @@ mod tests {
             Err(ReplayError::Decode(_))
         ));
         assert_eq!((cell.state.total, cell.next_seq), (0, 1));
-    }
-
-    #[test]
-    fn tool_kinds_are_not_folded_yet() {
-        let mut cell = AgentCell::<Tally>::default();
-        for kind in [
-            Kind::ToolIntent,
-            Kind::ToolResult,
-            Kind::ToolFailed,
-            Kind::ToolUnknown,
-            Kind::ToolRejected,
-            Kind::LateResult,
-            Kind::ToolRetry,
-        ] {
-            let mut env = record(1, kind, "json", br#"{"tool":"t","args":{}}"#);
-            env.call_id = Some("acct-1:1".into());
-            assert!(
-                matches!(
-                    apply_journal(&mut cell, &env),
-                    Err(ReplayError::Unsupported(_))
-                ),
-                "{kind:?}"
-            );
-        }
-        assert_eq!(cell, AgentCell::default());
     }
 
     fn llm_failed(call_id: &str, reason: &str) -> Incoming {
@@ -1337,5 +1619,540 @@ mod tests {
         assert_ne!(a, b);
         let other = step::<Tally>(&AgentId::from("acct-2"), &cell, cmd(r#""Stamp""#));
         assert_ne!(other.journal[1].payload, first.journal[1].payload);
+    }
+
+    // ---- tool calls ----
+
+    /// The call id of the tool call `{"Use":"lookup"}` makes in a fresh cell.
+    const TOOL_CALL: &str = "acct-1:2";
+
+    /// A tool outcome of `kind` for `call_id`: JSON `payload` for a result,
+    /// `reason` for the others.
+    fn tool_in(
+        kind: IncomingKind,
+        call_id: &str,
+        payload: &[u8],
+        reason: Option<&str>,
+    ) -> Incoming {
+        Incoming {
+            codec: if kind == IncomingKind::ToolResult {
+                "json".into()
+            } else {
+                "text".into()
+            },
+            kind,
+            payload: payload.to_vec(),
+            call_id: Some(CallId::from(call_id)),
+            command_id: None,
+            reason: reason.map(str::to_owned),
+            cause: cause(),
+            timestamp: Timestamp::from_millis(1_700_000_000_500),
+        }
+    }
+
+    fn tool_ok(call_id: &str, json: &str) -> Incoming {
+        tool_in(IncomingKind::ToolResult, call_id, json.as_bytes(), None)
+    }
+
+    fn tool_reason(kind: IncomingKind, call_id: &str, reason: &str) -> Incoming {
+        tool_in(kind, call_id, b"", Some(reason))
+    }
+
+    fn tool_retry(call_id: &str) -> Incoming {
+        tool_in(IncomingKind::ToolRetry, call_id, b"", None)
+    }
+
+    fn lookup_request() -> ToolRequest {
+        ToolRequest {
+            tool: "lookup".into(),
+            args: serde_json::json!({ "n": 1 }),
+        }
+    }
+
+    /// A cell whose tool call `TOOL_CALL` is pending.
+    fn with_pending_tool() -> AgentCell<Tally> {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Use":"lookup"}"#));
+        cell
+    }
+
+    /// A cell whose tool call `TOOL_CALL` was resolved as unknown.
+    fn with_unknown_tool() -> AgentCell<Tally> {
+        let mut cell = with_pending_tool();
+        step_and_fold(
+            &mut cell,
+            tool_reason(IncomingKind::ToolUnknown, TOOL_CALL, "timed out"),
+        );
+        cell
+    }
+
+    fn call_ids(out: &StepOutput) -> Vec<Option<&str>> {
+        out.journal.iter().map(|e| e.call_id.as_deref()).collect()
+    }
+
+    /// Every tool outcome kind, as an input for `call_id`.
+    fn every_tool_kind(call_id: &str) -> Vec<Incoming> {
+        vec![
+            tool_ok(call_id, r#"{"ok":true}"#),
+            tool_reason(IncomingKind::ToolFailed, call_id, "down"),
+            tool_reason(IncomingKind::ToolUnknown, call_id, "timed out"),
+            tool_reason(IncomingKind::ToolRejected, call_id, "not allowed"),
+            tool_retry(call_id),
+        ]
+    }
+
+    /// Asserts that folding `out` into `cell` changes nothing but `next_seq`.
+    fn assert_fold_only_advances_seq(cell: &AgentCell<Tally>, out: &StepOutput) {
+        let mut after = cell.clone();
+        fold(&mut after, out);
+        let mut expected = cell.clone();
+        expected.next_seq += out.journal.len() as u64;
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn tool_call_records_an_intent_and_a_tool_effect() {
+        let cell = AgentCell::<Tally>::default();
+        let out = step::<Tally>(&id(), &cell, cmd(r#"{"Use":"lookup"}"#));
+        assert_eq!(
+            kinds(&out),
+            [
+                Kind::InputReceived,
+                Kind::ToolIntent,
+                Kind::Event,
+                Kind::OutputEmitted
+            ]
+        );
+        assert_eq!(seqs(&out), [1, 2, 3, 4]);
+        assert_eq!(call_ids(&out), [None, Some(TOOL_CALL), None, None]);
+        let intent = &out.journal[1];
+        assert_eq!(intent.payload_codec, "json");
+        let request: ToolRequest = serde_json::from_slice(&intent.payload).unwrap();
+        assert_eq!(request, lookup_request());
+        assert_eq!(
+            out.effects,
+            [EffectRequest::Tool {
+                call_id: CallId::from(TOOL_CALL),
+                request: lookup_request(),
+            }]
+        );
+        let mut cell = cell;
+        fold(&mut cell, &out);
+        assert_eq!(
+            cell.pending_calls,
+            BTreeMap::from([(
+                CallId::from(TOOL_CALL),
+                PendingCall::Tool {
+                    request: lookup_request(),
+                    retries: 0
+                }
+            )])
+        );
+        assert_eq!(cell.state.total, 1);
+    }
+
+    #[test]
+    fn tool_result_for_a_pending_call_reaches_handle() {
+        let mut cell = with_pending_tool();
+        let out = step::<Tally>(&id(), &cell, tool_ok(TOOL_CALL, r#"{"ok":true}"#));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::ToolResult, Kind::Event]
+        );
+        assert_eq!(seqs(&out), [5, 6, 7]);
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL), None]);
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[1].payload, br#"{"ok":true}"#);
+        assert_eq!(out.journal[1].payload_codec, "json");
+        assert_eq!(out.journal[1].reason, None);
+        assert!(out.effects.is_empty() && out.outputs.is_empty());
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty() && cell.unknown_calls.is_empty());
+        assert_eq!(
+            cell.state.tools,
+            [r#"acct-1:2:lookup:Ok(Object {"ok": Bool(true)})"#]
+        );
+    }
+
+    #[test]
+    fn tool_failed_unknown_and_rejected_reach_handle_with_their_reason() {
+        for (kind, record, outcome) in [
+            (
+                IncomingKind::ToolFailed,
+                Kind::ToolFailed,
+                "Failed(\"why\")",
+            ),
+            (
+                IncomingKind::ToolUnknown,
+                Kind::ToolUnknown,
+                "Unknown(\"why\")",
+            ),
+            (
+                IncomingKind::ToolRejected,
+                Kind::ToolRejected,
+                "Rejected(\"why\")",
+            ),
+        ] {
+            let mut cell = with_pending_tool();
+            let out = step::<Tally>(&id(), &cell, tool_reason(kind.clone(), TOOL_CALL, "why"));
+            assert_eq!(kinds(&out), [Kind::InputReceived, record, Kind::Event]);
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL), None]);
+            assert!(out.journal[0].payload.is_empty() && out.journal[1].payload.is_empty());
+            assert_eq!(out.journal[1].reason.as_deref(), Some("why"));
+            assert!(out.effects.is_empty());
+            fold(&mut cell, &out);
+            assert!(cell.pending_calls.is_empty(), "{kind:?}");
+            assert_eq!(
+                cell.unknown_calls.contains(&CallId::from(TOOL_CALL)),
+                kind == IncomingKind::ToolUnknown,
+                "{kind:?}"
+            );
+            assert_eq!(cell.state.tools, [format!("acct-1:2:lookup:{outcome}")]);
+        }
+    }
+
+    #[test]
+    fn tool_result_after_unknown_is_a_late_result() {
+        let mut cell = with_unknown_tool();
+        let out = step::<Tally>(&id(), &cell, tool_ok(TOOL_CALL, "42"));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LateResult, Kind::Event]
+        );
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL), None]);
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[1].payload, b"42");
+        assert_eq!(out.journal[1].payload_codec, "json");
+        assert_eq!(out.journal[1].reason, None);
+        assert!(out.effects.is_empty());
+        fold(&mut cell, &out);
+        assert!(cell.unknown_calls.is_empty() && cell.pending_calls.is_empty());
+        assert_eq!(
+            cell.state.tools.last().unwrap(),
+            "late acct-1:2:Ok(Number(42))"
+        );
+    }
+
+    #[test]
+    fn tool_failure_after_unknown_is_a_late_result() {
+        let mut cell = with_unknown_tool();
+        let out = step::<Tally>(
+            &id(),
+            &cell,
+            tool_reason(IncomingKind::ToolFailed, TOOL_CALL, "ran and failed"),
+        );
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LateResult, Kind::Event]
+        );
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL), None]);
+        assert!(out.journal[1].payload.is_empty());
+        assert_eq!(out.journal[1].reason.as_deref(), Some("ran and failed"));
+        fold(&mut cell, &out);
+        assert!(cell.unknown_calls.is_empty());
+        assert_eq!(
+            cell.state.tools.last().unwrap(),
+            "late acct-1:2:Err(\"ran and failed\")"
+        );
+    }
+
+    #[test]
+    fn tool_retry_below_the_limit_runs_the_call_again() {
+        let mut cell = with_pending_tool();
+        for n in 1..=MAX_TOOL_RETRIES {
+            let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::ToolRetry]);
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL)]);
+            assert!(out.journal.iter().all(|e| e.payload.is_empty()));
+            assert_eq!(
+                out.effects,
+                [EffectRequest::Tool {
+                    call_id: CallId::from(TOOL_CALL),
+                    request: lookup_request(),
+                }]
+            );
+            assert!(out.outputs.is_empty());
+            fold(&mut cell, &out);
+            assert_eq!(
+                cell.pending_calls[&CallId::from(TOOL_CALL)],
+                PendingCall::Tool {
+                    request: lookup_request(),
+                    retries: n
+                }
+            );
+        }
+        assert!(cell.state.tools.is_empty(), "handle is not called");
+    }
+
+    #[test]
+    fn tool_retry_past_the_limit_fails_the_call() {
+        let mut cell = with_pending_tool();
+        for _ in 0..MAX_TOOL_RETRIES {
+            step_and_fold(&mut cell, tool_retry(TOOL_CALL));
+        }
+        let out = step::<Tally>(&id(), &cell, tool_retry(TOOL_CALL));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::ToolFailed, Kind::Event]
+        );
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL), Some(TOOL_CALL), None]);
+        assert_eq!(out.journal[1].reason.as_deref(), Some("retries_exhausted"));
+        assert!(out.effects.is_empty());
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty() && cell.unknown_calls.is_empty());
+        assert_eq!(
+            cell.state.tools,
+            ["acct-1:2:lookup:Failed(\"retries_exhausted\")"]
+        );
+    }
+
+    #[test]
+    fn tool_answer_for_a_resolved_call_is_a_duplicate() {
+        let mut cell = with_pending_tool();
+        step_and_fold(&mut cell, tool_ok(TOOL_CALL, "1"));
+        for incoming in every_tool_kind(TOOL_CALL) {
+            let what = incoming.kind.clone();
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored], "{what:?}");
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+            assert!(out.effects.is_empty() && out.outputs.is_empty());
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+    }
+
+    #[test]
+    fn second_late_result_is_a_duplicate() {
+        let mut cell = with_unknown_tool();
+        step_and_fold(&mut cell, tool_ok(TOOL_CALL, "1"));
+        for incoming in [
+            tool_ok(TOOL_CALL, "2"),
+            tool_reason(IncomingKind::ToolFailed, TOOL_CALL, "down"),
+        ] {
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+    }
+
+    #[test]
+    fn tool_unknown_rejected_or_retry_for_an_unknown_call_is_a_duplicate() {
+        let cell = with_unknown_tool();
+        for incoming in [
+            tool_reason(IncomingKind::ToolUnknown, TOOL_CALL, "again"),
+            tool_reason(IncomingKind::ToolRejected, TOOL_CALL, "no"),
+            tool_retry(TOOL_CALL),
+        ] {
+            let what = incoming.kind.clone();
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored], "{what:?}");
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+            assert!(out.effects.is_empty());
+            // The call stays unknown: a late result is still expected.
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+    }
+
+    #[test]
+    fn tool_answer_for_a_call_never_issued_is_rejected_as_unknown_call() {
+        let cell = with_pending_tool();
+        for call_id in ["acct-1:99", "other:2", "acct-1:x"] {
+            for incoming in every_tool_kind(call_id) {
+                let what = incoming.kind.clone();
+                let out = step::<Tally>(&id(), &cell, incoming);
+                assert_eq!(kinds(&out), [Kind::ResultRejected], "{call_id} {what:?}");
+                assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_call"));
+                assert_eq!(call_ids(&out), [Some(call_id)]);
+                assert!(out.effects.is_empty());
+                assert_fold_only_advances_seq(&cell, &out);
+            }
+        }
+        for mut incoming in every_tool_kind(TOOL_CALL) {
+            incoming.call_id = None;
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::ResultRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_call"));
+        }
+    }
+
+    #[test]
+    fn tool_answer_for_a_pending_llm_call_is_rejected_as_kind_mismatch() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        for incoming in every_tool_kind("acct-1:2") {
+            let what = incoming.kind.clone();
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::ResultRejected], "{what:?}");
+            assert_eq!(out.journal[0].reason.as_deref(), Some("kind_mismatch"));
+            assert_eq!(call_ids(&out), [Some("acct-1:2")]);
+            assert!(out.effects.is_empty());
+            // The LLM call stays pending.
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+    }
+
+    #[test]
+    fn llm_result_for_a_tool_call_is_rejected_as_kind_mismatch() {
+        let cell = with_pending_tool();
+        for incoming in [llm_result(TOOL_CALL, "text"), llm_failed(TOOL_CALL, "down")] {
+            let what = incoming.kind.clone();
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::ResultRejected], "{what:?}");
+            assert_eq!(out.journal[0].reason.as_deref(), Some("kind_mismatch"));
+            assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+            // The tool call stays pending.
+            assert_fold_only_advances_seq(&cell, &out);
+        }
+    }
+
+    #[test]
+    fn tool_result_that_is_not_json_is_rejected_and_the_call_stays_pending() {
+        let cell = with_pending_tool();
+        let out = step::<Tally>(&id(), &cell, tool_ok(TOOL_CALL, "not json"));
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("decode_failed"));
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+        assert!(out.effects.is_empty() && out.outputs.is_empty());
+        assert_fold_only_advances_seq(&cell, &out);
+    }
+
+    #[test]
+    fn call_ids_follow_call_order_across_llm_and_tool_calls() {
+        let mut cell = AgentCell::<Tally>::default();
+        let out = step::<Tally>(&id(), &cell, cmd(r#""Mixed""#));
+        assert_eq!(
+            kinds(&out),
+            [
+                Kind::InputReceived,
+                Kind::LlmIntent,
+                Kind::ToolIntent,
+                Kind::LlmIntent
+            ]
+        );
+        let intents = &out.journal[1..];
+        for env in intents {
+            assert_eq!(
+                env.call_id.as_deref(),
+                Some(CallId::derive(&id(), env.seq).as_str())
+            );
+        }
+        let ids: Vec<CallId> = intents
+            .iter()
+            .map(|e| CallId::from(e.call_id.as_deref().unwrap()))
+            .collect();
+        let effect_ids: Vec<&CallId> = out
+            .effects
+            .iter()
+            .map(|e| match e {
+                EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => call_id,
+            })
+            .collect();
+        assert_eq!(effect_ids, ids.iter().collect::<Vec<_>>());
+        assert!(matches!(out.effects[0], EffectRequest::Llm { .. }));
+        assert!(matches!(
+            &out.effects[1],
+            EffectRequest::Tool { request, .. } if request.tool == "lookup" && request.args == 7
+        ));
+        assert!(matches!(out.effects[2], EffectRequest::Llm { .. }));
+        fold(&mut cell, &out);
+        assert!(matches!(
+            cell.pending_calls[&ids[1]],
+            PendingCall::Tool { retries: 0, .. }
+        ));
+        assert!(matches!(cell.pending_calls[&ids[0]], PendingCall::Llm(_)));
+        assert!(matches!(cell.pending_calls[&ids[2]], PendingCall::Llm(_)));
+    }
+
+    #[test]
+    fn tool_arguments_that_do_not_encode_reject_the_input() {
+        let cell = AgentCell::<Tally>::default();
+        let out = step::<Tally>(&id(), &cell, cmd(r#""BadArgs""#));
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("agent"));
+        let detail = String::from_utf8(out.journal[0].payload.clone()).unwrap();
+        assert!(detail.contains("unencodable arguments"), "{detail}");
+        assert!(out.effects.is_empty());
+    }
+
+    /// Steps `incoming` against `cell` and checks that the answer `answer`
+    /// is recorded and the call resolved though the agent rejected it or
+    /// panicked (decision 030).
+    fn assert_tool_answer_rejected_by_agent_resolves_the_call(
+        mut cell: AgentCell<Tally>,
+        incoming: Incoming,
+        answer: Kind,
+    ) -> StepOutput {
+        let tools_before = cell.state.tools.clone();
+        let out = step::<Tally>(&id(), &cell, incoming.clone());
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, answer, Kind::InputRejected]
+        );
+        assert_eq!(
+            call_ids(&out),
+            [Some(TOOL_CALL), Some(TOOL_CALL), Some(TOOL_CALL)]
+        );
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[1].payload, incoming.payload);
+        assert_eq!(out.journal[1].payload_codec, "json");
+        assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty() && cell.unknown_calls.is_empty());
+        assert_eq!(cell.state.tools, tools_before);
+        let again = step::<Tally>(&id(), &cell, incoming);
+        assert_eq!(kinds(&again), [Kind::DuplicateResultIgnored]);
+        out
+    }
+
+    #[test]
+    fn rejected_tool_result_is_recorded_and_resolves_the_call() {
+        let out = assert_tool_answer_rejected_by_agent_resolves_the_call(
+            with_pending_tool(),
+            tool_ok(TOOL_CALL, r#""refuse""#),
+            Kind::ToolResult,
+        );
+        assert_eq!(out.journal[2].payload, b"tool result refused by tally");
+    }
+
+    #[test]
+    fn panic_on_tool_result_is_recorded_and_resolves_the_call() {
+        let out = with_boom_silenced(|| {
+            assert_tool_answer_rejected_by_agent_resolves_the_call(
+                with_pending_tool(),
+                tool_ok(TOOL_CALL, r#""boom""#),
+                Kind::ToolResult,
+            )
+        });
+        let detail = String::from_utf8(out.journal[2].payload.clone()).unwrap();
+        assert!(detail.contains(BOOM), "{detail}");
+    }
+
+    #[test]
+    fn rejected_late_result_is_recorded_and_resolves_the_call() {
+        let out = assert_tool_answer_rejected_by_agent_resolves_the_call(
+            with_unknown_tool(),
+            tool_ok(TOOL_CALL, r#""refuse""#),
+            Kind::LateResult,
+        );
+        assert_eq!(out.journal[2].payload, b"late result refused by tally");
+    }
+
+    #[test]
+    fn undecodable_tool_intent_is_a_replay_error() {
+        let mut cell = AgentCell::<Tally>::default();
+        let mut intent = record(1, Kind::ToolIntent, "json", b"nope");
+        intent.call_id = Some("acct-1:1".into());
+        assert!(matches!(
+            apply_journal(&mut cell, &intent),
+            Err(ReplayError::Decode(_))
+        ));
+        intent.call_id = None;
+        intent.payload = serde_json::to_vec(&lookup_request()).unwrap();
+        assert!(matches!(
+            apply_journal(&mut cell, &intent),
+            Err(ReplayError::Unsupported(_))
+        ));
+        assert_eq!(cell, AgentCell::default());
     }
 }

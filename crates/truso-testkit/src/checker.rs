@@ -17,15 +17,22 @@
 //!   failure count together). An intent with neither is allowed: the call may
 //!   still be pending. The `InputReceived` record of a result or failure (one
 //!   with a call id) has an empty payload: the text is in `LlmResult` only.
+//!   C3 covers LLM calls only.
+//! - **C4** Every `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
+//!   `ToolRetry` and `LateResult` record has a `ToolIntent` of the same agent
+//!   with its call id. No tool call has more than one of `ToolResult`,
+//!   `ToolFailed`, `ToolRejected` and `ToolUnknown` (counted together). A
+//!   `LateResult` comes after a `ToolUnknown` of its call, and a call has at
+//!   most one. A call has at most [`MAX_TOOL_RETRIES`] `ToolRetry` records.
 //! - **C6** Every `OutputEmitted` record has exactly one output record with the
 //!   same agent, seq and payload, and every output record has its `OutputEmitted`.
 //!
-//! C4 (state equals the fold of the journal) is checked by tests against a
-//! model; C5 belongs to M2.
+//! That the state equals the fold of the journal is checked by tests against
+//! a model; C5 belongs to M2.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use truso_core::{Envelope, Kind};
+use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES};
 use truso_journal::{
     CommandRecord, DeadRecord, JournalError, JournalReader, KafkaConfig, OutputMessage,
 };
@@ -100,6 +107,51 @@ pub enum Violation {
         /// The seq of the record.
         seq: u64,
     },
+    /// C4: a `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
+    /// `ToolRetry` or `LateResult` record has no `ToolIntent` with its call id.
+    ToolRecordWithoutIntent {
+        /// The agent.
+        agent: String,
+        /// The call id of the record (empty if the record has none).
+        call_id: String,
+        /// The kind of the record.
+        kind: Kind,
+    },
+    /// C4: a tool call has more than one `ToolResult`, `ToolFailed`,
+    /// `ToolRejected` or `ToolUnknown` record.
+    ToolIntentWithMultipleOutcomes {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+        /// Number of those records found.
+        count: usize,
+    },
+    /// C4: a tool call has a `LateResult` with no `ToolUnknown` before it.
+    LateResultWithoutUnknown {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+    },
+    /// C4: a tool call has more than one `LateResult`.
+    MultipleLateResults {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+        /// Number of `LateResult` records found.
+        count: usize,
+    },
+    /// C4: a tool call has more than [`MAX_TOOL_RETRIES`] `ToolRetry` records.
+    TooManyToolRetries {
+        /// The agent.
+        agent: String,
+        /// The call id.
+        call_id: String,
+        /// Number of `ToolRetry` records found.
+        count: usize,
+    },
     /// C6: the `OutputEmitted` record and the outputs topic disagree for this
     /// agent and seq: the output is missing, duplicated, has another payload,
     /// or has no `OutputEmitted` record.
@@ -134,12 +186,12 @@ impl CheckReport {
     }
 }
 
-/// Reads an agent type's committed history from Kafka and checks C1, C2, C3 and C6.
+/// Reads an agent type's committed history from Kafka and checks C1, C2, C3, C4 and C6.
 pub struct JournalChecker;
 
 impl JournalChecker {
     /// Reads commands, journal, outputs and dead-letter records for `name` and
-    /// checks C1, C2, C3, C6.
+    /// checks C1, C2, C3, C4, C6.
     ///
     /// Reads committed records only (`read_committed`). Run it once the
     /// history is quiet: commands that arrive while it reads are checked only
@@ -201,6 +253,7 @@ fn check_history(history: &History) -> CheckReport {
     check_seqs(&history.journal, &mut violations);
     check_inputs(history, &mut violations);
     check_llm_results(&history.journal, &mut violations);
+    check_tool_calls(&history.journal, &mut violations);
     check_outputs(history, &mut violations);
     CheckReport { violations }
 }
@@ -369,6 +422,100 @@ fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
     );
 }
 
+/// C4: the records of every tool call, in journal order (seq order per agent).
+fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
+    /// What the journal holds for one tool call.
+    #[derive(Default)]
+    struct Call {
+        intent: bool,
+        /// Kinds of the call's records other than its intent, in order.
+        records: Vec<Kind>,
+        outcomes: usize,
+        unknown_seen: bool,
+        late_results: usize,
+        late_before_unknown: bool,
+        retries: usize,
+    }
+    let mut calls: BTreeMap<(String, String), Call> = BTreeMap::new();
+    for env in journal {
+        let kind = env.kind();
+        if !matches!(
+            kind,
+            Kind::ToolIntent
+                | Kind::ToolResult
+                | Kind::ToolFailed
+                | Kind::ToolUnknown
+                | Kind::ToolRejected
+                | Kind::ToolRetry
+                | Kind::LateResult
+        ) {
+            continue;
+        }
+        let call = calls
+            .entry((
+                env.agent_id.clone(),
+                env.call_id.clone().unwrap_or_default(),
+            ))
+            .or_default();
+        if kind == Kind::ToolIntent {
+            call.intent = true;
+            continue;
+        }
+        call.records.push(kind);
+        match kind {
+            Kind::ToolResult | Kind::ToolFailed | Kind::ToolRejected => call.outcomes += 1,
+            Kind::ToolUnknown => {
+                call.outcomes += 1;
+                call.unknown_seen = true;
+            }
+            Kind::LateResult => {
+                call.late_results += 1;
+                call.late_before_unknown |= !call.unknown_seen;
+            }
+            Kind::ToolRetry => call.retries += 1,
+            _ => {}
+        }
+    }
+    for ((agent, call_id), call) in calls {
+        if !call.intent {
+            violations.extend(call.records.iter().map(|&kind| {
+                Violation::ToolRecordWithoutIntent {
+                    agent: agent.clone(),
+                    call_id: call_id.clone(),
+                    kind,
+                }
+            }));
+        }
+        if call.outcomes > 1 {
+            violations.push(Violation::ToolIntentWithMultipleOutcomes {
+                agent: agent.clone(),
+                call_id: call_id.clone(),
+                count: call.outcomes,
+            });
+        }
+        if call.late_before_unknown {
+            violations.push(Violation::LateResultWithoutUnknown {
+                agent: agent.clone(),
+                call_id: call_id.clone(),
+            });
+        }
+        if call.late_results > 1 {
+            violations.push(Violation::MultipleLateResults {
+                agent: agent.clone(),
+                call_id: call_id.clone(),
+                count: call.late_results,
+            });
+        }
+        if call.retries > MAX_TOOL_RETRIES as usize {
+            violations.push(Violation::TooManyToolRetries {
+                agent,
+                call_id,
+                count: call.retries,
+            });
+        }
+    }
+}
+
 /// C6: `OutputEmitted` records and output records match one to one.
 fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
     let emitted: BTreeMap<(&str, u64), &[u8]> = history
@@ -404,7 +551,7 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use truso_core::Cause;
+    use truso_core::{Cause, MAX_TOOL_RETRIES};
     use truso_journal::DeadReason;
 
     const COMMANDS: &str = "truso.t.commands";
@@ -668,12 +815,17 @@ mod tests {
     }
 
     /// A pending call whose answer (`kind`, sent as `command_kind`) the
-    /// agent rejects: `InputReceived`, the answer, `InputRejected`.
+    /// agent rejects: `InputReceived`, the answer, `InputRejected`. The
+    /// intent is a `ToolIntent` for a tool answer, else an `LlmIntent`.
     fn answer_rejected_by_agent(b: &mut Builder, kind: Kind, command_kind: &str) -> i64 {
         let o = b.command(0, "e", "command", None);
         b.record(0, o, "e", Kind::InputReceived, None, b"{}");
         let call_id = format!("e:{}", b.next_seq["e"]);
-        b.record(0, o, "e", Kind::LlmIntent, Some(&call_id), b"{}");
+        let intent = match kind {
+            Kind::LlmResult | Kind::LlmFailed => Kind::LlmIntent,
+            _ => Kind::ToolIntent,
+        };
+        b.record(0, o, "e", intent, Some(&call_id), b"{}");
         let r = b.command(0, "e", command_kind, Some(&call_id));
         b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"");
         b.record(0, r, "e", kind, Some(&call_id), b"x");
@@ -687,6 +839,41 @@ mod tests {
         answer_rejected_by_agent(&mut b, Kind::LlmResult, "llm_result");
         answer_rejected_by_agent(&mut b, Kind::LlmFailed, "llm_failed");
         b.check().assert_clean();
+    }
+
+    #[test]
+    fn tool_answer_rejected_by_the_agent_is_one_input() {
+        let mut b = Builder::default();
+        answer_rejected_by_agent(&mut b, Kind::ToolResult, "tool_result");
+        answer_rejected_by_agent(&mut b, Kind::ToolFailed, "tool_failed");
+        answer_rejected_by_agent(&mut b, Kind::ToolRejected, "tool_rejected");
+        answer_rejected_by_agent(&mut b, Kind::ToolUnknown, "tool_unknown");
+        // A late result for the last call, rejected by the agent.
+        let call_id = format!("e:{}", b.next_seq["e"] - 4);
+        let r = b.command(0, "e", "tool_result", Some(&call_id));
+        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"");
+        b.record(0, r, "e", Kind::LateResult, Some(&call_id), b"1");
+        b.record(0, r, "e", Kind::InputRejected, Some(&call_id), b"agent");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn duplicated_step_of_a_rejected_tool_result_is_detected() {
+        let mut b = Builder::default();
+        let r = answer_rejected_by_agent(&mut b, Kind::ToolResult, "tool_result");
+        let call_id = "e:2";
+        b.record(0, r, "e", Kind::InputReceived, Some(call_id), b"");
+        b.record(0, r, "e", Kind::ToolResult, Some(call_id), b"x");
+        b.record(0, r, "e", Kind::InputRejected, Some(call_id), b"agent");
+        let violations = b.check().violations;
+        assert!(
+            violations.contains(&Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: r,
+                count: 2
+            }),
+            "{violations:?}"
+        );
     }
 
     #[test]
@@ -1030,5 +1217,168 @@ mod tests {
             }],
         }
         .assert_clean();
+    }
+
+    /// A command whose step makes one tool call; returns the call id.
+    fn tool_call(b: &mut Builder, agent: &str) -> String {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let call_id = format!("{agent}:{}", b.next_seq[agent]);
+        b.record(0, o, agent, Kind::ToolIntent, Some(&call_id), b"{}");
+        call_id
+    }
+
+    /// A tool outcome command for `call_id`, journaled as `InputReceived`
+    /// and `kind`.
+    fn tool_answer(b: &mut Builder, agent: &str, call_id: &str, command_kind: &str, kind: Kind) {
+        let r = b.command(0, agent, command_kind, Some(call_id));
+        b.record(0, r, agent, Kind::InputReceived, Some(call_id), b"");
+        b.record(0, r, agent, kind, Some(call_id), b"");
+    }
+
+    #[test]
+    fn tool_calls_with_their_outcomes_are_clean() {
+        let mut b = Builder::default();
+        let ok = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &ok, "tool_result", Kind::ToolResult);
+        // Delivered again: ignored.
+        let r = b.command(0, "t", "tool_result", Some(&ok));
+        b.record(0, r, "t", Kind::DuplicateResultIgnored, Some(&ok), b"1");
+        let retried = tool_call(&mut b, "t");
+        for _ in 0..MAX_TOOL_RETRIES {
+            tool_answer(&mut b, "t", &retried, "tool_retry", Kind::ToolRetry);
+        }
+        tool_answer(&mut b, "t", &retried, "tool_retry", Kind::ToolFailed);
+        let unknown = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &unknown, "tool_unknown", Kind::ToolUnknown);
+        tool_answer(&mut b, "t", &unknown, "tool_result", Kind::LateResult);
+        let rejected = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &rejected, "tool_rejected", Kind::ToolRejected);
+        // Still pending.
+        tool_call(&mut b, "t");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn detects_tool_records_without_intent() {
+        let mut b = Builder::default();
+        let kinds = [
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolUnknown,
+            Kind::ToolRejected,
+            Kind::ToolRetry,
+            Kind::LateResult,
+        ];
+        for (n, kind) in kinds.iter().enumerate() {
+            tool_answer(&mut b, "t", &format!("t:{}", 100 + n), "tool_result", *kind);
+        }
+        // An LLM intent does not count as a tool intent.
+        let o = b.command(0, "t", "command", None);
+        b.record(0, o, "t", Kind::InputReceived, None, b"{}");
+        b.record(0, o, "t", Kind::LlmIntent, Some("t:200"), b"{}");
+        tool_answer(&mut b, "t", "t:200", "tool_result", Kind::ToolResult);
+        let violations = b.check().violations;
+        let mut expected: Vec<Violation> = kinds
+            .iter()
+            .enumerate()
+            .map(|(n, kind)| Violation::ToolRecordWithoutIntent {
+                agent: "t".into(),
+                call_id: format!("t:{}", 100 + n),
+                kind: *kind,
+            })
+            .collect();
+        expected.push(Violation::ToolRecordWithoutIntent {
+            agent: "t".into(),
+            call_id: "t:200".into(),
+            kind: Kind::ToolResult,
+        });
+        // The LateResult without intent also has no ToolUnknown before it.
+        expected.push(Violation::LateResultWithoutUnknown {
+            agent: "t".into(),
+            call_id: "t:105".into(),
+        });
+        for v in &expected {
+            assert!(violations.contains(v), "{v:?} not in {violations:?}");
+        }
+        assert_eq!(violations.len(), expected.len(), "{violations:?}");
+    }
+
+    #[test]
+    fn detects_tool_call_with_two_outcomes() {
+        for second in [
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolRejected,
+            Kind::ToolUnknown,
+        ] {
+            let mut b = Builder::default();
+            let call_id = tool_call(&mut b, "t");
+            tool_answer(&mut b, "t", &call_id, "tool_unknown", Kind::ToolUnknown);
+            tool_answer(&mut b, "t", &call_id, "tool_result", second);
+            assert_eq!(
+                b.check().violations,
+                [Violation::ToolIntentWithMultipleOutcomes {
+                    agent: "t".into(),
+                    call_id,
+                    count: 2
+                }],
+                "{second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_late_result_without_unknown_before_it() {
+        // After a result, not an unknown outcome.
+        let mut b = Builder::default();
+        let call_id = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &call_id, "tool_result", Kind::ToolResult);
+        tool_answer(&mut b, "t", &call_id, "tool_result", Kind::LateResult);
+        let expected = [Violation::LateResultWithoutUnknown {
+            agent: "t".into(),
+            call_id: call_id.clone(),
+        }];
+        assert_eq!(b.check().violations, expected);
+        // Before the unknown outcome.
+        let mut b = Builder::default();
+        let call_id = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &call_id, "tool_result", Kind::LateResult);
+        tool_answer(&mut b, "t", &call_id, "tool_unknown", Kind::ToolUnknown);
+        assert_eq!(b.check().violations, expected);
+    }
+
+    #[test]
+    fn detects_second_late_result() {
+        let mut b = Builder::default();
+        let call_id = tool_call(&mut b, "t");
+        tool_answer(&mut b, "t", &call_id, "tool_unknown", Kind::ToolUnknown);
+        tool_answer(&mut b, "t", &call_id, "tool_result", Kind::LateResult);
+        tool_answer(&mut b, "t", &call_id, "tool_failed", Kind::LateResult);
+        assert_eq!(
+            b.check().violations,
+            [Violation::MultipleLateResults {
+                agent: "t".into(),
+                call_id,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn detects_too_many_tool_retries() {
+        let mut b = Builder::default();
+        let call_id = tool_call(&mut b, "t");
+        for _ in 0..=MAX_TOOL_RETRIES {
+            tool_answer(&mut b, "t", &call_id, "tool_retry", Kind::ToolRetry);
+        }
+        assert_eq!(
+            b.check().violations,
+            [Violation::TooManyToolRetries {
+                agent: "t".into(),
+                call_id,
+                count: MAX_TOOL_RETRIES as usize + 1
+            }]
+        );
     }
 }

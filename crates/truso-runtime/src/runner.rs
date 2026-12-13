@@ -9,8 +9,8 @@ use std::time::Duration;
 use futures::future::join_all;
 use tokio::sync::watch;
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Cause, EffectRequest, Envelope, Incoming, IncomingKind,
-    OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
+    Agent, AgentCell, AgentId, CallId, Cause, Codec, EffectRequest, Envelope, Incoming,
+    IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 use truso_effects::LlmProvider;
 use truso_journal::{
@@ -850,14 +850,23 @@ async fn transaction<W: TxnWrite>(
 /// Decodes a command record into the input of `step`.
 ///
 /// `truso-kind = llm_result` and `llm_failed` become an LLM result or failure
-/// with codec `text`, whatever the codec header says. Any other kind than
-/// these and `command` becomes [`IncomingKind::Unknown`], which `step`
+/// with codec `text`, whatever the codec header says. `tool_result` becomes
+/// a tool result with codec `json`; `tool_failed`, `tool_unknown`,
+/// `tool_rejected` and `tool_retry` become tool outcomes with codec `text`
+/// (their payload is empty), whatever the codec header says. Any other kind
+/// than these and `command` becomes [`IncomingKind::Unknown`], which `step`
 /// journals as rejected.
 fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
+    let text = || TEXT_CODEC.to_owned();
     let (kind, codec) = match rec.kind.as_str() {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec.clone()),
-        headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, TEXT_CODEC.to_owned()),
-        headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, TEXT_CODEC.to_owned()),
+        headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, text()),
+        headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, text()),
+        headers::KIND_TOOL_RESULT => (IncomingKind::ToolResult, JsonCodec::NAME.to_owned()),
+        headers::KIND_TOOL_FAILED => (IncomingKind::ToolFailed, text()),
+        headers::KIND_TOOL_UNKNOWN => (IncomingKind::ToolUnknown, text()),
+        headers::KIND_TOOL_REJECTED => (IncomingKind::ToolRejected, text()),
+        headers::KIND_TOOL_RETRY => (IncomingKind::ToolRetry, text()),
         other => (IncomingKind::Unknown(other.to_owned()), rec.codec.clone()),
     };
     Incoming {
@@ -1527,6 +1536,25 @@ mod tests {
         assert_eq!(i.kind, IncomingKind::LlmFailed);
         assert_eq!(i.codec, "text");
         assert_eq!(i.reason.as_deref(), Some("down"));
+    }
+
+    #[test]
+    fn tool_outcome_kinds_map_to_incoming() {
+        for (kind, expected, codec) in [
+            ("tool_result", IncomingKind::ToolResult, "json"),
+            ("tool_failed", IncomingKind::ToolFailed, "text"),
+            ("tool_unknown", IncomingKind::ToolUnknown, "text"),
+            ("tool_rejected", IncomingKind::ToolRejected, "text"),
+            ("tool_retry", IncomingKind::ToolRetry, "text"),
+        ] {
+            let mut rec = record(kind, "cbor");
+            rec.reason = Some("why".into());
+            let i = incoming("t", &rec);
+            assert_eq!(i.kind, expected, "{kind}");
+            assert_eq!(i.codec, codec, "{kind}");
+            assert_eq!(i.call_id, Some(CallId::from("a:2")), "{kind}");
+            assert_eq!(i.reason.as_deref(), Some("why"), "{kind}");
+        }
     }
 
     #[test]

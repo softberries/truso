@@ -1,8 +1,9 @@
 //! The context handed to [`Agent::handle`](crate::Agent::handle).
 
-use crate::agent::LlmRequest;
+use crate::agent::{LlmRequest, ToolRequest};
 use crate::codec::{Codec, JsonCodec};
 use crate::ids::{AgentId, CallId, Timestamp};
+use crate::step::EffectRequest;
 use serde::Serialize;
 
 /// Deterministic environment for one call of `handle`.
@@ -15,14 +16,17 @@ pub struct Ctx {
     now: Timestamp,
     rng: u64,
     first_intent_seq: u64,
-    pub(crate) llm_calls: Vec<(CallId, LlmRequest)>,
+    /// LLM and tool calls, in the order `handle` made them.
+    pub(crate) calls: Vec<EffectRequest>,
     pub(crate) outputs: Vec<Vec<u8>>,
-    pub(crate) emit_error: Option<String>,
+    /// Why an output or tool arguments could not be encoded; the first such
+    /// error rejects the whole input.
+    pub(crate) encode_error: Option<String>,
 }
 
 impl Ctx {
     /// Creates a context. `step_seq` is the first seq of the step (seeds `random`);
-    /// `first_intent_seq` is the seq the first `LlmIntent` record will take.
+    /// `first_intent_seq` is the seq the first intent record will take.
     pub(crate) fn new(
         agent_id: &AgentId,
         now: Timestamp,
@@ -34,9 +38,9 @@ impl Ctx {
             now,
             rng: seed(agent_id, step_seq),
             first_intent_seq,
-            llm_calls: Vec::new(),
+            calls: Vec::new(),
             outputs: Vec::new(),
-            emit_error: None,
+            encode_error: None,
         }
     }
 
@@ -67,7 +71,7 @@ impl Ctx {
         match JsonCodec::encode(output) {
             Ok(bytes) => self.outputs.push(bytes),
             Err(e) => {
-                self.emit_error
+                self.encode_error
                     .get_or_insert_with(|| format!("output encoding failed: {e}"));
             }
         }
@@ -76,10 +80,44 @@ impl Ctx {
     /// Requests an LLM call and returns its id. The call runs only after the
     /// step commits; its result arrives later as [`Input::LlmResult`](crate::Input::LlmResult).
     pub fn call_llm(&mut self, req: LlmRequest) -> CallId {
-        let seq = self.first_intent_seq + self.llm_calls.len() as u64;
-        let call_id = CallId::derive(&self.agent_id, seq);
-        self.llm_calls.push((call_id.clone(), req));
+        let call_id = self.next_call_id();
+        self.calls.push(EffectRequest::Llm {
+            call_id: call_id.clone(),
+            request: req,
+        });
         call_id
+    }
+
+    /// Requests a call of the tool `tool` with `args`, encoded as JSON, and
+    /// returns its id. The call runs only after the step commits; its outcome
+    /// arrives later as [`Input::ToolResult`](crate::Input::ToolResult).
+    ///
+    /// If `args` cannot be encoded, the whole input is rejected.
+    pub fn call_tool<T: Serialize>(&mut self, tool: &str, args: &T) -> CallId {
+        let call_id = self.next_call_id();
+        match serde_json::to_value(args) {
+            Ok(args) => self.calls.push(EffectRequest::Tool {
+                call_id: call_id.clone(),
+                request: ToolRequest {
+                    tool: tool.to_owned(),
+                    args,
+                },
+            }),
+            Err(e) => {
+                self.encode_error.get_or_insert_with(|| {
+                    format!("arguments of tool {tool:?} failed to encode: {e}")
+                });
+            }
+        }
+        call_id
+    }
+
+    /// The id the next call takes: derived from the seq of its intent record.
+    fn next_call_id(&self) -> CallId {
+        CallId::derive(
+            &self.agent_id,
+            self.first_intent_seq + self.calls.len() as u64,
+        )
     }
 }
 

@@ -54,6 +54,12 @@ pub enum Input<C> {
     Command(C),
     /// The result of an LLM call the agent made earlier.
     LlmResult(LlmResult),
+    /// The outcome of a tool call the agent made earlier: a result, a
+    /// failure, a rejection, or an unknown outcome.
+    ToolResult(ToolResult),
+    /// The outcome of a tool call delivered earlier as
+    /// [`ToolOutcome::Unknown`], arriving after all.
+    LateResult(LateResult),
 }
 
 /// The outcome of [`Agent::handle`].
@@ -90,6 +96,45 @@ pub struct LlmResult {
     pub call_id: CallId,
     /// Response text.
     pub text: String,
+}
+
+/// The outcome of a tool call, delivered as [`Input::ToolResult`]. The call
+/// is no longer pending; calling again is the agent's choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolResult {
+    /// Id of the call this outcome answers.
+    pub call_id: CallId,
+    /// Name of the tool called.
+    pub tool: String,
+    /// What happened.
+    pub outcome: ToolOutcome,
+}
+
+/// How a tool call ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolOutcome {
+    /// The tool ran and returned this value.
+    Ok(serde_json::Value),
+    /// The call failed for good, for this reason: the tool reported an
+    /// error, or the runtime gave up retrying.
+    Failed(String),
+    /// The runtime refused to run the call (an unknown tool, a tool the agent
+    /// type may not call, or arguments that do not match its schema), for
+    /// this reason. The tool did not run.
+    Rejected(String),
+    /// Whether the tool ran is not known, for this reason. If its outcome is
+    /// learned later, it arrives as [`Input::LateResult`].
+    Unknown(String),
+}
+
+/// The outcome of a tool call that was delivered as [`ToolOutcome::Unknown`],
+/// delivered as [`Input::LateResult`]. At most one arrives per call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LateResult {
+    /// Id of the call this outcome answers.
+    pub call_id: CallId,
+    /// The value the tool returned, or why it failed.
+    pub outcome: Result<serde_json::Value, String>,
 }
 
 /// An LLM call that ended without a result.

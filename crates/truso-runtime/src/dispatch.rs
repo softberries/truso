@@ -89,7 +89,21 @@ impl Dispatcher {
     /// that partition. A call already running in this process is not started again.
     pub fn dispatch(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
         self.reap();
-        let EffectRequest::Llm { call_id, request } = effect;
+        let (call_id, request) = match effect {
+            EffectRequest::Llm { call_id, request } => (call_id, request),
+            EffectRequest::Tool { call_id, request } => {
+                tracing::warn!(
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    partition,
+                    agent = %agent_id,
+                    %call_id,
+                    tool = request.tool,
+                    "tool calls are not executed by this version; the call stays pending"
+                );
+                return;
+            }
+        };
         let Some(llm) = self.llm.clone() else {
             if !self.reported_no_provider {
                 self.reported_no_provider = true;

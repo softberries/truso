@@ -13,7 +13,7 @@ use crate::store::{BlockingStore, Restored};
 pub(crate) struct Recovered<A: Agent> {
     /// Every agent with at least one journal record.
     pub cells: HashMap<AgentId, AgentCell<A>>,
-    /// LLM calls with a recorded intent and no recorded result or failure,
+    /// LLM and tool calls with a recorded intent and no recorded answer,
     /// taken from the cells.
     pub pending: Vec<(AgentId, EffectRequest)>,
     /// Journal records read and folded: those the store did not hold yet.
@@ -72,33 +72,33 @@ pub(crate) async fn recover<A: Agent>(
     })
 }
 
-/// The LLM calls `cells` hold as pending, as effects to dispatch.
+/// The LLM and tool calls `cells` hold as pending, as effects to dispatch.
 fn pending_calls<A: Agent>(
     cells: &HashMap<AgentId, AgentCell<A>>,
 ) -> Vec<(AgentId, EffectRequest)> {
     cells
         .iter()
         .flat_map(|(agent_id, cell)| {
-            cell.pending_calls
-                .iter()
-                .filter_map(|(call_id, pending)| match pending {
-                    PendingCall::Llm(request) => {
-                        let effect = EffectRequest::Llm {
-                            call_id: call_id.clone(),
-                            request: request.clone(),
-                        };
-                        Some((agent_id.clone(), effect))
-                    }
-                    // No journal kind folds to `PendingCall::Tool` yet:
-                    // `apply_journal` rejects the tool kinds as `Unsupported`.
-                    PendingCall::Tool { .. } => None,
-                })
+            cell.pending_calls.iter().map(|(call_id, pending)| {
+                let call_id = call_id.clone();
+                let effect = match pending {
+                    PendingCall::Llm(request) => EffectRequest::Llm {
+                        call_id,
+                        request: request.clone(),
+                    },
+                    PendingCall::Tool { request, .. } => EffectRequest::Tool {
+                        call_id,
+                        request: request.clone(),
+                    },
+                };
+                (agent_id.clone(), effect)
+            })
         })
         .collect()
 }
 
 /// Folds journal records, in offset order, into per-agent cells and collects
-/// the LLM calls the cells hold as pending at the end: a full replay, the
+/// the calls the cells hold as pending at the end: a full replay, the
 /// reference the store is checked against.
 #[cfg(test)]
 pub(crate) fn fold<A: Agent>(
@@ -246,6 +246,46 @@ mod tests {
         let rec = fold::<EchoLlm>(journal).unwrap();
         assert_eq!(rec.cells, live);
         assert!(rec.pending.is_empty());
+    }
+
+    #[test]
+    fn fold_collects_tool_calls_without_an_outcome() {
+        let request = truso_core::ToolRequest {
+            tool: "lookup".into(),
+            args: serde_json::json!({ "n": 1 }),
+        };
+        let call = CallId::derive(&AgentId::from("a"), 2);
+        let record = |seq: u64, kind: Kind, call_id: Option<&CallId>, payload: Vec<u8>| Envelope {
+            agent_id: "a".into(),
+            seq,
+            kind: kind as i32,
+            payload,
+            payload_codec: "json".into(),
+            call_id: call_id.map(|c| c.as_str().to_owned()),
+            ..Default::default()
+        };
+        let journal = vec![
+            record(1, Kind::InputReceived, None, b"{}".to_vec()),
+            record(
+                2,
+                Kind::ToolIntent,
+                Some(&call),
+                serde_json::to_vec(&request).unwrap(),
+            ),
+            record(3, Kind::InputReceived, Some(&call), Vec::new()),
+            record(4, Kind::ToolRetry, Some(&call), Vec::new()),
+        ];
+        let rec = fold::<Counter>(journal).unwrap();
+        assert_eq!(
+            rec.pending,
+            [(
+                AgentId::from("a"),
+                EffectRequest::Tool {
+                    call_id: call,
+                    request
+                }
+            )]
+        );
     }
 
     #[test]

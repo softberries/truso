@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, Envelope, Incoming, IncomingKind, JsonCodec,
-    LlmRequest, PendingCall, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
+    LlmRequest, PendingCall, StepOutput, TEXT_CODEC, Timestamp, ToolRequest, apply_journal, step,
 };
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
@@ -15,9 +15,11 @@ const HARNESS_TOPIC: &str = "harness";
 /// Runs one agent instance in memory, with no Kafka.
 ///
 /// Every input goes through [`step`] and the resulting journal records are folded
-/// with [`apply_journal`], exactly as the runtime does. LLM calls are never
-/// executed: the test answers them with [`AgentHarness::resolve_llm`] or
-/// [`AgentHarness::fail_llm`].
+/// with [`apply_journal`], exactly as the runtime does. LLM and tool calls are
+/// never executed: the test answers them with [`AgentHarness::resolve_llm`] or
+/// [`AgentHarness::fail_llm`], and [`AgentHarness::resolve_tool`],
+/// [`AgentHarness::fail_tool`], [`AgentHarness::unknown_tool`],
+/// [`AgentHarness::reject_tool`] or [`AgentHarness::retry_tool`].
 ///
 /// All methods that deliver an input panic if `handle` is not deterministic,
 /// because they run `step` twice on the same input and compare the outputs.
@@ -105,6 +107,70 @@ impl<A: Agent> AgentHarness<A> {
         )
     }
 
+    /// Delivers `value` as the result of the tool call `call_id`, encoded as
+    /// JSON. A result for a call resolved as unknown is its late result.
+    ///
+    /// A result for a call this agent made that is no longer pending is
+    /// journaled as ignored; one for a call it never made, as rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn resolve_tool(&mut self, call_id: &CallId, value: serde_json::Value) -> &mut Self {
+        let payload = JsonCodec::encode(&value).expect("a JSON value encodes as JSON");
+        self.deliver(
+            IncomingKind::ToolResult,
+            payload,
+            JsonCodec::NAME,
+            Some(call_id.clone()),
+            None,
+        )
+    }
+
+    /// Delivers the failure of the tool call `call_id`, for `reason`. A
+    /// failure for a call resolved as unknown is its late result. Same rules
+    /// as [`AgentHarness::resolve_tool`] for calls that are not pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn fail_tool(&mut self, call_id: &CallId, reason: &str) -> &mut Self {
+        self.tool_outcome(IncomingKind::ToolFailed, call_id, Some(reason))
+    }
+
+    /// Delivers an unknown outcome of the tool call `call_id`, for `reason`.
+    /// Same rules as [`AgentHarness::resolve_tool`] for calls that are not
+    /// pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn unknown_tool(&mut self, call_id: &CallId, reason: &str) -> &mut Self {
+        self.tool_outcome(IncomingKind::ToolUnknown, call_id, Some(reason))
+    }
+
+    /// Delivers the rejection of the tool call `call_id` by the runtime, for
+    /// `reason`. Same rules as [`AgentHarness::resolve_tool`] for calls that
+    /// are not pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn reject_tool(&mut self, call_id: &CallId, reason: &str) -> &mut Self {
+        self.tool_outcome(IncomingKind::ToolRejected, call_id, Some(reason))
+    }
+
+    /// Orders the pending tool call `call_id` to run again. Past
+    /// [`MAX_TOOL_RETRIES`](truso_core::MAX_TOOL_RETRIES) retries the call
+    /// fails and the agent gets the failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn retry_tool(&mut self, call_id: &CallId) -> &mut Self {
+        self.tool_outcome(IncomingKind::ToolRetry, call_id, None)
+    }
+
     /// Moves the timestamp given to later steps forward by `by` (millisecond resolution).
     pub fn advance(&mut self, by: Duration) -> &mut Self {
         let ms = i64::try_from(by.as_millis()).expect("duration fits in i64 milliseconds");
@@ -146,6 +212,18 @@ impl<A: Agent> AgentHarness<A> {
             .collect()
     }
 
+    /// Tool calls whose intent is journaled and that have no outcome yet.
+    pub fn pending_tools(&self) -> Vec<(CallId, ToolRequest)> {
+        self.cell
+            .pending_calls
+            .iter()
+            .filter_map(|(call_id, pending)| match pending {
+                PendingCall::Tool { request, .. } => Some((call_id.clone(), request.clone())),
+                PendingCall::Llm(_) => None,
+            })
+            .collect()
+    }
+
     /// Asserts that folding the whole journal into a fresh cell gives the live state.
     ///
     /// States are compared as JSON, so `State` needs no `PartialEq`.
@@ -173,6 +251,22 @@ impl<A: Agent> AgentHarness<A> {
             replayed.unknown_calls, self.cell.unknown_calls,
             "replayed unknown calls differ"
         );
+    }
+
+    /// Delivers a tool outcome with an empty payload.
+    fn tool_outcome(
+        &mut self,
+        kind: IncomingKind,
+        call_id: &CallId,
+        reason: Option<&str>,
+    ) -> &mut Self {
+        self.deliver(
+            kind,
+            Vec::new(),
+            TEXT_CODEC,
+            Some(call_id.clone()),
+            reason.map(str::to_owned),
+        )
     }
 
     fn deliver(
@@ -223,7 +317,7 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use truso_core::{Agent, Ctx, Decision, Input};
+    use truso_core::{Agent, Ctx, Decision, Input, Kind, ToolRequest};
 
     struct Clocky;
 
@@ -261,5 +355,86 @@ mod tests {
     #[should_panic(expected = "handle is not deterministic")]
     fn clock_reading_agent_fails_double_run() {
         AgentHarness::<Clocky>::new("a").send(Stamp);
+    }
+
+    /// Calls the tool named by the command; records every outcome it gets.
+    struct Toolish;
+
+    impl Agent for Toolish {
+        const TYPE: &'static str = "toolish";
+        type State = Vec<String>;
+        type Command = String;
+        type Event = String;
+
+        fn handle(_: &Vec<String>, input: Input<String>, ctx: &mut Ctx) -> Decision<String> {
+            match input {
+                Input::Command(tool) => {
+                    ctx.call_tool(&tool, &serde_json::json!({ "q": tool }));
+                    Decision::Accept(vec![])
+                }
+                Input::ToolResult(r) => {
+                    Decision::Accept(vec![format!("{} {:?}", r.tool, r.outcome)])
+                }
+                Input::LateResult(r) => Decision::Accept(vec![format!("late {:?}", r.outcome)]),
+                _ => Decision::Reject("unexpected input".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    #[test]
+    fn harness_tool_round_trip() {
+        let mut h = AgentHarness::<Toolish>::new("t");
+        let call = |seq| CallId::derive(&AgentId::from("t"), seq);
+
+        h.send("lookup".into());
+        assert_eq!(
+            h.pending_tools(),
+            [(
+                call(2),
+                ToolRequest {
+                    tool: "lookup".into(),
+                    args: serde_json::json!({ "q": "lookup" }),
+                }
+            )]
+        );
+        assert!(h.pending_llm().is_empty());
+        h.resolve_tool(&call(2), serde_json::json!({ "v": 1 }));
+        assert!(h.pending_tools().is_empty());
+
+        let pending = |h: &AgentHarness<Toolish>| h.pending_tools()[0].0.clone();
+        h.send("a".into());
+        let a = pending(&h);
+        h.retry_tool(&a);
+        assert_eq!(h.pending_tools().len(), 1, "a retried call stays pending");
+        h.fail_tool(&a, "down");
+        h.send("b".into());
+        let b = pending(&h);
+        h.reject_tool(&b, "not allowed");
+        h.send("c".into());
+        let c = pending(&h);
+        h.unknown_tool(&c, "timed out");
+        assert!(h.pending_tools().is_empty());
+        h.resolve_tool(&c, serde_json::json!(3));
+        // Answered already: ignored.
+        h.resolve_tool(&call(2), serde_json::json!(0));
+
+        assert_eq!(
+            h.state(),
+            &[
+                r#"lookup Ok(Object {"v": Number(1)})"#,
+                r#"a Failed("down")"#,
+                r#"b Rejected("not allowed")"#,
+                r#"c Unknown("timed out")"#,
+                "late Ok(Number(3))",
+            ]
+        );
+        let kinds: Vec<Kind> = h.journal().iter().map(Envelope::kind).collect();
+        assert_eq!(kinds.last(), Some(&Kind::DuplicateResultIgnored));
+        assert!(kinds.contains(&Kind::ToolRetry) && kinds.contains(&Kind::LateResult));
+        h.assert_replay_matches();
     }
 }
