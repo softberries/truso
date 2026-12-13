@@ -8,7 +8,10 @@
 //! `truso-reason`, or `tool_retry`, which orders the call to run again. A
 //! call the registry refuses (an unregistered tool, one not on the agent
 //! type's allow-list, arguments that fail its schema) is not run: its
-//! rejection is sent. Every call of a tool runs under the tool's timeout; a
+//! rejection is sent, as `tool_rejected` for a call ordered by a commit of
+//! this process, and as `tool_unknown` with the rejection as its reason for
+//! one found pending at takeover (the previous owner may have checked it
+//! against another registry and run it). Every call of a tool runs under the tool's timeout; a
 //! call that does not end within it, or that panics, is treated as
 //! [`ToolError::Ambiguous`].
 //!
@@ -37,8 +40,10 @@
 //! resent copy is journaled as a duplicate rather than run again.
 //!
 //! A call ordered to run again (`retries > 0`) whose tool is not
-//! `Queryable` is a stray order: the tool is not called and `tool_failed`
-//! with reason `retry_not_supported` is sent.
+//! `Queryable` is a stray order: the tool is not called, and reason
+//! `retry_not_supported` is sent, as `tool_failed` for an `Idempotent` tool
+//! and as `tool_unknown` for an `AtMostOnce` one (its semantics may have
+//! changed since an earlier run started, so it may have run).
 //!
 //! A call found pending when the partition was opened ([`Origin::Recovered`])
 //! and not running in this process is never run again unless its tool is
@@ -90,9 +95,10 @@ pub(crate) const RECOVERY_MARGIN: Duration = Duration::from_secs(1);
 /// The most bytes of a reason sent with an outcome; a longer one is cut
 /// ([`truncate_reason`]), so an outcome is never too large for its reason.
 pub(crate) const MAX_OUTCOME_REASON: usize = 2048;
-/// Reason of the `tool_failed` sent for a `ToolRetry` of a tool that is not
-/// `Queryable`: only `Queryable` calls are ever ordered to run again, so the
-/// order is a stray, and running the call again could repeat its effect.
+/// Reason of the `tool_failed` (`Idempotent`) or `tool_unknown`
+/// (`AtMostOnce`) sent for a `ToolRetry` of a tool that is not `Queryable`:
+/// only `Queryable` calls are ever ordered to run again, so the order is a
+/// stray, and running the call again could repeat its effect.
 const RETRY_NOT_SUPPORTED: &str = "retry_not_supported";
 /// Reason of the `tool_unknown` sent for an `AtMostOnce` call found pending
 /// at takeover: it may have run under the previous owner.
@@ -197,13 +203,21 @@ pub(crate) async fn execute<S: OutcomeSink>(
         }
         // Only a `Queryable` call is ever ordered to run again (by the
         // status procedure); a `ToolRetry` of any other is a stray order.
+        // The tool's semantics may have changed since an earlier run
+        // started, so an `AtMostOnce` call may have run: its outcome is
+        // unknown. An `Idempotent` one can fail.
         (_, semantics) if retries > 0 && semantics != Semantics::Queryable => {
             tracing::warn!(
                 retries,
                 ?semantics,
                 "tool call ordered to run again, which its semantics do not allow; not called"
             );
-            Outcome::Failed(RETRY_NOT_SUPPORTED.to_owned())
+            let reason = RETRY_NOT_SUPPORTED.to_owned();
+            if semantics == Semantics::AtMostOnce {
+                Outcome::Unknown(reason)
+            } else {
+                Outcome::Failed(reason)
+            }
         }
         (Origin::Committed { at }, Semantics::Queryable) => {
             run_queryable(exec.clock.as_ref(), tool, call, at).await
@@ -294,21 +308,38 @@ pub(crate) async fn execute<S: OutcomeSink>(
 }
 
 /// Sends the rejection of call `call_id` of `agent_id`, journaled in
-/// commands partition `partition`. `claim` marks the call as running in
-/// this process until then.
+/// commands partition `partition` and dispatched as `origin`: `tool_rejected`
+/// if this process committed its order, so it certainly did not run; else
+/// (found pending at takeover) `tool_unknown` with the rejection as its
+/// reason, since the previous owner may have checked it against another
+/// registry, allow-list or schema and run it. `claim` marks the call as
+/// running in this process until then.
 pub(crate) async fn reject<S: OutcomeSink>(
     exec: &ToolExecutor<S>,
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
     rejected: &RejectedCall,
+    origin: Origin,
     claim: InFlightGuard,
 ) {
     let _claim = claim;
     let reason = rejected.to_string();
-    tracing::warn!(%reason, "tool call rejected; the tool is not called");
+    let kind = match origin {
+        Origin::Committed { .. } => {
+            tracing::warn!(%reason, "tool call rejected; the tool is not called");
+            headers::KIND_TOOL_REJECTED
+        }
+        Origin::Recovered { .. } => {
+            tracing::warn!(
+                %reason,
+                "tool call found pending at takeover fails the check; it may have run under the previous owner, so its outcome is unknown; not called"
+            );
+            headers::KIND_TOOL_UNKNOWN
+        }
+    };
     let record = OutcomeRecord {
-        kind: headers::KIND_TOOL_REJECTED,
+        kind,
         payload: &[],
         codec: TEXT_CODEC,
         reason: Some(&reason),
@@ -577,12 +608,12 @@ mod tests {
     /// The message of every panic a [`Scripted`] tool raises.
     const BOOM: &str = "tool boom";
 
-    /// Silences panics with the message [`BOOM`] while held, passing every
-    /// other panic to the previous hook, which is restored on drop. Holders
-    /// are serialized: the hook is global to the test process.
     /// A panic hook, as `panic::take_hook` returns it.
     type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send>;
 
+    /// Silences panics with the message [`BOOM`] while held, passing every
+    /// other panic to the previous hook, which is restored on drop. Holders
+    /// are serialized: the hook is global to the test process.
     struct BoomSilenced {
         previous: Option<Arc<Hook>>,
         _serial: std::sync::MutexGuard<'static, ()>,
@@ -1408,13 +1439,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_of_a_non_queryable_tool_is_refused_and_never_called() {
-        for semantics in [Semantics::Idempotent, Semantics::AtMostOnce] {
+        // An `AtMostOnce` call ordered to run again may have run already
+        // (its tool was `Queryable` when an earlier run started), so its
+        // outcome is unknown; an `Idempotent` one can safely fail.
+        for (semantics, kind) in [
+            (Semantics::Idempotent, headers::KIND_TOOL_FAILED),
+            (Semantics::AtMostOnce, headers::KIND_TOOL_UNKNOWN),
+        ] {
             let tool = Arc::new(Scripted::new("t", semantics));
             let mut f = fixture(&[&tool]);
             let origin = f.now();
             f.call_retried(CALL, "t", json!({}), 1, origin);
             let a = f.next().await;
-            assert_sent(&a, headers::KIND_TOOL_FAILED);
+            assert_sent(&a, kind);
             assert_eq!(a.reason(), "retry_not_supported");
             f.assert_silent().await;
             assert_eq!(tool.call_count(), 0, "{semantics:?}");
@@ -1875,7 +1912,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovered_call_failing_the_check_is_rejected_and_never_called() {
+    async fn recovered_call_failing_the_check_is_unknown_and_never_called() {
+        // The previous owner may have checked it against another registry,
+        // allow-list or schema and run it: not "rejected" (did not run) but
+        // unknown, with the rejection as the reason.
         for semantics in ALL {
             let tool = Arc::new(Scripted::new("t", semantics));
             let opts = Options {
@@ -1886,7 +1926,7 @@ mod tests {
             let origin = f.recovered();
             f.call(CALL, "t", json!({}), origin);
             let a = f.next().await;
-            assert_sent(&a, headers::KIND_TOOL_REJECTED);
+            assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
             assert_eq!(a.reason(), "tool_not_allowed: t");
             f.assert_silent().await;
             assert_eq!(tool.call_count(), 0, "{semantics:?}");

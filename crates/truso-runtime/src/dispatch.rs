@@ -230,8 +230,9 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
 
     /// Starts tool call `call_id` of `agent_id`, ordered to run again
     /// `retries` times so far: checks it against the registry and the
-    /// allow-list, then runs it, or sends its rejection, in a task. An `AtMostOnce` call's task is kept apart, so that
-    /// [`Dispatcher::cancel_partition`] does not abort it.
+    /// allow-list, then runs it, or sends its rejection
+    /// ([`tools::reject`]), in a task. An `AtMostOnce` call's task is kept
+    /// apart, so that [`Dispatcher::cancel_partition`] does not abort it.
     fn dispatch_tool(
         &mut self,
         agent_id: &AgentId,
@@ -246,18 +247,32 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
             // A `ToolRetry` committed while the call runs (for one, while a
             // recovery waits): its order is spent, so the running task's own
             // `tool_retry`, if any, must order the retry after it.
-            if matches!(origin, Origin::Committed { .. }) {
-                self.in_flight.overtaken(&call_id, retries);
+            match origin {
+                Origin::Committed { .. } => {
+                    self.in_flight.overtaken(&call_id, retries);
+                    tracing::debug!(
+                        retries,
+                        node_id = self.node_id,
+                        agent_type = self.agent_type,
+                        partition,
+                        agent = %agent_id,
+                        %call_id,
+                        "tool call already running; not starting it again"
+                    );
+                }
+                // For one, an `AtMostOnce` call still running from before
+                // this node lost and regained the partition: its kept task
+                // sends the outcome.
+                Origin::Recovered { .. } => tracing::info!(
+                    retries,
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    partition,
+                    agent = %agent_id,
+                    %call_id,
+                    "tool call found pending at takeover is still running in this process; not starting it again"
+                ),
             }
-            tracing::debug!(
-                retries,
-                node_id = self.node_id,
-                agent_type = self.agent_type,
-                partition,
-                agent = %agent_id,
-                %call_id,
-                "tool call already running; not starting it again"
-            );
             return;
         };
         let span = tracing::info_span!(
@@ -275,8 +290,10 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
             Err(rejected) => {
                 self.tasks.entry(partition).or_default().spawn(
                     async move {
-                        tools::reject(&exec, &agent_id, partition, &call_id, &rejected, claim)
-                            .await;
+                        tools::reject(
+                            &exec, &agent_id, partition, &call_id, &rejected, origin, claim,
+                        )
+                        .await;
                     }
                     .instrument(span),
                 );

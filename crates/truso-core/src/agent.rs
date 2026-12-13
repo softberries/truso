@@ -123,7 +123,9 @@ pub enum ToolOutcome {
     /// this reason. The tool did not run.
     Rejected(String),
     /// Whether the tool ran is not known, for this reason. If its outcome is
-    /// learned later, it arrives as [`Input::LateResult`].
+    /// learned later, it arrives as [`Input::LateResult`]. A call found
+    /// pending by a new owner that refuses it (as for `Rejected`) ends here,
+    /// with the refusal as the reason: the previous owner may have run it.
     Unknown(String),
 }
 
