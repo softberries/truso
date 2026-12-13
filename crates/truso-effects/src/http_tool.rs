@@ -68,7 +68,8 @@ pub enum HttpToolError {
 /// ASCII (`A-Z a-z 0-9 - . _ ~`) and `:` is sent as `%XX` (`%` itself
 /// included), so `agent-1:44` travels unchanged and `zamówienie-7` as
 /// `zam%C3%B3wienie-7`. A receiver percent-decodes the header to get the
-/// id. `Idempotency-Key` carries the same encoded value as `Truso-Call-Id`.
+/// id. `Idempotency-Key` carries [`ToolCall::idempotency_key`], which is the
+/// call id, so the same encoded value as `Truso-Call-Id`.
 ///
 /// The answer maps to the call's outcome:
 ///
@@ -165,14 +166,13 @@ impl HttpTool {
 
     /// Sends the call and maps the answer to its outcome.
     async fn post(&self, call: &ToolCall) -> Result<serde_json::Value, ToolError> {
-        let call_id = encode_id(call.call_id.as_str());
         let sent = self
             .client
             .post(self.url.clone())
             .timeout(self.timeout)
             .header(CONTENT_TYPE, "application/json")
-            .header("Idempotency-Key", &call_id)
-            .header("Truso-Call-Id", &call_id)
+            .header("Idempotency-Key", encode_id(call.idempotency_key()))
+            .header("Truso-Call-Id", encode_id(call.call_id.as_str()))
             .header("Truso-Agent-Id", encode_id(call.agent_id.as_str()))
             .body(call.args.to_string())
             .send()
