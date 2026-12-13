@@ -1092,13 +1092,88 @@ mod tests {
         assert!(decode_cell::<Floats>(&bytes).is_err());
     }
 
+    /// An agent that asks the LLM or calls a tool per command, for the
+    /// property test: its cells hold pending LLM and tool calls (with their
+    /// retries) and unknown calls. It refuses the tool result `"refuse"`
+    /// (decision 030).
+    struct Mixer;
+
+    /// A [`Mixer`] command.
+    #[derive(Serialize, Deserialize)]
+    enum MixCmd {
+        /// Asks the LLM.
+        Ask,
+        /// Calls the tool `t`.
+        Use,
+    }
+
+    impl Agent for Mixer {
+        const TYPE: &'static str = "mixer";
+        type State = u64;
+        type Command = MixCmd;
+        type Event = ();
+
+        fn handle(
+            _state: &u64,
+            input: truso_core::Input<MixCmd>,
+            ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<()> {
+            use truso_core::{Decision, Input, ToolOutcome};
+            match input {
+                Input::Command(MixCmd::Ask) => {
+                    ctx.call_llm(truso_core::LlmRequest {
+                        model: "m".into(),
+                        prompt: "p".into(),
+                    });
+                }
+                Input::Command(MixCmd::Use) => {
+                    ctx.call_tool("t", &serde_json::json!({}));
+                }
+                Input::ToolResult(r) if r.outcome == ToolOutcome::Ok("refuse".into()) => {
+                    return Decision::Reject("refused".into());
+                }
+                _ => {}
+            }
+            Decision::Accept(vec![()])
+        }
+
+        fn apply(state: &mut u64, _event: &()) {
+            *state += 1;
+        }
+    }
+
+    /// An answer to a pending tool call, in the property test.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// `tool_result` with a value.
+        Result,
+        /// `tool_result` with the value the agent refuses.
+        Refused,
+        /// `tool_failed`.
+        Failed,
+        /// `tool_unknown`.
+        Unknown,
+        /// `tool_rejected`.
+        Rejected,
+        /// `tool_retry`, ordering the next retry.
+        Retry,
+    }
+
     /// One operation of the property test.
     #[derive(Clone, Debug)]
     enum Op {
         /// Agent `n` asks the LLM; the step is written to the store.
         Ask(usize),
-        /// Agent `n`'s oldest pending call is answered (or it asks, if none).
+        /// Agent `n` calls the tool.
+        Use(usize),
+        /// Agent `n`'s oldest pending LLM call is answered (or it asks, if none).
         Answer(usize),
+        /// Agent `n`'s oldest pending tool call gets this answer (or it
+        /// calls the tool, if none).
+        ToolAnswer(usize, Answer),
+        /// Agent `n`'s oldest unknown call gets a late result (`true`) or
+        /// failure (or it calls the tool, if none).
+        Late(usize, bool),
         /// Agent `n` asks; the node crashes after the commit, before the
         /// store write, and restarts.
         CrashAfterCommit(usize),
@@ -1106,52 +1181,196 @@ mod tests {
         Restart,
     }
 
+    fn answer() -> impl Strategy<Value = Answer> {
+        prop_oneof![
+            Just(Answer::Result),
+            Just(Answer::Refused),
+            Just(Answer::Failed),
+            Just(Answer::Unknown),
+            Just(Answer::Rejected),
+            Just(Answer::Retry),
+        ]
+    }
+
     fn op() -> impl Strategy<Value = Op> {
         prop_oneof![
-            4 => (0..5_usize).prop_map(Op::Ask),
-            4 => (0..5_usize).prop_map(Op::Answer),
+            3 => (0..5_usize).prop_map(Op::Ask),
+            3 => (0..5_usize).prop_map(Op::Use),
+            3 => (0..5_usize).prop_map(Op::Answer),
+            4 => (0..5_usize, answer()).prop_map(|(a, x)| Op::ToolAnswer(a, x)),
+            2 => (0..5_usize, any::<bool>()).prop_map(|(a, ok)| Op::Late(a, ok)),
             1 => (0..5_usize).prop_map(Op::CrashAfterCommit),
             1 => Just(Op::Restart),
         ]
     }
 
+    /// A tool outcome of `kind` for `call`, with `payload` (JSON) and `reason`.
+    fn tool_outcome(
+        kind: IncomingKind,
+        call: &CallId,
+        payload: &[u8],
+        reason: Option<&str>,
+    ) -> Incoming {
+        let mut input = incoming(kind, payload, Some(call));
+        if !payload.is_empty() {
+            input.codec = "json".into();
+        }
+        input.reason = reason.map(str::to_owned);
+        input
+    }
+
+    /// The input `op` makes for the cell `cell` (none yet if `None`); `n`
+    /// numbers it.
+    fn mix_input(op: &Op, cell: Option<&AgentCell<Mixer>>, n: usize) -> Incoming {
+        let command = |cmd: &str| incoming(IncomingKind::Command, cmd.as_bytes(), None);
+        let first_pending = |tool: bool| {
+            cell.and_then(|c| {
+                c.pending_calls
+                    .iter()
+                    .find(|(_, call)| matches!(call, PendingCall::Tool { .. }) == tool)
+                    .map(|(id, call)| (id.clone(), call.clone()))
+            })
+        };
+        match op {
+            Op::Ask(_) | Op::CrashAfterCommit(_) | Op::Restart => command(r#""Ask""#),
+            Op::Use(_) => command(r#""Use""#),
+            Op::Answer(_) => match first_pending(false) {
+                Some((call, _)) => incoming(
+                    IncomingKind::LlmResult,
+                    n.to_string().as_bytes(),
+                    Some(&call),
+                ),
+                None => command(r#""Ask""#),
+            },
+            Op::ToolAnswer(_, answer) => {
+                let Some((call, PendingCall::Tool { retries, .. })) = first_pending(true) else {
+                    return command(r#""Use""#);
+                };
+                let value = n.to_string();
+                match answer {
+                    Answer::Result => {
+                        tool_outcome(IncomingKind::ToolResult, &call, value.as_bytes(), None)
+                    }
+                    Answer::Refused => {
+                        tool_outcome(IncomingKind::ToolResult, &call, br#""refuse""#, None)
+                    }
+                    Answer::Failed => {
+                        tool_outcome(IncomingKind::ToolFailed, &call, b"", Some("down"))
+                    }
+                    Answer::Unknown => {
+                        tool_outcome(IncomingKind::ToolUnknown, &call, b"", Some("timed out"))
+                    }
+                    Answer::Rejected => {
+                        tool_outcome(IncomingKind::ToolRejected, &call, b"", Some("no"))
+                    }
+                    Answer::Retry => tool_outcome(
+                        IncomingKind::ToolRetry {
+                            ordinal: Some(retries + 1),
+                        },
+                        &call,
+                        b"",
+                        None,
+                    ),
+                }
+            }
+            Op::Late(_, ok) => {
+                let Some(call) = cell.and_then(|c| c.unknown_calls.iter().next().cloned()) else {
+                    return command(r#""Use""#);
+                };
+                if *ok {
+                    tool_outcome(
+                        IncomingKind::ToolResult,
+                        &call,
+                        n.to_string().as_bytes(),
+                        None,
+                    )
+                } else {
+                    tool_outcome(IncomingKind::ToolFailed, &call, b"", Some("late"))
+                }
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn store_equals_full_replay(ops in proptest::collection::vec(op(), 0..60)) {
-            let mut sim = Sim::<EchoLlm>::new();
+            let mut sim = Sim::<Mixer>::new();
             for (n, op) in ops.into_iter().enumerate() {
-                match op {
-                    Op::Ask(a) => sim.step(&format!("e{a}"), ask(&n.to_string()), true),
-                    Op::Answer(a) => {
-                        let agent = format!("e{a}");
-                        let pending = sim
-                            .cells
-                            .get(&AgentId::from(agent.as_str()))
-                            .and_then(|c| c.pending_calls.keys().next().cloned());
-                        let input = match pending {
-                            Some(call) => incoming(
-                                IncomingKind::LlmResult,
-                                n.to_string().as_bytes(),
-                                Some(&call),
-                            ),
-                            None => ask(&n.to_string()),
-                        };
-                        sim.step(&agent, input, true);
-                    }
-                    Op::CrashAfterCommit(a) => {
-                        sim.step(&format!("e{a}"), ask(&n.to_string()), false);
-                        sim.restart();
-                    }
+                let agent = match &op {
+                    Op::Ask(a) | Op::Use(a) | Op::Answer(a) | Op::ToolAnswer(a, _)
+                    | Op::Late(a, _) | Op::CrashAfterCommit(a) => format!("e{a}"),
                     Op::Restart => {
                         let (replayed, wiped) = sim.restart();
                         prop_assert_eq!((replayed, wiped), (0, false));
+                        continue;
                     }
+                };
+                let input = mix_input(&op, sim.cells.get(&AgentId::from(agent.as_str())), n);
+                let crash = matches!(op, Op::CrashAfterCommit(_));
+                sim.step(&agent, input, !crash);
+                if crash {
+                    sim.restart();
                 }
             }
             sim.restart();
-            let full = fold::<EchoLlm>(sim.journal.iter().map(|(_, e)| e.clone())).unwrap();
+            let full = fold::<Mixer>(sim.journal.iter().map(|(_, e)| e.clone())).unwrap();
             prop_assert_eq!(&sim.cells, &full.cells);
             prop_assert_eq!(sim.index(), sim.expected_index());
         }
+    }
+
+    #[test]
+    fn property_test_operations_reach_every_tool_record_kind() {
+        // The operations above do produce the tool records the property
+        // test is meant to cover, and the cell shapes they fold into.
+        use truso_core::Kind;
+        let mut sim = Sim::<Mixer>::new();
+        let script = [
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Retry),
+            Op::ToolAnswer(0, Answer::Unknown),
+            Op::Late(0, true),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Refused),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Failed),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Rejected),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Result),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Unknown),
+            Op::Use(0),
+            Op::ToolAnswer(0, Answer::Retry),
+        ];
+        for (n, op) in script.iter().enumerate() {
+            let input = mix_input(op, sim.cells.get(&AgentId::from("e0")), n);
+            sim.step("e0", input, true);
+        }
+        let kinds: BTreeSet<Kind> = sim.journal.iter().map(|(_, e)| e.kind()).collect();
+        for kind in [
+            Kind::ToolIntent,
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolUnknown,
+            Kind::ToolRejected,
+            Kind::ToolRetry,
+            Kind::LateResult,
+        ] {
+            assert!(kinds.contains(&kind), "{kind:?} in {kinds:?}");
+        }
+        // A pending tool call with a retry, and an unknown call, stored in
+        // format 2 and restored as a full replay folds them.
+        let cell = &sim.cells[&AgentId::from("e0")];
+        assert!(
+            cell.pending_calls
+                .values()
+                .any(|c| matches!(c, PendingCall::Tool { retries: 1, .. })),
+            "{cell:?}"
+        );
+        assert_eq!(cell.unknown_calls.len(), 1, "{cell:?}");
+        let live = sim.cells.clone();
+        assert_eq!(sim.restart(), (0, false));
+        assert_eq!(sim.cells, live);
     }
 }

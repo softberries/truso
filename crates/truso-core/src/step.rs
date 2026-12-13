@@ -1021,6 +1021,15 @@ mod tests {
                     ctx.emit(&"never");
                     Decision::Reject("tool result refused by tally".into())
                 }
+                Input::ToolResult(r)
+                    if matches!(
+                        &r.outcome,
+                        ToolOutcome::Failed(why) | ToolOutcome::Unknown(why) | ToolOutcome::Rejected(why)
+                            if why == "refuse"
+                    ) =>
+                {
+                    Decision::Reject("tool answer refused by tally".into())
+                }
                 Input::ToolResult(r) if r.outcome == ToolOutcome::Ok("boom".into()) => {
                     panic!("{BOOM}")
                 }
@@ -2089,6 +2098,63 @@ mod tests {
         assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
         assert!(out.effects.is_empty() && out.outputs.is_empty());
         assert_fold_only_advances_seq(&cell, &out);
+    }
+
+    #[test]
+    fn late_tool_result_that_is_not_json_is_rejected_and_the_call_stays_unknown() {
+        let cell = with_unknown_tool();
+        let out = step::<Tally>(&id(), &cell, tool_ok(TOOL_CALL, "not json"));
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("decode_failed"));
+        assert_eq!(call_ids(&out), [Some(TOOL_CALL)]);
+        assert!(out.effects.is_empty() && out.outputs.is_empty());
+        // Still unknown: a decodable late result is still taken.
+        assert_fold_only_advances_seq(&cell, &out);
+        let late = step::<Tally>(&id(), &cell, tool_ok(TOOL_CALL, "1"));
+        assert_eq!(kinds(&late)[1], Kind::LateResult);
+    }
+
+    #[test]
+    fn rejected_tool_answer_with_a_reason_is_recorded_and_resolves_the_call() {
+        // Decision 030 for the answers that carry a reason: the answer is
+        // journaled with its reason before the agent's rejection, and its
+        // fold resolves the call (into `unknown_calls` for an unknown one).
+        for (incoming_kind, kind) in [
+            (IncomingKind::ToolFailed, Kind::ToolFailed),
+            (IncomingKind::ToolUnknown, Kind::ToolUnknown),
+            (IncomingKind::ToolRejected, Kind::ToolRejected),
+        ] {
+            let mut cell = with_pending_tool();
+            let tools_before = cell.state.tools.clone();
+            let incoming = tool_reason(incoming_kind, TOOL_CALL, "refuse");
+            let out = step::<Tally>(&id(), &cell, incoming.clone());
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, kind, Kind::InputRejected],
+                "{kind:?}"
+            );
+            assert_eq!(
+                call_ids(&out),
+                [Some(TOOL_CALL), Some(TOOL_CALL), Some(TOOL_CALL)]
+            );
+            assert_eq!(out.journal[1].reason.as_deref(), Some("refuse"));
+            assert!(out.journal[1].payload.is_empty());
+            assert_eq!(out.journal[1].payload_codec, TEXT_CODEC);
+            assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+            assert_eq!(out.journal[2].payload, b"tool answer refused by tally");
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+            fold(&mut cell, &out);
+            assert!(cell.pending_calls.is_empty(), "{kind:?}");
+            let unknown = kind == Kind::ToolUnknown;
+            assert_eq!(
+                cell.unknown_calls.contains(&CallId::from(TOOL_CALL)),
+                unknown,
+                "{kind:?}"
+            );
+            assert_eq!(cell.state.tools, tools_before);
+            let again = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&again), [Kind::DuplicateResultIgnored], "{kind:?}");
+        }
     }
 
     #[test]
