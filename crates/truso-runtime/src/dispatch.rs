@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC};
-use truso_effects::{LlmError, LlmProvider, LlmResponse};
+use truso_effects::{AllowList, LlmError, LlmProvider, LlmResponse, ToolRegistry};
 use truso_journal::{CommandProducer, JournalError, KafkaConfig, headers};
 
 use crate::RuntimeError;
@@ -41,6 +41,10 @@ pub(crate) struct Dispatcher {
     /// The provider and the producer its results go out on; `None` if the
     /// node has no LLM provider.
     llm: Option<LlmExecutor>,
+    /// The node's tools.
+    tools: ToolRegistry,
+    /// The tools the agent type may call.
+    allowed: AllowList,
     /// Calls running in this process.
     in_flight: InFlight,
     /// Running calls, by the commands partition their intent is journaled in.
@@ -60,12 +64,15 @@ struct LlmExecutor {
 
 impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
-    /// results to its commands topic.
+    /// results to its commands topic. The agent type may call the tools of
+    /// `tools` that are on `allowed`.
     pub fn new(
         kafka: &KafkaConfig,
         node_id: &str,
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
+        tools: ToolRegistry,
+        allowed: AllowList,
     ) -> Result<Self, RuntimeError> {
         let llm = match provider {
             Some(provider) => Some(LlmExecutor {
@@ -78,6 +85,8 @@ impl Dispatcher {
             node_id: node_id.to_owned(),
             agent_type: agent_type.to_owned(),
             llm,
+            tools,
+            allowed,
             in_flight: InFlight::default(),
             tasks: HashMap::new(),
             reported_no_provider: false,
@@ -92,6 +101,7 @@ impl Dispatcher {
         let (call_id, request) = match effect {
             EffectRequest::Llm { call_id, request } => (call_id, request),
             EffectRequest::Tool { call_id, request } => {
+                let rejected = self.tools.check(&self.allowed, &request).err();
                 tracing::warn!(
                     node_id = self.node_id,
                     agent_type = self.agent_type,
@@ -99,6 +109,7 @@ impl Dispatcher {
                     agent = %agent_id,
                     %call_id,
                     tool = request.tool,
+                    rejected = rejected.map(|r| r.to_string()),
                     "tool calls are not executed by this version; the call stays pending"
                 );
                 return;
@@ -518,7 +529,15 @@ mod tests {
             overrides: Vec::new(),
         };
         let provider: Arc<dyn LlmProvider> = hanging.clone();
-        let mut d = Dispatcher::new(&kafka, "node-1", "t", Some(provider)).unwrap();
+        let mut d = Dispatcher::new(
+            &kafka,
+            "node-1",
+            "t",
+            Some(provider),
+            ToolRegistry::default(),
+            AllowList::All,
+        )
+        .unwrap();
         let call = |id: &str| EffectRequest::Llm {
             call_id: CallId::from(id),
             request: req(),

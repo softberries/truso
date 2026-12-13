@@ -12,7 +12,7 @@ use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, EffectRequest, Envelope, Incoming,
     IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
-use truso_effects::LlmProvider;
+use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_journal::{
     ClusterPublisher, CommandConsumer, CommandRecord, CommitInfo, DeadReason, DeadRecord,
     JournalError, KafkaConfig, Owner, TxnWriter, ensure_cluster_topic, ensure_topics, headers,
@@ -57,6 +57,10 @@ pub(crate) struct RunnerConfig {
     pub clock: Arc<dyn Clock>,
     /// Executes the agent type's LLM calls; `None` leaves them pending.
     pub llm: Option<Arc<dyn LlmProvider>>,
+    /// The node's tools.
+    pub tools: ToolRegistry,
+    /// The tools the agent type may call.
+    pub allowed: AllowList,
     /// Opens the local state store of a partition.
     pub store: StoreFactory,
 }
@@ -262,6 +266,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &config.node_id,
             &config.name,
             config.llm.clone(),
+            config.tools.clone(),
+            config.allowed.clone(),
         )?;
         let publisher = Arc::new(ClusterPublisher::new(&config.kafka)?);
         Ok(Runner {
@@ -1033,6 +1039,8 @@ mod tests {
             slow_handle: Duration::from_millis(50),
             clock: Arc::new(SystemClock::new()),
             llm: None,
+            tools: ToolRegistry::default(),
+            allowed: AllowList::Only(Default::default()),
             store: Arc::new(|_: &str, _: i32| Ok(Box::new(MemoryStore::default()))),
         };
         let mut runner = Runner::new(config).unwrap();

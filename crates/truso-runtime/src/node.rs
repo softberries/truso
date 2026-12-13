@@ -1,6 +1,6 @@
 //! A node: the agent types it runs and their Kafka settings.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_core::Agent;
-use truso_effects::LlmProvider;
+use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
 use truso_journal::KafkaConfig;
 use truso_state::{StateError, StateStore, StoreKind};
 
@@ -43,17 +43,19 @@ pub struct AgentOptions {
     name: Option<String>,
     batch: BatchOptions,
     slow_handle: Duration,
+    tools: AllowList,
 }
 
 impl AgentOptions {
-    /// Options with `partitions` partitions for each of the agent type's topics
-    /// and the default name `Agent::TYPE`.
+    /// Options with `partitions` partitions for each of the agent type's topics,
+    /// the default name `Agent::TYPE` and no tool allowed.
     pub fn new(partitions: i32) -> Self {
         AgentOptions {
             partitions,
             name: None,
             batch: BatchOptions::default(),
             slow_handle: DEFAULT_SLOW_HANDLE,
+            tools: AllowList::Only(BTreeSet::new()),
         }
     }
 
@@ -78,6 +80,20 @@ impl AgentOptions {
         self.slow_handle = threshold;
         self
     }
+
+    /// Sets the tools the agent type may call, by name, replacing any set
+    /// before; by default it may call none (decision 010). Every name must
+    /// be a tool registered with [`NodeBuilder::tool`], or
+    /// [`NodeBuilder::build`] fails. A call to a tool not on the list is
+    /// rejected and never runs.
+    pub fn tools<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tools = AllowList::Only(names.into_iter().map(Into::into).collect());
+        self
+    }
 }
 
 /// One registered agent type.
@@ -86,6 +102,7 @@ struct Registration {
     partitions: i32,
     batch: BatchOptions,
     slow_handle: Duration,
+    allowed: AllowList,
     start: StartFn,
 }
 
@@ -96,6 +113,7 @@ pub struct NodeBuilder {
     advertise: String,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
+    tools: Vec<Arc<dyn Tool>>,
     agents: Vec<Registration>,
     state_dir: Option<PathBuf>,
     store_kind: Option<StoreKind>,
@@ -140,6 +158,15 @@ impl NodeBuilder {
         self
     }
 
+    /// Registers a tool for every agent type of the node; each agent type
+    /// calls only the tools on its [allow-list](AgentOptions::tools).
+    /// [`NodeBuilder::build`] fails if two tools share a name or a tool's
+    /// argument schema does not compile.
+    pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
     /// Sets the directory of the local state stores: partition `p` of agent
     /// type `name` is stored in `<dir>/<name>/<p>/`. [`StoreKind::Memory`]
     /// ignores it.
@@ -179,13 +206,16 @@ impl NodeBuilder {
             partitions: opts.partitions,
             batch: opts.batch,
             slow_handle: opts.slow_handle,
+            allowed: opts.tools,
             start: start_runner::<A>,
         });
         self
     }
 
     /// Builds the node. Fails if no Kafka connection is set, no agent type is
-    /// registered, or two registrations share a name.
+    /// registered, two registrations share a name, a tool cannot be
+    /// registered (a duplicate name or a schema that does not compile), or an
+    /// allow-list names a tool that is not registered.
     pub fn build(self) -> Result<Node, RuntimeError> {
         let kafka = self
             .kafka
@@ -198,6 +228,22 @@ impl NodeBuilder {
             if !names.insert(a.name.as_str()) {
                 return Err(RuntimeError::Config(format!(
                     "agent type {:?} registered twice",
+                    a.name
+                )));
+            }
+        }
+        let mut tools = ToolRegistry::default();
+        for tool in self.tools {
+            tools
+                .register(tool)
+                .map_err(|e| RuntimeError::Config(e.to_string()))?;
+        }
+        for a in &self.agents {
+            if let AllowList::Only(names) = &a.allowed
+                && let Some(missing) = names.iter().find(|n| !tools.contains(n))
+            {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} allows tool {missing:?}, which is not registered",
                     a.name
                 )));
             }
@@ -220,6 +266,7 @@ impl NodeBuilder {
             advertise: self.advertise,
             clock: self.clock,
             llm: self.llm,
+            tools,
             agents: self.agents,
             store,
         })
@@ -244,12 +291,14 @@ pub struct Node {
     advertise: String,
     clock: Arc<dyn Clock>,
     llm: Option<Arc<dyn LlmProvider>>,
+    tools: ToolRegistry,
     agents: Vec<Registration>,
     store: StoreFactory,
 }
 
 impl Node {
-    /// A builder with no agent types, no LLM provider and the system clock.
+    /// A builder with no agent types, no LLM provider, no tools and the
+    /// system clock.
     pub fn builder() -> NodeBuilder {
         NodeBuilder {
             kafka: None,
@@ -257,6 +306,7 @@ impl Node {
             advertise: String::new(),
             clock: Arc::new(SystemClock::new()),
             llm: None,
+            tools: Vec::new(),
             agents: Vec::new(),
             state_dir: None,
             store_kind: None,
@@ -282,6 +332,8 @@ impl Node {
                 slow_handle: a.slow_handle,
                 clock: Arc::clone(&self.clock),
                 llm: self.llm.clone(),
+                tools: self.tools.clone(),
+                allowed: a.allowed,
                 store: Arc::clone(&self.store),
             };
             runners.spawn((a.start)(config, stopped.clone()));
@@ -344,6 +396,8 @@ fn default_node_id() -> String {
 mod tests {
     use super::*;
     use counter::Counter;
+    use truso_core::ToolRequest;
+    use truso_effects::{RejectedCall, Semantics, ToolCall, ToolError};
 
     fn kafka() -> KafkaConfig {
         KafkaConfig {
@@ -392,6 +446,109 @@ mod tests {
             .register::<Counter>(AgentOptions::new(1).name("counter"))
             .build();
         assert!(matches!(twice, Err(RuntimeError::Config(_))));
+    }
+
+    /// A tool named `name` taking any object.
+    struct NoopTool(&'static str);
+
+    impl Tool for NoopTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn semantics(&self) -> Semantics {
+            Semantics::Idempotent
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn call<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+        ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(serde_json::Value::Null) })
+        }
+    }
+
+    #[test]
+    fn allow_list_naming_an_unregistered_tool_fails_build() {
+        let unknown = Node::builder()
+            .kafka(kafka())
+            .tool(Arc::new(NoopTool("lookup")))
+            .register::<Counter>(AgentOptions::new(1).tools(["lookup", "transfer"]))
+            .build();
+        assert!(
+            matches!(&unknown, Err(RuntimeError::Config(m)) if m.contains("transfer")),
+            "{:?}",
+            unknown.err()
+        );
+
+        let registered = Node::builder()
+            .kafka(kafka())
+            .tool(Arc::new(NoopTool("lookup")))
+            .tool(Arc::new(NoopTool("transfer")))
+            .register::<Counter>(AgentOptions::new(1).tools(["lookup", "transfer"]))
+            .build()
+            .unwrap();
+        assert_eq!(
+            registered.agents[0].allowed,
+            AllowList::Only(["lookup".to_owned(), "transfer".to_owned()].into())
+        );
+        assert!(registered.tools.contains("transfer"));
+    }
+
+    #[test]
+    fn default_allow_list_is_empty() {
+        let node = Node::builder()
+            .kafka(kafka())
+            .tool(Arc::new(NoopTool("lookup")))
+            .register::<Counter>(AgentOptions::new(1))
+            .build()
+            .unwrap();
+        assert_eq!(node.agents[0].allowed, AllowList::Only(BTreeSet::new()));
+        let call = ToolRequest {
+            tool: "lookup".into(),
+            args: serde_json::json!({}),
+        };
+        let rejected = node.tools.check(&node.agents[0].allowed, &call).err();
+        assert_eq!(rejected, Some(RejectedCall::NotAllowed("lookup".into())));
+    }
+
+    #[test]
+    fn duplicate_tool_or_bad_schema_fails_build() {
+        let twice = Node::builder()
+            .kafka(kafka())
+            .tool(Arc::new(NoopTool("lookup")))
+            .tool(Arc::new(NoopTool("lookup")))
+            .register::<Counter>(AgentOptions::new(1))
+            .build();
+        assert!(matches!(twice, Err(RuntimeError::Config(_))));
+
+        struct BadSchema;
+        impl Tool for BadSchema {
+            fn name(&self) -> &str {
+                "bad"
+            }
+            fn semantics(&self) -> Semantics {
+                Semantics::AtMostOnce
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": 12})
+            }
+            fn call<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+            ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(serde_json::Value::Null) })
+            }
+        }
+        let bad = Node::builder()
+            .kafka(kafka())
+            .tool(Arc::new(BadSchema))
+            .register::<Counter>(AgentOptions::new(1))
+            .build();
+        assert!(matches!(bad, Err(RuntimeError::Config(_))));
     }
 
     #[test]

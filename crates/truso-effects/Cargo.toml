@@ -3,13 +3,17 @@ name = "truso-effects"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
-description = "Truso effect executors: LLM providers"
+description = "Truso effect executors: LLM providers and tools"
 publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
+# No default features: no HTTP or file retrieval of `$ref` targets (no reqwest,
+# no TLS); schemas are compiled offline.
+jsonschema = { version = "0.66.0", default-features = false }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 truso-core = { version = "0.0.0", path = "../truso-core" }
 
