@@ -57,6 +57,32 @@ impl Clock for SystemClock {
     }
 }
 
+/// A clock for the runtime's unit tests: monotonic time starts at zero and
+/// moves only when advanced; clones share one time. Its wall-clock time is
+/// always the epoch.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TestClock(std::sync::Arc<std::sync::Mutex<Duration>>);
+
+#[cfg(test)]
+impl TestClock {
+    /// Moves the clock, and every clone of it, forward by `by`.
+    pub(crate) fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+#[cfg(test)]
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millis(0)
+    }
+
+    fn monotonic(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

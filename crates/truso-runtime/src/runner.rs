@@ -20,7 +20,7 @@ use truso_journal::{
 };
 
 use crate::RuntimeError;
-use crate::batch::{BatchOptions, Batches, Next, next};
+use crate::batch::{BatchOptions, Batches, EventSource, Next, next};
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
@@ -160,23 +160,12 @@ impl<A: Agent> Runner<A> {
         );
         // Open batches, one per partition; dropped uncommitted on stop.
         let mut batches = Batches::new(self.config.batch);
-        let clock = Arc::clone(&self.config.clock);
         loop {
-            self.check_fences()?;
-            let wake = self.fence_deadline();
-            let Some(next) = next(
-                &mut &consumer,
-                &mut batches,
-                clock.as_ref(),
-                wake,
-                &mut stop,
-            )
-            .await
-            else {
+            let Some(next) = self.poll(&mut &consumer, &mut batches, &mut stop).await else {
                 break;
             };
             match next? {
-                // A fence mark may have run out: checked at the top of the loop.
+                // Nothing to handle: `poll` checked the fence marks.
                 Next::Wake => {}
                 Next::Assigned { partitions, stale } => {
                     tracing::info!(
@@ -583,6 +572,30 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         self.dispatcher.cancel_partition(p).await;
     }
 
+    /// What the runner handles next, from [`next`] with the earliest fence
+    /// deadline as its wake time; `None` once `stop` is true.
+    ///
+    /// The fence marks are checked only when [`next`] hands out
+    /// [`Next::Wake`], which it does after any rebalance event already
+    /// queued in `src`: a revocation that explains a fence is applied first,
+    /// even if the grace ran out while a batch was processed.
+    async fn poll(
+        &mut self,
+        src: &mut impl EventSource,
+        batches: &mut Batches,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Option<Result<Next, RuntimeError>> {
+        let clock = Arc::clone(&self.config.clock);
+        let wake = self.fence_deadline();
+        let next = next(src, batches, clock.as_ref(), wake, stop).await?;
+        if matches!(next, Ok(Next::Wake))
+            && let Err(e) = self.check_fences()
+        {
+            return Some(Err(e));
+        }
+        Some(next.map_err(RuntimeError::from))
+    }
+
     /// Fails with [`RuntimeError::FencedWithoutTakeover`] if a partition was
     /// fenced [`FENCE_GRACE`] or longer ago and has been neither revoked nor
     /// assigned again since.
@@ -870,9 +883,10 @@ mod tests {
     use std::sync::Mutex;
 
     use counter::Counter;
+    use truso_journal::ConsumerEvent;
     use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
 
-    use crate::clock::SystemClock;
+    use crate::clock::{SystemClock, TestClock};
     use crate::store::{BlockingStore, PartitionStore};
 
     /// Partition count of the runner under test.
@@ -1313,26 +1327,6 @@ mod tests {
         assert_store_matches(&runner, p).await;
     }
 
-    /// A clock that moves only when advanced; clones share one time.
-    #[derive(Clone, Default)]
-    struct TestClock(Arc<Mutex<Duration>>);
-
-    impl TestClock {
-        fn advance(&self, by: Duration) {
-            *self.0.lock().unwrap() += by;
-        }
-    }
-
-    impl Clock for TestClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(0)
-        }
-
-        fn monotonic(&self) -> Duration {
-            *self.0.lock().unwrap()
-        }
-    }
-
     /// A counter runner on a [`TestClock`] whose partition `p` was just
     /// fenced by a commit; returns it with `p` and the clock.
     async fn fenced_runner() -> (Runner<Counter, FakeWriter>, i32, TestClock) {
@@ -1372,6 +1366,65 @@ mod tests {
         clock.advance(FENCE_GRACE * 2);
         runner.check_fences().unwrap();
         assert!(runner.fenced.is_empty());
+    }
+
+    /// A source with only queued rebalance events; [`EventSource::next`]
+    /// never yields.
+    struct Queued(VecDeque<ConsumerEvent>);
+
+    impl EventSource for Queued {
+        async fn next(&mut self) -> Result<ConsumerEvent, JournalError> {
+            std::future::pending().await
+        }
+
+        fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
+            self.0.pop_front()
+        }
+    }
+
+    /// The grace runs out while a revocation of the fenced partition is
+    /// already queued in the consumer (for example during a long batch): the
+    /// revocation is handed out and the runner does not stop.
+    #[tokio::test(start_paused = true)]
+    async fn queued_revocation_is_applied_before_the_fence_check() {
+        let (mut runner, p, clock) = fenced_runner().await;
+        let mut src = Queued(VecDeque::from([ConsumerEvent::Revoked(vec![p])]));
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        clock.advance(FENCE_GRACE * 2);
+
+        let next = runner.poll(&mut src, &mut batches, &mut stop).await;
+        let next = next.unwrap().unwrap();
+        assert_eq!(
+            next,
+            Next::Revoked {
+                partitions: vec![p],
+                dropped: 0
+            }
+        );
+        runner.release(p).await;
+        runner.check_fences().unwrap();
+    }
+
+    /// With nothing queued, `poll` returns the fence error once the grace
+    /// has run out, without waiting for an event.
+    #[tokio::test(start_paused = true)]
+    async fn poll_stops_the_runner_when_the_grace_runs_out() {
+        let (mut runner, p, clock) = fenced_runner().await;
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        clock.advance(FENCE_GRACE);
+
+        let err = runner
+            .poll(&mut src, &mut batches, &mut stop)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::FencedWithoutTakeover { partition, .. } if *partition == p),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

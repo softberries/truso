@@ -1,7 +1,8 @@
 //! The M1 done-when test: three node processes share ten thousand counter
 //! agents on 24 partitions while nodes are killed with SIGKILL, one at a time,
-//! and replaced. No command may be lost or applied twice, and every partition
-//! of a killed node must be taken over within a bound.
+//! and replaced. No command may be lost or applied twice, every partition
+//! of a killed node must be taken over within a bound, and no node the test
+//! did not kill may stop.
 //!
 //! Store and batching are the defaults (decision 027): the redb store, with a
 //! state directory per node (`TRUSO_STORE` overrides it, so the nightly
@@ -143,6 +144,33 @@ async fn wait_settled(cluster: &ProcessCluster, live: &[Live], agent_type: &str)
             "the group did not settle within {WAIT:?}: live nodes own {owned:?}"
         );
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Lines of a node's log shown when it stopped unexpectedly.
+const LOG_TAIL: usize = 40;
+
+/// Asserts that every node in `live` is still running: the test kills nodes
+/// only through [`ProcessCluster::kill9`], so any other exit is a node that
+/// stopped itself, for example with a fenced partition no rebalance took
+/// over (decision 029). Shows the end of such a node's log.
+///
+/// # Panics
+///
+/// If a node in `live` has exited.
+fn assert_all_running(cluster: &mut ProcessCluster, live: &[Live], seed: u64) {
+    for n in live {
+        if cluster.is_running(&n.handle) {
+            continue;
+        }
+        let log = cluster.log(&n.handle);
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
+        panic!(
+            "node {} exited although the test did not kill it; seed {seed}; \
+             last {LOG_TAIL} log lines:\n{tail}",
+            n.handle.id()
+        );
     }
 }
 
@@ -350,6 +378,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     for (i, point) in kill_points.iter().enumerate() {
         let kill = i + 1;
         wait_settled(&cluster, &live, &name).await;
+        assert_all_running(&mut cluster, &live, rng.seed);
         while sent.load(Ordering::Relaxed) < *point {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -417,6 +446,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let expected = total + kills * PARTITIONS as usize;
     outputs.wait_for(expected, "all commands and probes").await;
     wait_settled(&cluster, &live, &name).await;
+    assert_all_running(&mut cluster, &live, rng.seed);
     let outs = all_outputs(&cfg, &name, PARTITIONS).await;
     assert_eq!(
         outs.len(),

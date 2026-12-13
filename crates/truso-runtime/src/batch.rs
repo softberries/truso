@@ -295,32 +295,10 @@ pub(crate) async fn next(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use truso_core::Timestamp;
     use truso_journal::DeadReason;
 
     use super::*;
-
-    /// A clock that moves only when advanced; clones share one time.
-    #[derive(Clone, Default)]
-    struct TestClock(Arc<Mutex<Duration>>);
-
-    impl TestClock {
-        fn advance(&self, by: Duration) {
-            *self.0.lock().unwrap() += by;
-        }
-    }
-
-    impl Clock for TestClock {
-        fn now(&self) -> Timestamp {
-            Timestamp::from_millis(0)
-        }
-
-        fn monotonic(&self) -> Duration {
-            *self.0.lock().unwrap()
-        }
-    }
+    use crate::clock::TestClock;
 
     /// One step of a [`Script`].
     enum Step {
