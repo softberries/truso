@@ -7,7 +7,11 @@
 //! - **C2** Every command below the consumer group's committed offset is
 //!   journaled exactly once as an input: one `InputReceived`, `InputRejected`,
 //!   `DuplicateResultIgnored` or `ResultRejected` record caused by it; or it
-//!   is in the dead-letter topic and has no input record at all.
+//!   is in the dead-letter topic and has no input record at all. An answer
+//!   the agent rejects or panics on is journaled as `InputReceived`, the
+//!   answer record, then `InputRejected`, all with the same cause (decisions
+//!   026 and 030): that `InputRejected` belongs to the step's `InputReceived`
+//!   and is not counted again.
 //! - **C3** Every `LlmResult` or `LlmFailed` answers an `LlmIntent` of the
 //!   same agent, and no intent has more than one of them (a result and a
 //!   failure count together). An intent with neither is allowed: the call may
@@ -221,16 +225,19 @@ fn check_seqs(journal: &[Envelope], violations: &mut Vec<Violation>) {
 /// C2: each committed command has exactly one input record of its agent, or
 /// is dead-lettered and has no input record of any agent.
 fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
+    let by_seq: BTreeMap<(&str, u64), &Envelope> = history
+        .journal
+        .iter()
+        .map(|env| ((env.agent_id.as_str(), env.seq), env))
+        .collect();
     let mut inputs: BTreeMap<(i32, i64, &str), usize> = BTreeMap::new();
     let mut any_inputs: BTreeMap<(i32, i64), usize> = BTreeMap::new();
     for env in &history.journal {
-        let is_input = matches!(
-            env.kind(),
-            Kind::InputReceived
-                | Kind::InputRejected
-                | Kind::DuplicateResultIgnored
-                | Kind::ResultRejected
-        );
+        let is_input = match env.kind() {
+            Kind::InputReceived | Kind::DuplicateResultIgnored | Kind::ResultRejected => true,
+            Kind::InputRejected => !rejects_an_answer(env, &by_seq),
+            _ => false,
+        };
         if let (true, Some(cause)) = (is_input, &env.cause) {
             *inputs
                 .entry((cause.partition, cause.offset, env.agent_id.as_str()))
@@ -289,6 +296,32 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
             }),
         }
     }
+}
+
+/// Whether `rejected`, an `InputRejected` record, ends the step of an
+/// answer the agent rejected or panicked on: the agent's two records before
+/// it are `InputReceived` and an answer record, both with its cause.
+fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelope>) -> bool {
+    let earlier = |back: u64| {
+        let seq = rejected.seq.checked_sub(back)?;
+        by_seq
+            .get(&(rejected.agent_id.as_str(), seq))
+            .filter(|env| env.cause == rejected.cause)
+    };
+    let is_answer = |env: &Envelope| {
+        matches!(
+            env.kind(),
+            Kind::LlmResult
+                | Kind::LlmFailed
+                | Kind::ToolResult
+                | Kind::ToolFailed
+                | Kind::ToolUnknown
+                | Kind::ToolRejected
+                | Kind::LateResult
+        )
+    };
+    earlier(1).is_some_and(|env| is_answer(env))
+        && earlier(2).is_some_and(|env| env.kind() == Kind::InputReceived)
 }
 
 /// C3: every `LlmResult` or `LlmFailed` has an intent, no intent has two of
@@ -632,6 +665,84 @@ mod tests {
         let o = b.command(0, "a", "llm_result", Some("z:99"));
         b.record(0, o, "a", Kind::ResultRejected, Some("z:99"), b"x");
         b.check().assert_clean();
+    }
+
+    /// A pending call whose answer (`kind`, sent as `command_kind`) the
+    /// agent rejects: `InputReceived`, the answer, `InputRejected`.
+    fn answer_rejected_by_agent(b: &mut Builder, kind: Kind, command_kind: &str) -> i64 {
+        let o = b.command(0, "e", "command", None);
+        b.record(0, o, "e", Kind::InputReceived, None, b"{}");
+        let call_id = format!("e:{}", b.next_seq["e"]);
+        b.record(0, o, "e", Kind::LlmIntent, Some(&call_id), b"{}");
+        let r = b.command(0, "e", command_kind, Some(&call_id));
+        b.record(0, r, "e", Kind::InputReceived, Some(&call_id), b"");
+        b.record(0, r, "e", kind, Some(&call_id), b"x");
+        b.record(0, r, "e", Kind::InputRejected, Some(&call_id), b"agent");
+        r
+    }
+
+    #[test]
+    fn answer_rejected_by_the_agent_is_one_input() {
+        let mut b = Builder::default();
+        answer_rejected_by_agent(&mut b, Kind::LlmResult, "llm_result");
+        answer_rejected_by_agent(&mut b, Kind::LlmFailed, "llm_failed");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn duplicated_step_of_a_rejected_answer_is_detected() {
+        let mut b = Builder::default();
+        let r = answer_rejected_by_agent(&mut b, Kind::LlmResult, "llm_result");
+        let call_id = "e:2";
+        // The same answer command processed a second time, with fresh seqs.
+        b.record(0, r, "e", Kind::InputReceived, Some(call_id), b"");
+        b.record(0, r, "e", Kind::LlmResult, Some(call_id), b"x");
+        b.record(0, r, "e", Kind::InputRejected, Some(call_id), b"agent");
+        let violations = b.check().violations;
+        assert!(
+            violations.contains(&Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: r,
+                count: 2
+            }),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn rejection_after_an_answer_of_another_cause_still_counts() {
+        let mut b = Builder::default();
+        let r = answer_rejected_by_agent(&mut b, Kind::LlmResult, "llm_result");
+        // A second InputRejected for the answer command, after an
+        // InputReceived of another step (cause offset 99): counted.
+        b.record(0, 99, "e", Kind::InputReceived, None, b"{}");
+        b.record(0, r, "e", Kind::LlmResult, Some("e:2"), b"x");
+        b.record(0, r, "e", Kind::InputRejected, None, b"bad");
+        let violations = b.check().violations;
+        assert!(
+            violations.contains(&Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: r,
+                count: 2
+            }),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn two_rejections_of_one_command_are_detected() {
+        let mut b = clean();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"bad");
+        b.record(0, o, "a", Kind::InputRejected, None, b"bad");
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: o,
+                count: 2
+            }]
+        );
     }
 
     #[test]

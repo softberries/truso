@@ -89,7 +89,8 @@ fn pending_calls<A: Agent>(
                         };
                         Some((agent_id.clone(), effect))
                     }
-                    // Tool calls are not folded yet, so none is pending.
+                    // No journal kind folds to `PendingCall::Tool` yet:
+                    // `apply_journal` rejects the tool kinds as `Unsupported`.
                     PendingCall::Tool { .. } => None,
                 })
         })

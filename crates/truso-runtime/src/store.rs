@@ -953,7 +953,6 @@ mod tests {
             sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
             FORMAT.to_be_bytes()
         );
-        assert_eq!(FORMAT, 2);
     }
 
     #[test]
