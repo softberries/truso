@@ -6,6 +6,12 @@
 //! to stderr instead, then block the calling thread until the file named by
 //! `TRUSO_FAILPOINT_RELEASE` exists. Without the feature, [`hit`] compiles to
 //! nothing.
+//!
+//! The fail points: `before_txn_begin`, `after_send_before_commit` and
+//! `after_commit_before_apply` in the processing loop; `before_tool_call`
+//! (before each call of a tool, and for a `Queryable` tool before its start
+//! window is checked) and `after_tool_call_before_outcome_send` (after a
+//! tool call ended, before its outcome is sent) in tool execution.
 
 /// Marks the fail point `name`. Aborts or holds on the hit selected by
 /// `TRUSO_FAILPOINT` (feature `failpoints` only); otherwise does nothing.

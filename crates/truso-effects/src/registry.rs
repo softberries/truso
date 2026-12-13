@@ -133,6 +133,11 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
+    /// Whether no tool is registered.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
     /// Checks a call before it runs: the tool is registered, on `allowed`,
     /// and the arguments satisfy its schema. Returns the tool to run.
     ///
@@ -244,6 +249,8 @@ mod tests {
         assert_eq!(err.to_string(), "unregistered_tool: delete_all");
         assert!(!r.contains("delete_all"));
         assert!(r.contains("transfer"));
+        assert!(!r.is_empty());
+        assert!(ToolRegistry::default().is_empty());
     }
 
     #[test]

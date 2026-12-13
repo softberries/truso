@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
@@ -15,7 +16,9 @@ use tokio::time::timeout;
 use truso_core::{
     Agent, AgentCell, Ctx, Decision, Envelope, Input, Kind, LlmRequest, TEXT_CODEC, apply_journal,
 };
-use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
+use truso_effects::{
+    FakeLlm, LlmError, LlmProvider, LlmResponse, Semantics, Tool, ToolCall, ToolError,
+};
 use truso_journal::{
     CommandProducer, DeadReason, DeadRecord, JournalError, JournalReader, KafkaConfig, TopicSet,
     ensure_topics, headers, partition_for,
@@ -909,4 +912,285 @@ async fn journal_record_refused_by_the_broker_is_dead_lettered() {
     );
     assert_eq!(j[0].seq, 1, "seqs of the aborted step were used");
     assert_history_clean(&cfg, &name).await;
+}
+
+// ---- Tool calls --------------------------------------------------------------
+
+/// An agent that calls the tool its command names and emits each outcome.
+struct Caller;
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct CallerState {
+    outcomes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CallTool {
+    tool: String,
+    args: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Answered {
+    outcome: String,
+}
+
+/// What the agent emits for each outcome it is handed.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct CallerOutput {
+    call: String,
+    outcome: String,
+}
+
+impl Agent for Caller {
+    const TYPE: &'static str = "caller";
+    type State = CallerState;
+    type Command = CallTool;
+    type Event = Answered;
+
+    fn handle(_state: &CallerState, input: Input<CallTool>, ctx: &mut Ctx) -> Decision<Answered> {
+        match input {
+            Input::Command(cmd) => {
+                ctx.call_tool(&cmd.tool, &cmd.args);
+                Decision::Accept(vec![])
+            }
+            Input::ToolResult(r) => {
+                let outcome = format!("{:?}", r.outcome);
+                ctx.emit(&CallerOutput {
+                    call: r.call_id.to_string(),
+                    outcome: outcome.clone(),
+                });
+                Decision::Accept(vec![Answered { outcome }])
+            }
+            _ => Decision::Reject("unsupported input".to_owned()),
+        }
+    }
+
+    fn apply(state: &mut CallerState, event: &Answered) {
+        state.outcomes.push(event.outcome.clone());
+    }
+}
+
+/// A tool that counts its calls and returns its arguments under `echo`.
+struct Counted {
+    name: &'static str,
+    semantics: Semantics,
+    calls: AtomicU32,
+}
+
+impl Counted {
+    fn new(name: &'static str, semantics: Semantics) -> Arc<Self> {
+        Arc::new(Counted {
+            name,
+            semantics,
+            calls: AtomicU32::new(0),
+        })
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Tool for Counted {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn semantics(&self) -> Semantics {
+        self.semantics
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}})
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(serde_json::json!({ "echo": call.args })) })
+    }
+}
+
+/// Starts a node running `Caller` as agent type `name`, with `tools`
+/// registered and only `allowed` on its allow-list.
+fn start_caller(
+    cfg: &KafkaConfig,
+    name: &str,
+    tools: &[&Arc<Counted>],
+    allowed: &[&str],
+) -> Running {
+    let mut builder = Node::builder().kafka(cfg.clone());
+    for tool in tools {
+        builder = builder.tool(Arc::clone(*tool) as Arc<dyn Tool>);
+    }
+    let node = builder
+        .register::<Caller>(
+            AgentOptions::new(PARTITIONS)
+                .name(name)
+                .tools(allowed.iter().copied()),
+        )
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+fn call_tool(tool: &str, args: serde_json::Value) -> CallTool {
+    CallTool {
+        tool: tool.to_owned(),
+        args,
+    }
+}
+
+/// Sends a `tool_result` command with `value` for call `call_id` of `agent`.
+async fn send_tool_result(
+    cfg: &KafkaConfig,
+    name: &str,
+    agent: &str,
+    call_id: &str,
+    value: &serde_json::Value,
+) {
+    let producer = CommandProducer::new(cfg, name).unwrap();
+    producer
+        .send(
+            agent,
+            &serde_json::to_vec(value).unwrap(),
+            &[
+                (headers::KIND, headers::KIND_TOOL_RESULT),
+                (headers::CALL_ID, call_id),
+                (headers::CODEC, "json"),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tool_call_round_trip() {
+    let (cfg, name, client) = setup("tool-round-trip").await;
+    let pay = Counted::new("pay", Semantics::AtMostOnce);
+    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
+    client
+        .send_json("a1", &call_tool("pay", serde_json::json!({"n": 7})))
+        .await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    stop(node).await;
+
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(
+        kinds(&j),
+        [
+            Kind::InputReceived,
+            Kind::ToolIntent,
+            Kind::InputReceived,
+            Kind::ToolResult,
+            Kind::Event,
+            Kind::OutputEmitted
+        ]
+    );
+    let call_id = j[1].call_id.clone().unwrap();
+    assert_eq!(j[3].call_id.as_deref(), Some(call_id.as_str()));
+    let value: serde_json::Value = serde_json::from_slice(&j[3].payload).unwrap();
+    assert_eq!(value, serde_json::json!({"echo": {"n": 7}}));
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(pay.calls(), 1, "the tool ran more than once");
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn rejected_tool_call_is_journaled_and_never_executed() {
+    let (cfg, name, client) = setup("tool-rejected").await;
+    let lookup = Counted::new("lookup", Semantics::Idempotent);
+    let pay = Counted::new("pay", Semantics::AtMostOnce);
+    let node = start_caller(&cfg, &name, &[&lookup, &pay], &["lookup"]);
+    // Not on the allow-list, not registered, and arguments that fail the schema.
+    let calls = [
+        (
+            "a1",
+            call_tool("pay", serde_json::json!({"n": 1})),
+            "tool_not_allowed: pay",
+        ),
+        (
+            "a2",
+            call_tool("nope", serde_json::json!({})),
+            "unregistered_tool: nope",
+        ),
+        (
+            "a3",
+            call_tool("lookup", serde_json::json!({"n": "x"})),
+            "invalid_arguments: ",
+        ),
+    ];
+    for (agent, cmd, _) in &calls {
+        client.send_json(agent, cmd).await;
+    }
+    let outs = client.outputs::<CallerOutput>(3, T).await;
+    assert_eq!(outs.len(), 3);
+    stop(node).await;
+
+    for (agent, _, reason) in calls {
+        let j = journal_for(&cfg, &name, agent).await;
+        assert_eq!(
+            kinds(&j)[..4],
+            [
+                Kind::InputReceived,
+                Kind::ToolIntent,
+                Kind::InputReceived,
+                Kind::ToolRejected
+            ],
+            "{agent}"
+        );
+        let journaled = j[3].reason.as_deref().unwrap();
+        assert!(journaled.starts_with(reason), "{agent}: {journaled}");
+        assert!(j[3].payload.is_empty());
+    }
+    assert_eq!((lookup.calls(), pay.calls()), (0, 0), "a rejected call ran");
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn duplicate_tool_result_is_ignored() {
+    let (cfg, name, client) = setup("tool-duplicate").await;
+    let pay = Counted::new("pay", Semantics::AtMostOnce);
+    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
+    client
+        .send_json("a1", &call_tool("pay", serde_json::json!({"n": 1})))
+        .await;
+    assert_eq!(client.outputs::<CallerOutput>(1, T).await.len(), 1);
+
+    let j = journal_for(&cfg, &name, "a1").await;
+    let call_id = j[1].call_id.clone().unwrap();
+    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("again")).await;
+    let j = await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    assert_eq!(count_kind(&j, Kind::ToolResult), 1);
+    let outs = client
+        .outputs::<CallerOutput>(2, Duration::from_secs(5))
+        .await;
+    assert_eq!(outs.len(), 1, "handle saw the duplicate result");
+    stop(node).await;
+    assert_eq!(pay.calls(), 1);
+}
+
+#[tokio::test]
+async fn result_for_a_call_never_made_is_rejected() {
+    let (cfg, name, client) = setup("tool-never-made").await;
+    let pay = Counted::new("pay", Semantics::AtMostOnce);
+    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
+    send_tool_result(&cfg, &name, "a1", "a1:99", &serde_json::json!("forged")).await;
+    let j = await_journal_kind(&cfg, &name, "a1", Kind::ResultRejected, 1).await;
+    assert_eq!(kinds(&j), [Kind::ResultRejected]);
+    assert_eq!(j[0].reason.as_deref(), Some("unknown_call"));
+    let outs = client
+        .outputs::<CallerOutput>(1, Duration::from_secs(5))
+        .await;
+    assert!(outs.is_empty(), "handle saw the forged result");
+    stop(node).await;
+    assert_eq!(pay.calls(), 0);
 }

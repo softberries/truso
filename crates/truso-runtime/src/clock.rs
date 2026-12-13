@@ -83,6 +83,32 @@ impl Clock for TestClock {
     }
 }
 
+/// A clock for the runtime's unit tests under tokio's paused time: its
+/// monotonic time is tokio's, counted from the clock's creation, so it moves
+/// with `tokio::time::advance` and with every sleep the paused runtime skips.
+/// Its wall-clock time is always the epoch.
+#[cfg(test)]
+pub(crate) struct TokioClock(tokio::time::Instant);
+
+#[cfg(test)]
+impl TokioClock {
+    /// A clock whose monotonic time starts now, in tokio's time.
+    pub(crate) fn new() -> Self {
+        TokioClock(tokio::time::Instant::now())
+    }
+}
+
+#[cfg(test)]
+impl Clock for TokioClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millis(0)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,18 +1,26 @@
 //! Executing the effects of committed steps, outside the Kafka transaction.
 //!
-//! An LLM call runs in its own task, so the processing loop never waits for
-//! it. Its response goes back to the agent as an `llm_result` command on the
-//! agent type's commands topic, in the partition the call's intent was
-//! journaled in, where `step` journals it. Since misplaced commands are
-//! dead-lettered (decision 023) that is the partition the agent id hashes to;
-//! only a journal written before could hold an intent elsewhere, and a result
-//! sent there is dead-lettered as misplaced. A call that fails for good (a permanent error, or transient
-//! errors on every attempt) goes back the same way as an `llm_failed` command
-//! carrying the error as its `truso-reason`. A call is executed at least once:
-//! a call still pending when a partition is recovered is run again, and `step`
-//! ignores any result or failure after the first. The calls of a partition
-//! this node loses are cancelled ([`Dispatcher::cancel_partition`]): its new
-//! owner runs them again.
+//! An LLM or tool call runs in its own task, so the processing loop never
+//! waits for it. Its outcome goes back to the agent as a command on the agent
+//! type's commands topic, in the partition the call's intent was journaled
+//! in, where `step` journals it. Since misplaced commands are dead-lettered
+//! (decision 023) that is the partition the agent id hashes to; only a
+//! journal written before could hold an intent elsewhere, and an outcome sent
+//! there is dead-lettered as misplaced.
+//!
+//! An LLM call's response goes back as an `llm_result` command. A call that
+//! fails for good (a permanent error, or transient errors on every attempt)
+//! goes back as an `llm_failed` command carrying the error as its
+//! `truso-reason`. An LLM call is executed at least once: a call still pending
+//! when a partition is recovered is run again, and `step` ignores any result
+//! or failure after the first.
+//!
+//! Tool calls run by their tool's declared semantics; see [`crate::tools`].
+//!
+//! The LLM calls and the `Idempotent` and `Queryable` tool calls of a
+//! partition this node loses are cancelled ([`Dispatcher::cancel_partition`]):
+//! its new owner deals with them. `AtMostOnce` tool calls are not: they
+//! finish and send their outcome (decision 034).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -21,51 +29,77 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tracing::Instrument;
-use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC};
-use truso_effects::{AllowList, LlmError, LlmProvider, LlmResponse, ToolRegistry};
+use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC, ToolRequest};
+use truso_effects::{
+    AllowList, LlmError, LlmProvider, LlmResponse, Semantics, ToolCall, ToolRegistry,
+};
 use truso_journal::{CommandProducer, JournalError, KafkaConfig, headers};
 
 use crate::RuntimeError;
+use crate::clock::Clock;
+use crate::tools::{self, Origin, ToolExecutor};
 
 /// Attempts at one LLM call while it fails with a transient error.
 const MAX_LLM_ATTEMPTS: u32 = 5;
 /// Pause after the first transient failure; doubled after each further one.
 const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Runs the effects of one agent type.
-pub(crate) struct Dispatcher {
+/// Runs the effects of one agent type, sending their outcomes to `S`: the
+/// agent type's commands topic, or a fake in unit tests.
+pub(crate) struct Dispatcher<S = CommandProducer> {
     /// This node's id, for logs.
     node_id: String,
     /// Agent type name, for logs.
     agent_type: String,
-    /// The provider and the producer its results go out on; `None` if the
-    /// node has no LLM provider.
-    llm: Option<LlmExecutor>,
+    /// The provider and the sink its results go to; `None` if the node has
+    /// no LLM provider.
+    llm: Option<LlmExecutor<S>>,
+    /// What tool calls run with; `None` if the node has neither an LLM
+    /// provider nor a tool, and so no sink.
+    tool_exec: Option<Arc<ToolExecutor<S>>>,
     /// The node's tools.
     tools: ToolRegistry,
     /// The tools the agent type may call.
     allowed: AllowList,
     /// Calls running in this process.
     in_flight: InFlight,
-    /// Running calls, by the commands partition their intent is journaled in.
-    /// Dropping the dispatcher aborts them; their calls stay pending in the
-    /// journal and are run again at the next recovery.
+    /// Running calls that a lost partition cancels, by the commands
+    /// partition their intent is journaled in: LLM calls, `Idempotent` and
+    /// `Queryable` tool calls, and rejections being sent. Dropping the
+    /// dispatcher aborts them; their calls stay pending in the journal and
+    /// are dealt with at the next recovery.
     tasks: HashMap<i32, JoinSet<()>>,
+    /// Running `AtMostOnce` tool calls, of any partition: never cancelled
+    /// with their partition (decision 034), aborted only when the dispatcher
+    /// is dropped.
+    kept: JoinSet<()>,
     /// Whether the missing provider has been reported.
     reported_no_provider: bool,
+    /// Whether the missing sink for tool outcomes has been reported.
+    reported_no_sink: bool,
 }
 
 /// What an LLM call task needs.
-#[derive(Clone)]
-struct LlmExecutor {
+struct LlmExecutor<S> {
     provider: Arc<dyn LlmProvider>,
-    producer: Arc<CommandProducer>,
+    sink: Arc<S>,
+}
+
+impl<S> Clone for LlmExecutor<S> {
+    fn clone(&self) -> Self {
+        LlmExecutor {
+            provider: Arc::clone(&self.provider),
+            sink: Arc::clone(&self.sink),
+        }
+    }
 }
 
 impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
-    /// results to its commands topic. The agent type may call the tools of
-    /// `tools` that are on `allowed`.
+    /// outcomes to its commands topic. The agent type may call the tools of
+    /// `tools` that are on `allowed`; `clock` times the start window of
+    /// `Queryable` tool calls. The commands producer is created only if the
+    /// node has an LLM provider or at least one tool.
     pub fn new(
         kafka: &KafkaConfig,
         node_id: &str,
@@ -73,45 +107,84 @@ impl Dispatcher {
         provider: Option<Arc<dyn LlmProvider>>,
         tools: ToolRegistry,
         allowed: AllowList,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, RuntimeError> {
-        let llm = match provider {
-            Some(provider) => Some(LlmExecutor {
-                provider,
-                producer: Arc::new(CommandProducer::new(kafka, agent_type)?),
-            }),
-            None => None,
+        let sink = if provider.is_some() || !tools.is_empty() {
+            Some(Arc::new(CommandProducer::new(kafka, agent_type)?))
+        } else {
+            None
         };
-        Ok(Dispatcher {
+        let setup = ToolSetup {
+            registry: tools,
+            allowed,
+            clock,
+            max_result: tools::max_result(kafka),
+        };
+        Ok(Dispatcher::with_sink(
+            node_id, agent_type, provider, sink, setup,
+        ))
+    }
+}
+
+/// What a dispatcher runs tool calls with.
+pub(crate) struct ToolSetup {
+    /// The node's tools.
+    pub registry: ToolRegistry,
+    /// The tools the agent type may call.
+    pub allowed: AllowList,
+    /// Times the start window of `Queryable` tool calls.
+    pub clock: Arc<dyn Clock>,
+    /// The largest tool result, in bytes of JSON, delivered as a result.
+    pub max_result: usize,
+}
+
+impl<S: OutcomeSink + 'static> Dispatcher<S> {
+    /// A dispatcher sending outcomes to `sink`; with no sink, calls stay
+    /// pending.
+    pub(crate) fn with_sink(
+        node_id: &str,
+        agent_type: &str,
+        provider: Option<Arc<dyn LlmProvider>>,
+        sink: Option<Arc<S>>,
+        tools: ToolSetup,
+    ) -> Self {
+        let llm = provider
+            .zip(sink.clone())
+            .map(|(provider, sink)| LlmExecutor { provider, sink });
+        let tool_exec =
+            sink.map(|sink| Arc::new(ToolExecutor::new(sink, tools.clock, tools.max_result)));
+        Dispatcher {
             node_id: node_id.to_owned(),
             agent_type: agent_type.to_owned(),
             llm,
-            tools,
-            allowed,
+            tool_exec,
+            tools: tools.registry,
+            allowed: tools.allowed,
             in_flight: InFlight::default(),
             tasks: HashMap::new(),
+            kept: JoinSet::new(),
             reported_no_provider: false,
-        })
+            reported_no_sink: false,
+        }
     }
 
     /// Starts executing `effect` for `agent_id`, whose intent is journaled in
-    /// `partition`, and returns without waiting for it. The result is sent to
-    /// that partition. A call already running in this process is not started again.
-    pub fn dispatch(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
+    /// `partition`, and returns without waiting for it. `origin` says how
+    /// the call came to be dispatched. The outcome is sent to that
+    /// partition. A call already running in this process is not started
+    /// again.
+    pub fn dispatch(
+        &mut self,
+        agent_id: &AgentId,
+        partition: i32,
+        effect: EffectRequest,
+        origin: Origin,
+    ) {
         self.reap();
         let (call_id, request) = match effect {
             EffectRequest::Llm { call_id, request } => (call_id, request),
             EffectRequest::Tool { call_id, request } => {
-                let rejected = self.tools.check(&self.allowed, &request).err();
-                tracing::warn!(
-                    node_id = self.node_id,
-                    agent_type = self.agent_type,
-                    partition,
-                    agent = %agent_id,
-                    %call_id,
-                    tool = request.tool,
-                    rejected = rejected.map(|r| r.to_string()),
-                    "tool calls are not executed by this version; the call stays pending"
-                );
+                self.dispatch_tool(agent_id, partition, call_id, request, origin);
                 return;
             }
         };
@@ -158,12 +231,95 @@ impl Dispatcher {
         );
     }
 
-    /// Aborts the running calls whose intent is journaled in `partition` and
-    /// waits until they have stopped, so none of them starts sending an
-    /// outcome after this returns and each can be started again. An outcome
-    /// already handed to the producer may still be delivered; `step` ignores
-    /// it if the new owner's arrives first. For a partition this node no
-    /// longer owns: its new owner runs the calls again at recovery.
+    /// Starts tool call `call_id` of `agent_id`: checks it against the
+    /// registry and the allow-list, then runs it, or sends its rejection, in
+    /// a task. An `AtMostOnce` call's task is kept apart, so that
+    /// [`Dispatcher::cancel_partition`] does not abort it.
+    fn dispatch_tool(
+        &mut self,
+        agent_id: &AgentId,
+        partition: i32,
+        call_id: CallId,
+        request: ToolRequest,
+        origin: Origin,
+    ) {
+        let Some(exec) = self.tool_exec.clone() else {
+            if !self.reported_no_sink {
+                self.reported_no_sink = true;
+                tracing::error!(
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    partition,
+                    agent = %agent_id,
+                    %call_id,
+                    tool = request.tool,
+                    "the node has no tools and no LLM provider, so no producer for \
+                     outcomes; tool calls stay pending"
+                );
+            }
+            return;
+        };
+        let Some(claim) = self.in_flight.claim(&call_id) else {
+            tracing::debug!(
+                node_id = self.node_id,
+                agent_type = self.agent_type,
+                partition,
+                agent = %agent_id,
+                %call_id,
+                "tool call already running; not starting it again"
+            );
+            return;
+        };
+        let span = tracing::info_span!(
+            "tool_call",
+            node_id = self.node_id,
+            agent_type = self.agent_type,
+            partition,
+            agent = %agent_id,
+            %call_id,
+            tool = request.tool
+        );
+        let agent_id = agent_id.clone();
+        let tool = match self.tools.check(&self.allowed, &request) {
+            Ok(tool) => tool,
+            Err(rejected) => {
+                self.tasks.entry(partition).or_default().spawn(
+                    async move {
+                        tools::reject(&exec, &agent_id, partition, &call_id, &rejected, claim)
+                            .await;
+                    }
+                    .instrument(span),
+                );
+                return;
+            }
+        };
+        let tasks = match tool.semantics() {
+            Semantics::AtMostOnce => &mut self.kept,
+            Semantics::Idempotent | Semantics::Queryable => {
+                self.tasks.entry(partition).or_default()
+            }
+        };
+        let call = ToolCall {
+            call_id,
+            agent_id,
+            args: request.args,
+        };
+        tasks.spawn(
+            async move {
+                tools::execute(&exec, tool.as_ref(), &call, partition, origin, claim).await;
+            }
+            .instrument(span),
+        );
+    }
+
+    /// Aborts the running calls whose intent is journaled in `partition`,
+    /// except `AtMostOnce` tool calls, and waits until they have stopped, so
+    /// none of them starts sending an outcome after this returns and each
+    /// can be started again. An outcome already handed to the producer may
+    /// still be delivered; `step` ignores it if the new owner's arrives
+    /// first. For a partition this node no longer owns: its new owner deals
+    /// with the calls at recovery. `AtMostOnce` calls run on and send their
+    /// outcome (decision 034).
     pub async fn cancel_partition(&mut self, partition: i32) {
         let Some(mut tasks) = self.tasks.remove(&partition) else {
             return;
@@ -176,7 +332,7 @@ impl Dispatcher {
                 agent_type = self.agent_type,
                 partition,
                 cancelled = running,
-                "LLM calls of a partition this node lost cancelled"
+                "calls of a partition this node lost cancelled"
             );
         }
     }
@@ -191,17 +347,27 @@ impl Dispatcher {
                         agent_type = self.agent_type,
                         partition,
                         error = %e,
-                        "LLM call task failed"
+                        "call task failed"
                     );
                 }
             }
         }
         self.tasks.retain(|_, tasks| !tasks.is_empty());
+        while let Some(joined) = self.kept.try_join_next() {
+            if let Err(e) = joined {
+                tracing::error!(
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    error = %e,
+                    "at-most-once tool call task failed"
+                );
+            }
+        }
     }
 }
 
-/// Where the outcome of an LLM call goes: the agent type's commands topic.
-trait OutcomeSink: Send + Sync {
+/// Where the outcome of a call goes: the agent type's commands topic.
+pub(crate) trait OutcomeSink: Send + Sync {
     /// Sends one record keyed by `agent_id` to commands partition `partition`.
     fn send(
         &self,
@@ -230,15 +396,15 @@ impl OutcomeSink for CommandProducer {
 /// partition `partition`: an `llm_result` with the response text, or an
 /// `llm_failed` with the error once the call has failed for good. If the
 /// send fails, the call stays pending and is run again at the next recovery.
-async fn run_llm_call(
-    llm: &LlmExecutor,
+async fn run_llm_call<S: OutcomeSink>(
+    llm: &LlmExecutor<S>,
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
     req: &LlmRequest,
 ) {
     let outcome = complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await;
-    send_outcome(llm.producer.as_ref(), agent_id, partition, call_id, outcome).await;
+    send_outcome(llm.sink.as_ref(), agent_id, partition, call_id, outcome).await;
 }
 
 /// Sends the outcome of call `call_id` to `sink`.
@@ -312,7 +478,7 @@ impl InFlight {
 }
 
 /// Keeps a call marked as running; dropping it clears the mark.
-struct InFlightGuard {
+pub(crate) struct InFlightGuard {
     set: InFlight,
     call_id: CallId,
 }
@@ -330,6 +496,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::clock::TestClock;
 
     /// A provider returning scripted results, then transient errors.
     #[derive(Default)]
@@ -536,15 +704,17 @@ mod tests {
             Some(provider),
             ToolRegistry::default(),
             AllowList::All,
+            Arc::new(TestClock::default()),
         )
         .unwrap();
         let call = |id: &str| EffectRequest::Llm {
             call_id: CallId::from(id),
             request: req(),
         };
-        d.dispatch(&AgentId::from("a"), 1, call("a:2"));
-        d.dispatch(&AgentId::from("a"), 1, call("a:4"));
-        d.dispatch(&AgentId::from("b"), 2, call("b:2"));
+        let committed = || Origin::Committed { at: Duration::ZERO };
+        d.dispatch(&AgentId::from("a"), 1, call("a:2"), committed());
+        d.dispatch(&AgentId::from("a"), 1, call("a:4"), committed());
+        d.dispatch(&AgentId::from("b"), 2, call("b:2"), committed());
         let running = || hanging.0.load(Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(10), async {
             while running() < 3 {

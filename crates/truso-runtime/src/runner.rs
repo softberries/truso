@@ -27,6 +27,7 @@ use crate::failpoint;
 use crate::node::StoreFactory;
 use crate::partition::PartitionState;
 use crate::store::commit_ops;
+use crate::tools::Origin;
 
 /// Attempts at one transaction before an abortable error stops the node.
 const MAX_TXN_ATTEMPTS: u32 = 5;
@@ -235,17 +236,21 @@ impl<A: Agent> Runner<A> {
         new.sort_unstable();
         new.dedup();
         let c = &self.config;
-        let opened = join_all(new.iter().map(|&p| {
-            PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, c.clock.as_ref(), &c.store)
+        // Each open's result with the clock reading taken when it finished.
+        let opened = join_all(new.iter().map(|&p| async move {
+            let clock = c.clock.as_ref();
+            let opened =
+                PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, clock, &c.store).await;
+            (opened, clock.monotonic())
         }))
         .await;
         let mut held = Vec::with_capacity(new.len());
-        for (p, opened) in new.into_iter().zip(opened) {
+        for (p, (opened, opened_at)) in new.into_iter().zip(opened) {
             match opened {
                 Ok((state, pending)) => {
                     self.parts.insert(p, state);
                     for (agent_id, effect) in pending {
-                        self.hand_off(&agent_id, p, effect);
+                        self.hand_off(&agent_id, p, effect, Origin::Recovered { opened_at });
                     }
                     held.push(p);
                 }
@@ -268,6 +273,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             config.llm.clone(),
             config.tools.clone(),
             config.allowed.clone(),
+            Arc::clone(&config.clock),
         )?;
         let publisher = Arc::new(ClusterPublisher::new(&config.kafka)?);
         Ok(Runner {
@@ -459,15 +465,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         };
 
         failpoint::hit("before_txn_begin");
-        let info = match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
-            Ok(info) => info,
-            Err(JournalError::Fenced) => {
-                self.mark_fenced(p).await;
-                return Ok(Outcome::Committed);
-            }
-            Err(JournalError::RecordTooLarge) => return Ok(Outcome::TooLarge),
-            Err(e) => return Err(e.into()),
-        };
+        let (info, committed_at) =
+            match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
+                Ok(info) => (info, cfg.clock.monotonic()),
+                Err(JournalError::Fenced) => {
+                    self.mark_fenced(p).await;
+                    return Ok(Outcome::Committed);
+                }
+                Err(JournalError::RecordTooLarge) => return Ok(Outcome::TooLarge),
+                Err(e) => return Err(e.into()),
+            };
         failpoint::hit("after_commit_before_apply");
 
         for item in &items {
@@ -491,7 +498,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         for item in items {
             if let Item::Step { agent_id, out } = item {
                 for effect in out.effects {
-                    self.hand_off(&agent_id, p, effect);
+                    let origin = Origin::Committed { at: committed_at };
+                    self.hand_off(&agent_id, p, effect, origin);
                 }
             }
         }
@@ -555,7 +563,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
     /// Drops partition `p`: its writer was fenced, so another node owns it
     /// now. Its writer is not re-created, which would fence the new owner,
-    /// and its running LLM calls are cancelled: the new owner runs them.
+    /// and its running calls are cancelled, except `AtMostOnce` tool calls,
+    /// which finish and send their outcome: the new owner deals with them.
     ///
     /// A fence also follows a transaction the broker aborted on timeout,
     /// with no other owner. If the partition is neither revoked nor assigned
@@ -637,7 +646,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     }
 
     /// Drops revoked partition `p`: its writer, its agents' state and its
-    /// running LLM calls. Called between commands, so no transaction is open.
+    /// running calls, except `AtMostOnce` tool calls. Called between
+    /// commands, so no transaction is open.
     async fn release(&mut self, p: i32) {
         self.parts.remove(&p);
         self.fenced.remove(&p);
@@ -646,18 +656,27 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
     /// Hands on a durable effect of `agent_id`, journaled in partition
     /// `partition`, for execution, without waiting for it. Called for the
-    /// effects of every committed step and for the effects found pending at
-    /// recovery; a result goes back to `partition`.
-    fn hand_off(&mut self, agent_id: &AgentId, partition: i32, effect: EffectRequest) {
+    /// effects of every committed step ([`Origin::Committed`]) and for the
+    /// effects found pending at recovery ([`Origin::Recovered`]); a result
+    /// goes back to `partition`.
+    fn hand_off(
+        &mut self,
+        agent_id: &AgentId,
+        partition: i32,
+        effect: EffectRequest,
+        origin: Origin,
+    ) {
         tracing::debug!(
             node_id = self.config.node_id,
             agent_type = self.config.name,
             partition,
             agent = %agent_id,
             ?effect,
+            ?origin,
             "dispatching effect"
         );
-        self.dispatcher.dispatch(agent_id, partition, effect);
+        self.dispatcher
+            .dispatch(agent_id, partition, effect, origin);
     }
 }
 

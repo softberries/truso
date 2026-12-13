@@ -28,9 +28,10 @@
 //! limit, a panic while folding the step) is written to the dead-letter topic
 //! `truso.<name>.dead` in the transaction that commits its offset.
 //!
-//! Effects (LLM calls) run after their step commits, outside the transaction,
-//! and their results come back as commands. Calls still pending when a
-//! partition is taken over are run again.
+//! Effects (LLM and tool calls) run after their step commits, outside the
+//! transaction, and their outcomes come back as commands. LLM calls still
+//! pending when a partition is taken over are run again; tool calls are run
+//! by their tool's declared semantics (decisions 032, 034).
 
 mod batch;
 mod clock;
@@ -41,6 +42,7 @@ mod partition;
 mod recovery;
 mod runner;
 mod store;
+mod tools;
 
 pub use batch::BatchOptions;
 pub use clock::{Clock, SystemClock};
