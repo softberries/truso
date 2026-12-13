@@ -1,11 +1,12 @@
 //! The pure processing step and journal folding.
 
-use crate::agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult};
+use crate::agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult, ToolRequest};
 use crate::codec::{Codec, CodecError, JsonCodec};
 use crate::ctx::Ctx;
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
@@ -16,16 +17,33 @@ pub const TEXT_CODEC: &str = "text";
 /// `reason` of a `ResultRejected` record.
 const UNKNOWN_CALL: &str = "unknown_call";
 
+/// A call with a recorded intent and no recorded answer yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PendingCall {
+    /// An LLM call, with its request.
+    Llm(LlmRequest),
+    /// A tool call.
+    Tool {
+        /// The request.
+        request: ToolRequest,
+        /// How many times the call was ordered to run again (`ToolRetry`
+        /// records) since its intent.
+        retries: u32,
+    },
+}
+
 /// The in-memory state of one agent instance, as folded from its journal.
 pub struct AgentCell<A: Agent> {
     /// Agent state.
     pub state: A::State,
     /// Seq the next journal record of this agent takes.
     pub next_seq: u64,
-    /// LLM calls with a recorded intent and no recorded result or failure
-    /// yet, with their requests, so they can be dispatched again without
-    /// reading the journal.
-    pub pending_calls: BTreeMap<CallId, LlmRequest>,
+    /// Calls with a recorded intent and no recorded answer yet, with their
+    /// requests, so they can be dispatched again without reading the journal.
+    pub pending_calls: BTreeMap<CallId, PendingCall>,
+    /// Tool calls recorded as unknown (`ToolUnknown`) whose late outcome
+    /// (`LateResult`) is not recorded yet.
+    pub unknown_calls: BTreeSet<CallId>,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -34,6 +52,7 @@ impl<A: Agent> Default for AgentCell<A> {
             state: A::State::default(),
             next_seq: 1,
             pending_calls: BTreeMap::new(),
+            unknown_calls: BTreeSet::new(),
         }
     }
 }
@@ -44,6 +63,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             state: self.state.clone(),
             next_seq: self.next_seq,
             pending_calls: self.pending_calls.clone(),
+            unknown_calls: self.unknown_calls.clone(),
         }
     }
 }
@@ -56,6 +76,7 @@ where
         self.state == other.state
             && self.next_seq == other.next_seq
             && self.pending_calls == other.pending_calls
+            && self.unknown_calls == other.unknown_calls
     }
 }
 
@@ -68,6 +89,7 @@ where
             .field("state", &self.state)
             .field("next_seq", &self.next_seq)
             .field("pending_calls", &self.pending_calls)
+            .field("unknown_calls", &self.unknown_calls)
             .finish()
     }
 }
@@ -493,15 +515,16 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
 }
 
 /// A step whose input the agent rejected (or panicked on), with `detail` as
-/// the `InputRejected` payload. The failure of a pending call is terminal
-/// whatever the agent decides (decision 026): `InputReceived` and `LlmFailed`
-/// are recorded first, then `InputRejected`, and no records of the agent's.
+/// the `InputRejected` payload. The answer to a pending call resolves it
+/// whatever the agent decides (decisions 026 and 030): `InputReceived` and
+/// the answer record are recorded first, then `InputRejected`, and no
+/// records of the agent's.
 fn rejected_by_agent(
     mut records: Records<'_>,
     answer: Option<Answer>,
     detail: String,
 ) -> StepOutput {
-    let Some((Kind::LlmFailed, payload, call_id, reason)) = answer else {
+    let Some((kind, payload, call_id, reason)) = answer else {
         return rejected(records, RejectReason::Agent, detail);
     };
     records.push_input(
@@ -510,13 +533,7 @@ fn rejected_by_agent(
         &records.incoming.codec,
         None,
     );
-    records.push(
-        Kind::LlmFailed,
-        payload,
-        TEXT_CODEC,
-        Some(&call_id),
-        reason.as_deref(),
-    );
+    records.push(kind, payload, TEXT_CODEC, Some(&call_id), reason.as_deref());
     records.push_input(
         Kind::InputRejected,
         detail.into_bytes(),
@@ -568,7 +585,8 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         Kind::LlmIntent => {
             let call_id = record_call_id(env)?;
             let request: LlmRequest = decode_json(env, "LLM intent")?;
-            cell.pending_calls.insert(call_id, request);
+            cell.pending_calls
+                .insert(call_id, PendingCall::Llm(request));
         }
         Kind::LlmResult | Kind::LlmFailed => {
             cell.pending_calls.remove(&record_call_id(env)?);
@@ -580,6 +598,17 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         | Kind::OutputEmitted => {}
         Kind::Unspecified => {
             return Err(ReplayError::Unsupported("unspecified kind".to_owned()));
+        }
+        Kind::ToolIntent
+        | Kind::ToolResult
+        | Kind::ToolFailed
+        | Kind::ToolUnknown
+        | Kind::ToolRejected
+        | Kind::LateResult
+        | Kind::ToolRetry => {
+            return Err(ReplayError::Unsupported(format!(
+                "{kind:?} record: tool calls are not folded yet"
+            )));
         }
     }
     cell.next_seq += 1;
@@ -672,6 +701,12 @@ mod tests {
                     let (a, b) = (ctx.random(), ctx.random());
                     Decision::Accept(vec![TallyEvent::Stamped(ctx.now().as_millis(), a, b)])
                 }
+                Input::LlmResult(r) if r.text == "refuse" => {
+                    // Records of a rejected decision must not reach the journal.
+                    ctx.emit(&"never");
+                    Decision::Reject("result refused by tally".into())
+                }
+                Input::LlmResult(r) if r.text == "boom" => panic!("{BOOM}"),
                 Input::LlmResult(r) => Decision::Accept(vec![TallyEvent::Answered(r.text)]),
             }
         }
@@ -996,6 +1031,31 @@ mod tests {
         assert_eq!((cell.state.total, cell.next_seq), (0, 1));
     }
 
+    #[test]
+    fn tool_kinds_are_not_folded_yet() {
+        let mut cell = AgentCell::<Tally>::default();
+        for kind in [
+            Kind::ToolIntent,
+            Kind::ToolResult,
+            Kind::ToolFailed,
+            Kind::ToolUnknown,
+            Kind::ToolRejected,
+            Kind::LateResult,
+            Kind::ToolRetry,
+        ] {
+            let mut env = record(1, kind, "json", br#"{"tool":"t","args":{}}"#);
+            env.call_id = Some("acct-1:1".into());
+            assert!(
+                matches!(
+                    apply_journal(&mut cell, &env),
+                    Err(ReplayError::Unsupported(_))
+                ),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(cell, AgentCell::default());
+    }
+
     fn llm_failed(call_id: &str, reason: &str) -> Incoming {
         Incoming {
             kind: IncomingKind::LlmFailed,
@@ -1175,6 +1235,45 @@ mod tests {
         assert!(cell.state.failures.is_empty());
     }
 
+    /// Steps the result `text` for the pending call `acct-1:2` and checks
+    /// that the answer is recorded and the call resolved, though the agent
+    /// rejected the result or panicked on it (decision 030).
+    fn assert_result_rejected_by_agent_resolves_the_call(text: &str) -> StepOutput {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", text));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LlmResult, Kind::InputRejected]
+        );
+        assert_eq!(seqs(&out), [3, 4, 5]);
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[1].call_id.as_deref(), Some("acct-1:2"));
+        assert_eq!(out.journal[1].payload, text.as_bytes());
+        assert_eq!(out.journal[1].payload_codec, "text");
+        assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+        fold(&mut cell, &out);
+        assert!(cell.pending_calls.is_empty());
+        assert!(cell.state.answers.is_empty());
+        let again = step::<Tally>(&id(), &cell, llm_result("acct-1:2", text));
+        assert_eq!(kinds(&again), [Kind::DuplicateResultIgnored]);
+        out
+    }
+
+    #[test]
+    fn rejected_llm_result_is_recorded_and_resolves_the_call() {
+        let out = assert_result_rejected_by_agent_resolves_the_call("refuse");
+        assert_eq!(out.journal[2].payload, b"result refused by tally");
+    }
+
+    #[test]
+    fn panic_on_llm_result_is_recorded_and_resolves_the_call() {
+        let out = with_boom_silenced(|| assert_result_rejected_by_agent_resolves_the_call("boom"));
+        let detail = String::from_utf8(out.journal[2].payload.clone()).unwrap();
+        assert!(detail.contains(BOOM), "{detail}");
+    }
+
     #[test]
     fn command_with_call_id_header_does_not_record_it() {
         let cell = AgentCell::<Tally>::default();
@@ -1201,7 +1300,10 @@ mod tests {
             model: "fake".into(),
             prompt: "hi".into(),
         };
-        assert_eq!(cell.pending_calls[&CallId::from("acct-1:2")], request);
+        assert_eq!(
+            cell.pending_calls[&CallId::from("acct-1:2")],
+            PendingCall::Llm(request)
+        );
     }
 
     #[test]

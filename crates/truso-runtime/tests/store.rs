@@ -335,6 +335,7 @@ async fn assert_agent_store_matches_journal<A: Agent>(
                 "state": cell.state,
                 "next_seq": cell.next_seq,
                 "pending_calls": cell.pending_calls,
+                "unknown_calls": cell.unknown_calls,
             });
             (format!("c/{agent}").into_bytes(), value)
         })

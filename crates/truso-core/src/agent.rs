@@ -74,6 +74,15 @@ pub struct LlmRequest {
     pub prompt: String,
 }
 
+/// A request to call a tool.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolRequest {
+    /// Name of the tool, as registered with the runtime.
+    pub tool: String,
+    /// Arguments, as JSON.
+    pub args: serde_json::Value,
+}
+
 /// The result of an LLM call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmResult {

@@ -32,6 +32,7 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::ToolRequest;
     use proptest::collection::vec;
     use proptest::prelude::*;
 
@@ -145,6 +146,34 @@ mod tests {
         }
     }
 
+    /// Wire bytes of [`golden_tool_intent_envelope`]: a tool intent, with a
+    /// JSON `ToolRequest` payload.
+    const GOLDEN_TOOL_INTENT_HEX: &str = concat!(
+        "080112076167656e742d31182c200a2a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d4093080d095ffbc314a257b22746f6f6c223a22726566756e64",
+        "222c2261726773223a7b22616d6f756e74223a357d7d52046a736f6e6a0a6167",
+        "656e742d313a3434",
+    );
+
+    fn golden_tool_intent_envelope() -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq: 44,
+            kind: Kind::ToolIntent as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_236,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            payload: br#"{"tool":"refund","args":{"amount":5}}"#.to_vec(),
+            payload_codec: "json".into(),
+            call_id: Some("agent-1:44".into()),
+            ..Default::default()
+        }
+    }
+
     fn from_hex(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
@@ -185,6 +214,26 @@ mod tests {
     }
 
     #[test]
+    fn golden_tool_intent_bytes_round_trip() {
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_TOOL_INTENT_HEX)).unwrap();
+        assert_eq!(decoded, golden_tool_intent_envelope());
+        assert_eq!(decoded.kind(), Kind::ToolIntent);
+        assert_eq!(decoded.call_id.as_deref(), Some("agent-1:44"));
+        let request: ToolRequest = serde_json::from_slice(&decoded.payload).unwrap();
+        assert_eq!(
+            request,
+            ToolRequest {
+                tool: "refund".into(),
+                args: serde_json::json!({ "amount": 5 }),
+            }
+        );
+        assert_eq!(
+            to_hex(&golden_tool_intent_envelope().encode_to_vec()),
+            GOLDEN_TOOL_INTENT_HEX
+        );
+    }
+
+    #[test]
     fn kind_wire_values_are_pinned() {
         assert_eq!(Kind::Unspecified as i32, 0);
         assert_eq!(Kind::InputReceived as i32, 1);
@@ -196,6 +245,13 @@ mod tests {
         assert_eq!(Kind::OutputEmitted as i32, 7);
         assert_eq!(Kind::ResultRejected as i32, 8);
         assert_eq!(Kind::LlmFailed as i32, 9);
+        assert_eq!(Kind::ToolIntent as i32, 10);
+        assert_eq!(Kind::ToolResult as i32, 11);
+        assert_eq!(Kind::ToolFailed as i32, 12);
+        assert_eq!(Kind::ToolUnknown as i32, 13);
+        assert_eq!(Kind::ToolRejected as i32, 14);
+        assert_eq!(Kind::LateResult as i32, 15);
+        assert_eq!(Kind::ToolRetry as i32, 16);
     }
 
     #[test]

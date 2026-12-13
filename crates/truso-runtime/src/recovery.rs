@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
+use truso_core::{Agent, AgentCell, AgentId, EffectRequest, PendingCall};
 use truso_journal::{JournalReader, KafkaConfig};
 
 use crate::RuntimeError;
@@ -79,13 +79,19 @@ fn pending_calls<A: Agent>(
     cells
         .iter()
         .flat_map(|(agent_id, cell)| {
-            cell.pending_calls.iter().map(|(call_id, request)| {
-                let effect = EffectRequest::Llm {
-                    call_id: call_id.clone(),
-                    request: request.clone(),
-                };
-                (agent_id.clone(), effect)
-            })
+            cell.pending_calls
+                .iter()
+                .filter_map(|(call_id, pending)| match pending {
+                    PendingCall::Llm(request) => {
+                        let effect = EffectRequest::Llm {
+                            call_id: call_id.clone(),
+                            request: request.clone(),
+                        };
+                        Some((agent_id.clone(), effect))
+                    }
+                    // Tool calls are not folded yet, so none is pending.
+                    PendingCall::Tool { .. } => None,
+                })
         })
         .collect()
 }

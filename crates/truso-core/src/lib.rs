@@ -7,12 +7,12 @@ pub mod envelope;
 pub mod ids;
 pub mod step;
 
-pub use agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult};
+pub use agent::{Agent, Decision, Input, LlmFailure, LlmRequest, LlmResult, ToolRequest};
 pub use codec::{Codec, CodecError, JsonCodec};
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
 pub use step::{
-    AgentCell, EffectRequest, Incoming, IncomingKind, OutputRecord, RejectReason, ReplayError,
-    StepOutput, TEXT_CODEC, apply_journal, step,
+    AgentCell, EffectRequest, Incoming, IncomingKind, OutputRecord, PendingCall, RejectReason,
+    ReplayError, StepOutput, TEXT_CODEC, apply_journal, step,
 };

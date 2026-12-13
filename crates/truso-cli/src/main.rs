@@ -381,6 +381,13 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::OutputEmitted => "OutputEmitted",
         Kind::ResultRejected => "ResultRejected",
         Kind::LlmFailed => "LlmFailed",
+        Kind::ToolIntent => "ToolIntent",
+        Kind::ToolResult => "ToolResult",
+        Kind::ToolFailed => "ToolFailed",
+        Kind::ToolUnknown => "ToolUnknown",
+        Kind::ToolRejected => "ToolRejected",
+        Kind::LateResult => "LateResult",
+        Kind::ToolRetry => "ToolRetry",
     }
 }
 
@@ -426,6 +433,13 @@ mod tests {
             (Kind::OutputEmitted, "OutputEmitted"),
             (Kind::ResultRejected, "ResultRejected"),
             (Kind::LlmFailed, "LlmFailed"),
+            (Kind::ToolIntent, "ToolIntent"),
+            (Kind::ToolResult, "ToolResult"),
+            (Kind::ToolFailed, "ToolFailed"),
+            (Kind::ToolUnknown, "ToolUnknown"),
+            (Kind::ToolRejected, "ToolRejected"),
+            (Kind::LateResult, "LateResult"),
+            (Kind::ToolRetry, "ToolRetry"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {

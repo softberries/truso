@@ -32,7 +32,9 @@ message Envelope {
   optional string call_id = 13;
   // Why a record was rejected or a call failed: on `InputRejected`
   // (`unknown_codec`, `unknown_kind`, `decode_failed`, `agent`), on
-  // `ResultRejected` (`unknown_call`) and on `LlmFailed` (the provider's error).
+  // `ResultRejected` (`unknown_call`), on `LlmFailed` (the provider's error),
+  // on `ToolFailed`, `ToolUnknown` and `ToolRejected` (why), and on a
+  // `LateResult` that is a failure (the tool's error).
   optional string reason = 14;
 }
 
@@ -78,4 +80,18 @@ enum Kind {
   KIND_RESULT_REJECTED = 8;
   // An LLM call ended without a result.
   KIND_LLM_FAILED = 9;
+  // Intent to call a tool, recorded before the call.
+  KIND_TOOL_INTENT = 10;
+  // Result of a tool call.
+  KIND_TOOL_RESULT = 11;
+  // A tool call ended without a result.
+  KIND_TOOL_FAILED = 12;
+  // Whether a tool call ran is not known; it is not called again.
+  KIND_TOOL_UNKNOWN = 13;
+  // A tool call was refused before it ran.
+  KIND_TOOL_REJECTED = 14;
+  // The outcome of a tool call recorded as unknown arrived after all.
+  KIND_LATE_RESULT = 15;
+  // A tool call is ordered to run again.
+  KIND_TOOL_RETRY = 16;
 }

@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, Envelope, Incoming, IncomingKind, JsonCodec,
-    LlmRequest, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
+    LlmRequest, PendingCall, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
@@ -139,7 +139,10 @@ impl<A: Agent> AgentHarness<A> {
         self.cell
             .pending_calls
             .iter()
-            .map(|(call_id, request)| (call_id.clone(), request.clone()))
+            .filter_map(|(call_id, pending)| match pending {
+                PendingCall::Llm(request) => Some((call_id.clone(), request.clone())),
+                PendingCall::Tool { .. } => None,
+            })
             .collect()
     }
 
@@ -165,6 +168,10 @@ impl<A: Agent> AgentHarness<A> {
         assert_eq!(
             replayed.pending_calls, self.cell.pending_calls,
             "replayed pending calls differ"
+        );
+        assert_eq!(
+            replayed.unknown_calls, self.cell.unknown_calls,
+            "replayed unknown calls differ"
         );
     }
 
