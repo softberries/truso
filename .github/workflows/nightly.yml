@@ -33,7 +33,7 @@ jobs:
   # with the memory store, on Kafka 4.4.0 with the RocksDB store (built only
   # with the `rocksdb` feature), and on Kafka 4.4.0 with the memory store and
   # batching off (TRUSO_BATCH=1:0), so kill9.rs's one-output-per-transaction
-  # assertion runs.
+  # assertion runs, and the tool tests (tools.rs) run unbatched too.
   chaos:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -43,7 +43,7 @@ jobs:
         include:
           - { broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "", batch: "", tests: "" }
           - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "", tests: "" }
-          - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie" }
+          - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie --test tools" }
     env:
       TRUSO_TEST_BROKER: ${{ matrix.broker }}
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
