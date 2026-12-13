@@ -29,10 +29,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, kafka, last_values,
-    store,
+    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, kafka, store,
 };
 use counter::{Cmd, Output};
+use counter_values::last_values;
 use rng::Rng;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -40,6 +40,7 @@ use truso_journal::{KafkaConfig, OutputTail, ensure_topics, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
+mod counter_values;
 mod rng;
 
 /// Partitions of both agent types' topics.

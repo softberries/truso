@@ -8,14 +8,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka,
-    last_values, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, store,
 };
 use counter::Cmd;
+use counter_values::last_values;
 use truso_journal::ensure_topics;
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
+mod counter_values;
 
 const AGENTS: usize = 20;
 const PARTITIONS: i32 = 4;

@@ -1,5 +1,6 @@
 //! A Truso node for the chaos tests: runs the counter and echo-LLM agents,
-//! with a fake LLM and the runtime's fail points compiled in, until Ctrl-C.
+//! with a fake LLM and the runtime's fail points compiled in, and the tool
+//! agent with three HTTP tools if given a tool URL, until Ctrl-C.
 //!
 //! Reads the Kafka connection from `TRUSO_KAFKA_BOOTSTRAP`, the partition
 //! count from `TRUSO_PARTITIONS` (required) and the agent type names from
@@ -20,17 +21,26 @@
 //! before that; the chaos tests shorten it so that each restart is quick.
 //! librdkafka applies it to every client and warns that producers ignore it.
 //!
+//! `TRUSO_TOOL_URL` (a base URL) also registers the HTTP tools `idem`
+//! (idempotent), `amo` (at most once) and `query` (queryable), which post to
+//! `<url>/<name>` (`query` asks its status at `<url>/query/status`), each
+//! with the timeout `TRUSO_TOOL_TIMEOUT_MS` (default 2 000), and the tool
+//! agent, allowed all three, under the name `TRUSO_TOOL_AGENT_NAME` (default
+//! `tool-agent`).
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets the producers' transaction timeout
 //! (librdkafka's default is 60 s): how long the broker lets a transaction stay
 //! open before it aborts it, which by itself fences a stalled writer.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use counter::Counter;
 use echo_llm::EchoLlm;
+use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
 use truso_journal::KafkaConfig;
@@ -66,6 +76,15 @@ struct Args {
     /// library default `64:5` if unset, `1:0` for one command per transaction.
     #[arg(long, env = "TRUSO_BATCH")]
     batch: Option<BatchOptions>,
+    /// Base URL of the HTTP tools; without one, no tool and no tool agent.
+    #[arg(long, env = "TRUSO_TOOL_URL")]
+    tool_url: Option<String>,
+    /// Timeout of every tool call, in milliseconds.
+    #[arg(long, env = "TRUSO_TOOL_TIMEOUT_MS", default_value_t = 2_000)]
+    tool_timeout_ms: u64,
+    /// Agent type name of the tool agent.
+    #[arg(long, env = "TRUSO_TOOL_AGENT_NAME", default_value = "tool-agent")]
+    tool_agent_name: String,
 }
 
 #[tokio::main]
@@ -110,6 +129,17 @@ async fn main() -> anyhow::Result<()> {
                 .name(args.echo_llm_name)
                 .batch(batch),
         );
+    if let Some(url) = &args.tool_url {
+        for tool in http_tools(url, Duration::from_millis(args.tool_timeout_ms))? {
+            builder = builder.tool(Arc::new(tool));
+        }
+        builder = builder.register::<ToolAgent>(
+            AgentOptions::new(args.partitions)
+                .name(args.tool_agent_name)
+                .batch(batch)
+                .tools(TOOLS.map(|(name, _)| name)),
+        );
+    }
     if let Some(store) = args.store {
         builder = builder.store(store);
     }

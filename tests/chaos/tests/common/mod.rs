@@ -1,12 +1,10 @@
 //! Helpers shared by the chaos test files: the Kafka fixture, an output
-//! counter, readers of committed counter outputs, node log fields and checks
-//! that a disk state store was used and trusted.
+//! counter, a reader of committed outputs, node log fields and checks that a
+//! disk state store was used and trusted.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use counter::Output;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
 use truso_journal::{JournalReader, KafkaConfig, OutputMessage, OutputTail};
@@ -79,19 +77,6 @@ pub async fn all_outputs(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec<
         all.extend(JournalReader::read_outputs(cfg, name, p).await.unwrap());
     }
     all
-}
-
-/// Each counter agent's last value (the output with the highest seq).
-pub fn last_values(outs: &[OutputMessage]) -> BTreeMap<String, i64> {
-    let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
-    for o in outs {
-        let value = serde_json::from_slice::<Output>(&o.payload).unwrap().value;
-        let e = last.entry(o.agent_id.clone()).or_insert((0, 0));
-        if o.seq > e.0 {
-            *e = (o.seq, value);
-        }
-    }
-    last.into_iter().map(|(a, (_, v))| (a, v)).collect()
 }
 
 /// The state store the nodes use: `TRUSO_STORE` if set, else `default`.
