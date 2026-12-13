@@ -37,8 +37,18 @@
 //! `Queryable` is a stray order: the tool is not called and `tool_failed`
 //! with reason `retry_not_supported` is sent.
 //!
-//! A call found pending at recovery ([`Origin::Recovered`]) is run again if
-//! its tool is `Idempotent`; any other is left pending.
+//! A call found pending when the partition was opened ([`Origin::Recovered`])
+//! and not running in this process is never run again unless its tool is
+//! `Idempotent`:
+//!
+//! | Semantics | Action |
+//! |---|---|
+//! | `Idempotent` | run as a call ordered by a commit |
+//! | `AtMostOnce` | `tool_unknown` with reason `owner_changed`; the tool is not called |
+//! | `Queryable` | wait until the open + [`START_WINDOW`] + the tool's timeout + [`RECOVERY_MARGIN`], then ask its status as above (`tool_retry` if not done); the tool is not called |
+//!
+//! A `tool_retry` orders a run as a call ordered by the commit of its
+//! `ToolRetry` record, inside a fresh start window.
 //!
 //! A result whose JSON encoding is larger than the client's record limit
 //! minus room for the envelope is sent as `tool_failed`. Every reason sent
@@ -70,6 +80,10 @@ pub(crate) const TOOL_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// How long after the commit that orders it a `Queryable` call may start,
 /// on this process's monotonic clock (decision 034).
 pub(crate) const START_WINDOW: Duration = Duration::from_secs(2);
+/// Waited, after the start window and the tool's timeout, before a new owner
+/// asks the status of a `Queryable` call found pending when it opened the
+/// partition (decision 034).
+pub(crate) const RECOVERY_MARGIN: Duration = Duration::from_secs(1);
 /// The most bytes of a reason sent with an outcome; a longer one is cut
 /// ([`truncate_reason`]), so an outcome is never too large for its reason.
 pub(crate) const MAX_OUTCOME_REASON: usize = 2048;
@@ -77,6 +91,9 @@ pub(crate) const MAX_OUTCOME_REASON: usize = 2048;
 /// `Queryable`: only `Queryable` calls are ever ordered to run again, so the
 /// order is a stray, and running the call again could repeat its effect.
 const RETRY_NOT_SUPPORTED: &str = "retry_not_supported";
+/// Reason of the `tool_unknown` sent for an `AtMostOnce` call found pending
+/// at takeover: it may have run under the previous owner.
+const OWNER_CHANGED: &str = "owner_changed";
 /// The client's `message.max.bytes` if not overridden (librdkafka's default).
 const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 /// Room left in a record for the envelope around a tool result.
@@ -163,11 +180,20 @@ pub(crate) async fn execute<S: OutcomeSink>(
     claim: InFlightGuard,
 ) {
     let outcome = match (origin, tool.semantics()) {
+        // Found pending: it may have run under the old owner, so it is not
+        // run again (decision 034).
+        (Origin::Recovered { .. }, Semantics::AtMostOnce) => {
+            tracing::warn!(
+                "at-most-once tool call found pending at takeover; its outcome is unknown, not called"
+            );
+            Outcome::Unknown(OWNER_CHANGED.to_owned())
+        }
+        (Origin::Recovered { opened_at }, Semantics::Queryable) => {
+            recover_queryable(exec.clock.as_ref(), tool, call, opened_at).await
+        }
         // Only a `Queryable` call is ever ordered to run again (by the
         // status procedure); a `ToolRetry` of any other is a stray order.
-        (Origin::Committed { .. }, semantics)
-            if retries > 0 && semantics != Semantics::Queryable =>
-        {
+        (_, semantics) if retries > 0 && semantics != Semantics::Queryable => {
             tracing::warn!(
                 retries,
                 ?semantics,
@@ -178,19 +204,9 @@ pub(crate) async fn execute<S: OutcomeSink>(
         (Origin::Committed { at }, Semantics::Queryable) => {
             run_queryable(exec.clock.as_ref(), tool, call, at).await
         }
-        (Origin::Committed { .. }, semantics)
+        (Origin::Committed { .. }, semantics @ (Semantics::Idempotent | Semantics::AtMostOnce))
         | (Origin::Recovered { .. }, semantics @ Semantics::Idempotent) => {
             run_with_retries(tool, call, semantics).await
-        }
-        (Origin::Recovered { opened_at }, semantics) => {
-            // Recovery of `AtMostOnce` and `Queryable` calls is not
-            // implemented yet: the call stays pending.
-            tracing::debug!(
-                ?semantics,
-                opened_at_ms = opened_at.as_millis(),
-                "recovered non-idempotent tool call left pending"
-            );
-            return;
         }
     };
     let mut retry = None;
@@ -346,6 +362,30 @@ async fn run_queryable(
         }
     }
     status_procedure(tool, call).await
+}
+
+/// Resolves a call of a `Queryable` tool found pending by the open that
+/// finished at `opened_at`, without calling the tool: waits until
+/// `opened_at` + [`START_WINDOW`] + the tool's timeout + [`RECOVERY_MARGIN`]
+/// on the monotonic clock, when any call the previous owner may have started
+/// has ended, then asks its status.
+async fn recover_queryable(
+    clock: &dyn Clock,
+    tool: &dyn Tool,
+    call: &ToolCall,
+    opened_at: Duration,
+) -> Outcome {
+    let deadline = opened_at
+        .saturating_add(START_WINDOW)
+        .saturating_add(tool.timeout())
+        .saturating_add(RECOVERY_MARGIN);
+    let wait = deadline.saturating_sub(clock.monotonic());
+    tracing::info!(
+        wait_ms = wait.as_millis(),
+        "queryable tool call found pending at takeover; asking its status after the wait"
+    );
+    tokio::time::sleep(wait).await;
+    ask_status(tool, call).await
 }
 
 /// Calls the tool once, under its timeout. A timeout (the call's future is
@@ -867,6 +907,13 @@ mod tests {
             }
         }
 
+        /// The origin of a call found pending by an open that finishes now.
+        fn recovered(&self) -> Origin {
+            Origin::Recovered {
+                opened_at: self.clock.monotonic(),
+            }
+        }
+
         /// Dispatches call `call_id` of `tool` with `args`, from its intent.
         fn call(&mut self, call_id: &str, tool: &str, args: Value, origin: Origin) {
             self.call_retried(call_id, tool, args, 0, origin);
@@ -909,7 +956,12 @@ mod tests {
 
         /// Asserts that nothing is sent within [`WAIT`].
         async fn assert_silent(&mut self) {
-            let next = tokio::time::timeout(WAIT, self.attempts.recv()).await;
+            self.assert_silent_for(WAIT).await;
+        }
+
+        /// Asserts that nothing is sent within `d`.
+        async fn assert_silent_for(&mut self, d: Duration) {
+            let next = tokio::time::timeout(d, self.attempts.recv()).await;
             assert!(next.is_err(), "unexpected send: {next:?}");
         }
     }
@@ -1062,18 +1114,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn recovered_idempotent_call_is_run() {
-        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(json!(2))]));
-        let mut f = fixture(&[&tool]);
-        let origin = Origin::Recovered {
-            opened_at: f.clock.monotonic(),
-        };
-        f.call(CALL, "t", json!({}), origin);
-        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
-        assert_eq!(tool.call_count(), 1);
-    }
-
     // ---- AtMostOnce ------------------------------------------------------
 
     #[tokio::test(start_paused = true)]
@@ -1148,22 +1188,6 @@ mod tests {
         // Given up: no further send, no further call; the call stays pending.
         f.assert_silent().await;
         assert_eq!(tool.call_count(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovered_at_most_once_and_queryable_calls_are_left_pending() {
-        for semantics in [Semantics::AtMostOnce, Semantics::Queryable] {
-            let tool =
-                Arc::new(Scripted::new("t", semantics).statuses([ToolStatus::Done(Ok(json!(1)))]));
-            let mut f = fixture(&[&tool]);
-            let origin = Origin::Recovered {
-                opened_at: f.clock.monotonic(),
-            };
-            f.call(CALL, "t", json!({}), origin);
-            f.assert_silent().await;
-            assert_eq!(tool.call_count(), 0, "{semantics:?}");
-            assert!(tool.asked().is_empty(), "{semantics:?}");
-        }
     }
 
     // ---- Queryable -------------------------------------------------------
@@ -1372,6 +1396,17 @@ mod tests {
             f.assert_silent().await;
             assert_eq!(tool.call_count(), 0, "{semantics:?}");
         }
+        // Found pending at takeover, an `Idempotent` call is run as one
+        // ordered by a commit: refused too.
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent));
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call_retried(CALL, "t", json!({}), 1, origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert_eq!(a.reason(), "retry_not_supported");
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 0);
         // A `Queryable` call ordered to run again is run.
         let tool = Arc::new(Scripted::new("t", Semantics::Queryable));
         let mut f = fixture(&[&tool]);
@@ -1492,6 +1527,273 @@ mod tests {
         assert_eq!(tool.call_count(), 2);
         proceed.notify_one();
         assert_sent(&f.next().await, headers::KIND_TOOL_RETRY);
+    }
+
+    // ---- Found pending at recovery ---------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_at_most_once_is_marked_unknown_and_never_called() {
+        for retries in [0, 1] {
+            let tool = Arc::new(
+                Scripted::new("t", Semantics::AtMostOnce)
+                    .statuses([ToolStatus::Done(Ok(json!(1)))]),
+            );
+            let mut f = fixture(&[&tool]);
+            let origin = f.recovered();
+            let started = tokio::time::Instant::now();
+            f.call_retried(CALL, "t", json!({}), retries, origin);
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
+            assert_eq!(a.reason(), "owner_changed");
+            assert!(a.payload.is_empty());
+            assert_eq!(started.elapsed(), Duration::ZERO, "sent after a wait");
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 0, "retries {retries}");
+            assert!(tool.asked().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_at_most_once_still_running_here_is_left_alone() {
+        let gate = Arc::new(Semaphore::new(0));
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::AtMostOnce)
+                .acts([Act::Wait(Arc::clone(&gate), Ok(json!("paid")))]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        called(&tool, 1).await;
+        // The partition is lost and opened again by this node; the call runs on.
+        f.d.cancel_partition(P).await;
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        // Less than the tool's timeout: the running call must not time out.
+        f.assert_silent_for(Duration::from_secs(10)).await;
+        gate.add_permits(1);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!("paid"));
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_still_running_here_is_left_alone() {
+        let gate = Arc::new(Semaphore::new(0));
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([Act::Wait(Arc::clone(&gate), Ok(json!("booked")))])
+                .statuses([ToolStatus::NotDone]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        called(&tool, 1).await;
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        // Less than the tool's timeout: the running call must not time out.
+        f.assert_silent_for(Duration::from_secs(10)).await;
+        gate.add_permits(1);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!("booked"));
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 1);
+        assert!(tool.asked().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_waits_before_asking_status() {
+        let timeout = Duration::from_secs(1);
+        let wait = START_WINDOW + timeout + RECOVERY_MARGIN;
+        assert_eq!(wait, Duration::from_secs(4));
+        // Dispatched as the open finishes, and 1.5 s after it: the wait runs
+        // from the open, not from the dispatch.
+        for late in [Duration::ZERO, Duration::from_millis(1_500)] {
+            let tool = Arc::new(
+                Scripted::new("t", Semantics::Queryable)
+                    .timeout(timeout)
+                    .statuses([ToolStatus::Done(Ok(json!("found")))]),
+            );
+            let other = Arc::new(Scripted::new("o", Semantics::Idempotent));
+            let mut f = fixture(&[&tool, &other]);
+            let opened = tokio::time::Instant::now();
+            let origin = f.recovered();
+            tokio::time::advance(late).await;
+            f.call(CALL, "t", json!({}), origin);
+            // Another call is handled meanwhile.
+            let now = f.now();
+            f.call("a:4", "o", json!({}), now);
+            let a = f.next().await;
+            assert_eq!(a.kind(), headers::KIND_TOOL_RESULT);
+            assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+            assert_eq!(opened.elapsed(), late);
+            // Nothing asked, nothing sent before the deadline.
+            let before = wait - late - Duration::from_millis(1);
+            let early = tokio::time::timeout(before, f.attempts.recv()).await;
+            assert!(early.is_err(), "sent before the deadline: {early:?}");
+            assert!(tool.asked().is_empty(), "asked before the deadline");
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_RESULT);
+            assert_eq!(a.value(), json!("found"));
+            let asked = tool.asked();
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0].1 - opened, wait, "dispatched {late:?} late");
+            assert_eq!(asked[0].0.idempotency_key(), CALL);
+            assert_eq!(tool.call_count(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_past_its_deadline_is_asked_at_once() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .timeout(Duration::from_secs(1))
+                .statuses([ToolStatus::Done(Ok(json!("found")))]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let started = tokio::time::Instant::now();
+        f.call(CALL, "t", json!({}), origin);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        let asked = tool.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1, started);
+        assert_eq!(tool.call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_done_sends_the_result_without_calling() {
+        let cases = [
+            (
+                ToolStatus::Done(Ok(json!({"id": 9}))),
+                headers::KIND_TOOL_RESULT,
+                None,
+            ),
+            (
+                ToolStatus::Done(Err("declined".into())),
+                headers::KIND_TOOL_FAILED,
+                Some("declined"),
+            ),
+        ];
+        for (status, kind, reason) in cases {
+            let tool = Arc::new(Scripted::new("t", Semantics::Queryable).statuses([status]));
+            let mut f = fixture(&[&tool]);
+            let origin = f.recovered();
+            f.call(CALL, "t", json!({}), origin);
+            let a = f.next().await;
+            assert_sent(&a, kind);
+            assert_eq!(a.header(headers::REASON), reason);
+            if reason.is_none() {
+                assert_eq!(a.value(), json!({"id": 9}));
+            }
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 0, "{kind}");
+            assert_eq!(tool.asked().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_unknown_to_the_end_sends_tool_unknown() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .statuses((0..MAX_TOOL_ATTEMPTS).map(|i| ToolStatus::Unknown(format!("u{i}")))),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
+        assert_eq!(a.reason(), "u4");
+        f.assert_silent().await;
+        assert_eq!(tool.call_count(), 0);
+        assert_eq!(tool.asked().len(), MAX_TOOL_ATTEMPTS as usize);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_not_done_sends_tool_retry() {
+        // Retries so far, and the retry the `tool_retry` orders.
+        for (retries, ordered) in [(0, "1"), (2, "3")] {
+            let tool =
+                Arc::new(Scripted::new("t", Semantics::Queryable).statuses([ToolStatus::NotDone]));
+            let mut f = fixture(&[&tool]);
+            let origin = f.recovered();
+            f.call_retried(CALL, "t", json!({}), retries, origin);
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_RETRY);
+            assert!(a.payload.is_empty());
+            assert_eq!(a.header(headers::REASON), None);
+            assert_eq!(a.header(headers::RETRY), Some(ordered));
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 0, "retries {retries}");
+            assert_eq!(tool.asked().len(), 1);
+            // The `ToolRetry` record orders a run inside a fresh window.
+            let now = f.now();
+            f.call_retried(CALL, "t", json!({}), retries + 1, now);
+            assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+            assert_eq!(tool.call_count(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_queryable_wait_is_cancelled_with_its_partition() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable).statuses([ToolStatus::Done(Ok(json!(1)))]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        f.d.cancel_partition(P).await;
+        f.assert_silent().await;
+        assert!(tool.asked().is_empty());
+        assert_eq!(tool.call_count(), 0);
+        // Free to be recovered again.
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        assert_eq!(tool.asked().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_idempotent_is_executed_with_the_same_key() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Idempotent).acts([not_executed(), ok(json!(2))]),
+        );
+        let mut f = fixture(&[&tool]);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({"n": 1}), origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!(2));
+        f.assert_silent().await;
+        let calls = tool.calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert_eq!(call.idempotency_key(), CALL);
+            assert_eq!(call.args, json!({"n": 1}));
+        }
+        assert!(tool.asked().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_call_failing_the_check_is_rejected_and_never_called() {
+        for semantics in ALL {
+            let tool = Arc::new(Scripted::new("t", semantics));
+            let opts = Options {
+                allowed: AllowList::Only(["other".to_owned()].into()),
+                ..Options::default()
+            };
+            let mut f = fixture_with(&[&tool], opts);
+            let origin = f.recovered();
+            f.call(CALL, "t", json!({}), origin);
+            let a = f.next().await;
+            assert_sent(&a, headers::KIND_TOOL_REJECTED);
+            assert_eq!(a.reason(), "tool_not_allowed: t");
+            f.assert_silent().await;
+            assert_eq!(tool.call_count(), 0, "{semantics:?}");
+            assert!(tool.asked().is_empty());
+        }
     }
 
     // ---- Every call ------------------------------------------------------

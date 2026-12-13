@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
@@ -962,6 +962,14 @@ impl Agent for Caller {
                 });
                 Decision::Accept(vec![Answered { outcome }])
             }
+            Input::LateResult(r) => {
+                let outcome = format!("late {:?}", r.outcome);
+                ctx.emit(&CallerOutput {
+                    call: r.call_id.to_string(),
+                    outcome: outcome.clone(),
+                });
+                Decision::Accept(vec![Answered { outcome }])
+            }
             _ => Decision::Reject("unsupported input".to_owned()),
         }
     }
@@ -1022,9 +1030,21 @@ fn start_caller(
     tools: &[&Arc<Counted>],
     allowed: &[&str],
 ) -> Running {
+    let tools = tools.iter().map(|t| Arc::clone(*t) as Arc<dyn Tool>);
+    start_caller_with(cfg, name, tools, allowed)
+}
+
+/// Starts a node running `Caller` as agent type `name`, with `tools`
+/// registered and only `allowed` on its allow-list.
+fn start_caller_with(
+    cfg: &KafkaConfig,
+    name: &str,
+    tools: impl IntoIterator<Item = Arc<dyn Tool>>,
+    allowed: &[&str],
+) -> Running {
     let mut builder = Node::builder().kafka(cfg.clone());
     for tool in tools {
-        builder = builder.tool(Arc::clone(*tool) as Arc<dyn Tool>);
+        builder = builder.tool(tool);
     }
     let node = builder
         .register::<Caller>(
@@ -1342,5 +1362,252 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
         "the call and its one retry"
     );
     assert_eq!(tool.asked.load(Ordering::SeqCst), 1);
+    assert_history_clean(&cfg, &name).await;
+}
+
+// ---- Pending tool calls at takeover -------------------------------------------
+
+/// What the instances of a [`Takeover`] tool share, across nodes: what the
+/// tool's effect is, as its status function sees it.
+#[derive(Default)]
+struct Effect {
+    /// Calls started, on any node.
+    started: AtomicU32,
+    /// Calls that took effect.
+    done: AtomicU32,
+    /// Status questions asked.
+    asked: AtomicU32,
+    /// The idempotency key of each call started.
+    keys: Mutex<Vec<String>>,
+    /// Notified at each call started.
+    called: Notify,
+}
+
+/// A tool named `t`. The instance of the first node blocks in every call
+/// until the call is dropped; the instance of the second node takes effect
+/// at once. Its status function answers "done" once a call took effect,
+/// "not done" before.
+struct Takeover {
+    semantics: Semantics,
+    timeout: Duration,
+    blocks: bool,
+    /// Calls made through this instance.
+    calls: AtomicU32,
+    effect: Arc<Effect>,
+}
+
+impl Takeover {
+    /// The first node's instance: blocks, and its timeout is long enough
+    /// for the node to be dropped while the call still runs.
+    fn blocking(semantics: Semantics, effect: &Arc<Effect>) -> Arc<Self> {
+        Takeover::new(semantics, Duration::from_secs(120), true, effect)
+    }
+
+    /// The second node's instance: a timeout of 1 s keeps the wait of a
+    /// `Queryable` call found pending short.
+    fn working(semantics: Semantics, effect: &Arc<Effect>) -> Arc<Self> {
+        Takeover::new(semantics, Duration::from_secs(1), false, effect)
+    }
+
+    fn new(
+        semantics: Semantics,
+        timeout: Duration,
+        blocks: bool,
+        effect: &Arc<Effect>,
+    ) -> Arc<Self> {
+        Arc::new(Takeover {
+            semantics,
+            timeout,
+            blocks,
+            calls: AtomicU32::new(0),
+            effect: Arc::clone(effect),
+        })
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Tool for Takeover {
+    fn name(&self) -> &str {
+        "t"
+    }
+
+    fn semantics(&self) -> Semantics {
+        self.semantics
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let effect = &self.effect;
+        effect.started.fetch_add(1, Ordering::SeqCst);
+        effect
+            .keys
+            .lock()
+            .unwrap()
+            .push(call.idempotency_key().to_owned());
+        effect.called.notify_one();
+        let blocks = self.blocks;
+        Box::pin(async move {
+            if blocks {
+                std::future::pending::<()>().await;
+            }
+            let n = effect.done.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(serde_json::json!({ "done": n }))
+        })
+    }
+
+    fn status<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = truso_effects::ToolStatus> + Send + 'a>> {
+        self.effect.asked.fetch_add(1, Ordering::SeqCst);
+        let done = self.effect.done.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if done > 0 {
+                truso_effects::ToolStatus::Done(Ok(serde_json::json!({ "done": done })))
+            } else {
+                truso_effects::ToolStatus::NotDone
+            }
+        })
+    }
+}
+
+/// Runs agent `a1`'s call of tool `t` on a first node whose instance of the
+/// tool blocks, drops that node while the call runs (its intent journaled,
+/// no result), and starts a second node on the same topics with an instance
+/// that works. Returns the second node, both instances and the call's id.
+async fn take_over(
+    cfg: &KafkaConfig,
+    name: &str,
+    client: &CommandClient,
+    semantics: Semantics,
+    effect: &Arc<Effect>,
+) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
+    let first = Takeover::blocking(semantics, effect);
+    let node = start_caller_with(cfg, name, [Arc::clone(&first) as Arc<dyn Tool>], &["t"]);
+    client
+        .send_json("a1", &call_tool("t", serde_json::json!({"n": 1})))
+        .await;
+    timeout(T, effect.called.notified())
+        .await
+        .expect("the first node never called the tool");
+    stop(node).await;
+    let j = journal_for(cfg, name, "a1").await;
+    assert_eq!(kinds(&j), [Kind::InputReceived, Kind::ToolIntent]);
+    let call_id = j[1].call_id.clone().unwrap();
+
+    let second = Takeover::working(semantics, effect);
+    let node = start_caller_with(cfg, name, [Arc::clone(&second) as Arc<dyn Tool>], &["t"]);
+    (node, first, second, call_id)
+}
+
+#[tokio::test]
+async fn idempotent_call_runs_again_after_takeover() {
+    let (cfg, name, client) = setup("takeover-idem").await;
+    let effect = Arc::new(Effect::default());
+    let (node, first, second, call_id) =
+        take_over(&cfg, &name, &client, Semantics::Idempotent, &effect).await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(outs[0].2.outcome, r#"Ok(Object {"done": Number(1)})"#);
+    stop(node).await;
+
+    assert_eq!((first.calls(), second.calls()), (1, 1));
+    assert_eq!(effect.done.load(Ordering::SeqCst), 1);
+    let keys = effect.keys.lock().unwrap().clone();
+    assert_eq!(keys, [call_id.clone(), call_id], "not the same key");
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(count_kind(&j, Kind::ToolResult), 1);
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn at_most_once_call_is_unknown_after_takeover() {
+    let (cfg, name, client) = setup("takeover-amo").await;
+    let effect = Arc::new(Effect::default());
+    let (node, first, second, call_id) =
+        take_over(&cfg, &name, &client, Semantics::AtMostOnce, &effect).await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(outs[0].2.outcome, r#"Unknown("owner_changed")"#);
+    // Nothing more follows.
+    let outs = client
+        .outputs::<CallerOutput>(2, Duration::from_secs(5))
+        .await;
+    assert_eq!(outs.len(), 1);
+    stop(node).await;
+
+    assert!(effect.started.load(Ordering::SeqCst) <= 1);
+    assert_eq!(second.calls(), 0, "the new owner called the tool");
+    assert_eq!(first.calls(), 1);
+    assert_eq!(effect.asked.load(Ordering::SeqCst), 0);
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(count_kind(&j, Kind::ToolUnknown), 1);
+    let unknown = j.iter().find(|e| e.kind() == Kind::ToolUnknown).unwrap();
+    assert_eq!(unknown.reason.as_deref(), Some("owner_changed"));
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn queryable_call_not_done_is_retried_once_after_takeover() {
+    let (cfg, name, client) = setup("takeover-query").await;
+    let effect = Arc::new(Effect::default());
+    let (node, first, second, call_id) =
+        take_over(&cfg, &name, &client, Semantics::Queryable, &effect).await;
+    let outs = client.outputs::<CallerOutput>(1, T).await;
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0].2.call, call_id);
+    assert_eq!(outs[0].2.outcome, r#"Ok(Object {"done": Number(1)})"#);
+    stop(node).await;
+
+    assert_eq!(effect.done.load(Ordering::SeqCst), 1, "the effect twice");
+    // The dropped call, and the run the `tool_retry` ordered.
+    assert_eq!((first.calls(), second.calls()), (1, 1));
+    assert_eq!(effect.asked.load(Ordering::SeqCst), 1);
+    let j = journal_for(&cfg, &name, "a1").await;
+    assert_eq!(count_kind(&j, Kind::ToolRetry), 1);
+    assert_eq!(count_kind(&j, Kind::ToolResult), 1);
+    assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 0);
+    assert_history_clean(&cfg, &name).await;
+}
+
+#[tokio::test]
+async fn late_result_after_unknown_reaches_handle() {
+    let (cfg, name, client) = setup("takeover-late").await;
+    let effect = Arc::new(Effect::default());
+    let (node, _first, second, call_id) =
+        take_over(&cfg, &name, &client, Semantics::AtMostOnce, &effect).await;
+    await_journal_kind(&cfg, &name, "a1", Kind::ToolUnknown, 1).await;
+
+    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("paid")).await;
+    let outs = client.outputs::<CallerOutput>(2, T).await;
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[1].2.call, call_id);
+    assert_eq!(outs[1].2.outcome, r#"late Ok(String("paid"))"#);
+
+    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("again")).await;
+    let j = await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    assert_eq!(count_kind(&j, Kind::LateResult), 1);
+    let outs = client
+        .outputs::<CallerOutput>(3, Duration::from_secs(5))
+        .await;
+    assert_eq!(outs.len(), 2, "handle saw the second result");
+    stop(node).await;
+    assert_eq!(second.calls(), 0);
     assert_history_clean(&cfg, &name).await;
 }
