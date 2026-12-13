@@ -465,16 +465,22 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         };
 
         failpoint::hit("before_txn_begin");
-        let (info, committed_at) =
-            match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
-                Ok(info) => (info, cfg.clock.monotonic()),
-                Err(JournalError::Fenced) => {
-                    self.mark_fenced(p).await;
-                    return Ok(Outcome::Committed);
-                }
-                Err(JournalError::RecordTooLarge) => return Ok(Outcome::TooLarge),
-                Err(e) => return Err(e.into()),
-            };
+        // Read before the commit is issued, so it is no later than the
+        // broker's commit: the start window of a `Queryable` call ordered
+        // by this commit counts from here (decision 034). A new owner's
+        // open is only known to follow the broker's commit, so a reading
+        // taken after the commit returned could open a window that a slow
+        // commit has already outlasted.
+        let ordered_at = cfg.clock.monotonic();
+        let info = match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
+            Ok(info) => info,
+            Err(JournalError::Fenced) => {
+                self.mark_fenced(p).await;
+                return Ok(Outcome::Committed);
+            }
+            Err(JournalError::RecordTooLarge) => return Ok(Outcome::TooLarge),
+            Err(e) => return Err(e.into()),
+        };
         failpoint::hit("after_commit_before_apply");
 
         for item in &items {
@@ -498,7 +504,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         for item in items {
             if let Item::Step { agent_id, out } = item {
                 for effect in out.effects {
-                    let origin = Origin::Committed { at: committed_at };
+                    let origin = Origin::Committed { at: ordered_at };
                     self.hand_off(&agent_id, p, effect, origin);
                 }
             }
@@ -968,6 +974,9 @@ mod tests {
         log: Arc<Mutex<WriterLog>>,
         commits: Mutex<VecDeque<Result<(), JournalError>>>,
         max_payload: Option<usize>,
+        /// A clock every commit moves forward, by this much, before it
+        /// returns: a commit that takes this long.
+        commit_takes: Option<(TestClock, Duration)>,
     }
 
     impl FakeWriter {
@@ -976,6 +985,7 @@ mod tests {
                 log: Arc::default(),
                 commits: Mutex::new(commits.into_iter().collect()),
                 max_payload: None,
+                commit_takes: None,
             }
         }
 
@@ -1027,6 +1037,9 @@ mod tests {
             next_offset: i64,
             _consumer: &(),
         ) -> Result<CommitInfo, JournalError> {
+            if let Some((clock, took)) = &self.commit_takes {
+                clock.advance(*took);
+            }
             self.commits.lock().unwrap().pop_front().unwrap_or(Ok(()))?;
             let mut log = self.log.lock().unwrap();
             log.committed.push(next_offset);
@@ -1061,7 +1074,18 @@ mod tests {
         writer: FakeWriter,
         store: Box<dyn StateStore>,
     ) -> (Runner<Counter, FakeWriter>, i32) {
-        let config = RunnerConfig {
+        let config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        runner_with(config, writer, store)
+    }
+
+    /// The configuration of a runner under test with `clock` and the tools
+    /// `tools`, of which the agent type may call those on `allowed`.
+    fn test_config(clock: Arc<dyn Clock>, tools: ToolRegistry, allowed: AllowList) -> RunnerConfig {
+        RunnerConfig {
             kafka: KafkaConfig {
                 bootstrap_servers: "127.0.0.1:9".into(),
                 overrides: Vec::new(),
@@ -1072,12 +1096,21 @@ mod tests {
             partitions: PARTS,
             batch: BatchOptions::default(),
             slow_handle: Duration::from_millis(50),
-            clock: Arc::new(SystemClock::new()),
+            clock,
             llm: None,
-            tools: ToolRegistry::default(),
-            allowed: AllowList::Only(Default::default()),
+            tools,
+            allowed,
             store: Arc::new(|_: &str, _: i32| Ok(Box::new(MemoryStore::default()))),
-        };
+        }
+    }
+
+    /// A runner of `A` with `config`, owning the partition of agent `a`
+    /// with `writer` and `store`, used as is. Returns it with that partition.
+    fn runner_with<A: Agent>(
+        config: RunnerConfig,
+        writer: FakeWriter,
+        store: Box<dyn StateStore>,
+    ) -> (Runner<A, FakeWriter>, i32) {
         let mut runner = Runner::new(config).unwrap();
         let p = partition_for("a", PARTS);
         runner.parts.insert(
@@ -1085,12 +1118,7 @@ mod tests {
             PartitionState {
                 writer,
                 cells: HashMap::new(),
-                store: BlockingStore::new(PartitionStore::new(
-                    store,
-                    "t",
-                    p,
-                    Counter::SCHEMA_VERSION,
-                )),
+                store: BlockingStore::new(PartitionStore::new(store, "t", p, A::SCHEMA_VERSION)),
             },
         );
         (runner, p)
@@ -1635,5 +1663,114 @@ mod tests {
         assert_eq!(out.journal[0].payload, br#"<unsupported kind "timer">"#);
         assert_eq!(out.journal[0].call_id, None);
         assert!(out.outputs.is_empty());
+    }
+
+    /// An agent that calls the tool [`PROBE`] for every command.
+    struct Caller;
+
+    impl Agent for Caller {
+        const TYPE: &'static str = "caller";
+        type State = ();
+        type Command = ();
+        type Event = ();
+
+        fn handle(
+            _state: &(),
+            _input: truso_core::Input<()>,
+            ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<()> {
+            ctx.call_tool(PROBE, &serde_json::json!({}));
+            truso_core::Decision::Accept(vec![()])
+        }
+
+        fn apply(_state: &mut (), _event: &()) {}
+    }
+
+    /// Name of the [`Probe`] tool.
+    const PROBE: &str = "probe";
+
+    /// A `Queryable` tool that counts its calls and its status questions,
+    /// notifying `touched` on each; every status answer is `Done`.
+    #[derive(Default)]
+    struct Probe {
+        calls: std::sync::atomic::AtomicU32,
+        asked: std::sync::atomic::AtomicU32,
+        touched: tokio::sync::Notify,
+    }
+
+    impl truso_effects::Tool for Probe {
+        fn name(&self) -> &str {
+            PROBE
+        }
+
+        fn semantics(&self) -> truso_effects::Semantics {
+            truso_effects::Semantics::Queryable
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn timeout(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        fn call<'a>(
+            &'a self,
+            _call: &'a truso_effects::ToolCall,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<serde_json::Value, truso_effects::ToolError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.touched.notify_one();
+            Box::pin(std::future::ready(Ok(serde_json::Value::Null)))
+        }
+
+        fn status<'a>(
+            &'a self,
+            _call: &'a truso_effects::ToolCall,
+        ) -> std::pin::Pin<Box<dyn Future<Output = truso_effects::ToolStatus> + Send + 'a>>
+        {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.touched.notify_one();
+            Box::pin(std::future::ready(truso_effects::ToolStatus::Done(Ok(
+                serde_json::Value::Null,
+            ))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queryable_call_is_not_started_when_its_commit_outlasts_the_start_window() {
+        // The start window counts from before the commit is issued: a new
+        // owner's open is only known to come after the broker's commit, so
+        // a reading taken once the commit has returned could start the call
+        // after a new owner has already found it not done and run it again.
+        let clock = TestClock::default();
+        let probe = Arc::new(Probe::default());
+        let mut tools = ToolRegistry::default();
+        tools
+            .register(Arc::clone(&probe) as Arc<dyn truso_effects::Tool>)
+            .unwrap();
+        let config = test_config(Arc::new(clock.clone()), tools, AllowList::All);
+        let mut writer = FakeWriter::new([]);
+        writer.commit_takes = Some((clock, crate::tools::START_WINDOW));
+        let (mut runner, p) =
+            runner_with::<Caller>(config, writer, Box::new(MemoryStore::default()));
+        let mut rec = record("command", "json");
+        rec.payload = b"null".to_vec();
+        rec.partition = p;
+        rec.offset = 0;
+        runner.process(&(), "t.commands", vec![rec]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3_600), probe.touched.notified())
+            .await
+            .expect("the tool was neither called nor asked its status");
+        let calls = probe.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let asked = probe.asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((calls, asked), (0, 1), "(calls, status questions)");
     }
 }

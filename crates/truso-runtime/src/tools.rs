@@ -21,7 +21,9 @@
 //! | `Queryable` | `tool_result` | `tool_failed` | retry inside the start window, then the status procedure | the status procedure |
 //!
 //! Each call of a `Queryable` tool starts only if less than [`START_WINDOW`]
-//! has passed since the commit, checked immediately before the call. The
+//! has passed since the commit was issued (the clock is read before the
+//! commit, so a slow commit eats into the window), checked immediately
+//! before the call. The
 //! status procedure waits the tool's timeout, so a call that may still be
 //! running has ended, then asks [`Tool::status`] up to [`MAX_TOOL_ATTEMPTS`]
 //! times while it answers `Unknown`: `Done` gives `tool_result` or
@@ -104,10 +106,11 @@ const ENVELOPE_ROOM: usize = 4 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
     /// This process committed the record that orders the call (its
-    /// `ToolIntent` or a `ToolRetry`); `at` is read right after the commit
-    /// returned.
+    /// `ToolIntent` or a `ToolRetry`); `at` is read just before the commit
+    /// is issued, so it is no later than the broker's commit, which a new
+    /// owner's open always follows.
     Committed {
-        /// When the commit returned.
+        /// When the commit was issued.
         at: Duration,
     },
     /// The call was found pending when this process opened the partition;
