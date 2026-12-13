@@ -515,6 +515,33 @@ mod tests {
     }
 
     #[test]
+    fn queryable_http_tool_without_status_url_fails_build() {
+        let build = |tool: truso_effects::HttpTool| {
+            Node::builder()
+                .kafka(kafka())
+                .tool(Arc::new(tool))
+                .register::<Counter>(AgentOptions::new(1))
+                .build()
+        };
+        let tool = || {
+            truso_effects::HttpTool::new(
+                "refund",
+                "http://127.0.0.1:9/refund",
+                Semantics::Queryable,
+                serde_json::json!({}),
+            )
+            .unwrap()
+        };
+        let bare = build(tool());
+        assert!(
+            matches!(&bare, Err(RuntimeError::Config(m)) if m.contains("refund") && m.contains("status URL")),
+            "{:?}",
+            bare.err()
+        );
+        build(tool().status_url("http://127.0.0.1:9/refund/status")).unwrap();
+    }
+
+    #[test]
     fn duplicate_tool_or_bad_schema_fails_build() {
         let twice = Node::builder()
             .kafka(kafka())

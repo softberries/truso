@@ -121,6 +121,13 @@ pub trait Tool: Send + Sync + 'static {
         Duration::from_secs(30)
     }
 
+    /// Checks the tool's own configuration, once, when it is registered
+    /// ([`crate::ToolRegistry::register`]); an error fails the registration
+    /// with this message. Defaults to `Ok(())`.
+    fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Runs one call. Arguments have been validated against
     /// [`Tool::schema`].
     fn call<'a>(

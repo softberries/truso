@@ -92,6 +92,14 @@ pub enum RegistryError {
     /// The tool's [`Tool::timeout`] is zero: no call could ever finish.
     #[error("tool {0:?} has a zero timeout")]
     ZeroTimeout(String),
+    /// The tool's [`Tool::validate`] refused its configuration.
+    #[error("tool {tool:?} is misconfigured: {reason}")]
+    Invalid {
+        /// Name of the tool.
+        tool: String,
+        /// The message [`Tool::validate`] returned.
+        reason: String,
+    },
     /// The tool's argument schema does not compile.
     #[error("schema of tool {tool:?} does not compile: {reason}")]
     InvalidSchema {
@@ -118,8 +126,8 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     /// Registers `tool`, compiling its schema. Fails if a tool of the same
-    /// name is registered, its timeout is zero or the schema does not
-    /// compile.
+    /// name is registered, its timeout is zero, its [`Tool::validate`]
+    /// refuses its configuration or the schema does not compile.
     ///
     /// The schema's draft is read from its `$schema` keyword, Draft 2020-12
     /// if it has none. Nothing is fetched: a `$ref` to anything but the
@@ -131,6 +139,9 @@ impl ToolRegistry {
         }
         if tool.timeout().is_zero() {
             return Err(RegistryError::ZeroTimeout(name));
+        }
+        if let Err(reason) = tool.validate() {
+            return Err(RegistryError::Invalid { tool: name, reason });
         }
         let schema = jsonschema::options()
             .offline()
@@ -384,6 +395,52 @@ mod tests {
         r.register(Arc::new(Timed(std::time::Duration::from_nanos(1))))
             .unwrap();
         assert!(r.contains("slow"));
+    }
+
+    /// A tool whose [`Tool::validate`] returns the held value.
+    struct Checked(Result<(), String>);
+
+    impl Tool for Checked {
+        fn name(&self) -> &str {
+            "checked"
+        }
+        fn semantics(&self) -> Semantics {
+            Semantics::Queryable
+        }
+        fn schema(&self) -> Value {
+            json!({})
+        }
+        fn validate(&self) -> Result<(), String> {
+            self.0.clone()
+        }
+        fn call<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send + 'a>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    #[test]
+    fn tool_that_fails_validation_is_not_registered() {
+        let mut r = ToolRegistry::default();
+        let err = r
+            .register(Arc::new(Checked(Err("no status URL".into()))))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryError::Invalid {
+                tool: "checked".into(),
+                reason: "no status URL".into()
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "tool \"checked\" is misconfigured: no status URL"
+        );
+        assert!(!r.contains("checked"));
+        r.register(Arc::new(Checked(Ok(())))).unwrap();
+        assert!(r.contains("checked"));
     }
 
     #[test]
