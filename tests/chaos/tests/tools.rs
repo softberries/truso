@@ -59,25 +59,23 @@ const FAIL_POINTS: [&str; 5] = [
     "after_tool_call_before_outcome_send",
 ];
 /// The cells of the done-when matrix (docs/notes/m2a.md) where the call
-/// the fail point catches cannot have run under node A, so the new owner
-/// must take a recovery path: (tool, fail point, the record that path
+/// the fail point catches cannot have completed under node A, so the new
+/// owner must take a recovery path: (tool, fail point, the record that path
 /// journals). `amo`: at `before_tool_call` the 7th call is caught before
 /// it is made; at `after_tool_call_before_outcome_send` after it ran but
-/// before its outcome is sent; at `after_commit_before_apply` the 7th
-/// transaction (a `Run` command's, since each run's command and outcome
-/// transactions alternate) has committed an intent that was never
-/// dispatched. Each is found pending by B and resolved `ToolUnknown`. For
-/// `query`, the two points where the call was never made: B finds it not
-/// done and orders a `ToolRetry`.
-const RECOVERY_PATHS: [(&str, &str, Kind); 5] = [
-    ("amo", "after_commit_before_apply", Kind::ToolUnknown),
+/// before its outcome is sent. Each is found pending by B and resolved
+/// `ToolUnknown`. `query` at `before_tool_call` was never made: B finds it
+/// not done and orders a `ToolRetry`. These fail points count calls. The
+/// `after_commit_before_apply` cells are not asserted: that point counts
+/// transactions, and whether the 7th is a command's or an outcome's
+/// depends on timing.
+const RECOVERY_PATHS: [(&str, &str, Kind); 3] = [
     ("amo", "before_tool_call", Kind::ToolUnknown),
     (
         "amo",
         "after_tool_call_before_outcome_send",
         Kind::ToolUnknown,
     ),
-    ("query", "after_commit_before_apply", Kind::ToolRetry),
     ("query", "before_tool_call", Kind::ToolRetry),
 ];
 /// The reason of the `ToolUnknown` a new owner journals for an at-most-once
