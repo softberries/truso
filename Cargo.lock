@@ -3618,6 +3618,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tool-agent"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "truso-core",
+ "truso-effects",
+ "truso-journal",
+ "truso-runtime",
+ "truso-testkit",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

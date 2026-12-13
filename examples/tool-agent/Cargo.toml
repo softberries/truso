@@ -1,0 +1,29 @@
+[package]
+name = "tool-agent"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Tool-calling example agent for Truso"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+## Also build the RocksDB state store (`TRUSO_STORE=rocksdb`).
+rocksdb = ["truso-runtime/rocksdb"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+truso-core = { version = "0.0.0", path = "../../crates/truso-core" }
+truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
+truso-journal = { version = "0.0.0", path = "../../crates/truso-journal" }
+truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime" }
+
+[dev-dependencies]
+truso-testkit = { path = "../../crates/truso-testkit" }
