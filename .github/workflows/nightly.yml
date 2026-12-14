@@ -18,13 +18,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      # The storage backend the tests run on (truso-testkit's StorageFixture);
+      # Kafka's client, here against Redpanda.
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_BROKER: redpanda
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # --no-fail-fast: one failing test binary must not hide the results of
-      # the others.
+      # the others. Includes truso-kafka's tests/conformance.rs and
+      # tests/kafka.rs, on Redpanda.
       - run: cargo test --workspace --no-fail-fast
       - if: always()
         run: docker compose -f deploy/docker-compose.yml --profile redpanda down
@@ -45,6 +49,7 @@ jobs:
           - { broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "", tests: "" }
           - { broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie --test tools" }
     env:
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_BROKER: ${{ matrix.broker }}
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
       TRUSO_STORE: ${{ matrix.store }}
@@ -77,6 +82,7 @@ jobs:
       matrix:
         kafka_tag: ["4.2.2", "4.4.0"]
     env:
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
       # GitHub runners have not been measured; the 5 s bound is local only.
       TRUSO_TAKEOVER_BOUND_MS: "10000"

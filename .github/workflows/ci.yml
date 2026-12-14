@@ -38,11 +38,16 @@ jobs:
       matrix:
         kafka_tag: ["4.2.2", "4.4.0"]
     env:
+      # The storage backend the tests run on (truso-testkit's StorageFixture).
+      # Named here so that another backend is one more matrix value.
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Includes truso-kafka's tests/conformance.rs (the storage contract on
+      # Kafka) and tests/kafka.rs (Kafka's own behaviour).
       - run: cargo test --workspace
       # The fail point unit tests compile only with the feature.
       - run: cargo test -p truso-runtime --features failpoints --lib
@@ -64,6 +69,7 @@ jobs:
           - { kafka_tag: "4.4.0", store: memory }
           - { kafka_tag: "4.4.0", store: redb }
     env:
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
       TRUSO_STORE: ${{ matrix.store }}
       TRUSO_CHAOS_AGENTS: "1000"
@@ -83,6 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      TRUSO_TEST_STORAGE: kafka
       TRUSO_TEST_KAFKA_TAG: "4.4.0"
     steps:
       - uses: actions/checkout@v4
