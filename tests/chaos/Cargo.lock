@@ -3388,7 +3388,6 @@ dependencies = [
  "tracing",
  "truso-core",
  "truso-effects",
- "truso-kafka",
  "truso-state",
  "truso-storage",
 ]

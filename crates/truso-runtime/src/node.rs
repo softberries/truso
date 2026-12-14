@@ -1,4 +1,4 @@
-//! A node: the agent types it runs and their Kafka settings.
+//! A node: the agent types it runs and the storage they use.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_core::Agent;
 use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
-use truso_kafka::KafkaConfig;
 use truso_state::{StateError, StateStore, StoreKind};
+use truso_storage::Storage;
 
 use crate::RuntimeError;
 use crate::batch::BatchOptions;
@@ -47,7 +47,7 @@ pub struct AgentOptions {
 }
 
 impl AgentOptions {
-    /// Options with `partitions` partitions for each of the agent type's topics,
+    /// Options with `partitions` partitions for the agent type's storage,
     /// the default name `Agent::TYPE` and no tool allowed.
     pub fn new(partitions: i32) -> Self {
         AgentOptions {
@@ -59,7 +59,7 @@ impl AgentOptions {
         }
     }
 
-    /// Overrides the agent type name used in topic names and the consumer group.
+    /// Overrides the agent type name, under which its storage is set up.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -108,7 +108,7 @@ struct Registration {
 
 /// Builds a [`Node`].
 pub struct NodeBuilder {
-    kafka: Option<KafkaConfig>,
+    storage: Option<Arc<dyn Storage>>,
     node_id: Option<String>,
     advertise: String,
     clock: Arc<dyn Clock>,
@@ -121,9 +121,9 @@ pub struct NodeBuilder {
 }
 
 impl NodeBuilder {
-    /// Sets the Kafka connection. Required.
-    pub fn kafka(mut self, cfg: KafkaConfig) -> Self {
-        self.kafka = Some(cfg);
+    /// Sets the storage every agent type of the node uses. Required.
+    pub fn storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.storage = Some(storage);
         self
     }
 
@@ -135,8 +135,8 @@ impl NodeBuilder {
         self
     }
 
-    /// Sets the address the node publishes with each partition it owns, on
-    /// the `truso.cluster` topic, for readers that look an agent's owner up;
+    /// Sets the address the node publishes with each partition it owns, in
+    /// the storage's owner map, for readers that look an agent's owner up;
     /// defaults to empty. Truso does not interpret it.
     pub fn advertise(mut self, address: impl Into<String>) -> Self {
         self.advertise = address.into();
@@ -212,14 +212,14 @@ impl NodeBuilder {
         self
     }
 
-    /// Builds the node. Fails if no Kafka connection is set, no agent type is
+    /// Builds the node. Fails if no storage is set, no agent type is
     /// registered, two registrations share a name, a tool cannot be
     /// registered (a duplicate name or a schema that does not compile), or an
     /// allow-list names a tool that is not registered.
     pub fn build(self) -> Result<Node, RuntimeError> {
-        let kafka = self
-            .kafka
-            .ok_or_else(|| RuntimeError::Config("no Kafka connection set".into()))?;
+        let storage = self
+            .storage
+            .ok_or_else(|| RuntimeError::Config("no storage set".into()))?;
         if self.agents.is_empty() {
             return Err(RuntimeError::Config("no agent type registered".into()));
         }
@@ -261,7 +261,7 @@ impl NodeBuilder {
             })
         });
         Ok(Node {
-            kafka,
+            storage,
             node_id: self.node_id.unwrap_or_else(default_node_id),
             advertise: self.advertise,
             clock: self.clock,
@@ -286,7 +286,7 @@ fn default_store(has_state_dir: bool) -> StoreKind {
 
 /// A Truso node: runs the processing loop of every registered agent type.
 pub struct Node {
-    kafka: KafkaConfig,
+    storage: Arc<dyn Storage>,
     node_id: String,
     advertise: String,
     clock: Arc<dyn Clock>,
@@ -301,7 +301,7 @@ impl Node {
     /// system clock.
     pub fn builder() -> NodeBuilder {
         NodeBuilder {
-            kafka: None,
+            storage: None,
             node_id: None,
             advertise: String::new(),
             clock: Arc::new(SystemClock::new()),
@@ -323,7 +323,7 @@ impl Node {
         let mut runners = JoinSet::new();
         for a in self.agents {
             let config = RunnerConfig {
-                kafka: self.kafka.clone(),
+                storage: Arc::clone(&self.storage),
                 node_id: self.node_id.clone(),
                 advertise: self.advertise.clone(),
                 name: a.name,
@@ -398,18 +398,32 @@ mod tests {
     use counter::Counter;
     use truso_core::ToolRequest;
     use truso_effects::{RejectedCall, Semantics, ToolCall, ToolError};
+    use truso_kafka::{KafkaConfig, KafkaStorage};
 
-    fn kafka() -> KafkaConfig {
-        KafkaConfig {
+    /// Storage on a cluster that is never reached: building connects nothing.
+    fn storage() -> Arc<dyn Storage> {
+        Arc::new(KafkaStorage::new(KafkaConfig {
             bootstrap_servers: "127.0.0.1:9".into(),
             overrides: Vec::new(),
-        }
+        }))
+    }
+
+    #[test]
+    fn build_without_storage_is_a_config_error() {
+        let built = Node::builder()
+            .register::<Counter>(AgentOptions::new(1))
+            .build();
+        assert!(
+            matches!(&built, Err(RuntimeError::Config(m)) if m.contains("storage")),
+            "{:?}",
+            built.err()
+        );
     }
 
     #[test]
     fn name_defaults_to_agent_type() {
         let node = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .register::<Counter>(AgentOptions::new(2))
             .build()
             .unwrap();
@@ -420,7 +434,7 @@ mod tests {
     #[test]
     fn node_id_defaults_to_host_and_pid() {
         let build = |b: NodeBuilder| {
-            b.kafka(kafka())
+            b.storage(storage())
                 .register::<Counter>(AgentOptions::new(1))
                 .build()
                 .unwrap()
@@ -434,14 +448,14 @@ mod tests {
 
     #[test]
     fn build_rejects_incomplete_or_duplicate_registrations() {
-        let no_kafka = Node::builder()
+        let no_storage = Node::builder()
             .register::<Counter>(AgentOptions::new(1))
             .build();
-        assert!(matches!(no_kafka, Err(RuntimeError::Config(_))));
-        let no_agents = Node::builder().kafka(kafka()).build();
+        assert!(matches!(no_storage, Err(RuntimeError::Config(_))));
+        let no_agents = Node::builder().storage(storage()).build();
         assert!(matches!(no_agents, Err(RuntimeError::Config(_))));
         let twice = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .register::<Counter>(AgentOptions::new(1))
             .register::<Counter>(AgentOptions::new(1).name("counter"))
             .build();
@@ -473,7 +487,7 @@ mod tests {
     #[test]
     fn allow_list_naming_an_unregistered_tool_fails_build() {
         let unknown = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .tool(Arc::new(NoopTool("lookup")))
             .register::<Counter>(AgentOptions::new(1).tools(["lookup", "transfer"]))
             .build();
@@ -484,7 +498,7 @@ mod tests {
         );
 
         let registered = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .tool(Arc::new(NoopTool("lookup")))
             .tool(Arc::new(NoopTool("transfer")))
             .register::<Counter>(AgentOptions::new(1).tools(["lookup", "transfer"]))
@@ -500,7 +514,7 @@ mod tests {
     #[test]
     fn default_allow_list_is_empty() {
         let node = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .tool(Arc::new(NoopTool("lookup")))
             .register::<Counter>(AgentOptions::new(1))
             .build()
@@ -518,7 +532,7 @@ mod tests {
     fn queryable_http_tool_without_status_url_fails_build() {
         let build = |tool: truso_effects::HttpTool| {
             Node::builder()
-                .kafka(kafka())
+                .storage(storage())
                 .tool(Arc::new(tool))
                 .register::<Counter>(AgentOptions::new(1))
                 .build()
@@ -544,7 +558,7 @@ mod tests {
     #[test]
     fn duplicate_tool_or_bad_schema_fails_build() {
         let twice = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .tool(Arc::new(NoopTool("lookup")))
             .tool(Arc::new(NoopTool("lookup")))
             .register::<Counter>(AgentOptions::new(1))
@@ -571,7 +585,7 @@ mod tests {
             }
         }
         let bad = Node::builder()
-            .kafka(kafka())
+            .storage(storage())
             .tool(Arc::new(BadSchema))
             .register::<Counter>(AgentOptions::new(1))
             .build();
@@ -581,7 +595,7 @@ mod tests {
     #[test]
     fn store_defaults_to_redb_with_a_state_dir_else_memory() {
         let build = |b: NodeBuilder| {
-            b.kafka(kafka())
+            b.storage(storage())
                 .register::<Counter>(AgentOptions::new(1))
                 .build()
                 .unwrap()

@@ -15,7 +15,7 @@ use clap::Parser;
 use echo_llm::EchoLlm;
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
-use truso_kafka::KafkaConfig;
+use truso_kafka::KafkaStorage;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the echo-LLM agent with a fake LLM until Ctrl-C.
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         opts = opts.name(name);
     }
     let mut builder = Node::builder()
-        .kafka(KafkaConfig::from_env()?)
+        .storage(Arc::new(KafkaStorage::from_env()?))
         .llm(Arc::new(FakeLlm::new()))
         .register::<EchoLlm>(opts);
     if let Some(store) = args.store {

@@ -4,19 +4,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
-use truso_kafka::{KafkaConfig, TxnWriter};
+use truso_storage::{CommandSource, JournalRead};
 
 use crate::RuntimeError;
 use crate::clock::Clock;
 use crate::node::StoreFactory;
 use crate::recovery::{Recovered, recover};
+use crate::runner::Writer;
 use crate::store::{BlockingStore, PartitionStore};
 
-/// An owned partition: its transactional writer, the agents it holds and its
-/// local state store. The writer is a [`TxnWriter`] except in unit tests of
-/// the runner.
-pub(crate) struct PartitionState<A: Agent, W = TxnWriter> {
-    /// Writer with `transactional.id = truso.<name>.<partition>`.
+/// An owned partition: its writer, the agents it holds and its local state
+/// store. The writer is a [`Writer`] except in unit tests of the runner.
+pub(crate) struct PartitionState<A: Agent, W = Writer> {
+    /// The partition's writer, opened from the runner's command source.
     pub writer: W,
     /// Agent state as of the last committed transaction.
     pub cells: HashMap<AgentId, AgentCell<A>>,
@@ -26,12 +26,14 @@ pub(crate) struct PartitionState<A: Agent, W = TxnWriter> {
 }
 
 impl<A: Agent> PartitionState<A> {
-    /// Takes over `partition`: creates the writer first, which fences any older
-    /// owner and aborts its open transaction, then opens the partition's
-    /// store with `make_store` and rebuilds state from it and the journal's
-    /// tail. Returns the state and the effects found pending.
+    /// Takes over `partition`: opens its writer from `source` first, which
+    /// fences any older owner and aborts its open unit of work, then opens
+    /// the partition's store with `make_store` and rebuilds state from it
+    /// and the journal's tail, read with `reader`. Returns the state and the
+    /// effects found pending.
     pub async fn open(
-        cfg: &KafkaConfig,
+        source: &dyn CommandSource,
+        reader: &dyn JournalRead,
         node_id: &str,
         name: &str,
         partition: i32,
@@ -39,7 +41,7 @@ impl<A: Agent> PartitionState<A> {
         make_store: &StoreFactory,
     ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
         let started = clock.now();
-        let writer = TxnWriter::new(cfg, name, partition).await?;
+        let writer = Writer(source.open_partition(partition).await?);
         // Opening a disk store reads it: off the async threads, as every store call.
         let (open, owned_name) = (Arc::clone(make_store), name.to_owned());
         let store = tokio::task::spawn_blocking(move || open(&owned_name, partition))
@@ -61,7 +63,7 @@ impl<A: Agent> PartitionState<A> {
             pending,
             replayed,
             wiped,
-        } = recover::<A>(cfg, name, partition, &store).await?;
+        } = recover::<A>(reader, name, partition, &store).await?;
         if let Some(reason) = &wiped {
             tracing::warn!(
                 node_id,

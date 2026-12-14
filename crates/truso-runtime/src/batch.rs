@@ -22,8 +22,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use truso_kafka::CommandConsumer;
-use truso_storage::{CommandRecord, ConsumerEvent, DeadRecord, StorageError};
+use truso_storage::{CommandRecord, CommandSource, ConsumerEvent, DeadRecord, StorageError};
 
 use crate::clock::Clock;
 
@@ -70,7 +69,7 @@ impl FromStr for BatchOptions {
     }
 }
 
-/// Where [`next`] takes events from: the command consumer, or a script in tests.
+/// Where [`next`] takes events from: the command source, or a script in tests.
 pub(crate) trait EventSource {
     /// The next event; must be cancel safe, as [`next`] drops it when a
     /// batch's wait runs out or the node stops.
@@ -83,13 +82,19 @@ pub(crate) trait EventSource {
     fn try_rebalance(&mut self) -> Option<ConsumerEvent>;
 }
 
-impl EventSource for &CommandConsumer {
+/// A [`CommandSource`] as an [`EventSource`]. A wrapper rather than an
+/// impl for `&dyn CommandSource`: the runner's future must be `Send` for
+/// every lifetime, which the compiler cannot prove through a trait object's
+/// lifetime bound.
+pub(crate) struct Events<'a>(pub &'a dyn CommandSource);
+
+impl EventSource for Events<'_> {
     fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, StorageError>> + Send {
-        CommandConsumer::next(self)
+        self.0.next()
     }
 
     fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
-        CommandConsumer::try_rebalance(self)
+        self.0.try_rebalance()
     }
 }
 

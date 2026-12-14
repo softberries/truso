@@ -18,7 +18,7 @@ use anyhow::Context;
 use clap::Parser;
 use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
-use truso_kafka::KafkaConfig;
+use truso_kafka::KafkaStorage;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the tool agent with its three HTTP tools until Ctrl-C.
@@ -62,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(name) = args.name {
         opts = opts.name(name);
     }
-    let mut builder = Node::builder().kafka(KafkaConfig::from_env()?);
+    let mut builder = Node::builder().storage(Arc::new(KafkaStorage::from_env()?));
     for tool in http_tools(&args.tool_url, Duration::from_millis(args.tool_timeout_ms))? {
         builder = builder.tool(Arc::new(tool));
     }

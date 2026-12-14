@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest, PendingCall};
-use truso_kafka::{JournalReader, KafkaConfig};
+use truso_storage::JournalRead;
 
 use crate::RuntimeError;
 use crate::store::{BlockingStore, Restored};
@@ -28,17 +28,19 @@ pub(crate) struct Recovered<A: Agent> {
 /// that does not match the journal is wiped first, and the whole journal is
 /// read.
 ///
-/// Create the partition's `TxnWriter` first: it aborts any transaction a
-/// previous owner left open, which would otherwise hold the read back.
+/// Open the partition's writer first: it aborts any unit of work a previous
+/// owner left open, which could otherwise still commit below the end read.
 pub(crate) async fn recover<A: Agent>(
-    cfg: &KafkaConfig,
+    reader: &dyn JournalRead,
     name: &str,
     partition: i32,
     store: &BlockingStore,
 ) -> Result<Recovered<A>, RuntimeError> {
-    let (start, end) = JournalReader::offsets(cfg, name, partition).await?;
+    let (start, end) = reader.offsets(name, partition).await?;
     let restored = store.run(move |s| s.restore::<A>(start, end)).await?;
-    let records = JournalReader::read_partition(cfg, name, partition, restored.read_from()).await?;
+    let records = reader
+        .read_partition(name, partition, restored.read_from())
+        .await?;
     let (restored, mut records, held) = store
         .run(move |s| {
             let mut restored = restored;
@@ -50,7 +52,9 @@ pub(crate) async fn recover<A: Agent>(
         Some(held) => held,
         None => {
             // Wiped: the journal is read again from the start.
-            records = JournalReader::read_partition(cfg, name, partition, restored.from).await?;
+            records = reader
+                .read_partition(name, partition, restored.from)
+                .await?;
             0
         }
     };

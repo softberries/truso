@@ -21,7 +21,7 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Kind, LlmRequest};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
-use truso_kafka::{ClusterMap, JournalReader, KafkaConfig, ensure_topics};
+use truso_kafka::{ClusterMap, JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{MemoryStore, StateError, StateStore};
 use truso_storage::headers;
@@ -79,7 +79,7 @@ fn start<A: Agent>(
     llm: Option<Arc<dyn LlmProvider>>,
 ) -> Running {
     let mut builder = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name));
     if let Some(llm) = llm {
@@ -445,7 +445,7 @@ async fn owners_until(
 /// Starts node `node_id` advertising `address`, running the counter as `name`.
 fn start_advertising(cfg: &KafkaConfig, name: &str, node_id: &str, address: &str) -> Running {
     let node = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id(node_id)
         .advertise(address)
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
@@ -573,7 +573,7 @@ async fn assigned_partitions_open_concurrently() {
     let gate = OpenGate::default();
     let factory_gate = gate.clone();
     let node = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id("node-1")
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
         .store_factory(move |_, _| factory_gate.open(PARTITIONS as usize))

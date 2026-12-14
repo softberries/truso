@@ -167,6 +167,29 @@ async fn ensure_topics_creates_six_co_partitioned_topics() {
     assert_eq!(value(5, "retention.bytes"), "-1");
 }
 
+/// The conformance case `ensure_with_another_partition_count_is_an_error`
+/// checks the error; this checks that it names the commands topic.
+#[tokio::test]
+async fn existing_topic_with_wrong_partition_count_is_rejected() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("mismatch"));
+    ensure_topics(&cfg, &name, 4).await.unwrap();
+    let err = ensure_topics(&cfg, &name, 8).await.unwrap_err();
+    match err {
+        StorageError::LayoutMismatch {
+            topic,
+            setting,
+            expected,
+            found,
+        } => {
+            assert_eq!(topic, TopicSet::new(&name).commands);
+            assert_eq!(setting, "partitions");
+            assert_eq!((expected.as_str(), found.as_str()), ("8", "4"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Creates `topic` with `partitions` partitions and the given configuration.
 async fn create_topic(cfg: &KafkaConfig, topic: &str, partitions: i32, config: &[(&str, &str)]) {
     let new = config.iter().fold(

@@ -10,12 +10,13 @@
 //! `64:5`; `1:0` turns batching off).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use counter::Counter;
 use tracing_subscriber::EnvFilter;
-use truso_kafka::KafkaConfig;
+use truso_kafka::KafkaStorage;
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter agent until Ctrl-C.
@@ -58,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
         opts = opts.name(name);
     }
     let mut builder = Node::builder()
-        .kafka(KafkaConfig::from_env()?)
+        .storage(Arc::new(KafkaStorage::from_env()?))
         .register::<Counter>(opts);
     if let Some(store) = args.store {
         builder = builder.store(store);

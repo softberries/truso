@@ -43,7 +43,7 @@ use echo_llm::EchoLlm;
 use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
-use truso_kafka::KafkaConfig;
+use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.
@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let batch = args.batch.unwrap_or_default();
     let mut builder = Node::builder()
-        .kafka(kafka)
+        .storage(Arc::new(KafkaStorage::new(kafka)))
         .llm(Arc::new(FakeLlm::new()))
         .register::<Counter>(
             AgentOptions::new(args.partitions)

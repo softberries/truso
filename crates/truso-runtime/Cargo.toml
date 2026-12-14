@@ -31,7 +31,6 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1.44"
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-effects = { version = "0.0.0", path = "../truso-effects" }
-truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
 truso-state = { version = "0.0.0", path = "../truso-state", default-features = false }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
@@ -42,4 +41,6 @@ metrics-util = { version = "0.21.0", features = ["debugging"] }
 proptest = "1.12.0"
 tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
+# Unit and integration tests run the node on `KafkaStorage`.
+truso-kafka = { path = "../truso-kafka" }
 truso-testkit = { path = "../truso-testkit" }

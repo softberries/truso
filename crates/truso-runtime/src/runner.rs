@@ -13,15 +13,13 @@ use truso_core::{
     IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
-use truso_kafka::{
-    ClusterPublisher, CommandConsumer, KafkaConfig, TxnWriter, ensure_cluster_topic, ensure_topics,
-};
 use truso_storage::{
-    CommandRecord, CommitInfo, DeadReason, DeadRecord, Owner, StorageError, headers, partition_for,
+    CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
+    PartitionWriter, Storage, StorageError, headers, partition_for,
 };
 
 use crate::RuntimeError;
-use crate::batch::{BatchOptions, Batches, EventSource, Next, next};
+use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
@@ -41,15 +39,15 @@ const FENCE_GRACE: Duration = Duration::from_secs(10);
 
 /// Settings of one registered agent type.
 pub(crate) struct RunnerConfig {
-    /// Kafka connection.
-    pub kafka: KafkaConfig,
+    /// Where the agent type's commands, journal and outputs are stored.
+    pub storage: Arc<dyn Storage>,
     /// Id of the node, for logs and the cluster map.
     pub node_id: String,
     /// Address the node publishes as the owner of its partitions; may be empty.
     pub advertise: String,
-    /// Agent type name: the `<name>` in topic names.
+    /// Agent type name.
     pub name: String,
-    /// Partition count of the agent type's topics.
+    /// Partition count of the agent type's storage.
     pub partitions: i32,
     /// How many commands of one partition one transaction holds.
     pub batch: BatchOptions,
@@ -67,12 +65,9 @@ pub(crate) struct RunnerConfig {
     pub store: StoreFactory,
 }
 
-/// The operations of a partition's transactional writer that the runner
-/// uses: [`TxnWriter`] in a node, a fake in unit tests.
+/// The operations of a partition's writer that the runner uses: a
+/// [`PartitionWriter`] in a node, a fake in unit tests.
 pub(crate) trait TxnWrite: Send + Sync {
-    /// What [`TxnWrite::commit`] reads the consumer group's metadata from.
-    type Consumer: Sync;
-
     /// Begins a transaction.
     fn begin(&self) -> Result<(), StorageError>;
 
@@ -85,53 +80,54 @@ pub(crate) trait TxnWrite: Send + Sync {
     /// Adds a dead-lettered commands record to the open transaction.
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
 
-    /// Adds the command offset `next_offset` to the open transaction, with
-    /// the consumer group's metadata read from `consumer`, and commits it.
-    /// Returns the offsets of the transaction's journal records.
+    /// Commits the open transaction together with the command position
+    /// `next_offset`. Returns the offsets of the transaction's journal records.
     fn commit(
         &self,
         next_offset: i64,
-        consumer: &Self::Consumer,
     ) -> impl Future<Output = Result<CommitInfo, StorageError>> + Send;
 
     /// Aborts the open transaction.
     fn abort(&self) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
 
-impl TxnWrite for TxnWriter {
-    type Consumer = CommandConsumer;
+/// A partition's [`PartitionWriter`] as a [`TxnWrite`]. A wrapper rather
+/// than an impl for `Box<dyn PartitionWriter>`: the runner's future must be
+/// `Send` for every lifetime, which the compiler cannot prove through a
+/// trait object's lifetime bound.
+pub(crate) struct Writer(pub Box<dyn PartitionWriter>);
 
+impl TxnWrite for Writer {
     fn begin(&self) -> Result<(), StorageError> {
-        TxnWriter::begin(self)
+        self.0.begin()
     }
 
     fn append_journal(&self, env: &Envelope) -> Result<(), StorageError> {
-        TxnWriter::append_journal(self, env)
+        self.0.append_journal(env)
     }
 
     fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError> {
-        TxnWriter::append_output(self, agent_id, out)
+        self.0.append_output(agent_id, out)
     }
 
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
-        TxnWriter::append_dead(self, rec)
+        self.0.append_dead(rec)
     }
 
-    async fn commit(
+    fn commit(
         &self,
         next_offset: i64,
-        consumer: &CommandConsumer,
-    ) -> Result<CommitInfo, StorageError> {
-        TxnWriter::commit(self, next_offset, consumer).await
+    ) -> impl Future<Output = Result<CommitInfo, StorageError>> + Send {
+        self.0.commit(next_offset)
     }
 
-    async fn abort(&self) -> Result<(), StorageError> {
-        TxnWriter::abort(self).await
+    fn abort(&self) -> impl Future<Output = Result<(), StorageError>> + Send {
+        self.0.abort()
     }
 }
 
 /// Processes the commands of one agent type, strictly one at a time.
-pub(crate) struct Runner<A: Agent, W = TxnWriter> {
+pub(crate) struct Runner<A: Agent, W = Writer> {
     config: RunnerConfig,
     /// Owned partitions with their writer and state.
     parts: HashMap<i32, PartitionState<A, W>>,
@@ -142,23 +138,27 @@ pub(crate) struct Runner<A: Agent, W = TxnWriter> {
     fenced: HashMap<i32, Duration>,
     /// Executes the effects of committed steps.
     dispatcher: Dispatcher,
-    /// Publishes this node as the owner of each partition it opens.
-    publisher: Arc<ClusterPublisher>,
+    /// Where this node is published as the owner of each partition it opens.
+    owners: Arc<dyn OwnerMap>,
 }
 
 impl<A: Agent> Runner<A> {
     /// Runs until `stop` turns true (or its sender is dropped). Stops only
     /// between commands, so no transaction is left open.
+    ///
+    /// Every partition's writer is dropped no later than the command source
+    /// it was opened from: when a partition is released, and with the
+    /// runner when it returns.
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
-        let (cfg, node_id, name) = (
-            &self.config.kafka,
+        let (storage, node_id, name) = (
+            Arc::clone(&self.config.storage),
             self.config.node_id.as_str(),
             self.config.name.as_str(),
         );
-        let topics = ensure_topics(cfg, name, self.config.partitions).await?;
-        ensure_cluster_topic(cfg).await?;
-        tracing::info!(node_id, agent_type = name, ?topics, "topics ensured");
-        let consumer = CommandConsumer::new(cfg, name)?;
+        storage.ensure(name, self.config.partitions).await?;
+        tracing::info!(node_id, agent_type = name, "storage ensured");
+        let source = storage.commands(name).await?;
+        let commands_source = commands_source(name);
         tracing::info!(
             node_id,
             agent_type = name,
@@ -167,7 +167,10 @@ impl<A: Agent> Runner<A> {
         // Open batches, one per partition; dropped uncommitted on stop.
         let mut batches = Batches::new(self.config.batch);
         loop {
-            let Some(next) = self.poll(&mut &consumer, &mut batches, &mut stop).await else {
+            let Some(next) = self
+                .poll(&mut Events(source.as_ref()), &mut batches, &mut stop)
+                .await
+            else {
                 break;
             };
             match next? {
@@ -182,7 +185,7 @@ impl<A: Agent> Runner<A> {
                         "partitions assigned"
                     );
                     self.unfence(&partitions);
-                    self.open(&partitions).await?;
+                    self.open(source.as_ref(), &partitions).await?;
                 }
                 Next::Revoked {
                     partitions,
@@ -201,15 +204,18 @@ impl<A: Agent> Runner<A> {
                     }
                 }
                 Next::Batch(commands) => {
-                    self.process(&consumer, &topics.commands, commands).await?;
+                    self.process(&commands_source, commands).await?;
                 }
                 Next::Dead(rec) => {
                     if self.owns(rec.partition, rec.offset) {
-                        self.dead_letter(&consumer, &topics.commands, rec).await?;
+                        self.dead_letter(&commands_source, rec).await?;
                     }
                 }
             }
         }
+        // The writers first: they hold the source's membership too.
+        self.parts.clear();
+        drop(source);
         tracing::info!(
             node_id = self.config.node_id,
             agent_type = self.config.name,
@@ -226,9 +232,12 @@ impl<A: Agent> Runner<A> {
     /// in partition order: a partition whose writer was fenced while opening
     /// is marked fenced, any other error stops the runner. The owners of the
     /// opened partitions are published after all are held, on a task of
-    /// their own, so a slow or missing cluster topic delays neither the
-    /// takeover nor a stop.
-    async fn open(&mut self, partitions: &[i32]) -> Result<(), RuntimeError> {
+    /// their own, so a slow owner map delays neither the takeover nor a stop.
+    async fn open(
+        &mut self,
+        source: &dyn CommandSource,
+        partitions: &[i32],
+    ) -> Result<(), RuntimeError> {
         let mut new: Vec<i32> = partitions
             .iter()
             .copied()
@@ -237,11 +246,14 @@ impl<A: Agent> Runner<A> {
         new.sort_unstable();
         new.dedup();
         let c = &self.config;
+        let reader = c.storage.reader();
+        let reader = reader.as_ref();
         // Each open's result with the clock reading taken when it finished.
         let opened = join_all(new.iter().map(|&p| async move {
             let clock = c.clock.as_ref();
             let opened =
-                PartitionState::<A>::open(&c.kafka, &c.node_id, &c.name, p, clock, &c.store).await;
+                PartitionState::<A>::open(source, reader, &c.node_id, &c.name, p, clock, &c.store)
+                    .await;
             (opened, clock.monotonic())
         }))
         .await;
@@ -268,7 +280,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// A runner that owns no partitions yet.
     pub fn new(config: RunnerConfig) -> Result<Self, RuntimeError> {
         let dispatcher = Dispatcher::new(
-            &config.kafka,
+            config.storage.as_ref(),
             &config.node_id,
             &config.name,
             config.llm.clone(),
@@ -276,18 +288,18 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             config.allowed.clone(),
             Arc::clone(&config.clock),
         )?;
-        let publisher = Arc::new(ClusterPublisher::new(&config.kafka)?);
+        let owners = config.storage.owners();
         Ok(Runner {
             config,
             parts: HashMap::new(),
             fenced: HashMap::new(),
             dispatcher,
-            publisher,
+            owners,
         })
     }
 
-    /// Announces this node as the owner of `partitions` on the cluster
-    /// topic, on a detached task. A failure is logged and does not stop the
+    /// Announces this node as the owner of `partitions` in the owner map,
+    /// on a detached task. A failure is logged and does not stop the
     /// node: the entry is a hint, and the next open of a partition
     /// publishes again.
     fn publish_owners(&self, partitions: Vec<i32>) {
@@ -295,7 +307,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             return;
         }
         let c = &self.config;
-        let publisher = Arc::clone(&self.publisher);
+        let owners = Arc::clone(&self.owners);
         let (name, node_id) = (c.name.clone(), c.node_id.clone());
         let owner = Owner {
             node_id: c.node_id.clone(),
@@ -304,9 +316,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         };
         tokio::spawn(async move {
             join_all(partitions.into_iter().map(|p| {
-                let (publisher, name, node_id, owner) = (&publisher, &name, &node_id, &owner);
+                let (owners, name, node_id, owner) = (&owners, &name, &node_id, &owner);
                 async move {
-                    if let Err(e) = publisher.publish(name, p, owner).await {
+                    if let Err(e) = owners.publish(name, p, owner).await {
                         tracing::warn!(
                             node_id,
                             agent_type = name,
@@ -347,21 +359,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// command whose step holds the record.
     async fn process(
         &mut self,
-        consumer: &W::Consumer,
         commands_topic: &str,
         commands: Vec<CommandRecord>,
     ) -> Result<(), RuntimeError> {
-        if self
-            .process_batch(consumer, commands_topic, &commands)
-            .await?
-            == Outcome::Committed
-        {
+        if self.process_batch(commands_topic, &commands).await? == Outcome::Committed {
             return Ok(());
         }
         let commands = match <[CommandRecord; 1]>::try_from(commands) {
             Ok([rec]) => {
                 let dead = rec.into_dead(DeadReason::TooLarge);
-                return self.dead_letter(consumer, commands_topic, dead).await;
+                return self.dead_letter(commands_topic, dead).await;
             }
             Err(commands) => commands,
         };
@@ -374,9 +381,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         );
         for rec in commands {
             let single = std::slice::from_ref(&rec);
-            if self.process_batch(consumer, commands_topic, single).await? == Outcome::TooLarge {
+            if self.process_batch(commands_topic, single).await? == Outcome::TooLarge {
                 let dead = rec.into_dead(DeadReason::TooLarge);
-                self.dead_letter(consumer, commands_topic, dead).await?;
+                self.dead_letter(commands_topic, dead).await?;
             }
         }
         Ok(())
@@ -399,7 +406,6 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// holds a record over the size limit; nothing changed then.
     async fn process_batch(
         &mut self,
-        consumer: &W::Consumer,
         commands_topic: &str,
         commands: &[CommandRecord],
     ) -> Result<Outcome, RuntimeError> {
@@ -458,7 +464,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         let items = match <[Item; 1]>::try_from(items) {
             Ok([Item::Dead(dead)]) => {
-                self.dead_letter(consumer, commands_topic, dead).await?;
+                self.dead_letter(commands_topic, dead).await?;
                 return Ok(Outcome::Committed);
             }
             Ok(one) => Vec::from(one),
@@ -473,7 +479,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         // taken after the commit returned could open a window that a slow
         // commit has already outlasted.
         let ordered_at = cfg.clock.monotonic();
-        let info = match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
+        let info = match commit(cfg, &part.writer, p, &items, next_offset).await {
             Ok(info) => info,
             Err(StorageError::Fenced) => {
                 self.mark_fenced(p).await;
@@ -513,14 +519,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         Ok(Outcome::Committed)
     }
 
-    /// Writes `rec` to the dead-letter topic and commits its offset, in one
+    /// Writes `rec` to the dead letters and commits its offset, in one
     /// transaction; without its payload ([`DeadRecord::without_payload`]) if
     /// it is too large with it. The partition must be open. The transaction
     /// has no journal records and changes no agent, so the partition's store
     /// is not written.
     async fn dead_letter(
         &mut self,
-        consumer: &W::Consumer,
         commands_topic: &str,
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
@@ -532,28 +537,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let next_offset = rec.offset + 1;
         // Rare path: the record is copied into each attempt's transaction.
         let mut rec = rec;
-        let mut result = commit(
-            cfg,
-            writer,
-            consumer,
-            p,
-            &[Item::Dead(rec.clone())],
-            next_offset,
-        )
-        .await;
+        let mut result = commit(cfg, writer, p, &[Item::Dead(rec.clone())], next_offset).await;
         if matches!(result, Err(StorageError::RecordTooLarge)) {
             // Too large even as a dead record (`commit` aborted it): write it
             // without its payload. If that is still too large, the node stops.
             rec = rec.without_payload();
-            result = commit(
-                cfg,
-                writer,
-                consumer,
-                p,
-                &[Item::Dead(rec.clone())],
-                next_offset,
-            )
-            .await;
+            result = commit(cfg, writer, p, &[Item::Dead(rec.clone())], next_offset).await;
         }
         match result {
             Ok(_) => {
@@ -773,13 +762,12 @@ enum Outcome {
 async fn commit<W: TxnWrite>(
     cfg: &RunnerConfig,
     writer: &W,
-    consumer: &W::Consumer,
     partition: i32,
     items: &[Item],
     next_offset: i64,
 ) -> Result<CommitInfo, StorageError> {
     let started = cfg.clock.monotonic();
-    let result = commit_attempts(cfg, writer, consumer, partition, items, next_offset).await;
+    let result = commit_attempts(cfg, writer, partition, items, next_offset).await;
     metrics::histogram!("truso_commit_seconds")
         .record(cfg.clock.monotonic().saturating_sub(started).as_secs_f64());
     metrics::histogram!("truso_batch_commands").record(items.len() as f64);
@@ -790,7 +778,6 @@ async fn commit<W: TxnWrite>(
 async fn commit_attempts<W: TxnWrite>(
     cfg: &RunnerConfig,
     writer: &W,
-    consumer: &W::Consumer,
     partition: i32,
     items: &[Item],
     next_offset: i64,
@@ -810,7 +797,7 @@ async fn commit_attempts<W: TxnWrite>(
         .sum();
     let mut attempt = 1;
     loop {
-        match transaction(writer, consumer, items, next_offset).await {
+        match transaction(writer, items, next_offset).await {
             Err(StorageError::Abortable(reason)) => {
                 writer.abort().await?;
                 if attempt == MAX_TXN_ATTEMPTS {
@@ -857,7 +844,6 @@ async fn commit_attempts<W: TxnWrite>(
 /// One attempt at a transaction of `items`.
 async fn transaction<W: TxnWrite>(
     writer: &W,
-    consumer: &W::Consumer,
     items: &[Item],
     next_offset: i64,
 ) -> Result<CommitInfo, StorageError> {
@@ -876,7 +862,15 @@ async fn transaction<W: TxnWrite>(
         }
     }
     failpoint::hit("after_send_before_commit");
-    writer.commit(next_offset, consumer).await
+    writer.commit(next_offset).await
+}
+
+/// The name of agent type `name`'s commands that the journal records as
+/// the [`Cause`] topic of each step: `truso.<name>.commands`, whatever the
+/// storage. Kept as the Kafka commands topic so that journals written before
+/// the storage traits and after them agree.
+fn commands_source(name: &str) -> String {
+    format!("truso.{name}.commands")
 }
 
 /// Decodes a command record into the input of `step`.
@@ -940,6 +934,7 @@ mod tests {
     use std::sync::Mutex;
 
     use counter::Counter;
+    use truso_kafka::{KafkaConfig, KafkaStorage};
     use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
     use truso_storage::ConsumerEvent;
 
@@ -1000,8 +995,6 @@ mod tests {
     }
 
     impl TxnWrite for FakeWriter {
-        type Consumer = ();
-
         fn begin(&self) -> Result<(), StorageError> {
             let mut log = self.log.lock().unwrap();
             log.begun += 1;
@@ -1033,11 +1026,7 @@ mod tests {
         }
 
         /// Journal records take consecutive offsets; each commit marker takes one.
-        async fn commit(
-            &self,
-            next_offset: i64,
-            _consumer: &(),
-        ) -> Result<CommitInfo, StorageError> {
+        async fn commit(&self, next_offset: i64) -> Result<CommitInfo, StorageError> {
             if let Some((clock, took)) = &self.commit_takes {
                 clock.advance(*took);
             }
@@ -1087,10 +1076,10 @@ mod tests {
     /// `tools`, of which the agent type may call those on `allowed`.
     fn test_config(clock: Arc<dyn Clock>, tools: ToolRegistry, allowed: AllowList) -> RunnerConfig {
         RunnerConfig {
-            kafka: KafkaConfig {
+            storage: Arc::new(KafkaStorage::new(KafkaConfig {
                 bootstrap_servers: "127.0.0.1:9".into(),
                 overrides: Vec::new(),
-            },
+            })),
             node_id: "node-1".into(),
             advertise: String::new(),
             name: "t".into(),
@@ -1148,7 +1137,7 @@ mod tests {
 
         // The node keeps running: a fenced commit is not an error.
         runner
-            .process(&(), "t.commands", vec![add_one(p, 0)])
+            .process("t.commands", vec![add_one(p, 0)])
             .await
             .unwrap();
         assert!(runner.fenced.contains_key(&p));
@@ -1157,7 +1146,7 @@ mod tests {
 
         // Later commands of the partition are skipped: no transaction is begun.
         runner
-            .process(&(), "t.commands", vec![add_one(p, 1)])
+            .process("t.commands", vec![add_one(p, 1)])
             .await
             .unwrap();
         let log = log.lock().unwrap();
@@ -1179,7 +1168,7 @@ mod tests {
 
         // Aborted twice, committed at the third attempt.
         runner
-            .process(&(), "t.commands", vec![add_one(p, 0)])
+            .process("t.commands", vec![add_one(p, 0)])
             .await
             .unwrap();
         {
@@ -1192,7 +1181,7 @@ mod tests {
         // Aborted five times: the runner stops with an error, and the state
         // does not take the step that never committed.
         let err = runner
-            .process(&(), "t.commands", vec![add_one(p, 1)])
+            .process("t.commands", vec![add_one(p, 1)])
             .await
             .unwrap_err();
         assert!(
@@ -1248,7 +1237,7 @@ mod tests {
         // Aborted five times: nothing of the batch is in the live state or
         // the store.
         let err = runner
-            .process(&(), "t.commands", batch.clone())
+            .process("t.commands", batch.clone())
             .await
             .unwrap_err();
         assert!(
@@ -1268,7 +1257,7 @@ mod tests {
 
         // Processed again, as by the partition's next owner: aborted once,
         // then committed whole, in one transaction.
-        runner.process(&(), "t.commands", batch).await.unwrap();
+        runner.process("t.commands", batch).await.unwrap();
         {
             let log = log.lock().unwrap();
             assert_eq!((log.begun, log.aborted), (7, 6));
@@ -1293,7 +1282,7 @@ mod tests {
         // In partition p, keyed by an agent of another partition.
         batch[2] = add_to(&elsewhere, p, 2, 100);
 
-        runner.process(&(), "t.commands", batch).await.unwrap();
+        runner.process("t.commands", batch).await.unwrap();
         {
             let log = log.lock().unwrap();
             assert_eq!((log.begun, log.aborted), (1, 0), "one transaction");
@@ -1315,7 +1304,7 @@ mod tests {
         // Valid JSON, but its journal record and its dead record are too large.
         batch[1].payload.extend([b' '; 300]);
 
-        runner.process(&(), "t.commands", batch).await.unwrap();
+        runner.process("t.commands", batch).await.unwrap();
         {
             let log = log.lock().unwrap();
             // The batch, the offender alone and its dead record with its
@@ -1338,7 +1327,7 @@ mod tests {
         let mut rec = add_one(p, 0);
         rec.payload.extend([b' '; 300]);
 
-        runner.process(&(), "t.commands", vec![rec]).await.unwrap();
+        runner.process("t.commands", vec![rec]).await.unwrap();
         let log = log.lock().unwrap();
         assert_eq!(
             log.aborted, 2,
@@ -1378,7 +1367,7 @@ mod tests {
         let (mut runner, p) = fake_runner_with_store(writer, store);
 
         let err = runner
-            .process(&(), "t.commands", vec![add_one(p, 0)])
+            .process("t.commands", vec![add_one(p, 0)])
             .await
             .unwrap_err();
         assert!(
@@ -1398,7 +1387,7 @@ mod tests {
         let (mut runner, p) = fake_runner(FakeWriter::new([])).await;
         for offset in 0..2 {
             runner
-                .process(&(), "t.commands", vec![add_one(p, offset)])
+                .process("t.commands", vec![add_one(p, offset)])
                 .await
                 .unwrap();
         }
@@ -1415,7 +1404,7 @@ mod tests {
         let clock = TestClock::default();
         runner.config.clock = Arc::new(clock.clone());
         runner
-            .process(&(), "t.commands", vec![add_one(p, 0)])
+            .process("t.commands", vec![add_one(p, 0)])
             .await
             .unwrap();
         assert!(runner.fenced.contains_key(&p));
@@ -1765,7 +1754,7 @@ mod tests {
         rec.payload = b"null".to_vec();
         rec.partition = p;
         rec.offset = 0;
-        runner.process(&(), "t.commands", vec![rec]).await.unwrap();
+        runner.process("t.commands", vec![rec]).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(3_600), probe.touched.notified())
             .await

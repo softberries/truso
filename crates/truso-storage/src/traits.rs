@@ -95,11 +95,20 @@ pub trait Storage: Send + Sync + 'static {
     /// Largest record, key, payload and headers together, that can be
     /// stored. An append of a larger record fails with
     /// [`StorageError::RecordTooLarge`], at the append or at the commit.
+    ///
+    /// The conformance suite tests this limit only up to 64 MiB: above it,
+    /// its over-limit case is skipped rather than allocate such a record.
     fn max_record_bytes(&self) -> usize;
 }
 
 /// One node's membership among the nodes processing an agent type's
 /// commands, and the commands of the partitions assigned to it.
+///
+/// The membership ends when the source and every writer opened from it
+/// ([`CommandSource::open_partition`]) have been dropped: a writer may keep
+/// it alive. Callers drop a source's writers first, or together with it;
+/// until the membership ends, the partitions are not shared out again
+/// without it.
 pub trait CommandSource: Send + Sync {
     /// The next event. Cancel safe. A queued assignment change is yielded before any command.
     ///

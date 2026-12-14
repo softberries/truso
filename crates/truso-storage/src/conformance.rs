@@ -72,6 +72,9 @@ const QUIET: Duration = Duration::from_secs(3);
 const SETTLE: Duration = Duration::from_secs(1);
 /// The agent whose journal records the cases write.
 const AGENT: &str = "agent-1";
+/// Largest [`Storage::max_record_bytes`] the over-limit case tests (64 MiB):
+/// it allocates a record one byte over the limit.
+const MAX_TESTED_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Journal record number `seq` of [`AGENT`].
 fn env(seq: u64) -> Envelope {
@@ -748,14 +751,28 @@ pub async fn record_without_a_key_arrives_as_dead(storage: Arc<dyn Storage>, nam
 /// A journal record over [`Storage::max_record_bytes`] fails with
 /// [`StorageError::RecordTooLarge`] at the append or at the commit; after
 /// the abort, the writer commits the next unit of work.
+///
+/// Skipped, with a printed reason, if the limit is over 64 MiB: the case
+/// allocates a record over it.
 pub async fn record_over_max_record_bytes_is_too_large_and_the_writer_recovers(
     storage: Arc<dyn Storage>,
     name: String,
 ) {
+    let limit = storage.max_record_bytes();
+    let over = match limit.checked_add(1) {
+        Some(over) if limit <= MAX_TESTED_RECORD_BYTES => over,
+        _ => {
+            println!(
+                "skipped: max_record_bytes {limit} is over {MAX_TESTED_RECORD_BYTES}, \
+                 the largest record this case allocates"
+            );
+            return;
+        }
+    };
     let source = joined(storage.as_ref(), &name, 1).await;
     let w = source.open_partition(0).await.unwrap();
     let mut big = env(1);
-    big.payload = vec![b'x'; storage.max_record_bytes() + 1];
+    big.payload = vec![b'x'; over];
     w.begin().unwrap();
     w.append_journal(&env(1)).unwrap();
     let res = match w.append_journal(&big) {

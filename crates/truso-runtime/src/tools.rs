@@ -74,8 +74,7 @@ use truso_core::{AgentId, CallId, Codec, JsonCodec, TEXT_CODEC};
 use truso_effects::{
     RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus, truncate_reason,
 };
-use truso_kafka::KafkaConfig;
-use truso_storage::headers;
+use truso_storage::{Storage, headers};
 
 use crate::clock::Clock;
 use crate::dispatch::{InFlightGuard, OutcomeSink};
@@ -104,8 +103,6 @@ const RETRY_NOT_SUPPORTED: &str = "retry_not_supported";
 /// Reason of the `tool_unknown` sent for an `AtMostOnce` call found pending
 /// at takeover: it may have run under the previous owner.
 const OWNER_CHANGED: &str = "owner_changed";
-/// The client's `message.max.bytes` if not overridden (librdkafka's default).
-const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 /// Room left in a record for the envelope around a tool result.
 const ENVELOPE_ROOM: usize = 4 * 1024;
 
@@ -129,7 +126,7 @@ pub(crate) enum Origin {
 }
 
 /// What the tool call tasks of an agent type share.
-pub(crate) struct ToolExecutor<S> {
+pub(crate) struct ToolExecutor<S: ?Sized> {
     /// Where outcomes go.
     sink: Arc<S>,
     /// Times the start window of `Queryable` calls.
@@ -138,7 +135,7 @@ pub(crate) struct ToolExecutor<S> {
     max_result: usize,
 }
 
-impl<S> ToolExecutor<S> {
+impl<S: ?Sized> ToolExecutor<S> {
     /// An executor sending outcomes to `sink`.
     pub(crate) fn new(sink: Arc<S>, clock: Arc<dyn Clock>, max_result: usize) -> Self {
         ToolExecutor {
@@ -150,18 +147,10 @@ impl<S> ToolExecutor<S> {
 }
 
 /// The largest tool result, in bytes of its JSON encoding, delivered as a
-/// result: the client's `message.max.bytes` (the last override, else
-/// librdkafka's default), which bounds the `tool_result` command and the
-/// journal record, minus [`ENVELOPE_ROOM`].
-pub(crate) fn max_result(kafka: &KafkaConfig) -> usize {
-    kafka
-        .overrides
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "message.max.bytes")
-        .and_then(|(_, v)| v.trim().parse().ok())
-        .unwrap_or(DEFAULT_MESSAGE_MAX_BYTES)
-        .saturating_sub(ENVELOPE_ROOM)
+/// result: the storage's [`Storage::max_record_bytes`], which bounds the
+/// `tool_result` command and the journal record, minus [`ENVELOPE_ROOM`].
+pub(crate) fn max_result(storage: &dyn Storage) -> usize {
+    storage.max_record_bytes().saturating_sub(ENVELOPE_ROOM)
 }
 
 /// How a call ends, before it is sent.
@@ -181,7 +170,7 @@ enum Outcome {
 /// dispatched as `origin`, then sends its outcome to commands partition
 /// `partition`. `claim` marks the call as running in this process until the
 /// outcome is sent, or until just before a `tool_retry` is sent.
-pub(crate) async fn execute<S: OutcomeSink>(
+pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
     call: &ToolCall,
@@ -315,7 +304,7 @@ pub(crate) async fn execute<S: OutcomeSink>(
 /// reason, since the previous owner may have checked it against another
 /// registry, allow-list or schema and run it. `claim` marks the call as
 /// running in this process until then.
-pub(crate) async fn reject<S: OutcomeSink>(
+pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     agent_id: &AgentId,
     partition: i32,
@@ -514,7 +503,7 @@ struct OutcomeRecord<'a> {
 /// times with backoff. If every attempt fails, the call stays pending. The
 /// reason is cut to [`MAX_OUTCOME_REASON`] bytes.
 async fn send(
-    sink: &impl OutcomeSink,
+    sink: &(impl OutcomeSink + ?Sized),
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
@@ -575,6 +564,7 @@ mod tests {
     use tokio::sync::{Notify, Semaphore, mpsc};
     use truso_core::{EffectRequest, ToolRequest};
     use truso_effects::{AllowList, Semantics, ToolError, ToolRegistry, ToolStatus};
+    use truso_kafka::{KafkaConfig, KafkaStorage};
     use truso_storage::{StorageError, headers};
 
     use super::*;
@@ -2104,12 +2094,14 @@ mod tests {
 
     #[test]
     fn max_result_follows_the_clients_message_max_bytes() {
-        let kafka = |overrides: &[(&str, &str)]| KafkaConfig {
-            bootstrap_servers: "127.0.0.1:9".into(),
-            overrides: overrides
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
+        let kafka = |overrides: &[(&str, &str)]| {
+            KafkaStorage::new(KafkaConfig {
+                bootstrap_servers: "127.0.0.1:9".into(),
+                overrides: overrides
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            })
         };
         assert_eq!(max_result(&kafka(&[])), 1_000_000 - 4_096);
         assert_eq!(

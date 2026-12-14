@@ -143,12 +143,16 @@ impl JournalReader {
         }
         // The group's coordinator may not be ready yet, for example on a
         // fresh cluster before its offsets topic exists: retry until it is.
+        // Each attempt gets only the time left, so all of them together take
+        // about `OFFSETS_TIMEOUT`.
         let deadline = Instant::now() + OFFSETS_TIMEOUT;
         let committed = blocking(move || {
             loop {
-                match consumer.committed_offsets(tpl.clone(), OFFSETS_TIMEOUT) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match consumer.committed_offsets(tpl.clone(), left) {
                     Err(e) if coordinator_not_ready(&e) && Instant::now() < deadline => {
-                        std::thread::sleep(COORDINATOR_RETRY);
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(COORDINATOR_RETRY.min(left));
                     }
                     res => return res.map_err(kafka),
                 }

@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Ctx, Decision, Input};
-use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, ensure_topics};
+use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, BatchOptions, Node, RuntimeError};
 use truso_storage::{DeadReason, DeadRecord, partition_for};
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture, ManualClock};
@@ -85,7 +85,7 @@ fn start_with<A: Agent>(
     clock: Option<ManualClock>,
 ) -> Running {
     let mut builder = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id(node_id)
         .register::<A>(opts.name(name));
     if let Some(clock) = clock {

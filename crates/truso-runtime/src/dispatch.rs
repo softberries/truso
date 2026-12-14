@@ -1,4 +1,4 @@
-//! Executing the effects of committed steps, outside the Kafka transaction.
+//! Executing the effects of committed steps, outside the transaction.
 //!
 //! An LLM or tool call runs in its own task, so the processing loop never
 //! waits for it. Its outcome goes back to the agent as a command on the agent
@@ -35,8 +35,7 @@ use truso_effects::{
     AllowList, LlmError, LlmProvider, LlmResponse, Semantics, ToolCall, ToolRegistry,
     truncate_reason,
 };
-use truso_kafka::{CommandProducer, KafkaConfig};
-use truso_storage::{StorageError, headers};
+use truso_storage::{CommandSink, Storage, StorageError, headers};
 
 use crate::RuntimeError;
 use crate::clock::Clock;
@@ -48,8 +47,8 @@ const MAX_LLM_ATTEMPTS: u32 = 5;
 const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Runs the effects of one agent type, sending their outcomes to `S`: the
-/// agent type's commands topic, or a fake in unit tests.
-pub(crate) struct Dispatcher<S = CommandProducer> {
+/// agent type's [`CommandSink`], or a fake in unit tests.
+pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
     /// This node's id, for logs.
     node_id: String,
     /// Agent type name, for logs.
@@ -80,12 +79,12 @@ pub(crate) struct Dispatcher<S = CommandProducer> {
 }
 
 /// What an LLM call task needs.
-struct LlmExecutor<S> {
+struct LlmExecutor<S: ?Sized> {
     provider: Arc<dyn LlmProvider>,
     sink: Arc<S>,
 }
 
-impl<S> Clone for LlmExecutor<S> {
+impl<S: ?Sized> Clone for LlmExecutor<S> {
     fn clone(&self) -> Self {
         LlmExecutor {
             provider: Arc::clone(&self.provider),
@@ -96,12 +95,12 @@ impl<S> Clone for LlmExecutor<S> {
 
 impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
-    /// outcomes to its commands topic. The agent type may call the tools of
-    /// `tools` that are on `allowed`; `clock` times the start window of
-    /// `Queryable` tool calls. The commands producer is always created: a
-    /// node without tools still sends the rejection of a tool call.
+    /// outcomes to its commands in `storage`. The agent type may call the
+    /// tools of `tools` that are on `allowed`; `clock` times the start
+    /// window of `Queryable` tool calls. The command sink is always created: a node
+    /// without tools still sends the rejection of a tool call.
     pub fn new(
-        kafka: &KafkaConfig,
+        storage: &dyn Storage,
         node_id: &str,
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
@@ -109,12 +108,12 @@ impl Dispatcher {
         allowed: AllowList,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, RuntimeError> {
-        let sink = Arc::new(CommandProducer::new(kafka, agent_type)?);
+        let sink = storage.command_sink(agent_type)?;
         let setup = ToolSetup {
             registry: tools,
             allowed,
             clock,
-            max_result: tools::max_result(kafka),
+            max_result: tools::max_result(storage),
         };
         Ok(Dispatcher::with_sink(
             node_id, agent_type, provider, sink, setup,
@@ -134,7 +133,7 @@ pub(crate) struct ToolSetup {
     pub max_result: usize,
 }
 
-impl<S: OutcomeSink + 'static> Dispatcher<S> {
+impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
     /// A dispatcher sending outcomes to `sink`.
     pub(crate) fn with_sink(
         node_id: &str,
@@ -383,7 +382,7 @@ impl<S: OutcomeSink + 'static> Dispatcher<S> {
     }
 }
 
-/// Where the outcome of a call goes: the agent type's commands topic.
+/// Where the outcome of a call goes: the agent type's commands.
 pub(crate) trait OutcomeSink: Send + Sync {
     /// Sends one record keyed by `agent_id` to commands partition `partition`.
     fn send(
@@ -395,7 +394,7 @@ pub(crate) trait OutcomeSink: Send + Sync {
     ) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
 
-impl OutcomeSink for CommandProducer {
+impl OutcomeSink for dyn CommandSink {
     async fn send(
         &self,
         partition: i32,
@@ -413,7 +412,7 @@ impl OutcomeSink for CommandProducer {
 /// partition `partition`: an `llm_result` with the response text, or an
 /// `llm_failed` with the error once the call has failed for good. If the
 /// send fails, the call stays pending and is run again at the next recovery.
-async fn run_llm_call<S: OutcomeSink>(
+async fn run_llm_call<S: OutcomeSink + ?Sized>(
     llm: &LlmExecutor<S>,
     agent_id: &AgentId,
     partition: i32,
@@ -428,7 +427,7 @@ async fn run_llm_call<S: OutcomeSink>(
 /// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
 /// for its reason.
 async fn send_outcome(
-    sink: &impl OutcomeSink,
+    sink: &(impl OutcomeSink + ?Sized),
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
@@ -553,6 +552,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::clock::TestClock;
+    use truso_kafka::{KafkaConfig, KafkaStorage};
 
     /// A provider returning scripted results, then transient errors.
     #[derive(Default)]
@@ -767,13 +767,13 @@ mod tests {
     #[tokio::test]
     async fn cancel_partition_stops_only_that_partitions_calls() {
         let hanging = Arc::new(Hanging::default());
-        let kafka = KafkaConfig {
+        let storage = KafkaStorage::new(KafkaConfig {
             bootstrap_servers: "127.0.0.1:9".into(),
             overrides: Vec::new(),
-        };
+        });
         let provider: Arc<dyn LlmProvider> = hanging.clone();
         let mut d = Dispatcher::new(
-            &kafka,
+            &storage,
             "node-1",
             "t",
             Some(provider),

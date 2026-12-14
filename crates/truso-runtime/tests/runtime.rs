@@ -19,7 +19,9 @@ use truso_core::{
 use truso_effects::{
     FakeLlm, LlmError, LlmProvider, LlmResponse, Semantics, Tool, ToolCall, ToolError,
 };
-use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, TopicSet, ensure_topics};
+use truso_kafka::{
+    CommandProducer, JournalReader, KafkaConfig, KafkaStorage, TopicSet, ensure_topics,
+};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_storage::{DeadReason, DeadRecord, StorageError, headers, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
@@ -57,7 +59,7 @@ fn start(cfg: &KafkaConfig, name: &str) -> Running {
 /// Starts a node running agent `A` as agent type `name`.
 fn start_agent<A: Agent>(cfg: &KafkaConfig, name: &str) -> Running {
     let node = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .build()
         .unwrap();
@@ -242,7 +244,7 @@ async fn startup_fails_on_partition_mismatch() {
     let (cfg, name) = (k.config(), k.unique_name("mismatch"));
     ensure_topics(&cfg, &name, 4).await.unwrap();
     let node = Node::builder()
-        .kafka(cfg)
+        .storage(Arc::new(KafkaStorage::new(cfg)))
         .register::<Counter>(AgentOptions::new(8).name(name.as_str()))
         .build()
         .unwrap();
@@ -300,7 +302,7 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
 /// Starts a node running `EchoLlm` as agent type `name` with `llm` as its provider.
 fn start_llm(cfg: &KafkaConfig, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
     let node = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .llm(llm)
         .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(name))
         .build()
@@ -1040,7 +1042,7 @@ fn start_caller_with(
     tools: impl IntoIterator<Item = Arc<dyn Tool>>,
     allowed: &[&str],
 ) -> Running {
-    let mut builder = Node::builder().kafka(cfg.clone());
+    let mut builder = Node::builder().storage(Arc::new(KafkaStorage::new(cfg.clone())));
     for tool in tools {
         builder = builder.tool(tool);
     }
@@ -1308,7 +1310,7 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
     });
     let node = {
         let node = Node::builder()
-            .kafka(cfg.clone())
+            .storage(Arc::new(KafkaStorage::new(cfg.clone())))
             .tool(tool.clone())
             .register::<Caller>(AgentOptions::new(PARTITIONS).name(&name).tools(["rerun"]))
             .build()

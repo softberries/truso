@@ -23,7 +23,7 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, AgentCell, Kind, LlmRequest, apply_journal};
 use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
-use truso_kafka::{JournalReader, KafkaConfig, ensure_topics};
+use truso_kafka::{JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
 use truso_storage::partition_for;
@@ -131,7 +131,7 @@ fn start_agent<A: Agent>(
     Log::global();
     let stores = stores.clone();
     let mut builder = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .store_factory(move |_agent_type, p| {

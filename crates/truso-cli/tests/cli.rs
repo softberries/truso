@@ -2,13 +2,14 @@
 //! output and exit codes.
 
 use std::process::Output;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use counter::Counter;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, ensure_topics};
+use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_storage::partition_for;
 use truso_testkit::KafkaFixture;
@@ -79,7 +80,7 @@ async fn counter_node(prefix: &str) -> (KafkaConfig, String, Running) {
     let (cfg, name) = (k.config(), k.unique_name(prefix));
     ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
     let node = Node::builder()
-        .kafka(cfg.clone())
+        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
         .node_id("cli-node")
         .advertise("127.0.0.1:7000")
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))

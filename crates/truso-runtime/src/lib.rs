@@ -1,7 +1,11 @@
 //! Truso node runtime: consumer-group membership, partition lifecycle and the
 //! transactional consume-process-produce loop.
 //!
-//! Commands are processed in Kafka transactions that append the steps'
+//! The node reaches storage only through the `truso-storage` traits, given
+//! to [`NodeBuilder::storage`]; with Kafka, a unit of work is a Kafka
+//! transaction.
+//!
+//! Commands are processed in transactions that append the steps'
 //! journal records and outputs and commit the command offset. A transaction
 //! holds the commands of one partition that arrived together, up to the
 //! limits of [`BatchOptions`] (by default 64 commands or 5 ms; one command
@@ -25,8 +29,8 @@
 //!
 //! A commands record the node cannot process (no key, a key or header that is
 //! not UTF-8, a key that hashes to another partition, a record over the size
-//! limit, a panic while folding the step) is written to the dead-letter topic
-//! `truso.<name>.dead` in the transaction that commits its offset.
+//! limit, a panic while folding the step) is dead-lettered (with Kafka, to
+//! the topic `truso.<name>.dead`) in the transaction that commits its offset.
 //!
 //! Effects (LLM and tool calls) run after their step commits, outside the
 //! transaction, and their outcomes come back as commands. LLM calls still
@@ -55,7 +59,7 @@ use truso_storage::StorageError;
 /// Failure of a node.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    /// A Kafka operation failed.
+    /// A storage operation failed.
     #[error(transparent)]
     Journal(#[from] StorageError),
     /// A journal record could not be folded into agent state.
