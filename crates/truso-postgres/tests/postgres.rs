@@ -2271,3 +2271,80 @@ async fn wrong_password_error_hides_the_password_and_the_url() {
     assert!(err.to_string().contains("28P01"), "{err}");
     check(&err);
 }
+
+/// A long partition read by a reader of another instance while its writer
+/// keeps committing units of 50 back to back: the read ends (within
+/// [`WAIT`]) and returns exactly the records below some end, at or past the
+/// end `offsets()` reported before it, in offset order, none twice and none
+/// skipped. PostgreSQL only: on Kafka such a read does not end while the
+/// commits go on (`docs/open-questions.md`).
+#[tokio::test]
+async fn read_while_committing_returns_exactly_a_prefix() {
+    const RECORDS: u64 = 1_201;
+    const UNIT: u64 = 50;
+    let name = pg().await.unique_name("chase");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &BTreeSet::from([0])).await;
+    let w = source.open_partition(0).await.unwrap();
+    let commit = |range: std::ops::Range<u64>| {
+        let w = &w;
+        async move {
+            w.begin().unwrap();
+            for seq in range {
+                w.append_journal(&env(seq, 8)).unwrap();
+            }
+            w.commit(0).await.unwrap();
+        }
+    };
+    for unit in [0..500, 500..1_000, 1_000..RECORDS] {
+        commit(unit).await;
+    }
+
+    let other = storage().await;
+    let reader = other.reader();
+    let (_, end_before) = reader.offsets(&name, 0).await.unwrap();
+    let done = std::cell::Cell::new(false);
+    let read = async {
+        let records = timeout(WAIT, reader.read_partition(&name, 0, 0))
+            .await
+            .expect("the read did not end while commits went on")
+            .unwrap();
+        done.set(true);
+        records
+    };
+    let write = async {
+        let (mut next, mut units) = (RECORDS, 0);
+        while !done.get() {
+            commit(next..next + UNIT).await;
+            next += UNIT;
+            units += 1;
+        }
+        (next, units)
+    };
+    let (read, (written, units)) = tokio::join!(read, write);
+
+    let all = reader.read_partition(&name, 0, 0).await.unwrap();
+    let pos =
+        |r: &[(i64, Envelope)]| -> Vec<(i64, u64)> { r.iter().map(|(o, e)| (*o, e.seq)).collect() };
+    assert_eq!(
+        all.iter().map(|(_, e)| e.seq).collect::<Vec<_>>(),
+        (0..written).collect::<Vec<_>>()
+    );
+    let end = read.last().map_or(0, |(o, _)| o + 1);
+    let below: Vec<(i64, Envelope)> = all.iter().filter(|(o, _)| *o < end).cloned().collect();
+    assert_eq!(
+        pos(&read),
+        pos(&below),
+        "the read is not exactly the records below its end"
+    );
+    assert!(
+        all.iter().filter(|(o, _)| *o < end_before).count() <= read.len(),
+        "the read stops before the end reported before it"
+    );
+    eprintln!(
+        "read {} records while {units} units of {UNIT} were committed",
+        read.len()
+    );
+}

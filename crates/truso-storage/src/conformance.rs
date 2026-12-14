@@ -80,6 +80,7 @@ macro_rules! conformance_tests {
             hostile_names_round_trip,
             send_to_an_unknown_agent_type_is_a_config_error,
             long_partitions_read_back_whole_and_in_order,
+            reads_end_promptly_when_empty_or_after_an_aborted_tail,
         );
     };
 }
@@ -1767,4 +1768,58 @@ pub async fn long_partitions_read_back_whole_and_in_order(make: StorageFactory, 
         .collect();
     payloads.sort_unstable();
     assert_eq!(payloads, (0..RECORDS).collect::<Vec<_>>());
+}
+
+/// How long a read of a few records may take, where it must end promptly.
+const PROMPT: Duration = Duration::from_secs(10);
+
+/// Reads end promptly where there is nothing (more) to read: an empty
+/// partition, from its end, and a partition whose last unit of work was
+/// aborted (its records, and on Kafka its transaction markers, after the
+/// last committed record).
+pub async fn reads_end_promptly_when_empty_or_after_an_aborted_tail(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let reader = make().await.reader();
+    let read = |from: i64| {
+        let reader = &reader;
+        let name = &name;
+        async move {
+            timeout(PROMPT, reader.read_partition(name, 0, from))
+                .await
+                .unwrap_or_else(|_| panic!("read from {from} did not end within {PROMPT:?}"))
+                .unwrap()
+        }
+    };
+    assert!(read(0).await.is_empty(), "empty partition");
+    let (_, end) = reader.offsets(&name, 0).await.unwrap();
+    assert!(
+        read(end).await.is_empty(),
+        "from the end of an empty partition"
+    );
+
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_journal(&env(2)).unwrap();
+    w.commit(0).await.unwrap();
+    w.begin().unwrap();
+    w.append_journal(&env(3)).unwrap();
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    let records = read(0).await;
+    assert_eq!(seqs(&records), [1, 2], "after an aborted tail");
+    let (_, end) = reader.offsets(&name, 0).await.unwrap();
+    assert!(
+        read(end).await.is_empty(),
+        "from the end, after an aborted tail"
+    );
+    let after = records.last().unwrap().0 + 1;
+    assert!(
+        read(after).await.is_empty(),
+        "from after the last committed record"
+    );
 }
