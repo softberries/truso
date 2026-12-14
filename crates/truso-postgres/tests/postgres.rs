@@ -2132,3 +2132,33 @@ async fn reads_longer_than_a_batch_are_paged() {
     let dead = r.read_dead(&name).await.unwrap();
     check("dead letters", dead.iter().map(|d| d.offset).collect(), 0);
 }
+
+/// Connecting to the live test server with a wrong password fails with an
+/// error whose text and `Debug` name neither the password nor the URL, by
+/// `connect` and at first use after `connect_lazy`.
+#[tokio::test]
+async fn wrong_password_error_hides_the_password_and_the_url() {
+    const MARKER: &str = "Wr0ng-Pa55word-c41d";
+    let pg = pg().await;
+    let port = url_port(pg.url());
+    let url = format!("postgres://postgres:{MARKER}@127.0.0.1:{port}/postgres");
+    let host_port = format!("127.0.0.1:{port}");
+    let check = |err: &StorageError| {
+        for text in [err.to_string(), format!("{err:?}"), format!("{err:#?}")] {
+            assert!(!text.contains(MARKER), "password shown: {text}");
+            assert!(!text.contains(&host_port), "URL shown: {text}");
+            assert!(!text.contains("postgres://"), "URL shown: {text}");
+        }
+    };
+    let err = match PostgresStorage::connect(PostgresConfig::new(url.clone())).await {
+        Ok(_) => panic!("connected with a wrong password"),
+        Err(e) => e,
+    };
+    // The server refused the login (SQLSTATE 28P01), not the network.
+    assert!(err.to_string().contains("28P01"), "{err}");
+    check(&err);
+    let lazy = PostgresStorage::connect_lazy(PostgresConfig::new(url)).unwrap();
+    let err = lazy.partition_count("any").await.unwrap_err();
+    assert!(err.to_string().contains("28P01"), "{err}");
+    check(&err);
+}
