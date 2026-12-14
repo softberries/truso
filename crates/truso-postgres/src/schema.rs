@@ -241,13 +241,17 @@ const SELECT_COMMANDS: &str = r#"SELECT "offset", key, payload, header_names, he
 const SELECT_COMMANDS_NEXT: &str =
     "SELECT next FROM {s}.command_heads WHERE agent_type = $1 AND partition = $2";
 
-/// One page of an agent type's dead letters: those after position
-/// (`$2` partition, `$3` dead offset), in that order, at most `$4`. `$1`
-/// agent type.
+/// One page of a partition's dead letters: those with dead offsets in
+/// `$3..$4`, at most `$5`. `$1` agent type, `$2` partition.
 const SELECT_DEAD: &str = "SELECT partition, source_offset, key, payload, header_names, \
      header_values, reason, truncated, dead_offset FROM {s}.dead \
-     WHERE agent_type = $1 AND (partition, dead_offset) > ($2, $3) \
-     ORDER BY partition, dead_offset LIMIT $4";
+     WHERE agent_type = $1 AND partition = $2 AND dead_offset >= $3 AND dead_offset < $4 \
+     ORDER BY dead_offset LIMIT $5";
+
+/// The dead offset of the next dead letter of a partition. `$1` agent
+/// type, `$2` partition.
+const SELECT_DEAD_NEXT: &str =
+    "SELECT dead_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
 
 /// One page of a partition's outputs: those with offsets in `$3..$4`, at
 /// most `$5`. `$1` agent type, `$2` partition.
@@ -499,6 +503,7 @@ pub(crate) struct Statements {
     pub(crate) select_commands: Stmt,
     pub(crate) select_commands_next: Stmt,
     pub(crate) select_dead: Stmt,
+    pub(crate) select_dead_next: Stmt,
     pub(crate) select_outputs: Stmt,
     pub(crate) select_outputs_next: Stmt,
     pub(crate) select_outputs_after: Stmt,
@@ -534,6 +539,7 @@ impl Statements {
             select_commands: s(SELECT_COMMANDS),
             select_commands_next: s(SELECT_COMMANDS_NEXT),
             select_dead: s(SELECT_DEAD),
+            select_dead_next: s(SELECT_DEAD_NEXT),
             select_outputs: s(SELECT_OUTPUTS),
             select_outputs_next: s(SELECT_OUTPUTS_NEXT),
             select_outputs_after: s(SELECT_OUTPUTS_AFTER),

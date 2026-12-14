@@ -122,36 +122,36 @@ impl JournalRead for PgReader {
 
     /// Rebuilds the [`headers::DEAD_REASON`], [`headers::DEAD_SOURCE`] and,
     /// if truncated, [`headers::DEAD_TRUNCATED`] headers after the stored
-    /// ones, as the Kafka backend writes them.
+    /// ones, as the Kafka backend writes them. Each partition is read up to
+    /// its `dead_next` as read before its first page, so dead letters
+    /// committed meanwhile do not prolong the read.
     fn read_dead<'a>(
         &'a self,
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Vec<DeadRecord>, StorageError>> {
         Box::pin(async move {
-            partition_count(&self.db.pool, &self.db.stmts, agent_type).await?;
+            let stmts = &self.db.stmts;
+            let partitions = partition_count(&self.db.pool, stmts, agent_type).await?;
             let source = commands_store(agent_type);
             let mut dead = Vec::new();
-            // Position (partition, dead offset) of the last row read.
-            let mut after = (-1i32, -1i64);
-            loop {
-                let rows = sqlx::query(self.db.stmts.select_dead.sql())
-                    .bind(agent_type)
-                    .bind(after.0)
-                    .bind(after.1)
-                    .bind(PAGE)
-                    .fetch_all(&self.db.pool)
-                    .await
-                    .map_err(sql)?;
-                if let Some(last) = rows.last() {
-                    after = (last.try_get(0).map_err(sql)?, last.try_get(8).map_err(sql)?);
-                }
-                for row in &rows {
-                    dead.push(dead_from_row(&source, row)?);
-                }
-                if rows.len() < POLL_BATCH {
-                    return Ok(dead);
-                }
+            for partition in 0..partitions {
+                let Some(end) =
+                    next_of(&self.db, &stmts.select_dead_next, agent_type, partition).await?
+                else {
+                    continue;
+                };
+                let records = read_range(
+                    &self.db,
+                    &stmts.select_dead,
+                    agent_type,
+                    partition,
+                    0..end,
+                    |row| Ok((row.try_get(8).map_err(sql)?, dead_from_row(&source, row)?)),
+                )
+                .await?;
+                dead.extend(records);
             }
+            Ok(dead)
         })
     }
 

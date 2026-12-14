@@ -2098,7 +2098,10 @@ fn url_port(url: &str) -> u16 {
 /// of at most [`POLL_BATCH`] rows, each its own statement (no read
 /// statement runs long enough to meet the transaction timeout), and read
 /// back whole and in order: the journal (also from an offset on a page
-/// boundary), the outputs, the commands and the dead letters.
+/// boundary), the outputs, the commands and the dead letters, which span
+/// two partitions. Dead letters stored past a partition's `dead_next` (as
+/// if committed after the read began) are not read: each partition is read
+/// up to the counter read first.
 ///
 /// Counted at the protocol level by a proxy, not by timing a long replay:
 /// the rows a statement returns are exact, where a replay's duration
@@ -2115,7 +2118,7 @@ async fn reads_longer_than_a_batch_are_paged() {
         .await
         .unwrap();
     let name = pg.unique_name("paged");
-    s.ensure(&name, 1).await.unwrap();
+    s.ensure(&name, 2).await.unwrap();
 
     let n = 2 * POLL_BATCH + 1;
     let n64 = i64::try_from(n).unwrap();
@@ -2132,11 +2135,14 @@ async fn reads_longer_than_a_batch_are_paged() {
                header_names, header_values, timestamp_ms)
            SELECT $1, 0, g, 'a', convert_to(g::text, 'UTF8'), '{}', '{}', 0
            FROM generate_series(0, $3 - 1) AS g"#,
+        // Partition 1: five rows past its counter.
         "INSERT INTO truso.dead (agent_type, partition, dead_offset, source_offset, key, \
              payload, header_names, header_values, reason, truncated) \
-         SELECT $1, 0, g, g, 'k', '', '{}', '{}', 'no_key', NULL FROM generate_series(0, $3 - 1) AS g",
+         SELECT $1, p, g, g, 'k', '', '{}', '{}', 'no_key', NULL \
+         FROM generate_series(0, 1) AS p, generate_series(0, $3 - 1 + 5 * p) AS g",
         "UPDATE truso.partitions SET journal_next = $3, output_next = $3, dead_next = $3 \
          WHERE agent_type = $1 AND partition = 0",
+        "UPDATE truso.partitions SET dead_next = $3 WHERE agent_type = $1 AND partition = 1",
         "UPDATE truso.command_heads SET next = $3 WHERE agent_type = $1 AND partition = 0",
     ] {
         sqlx::query(AssertSqlSafe(stmt))
@@ -2199,7 +2205,26 @@ async fn reads_longer_than_a_batch_are_paged() {
         .collect();
     check("commands", offsets, 0);
     let dead = r.read_dead(&name).await.unwrap();
-    check("dead letters", dead.iter().map(|d| d.offset).collect(), 0);
+    let counts = proxy.counts();
+    let want: Vec<(i32, i64)> = (0..2).flat_map(|p| (0..n64).map(move |o| (p, o))).collect();
+    assert_eq!(
+        dead.iter()
+            .map(|d| (d.partition, d.offset))
+            .collect::<Vec<_>>(),
+        want,
+        "dead letters: not whole, not in order, or read past a counter"
+    );
+    assert!(
+        counts.max_rows <= POLL_BATCH,
+        "dead letters: one statement returned {} rows, more than {POLL_BATCH}",
+        counts.max_rows
+    );
+    assert!(
+        counts.statements >= 2 * pages,
+        "dead letters: {} statements for {} pages",
+        counts.statements,
+        2 * pages
+    );
 }
 
 /// Connecting to the live test server with a wrong password fails with an
