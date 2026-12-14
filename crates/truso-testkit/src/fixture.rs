@@ -19,6 +19,15 @@ const NODE_SELECTOR_ENV: &str = "TRUSO_STORAGE";
 const KAFKA_BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
 /// Environment variable holding a PostgreSQL node's database URL.
 const POSTGRES_URL_ENV: &str = "TRUSO_POSTGRES_URL";
+/// Connections of each PostgreSQL storage instance's pool
+/// ([`PostgresConfig::max_connections`]). Every [`StorageFixture::storage`]
+/// call makes a pool of its own against one server, and a test binary runs
+/// its tests in parallel: with the default size, the pools together exceed
+/// the server's `max_connections` (100). A storage instance runs one
+/// statement at a time per task (membership heartbeat, command poll,
+/// commit, sends), each short, so a few connections serve it; a statement
+/// waits for a free one.
+const POSTGRES_POOL_CONNECTIONS: u32 = 2;
 
 /// A storage backend tests can run on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +108,9 @@ impl StorageFixture {
     ///
     /// Every call builds a new instance with clients of its own (Kafka: its
     /// own producers, consumers and owner-map publisher; PostgreSQL: its own
-    /// connection pool, in the default schema `truso`), sharing nothing
-    /// with instances returned before. Give each node of a test its own, as
+    /// connection pool of 2 connections, so that the instances of a test
+    /// binary stay under the server's `max_connections`, in the default
+    /// schema `truso`), sharing nothing with instances returned before. Give each node of a test its own, as
     /// each node process of a real cluster has; clients and readers of one
     /// test may share one.
     ///
@@ -212,14 +222,16 @@ fn kafka_storage(cfg: KafkaConfig) -> Arc<dyn Storage> {
     Arc::new(KafkaStorage::new(cfg))
 }
 
-/// A new PostgreSQL storage instance of `cfg`, with a pool of its own that
-/// connects on first use ([`PostgresStorage::connect_lazy`]).
+/// A new PostgreSQL storage instance of `cfg`, with a pool of its own of
+/// [`POSTGRES_POOL_CONNECTIONS`] connections that connects on first use
+/// ([`PostgresStorage::connect_lazy`]).
 ///
 /// # Panics
 ///
 /// If `cfg` is invalid (the message does not name the URL), or outside a
 /// Tokio runtime.
-fn postgres_storage(cfg: PostgresConfig) -> Arc<dyn Storage> {
+fn postgres_storage(mut cfg: PostgresConfig) -> Arc<dyn Storage> {
+    cfg.max_connections = POSTGRES_POOL_CONNECTIONS;
     Arc::new(
         PostgresStorage::connect_lazy(cfg)
             .unwrap_or_else(|e| panic!("PostgreSQL storage settings: {e}")),
