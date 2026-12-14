@@ -2,12 +2,14 @@
 //! with a fake LLM and the runtime's fail points compiled in, and the tool
 //! agent with three HTTP tools if given a tool URL, until Ctrl-C.
 //!
-//! Reads the Kafka connection from `TRUSO_KAFKA_BOOTSTRAP`, the partition
-//! count from `TRUSO_PARTITIONS` (required) and the agent type names from
-//! `TRUSO_COUNTER_NAME` and `TRUSO_ECHO_LLM_NAME` (default `counter` and
-//! `echo-llm`). `TRUSO_FAILPOINT=<name>:<n>` aborts the process on the n-th
-//! hit of fail point `<name>`; `<name>:<n>:hold` blocks there instead until
-//! the file named by `TRUSO_FAILPOINT_RELEASE` exists.
+//! `TRUSO_STORAGE` chooses the storage backend: `kafka`, the default and
+//! only value (another value exits with a message), reached at
+//! `TRUSO_KAFKA_BOOTSTRAP`. Reads the partition count from `TRUSO_PARTITIONS`
+//! (required) and the agent type names from `TRUSO_COUNTER_NAME` and
+//! `TRUSO_ECHO_LLM_NAME` (default `counter` and `echo-llm`).
+//! `TRUSO_FAILPOINT=<name>:<n>` aborts the process on the n-th hit of fail
+//! point `<name>`; `<name>:<n>:hold` blocks there instead until the file
+//! named by `TRUSO_FAILPOINT_RELEASE` exists.
 //!
 //! `TRUSO_STORE` (`memory`, `redb`, or `rocksdb` if built with that feature)
 //! and `TRUSO_STATE_DIR` choose the local state store; each node needs a
@@ -15,10 +17,11 @@
 //! redb with a state directory, memory without. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
 //! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
 //!
-//! `TRUSO_SESSION_TIMEOUT_MS` sets the consumer group session timeout. A node
-//! killed with SIGKILL stays a group member until its session expires
-//! (librdkafka's default is 45 s), and no other node gets its partitions
-//! before that; the chaos tests shorten it so that each restart is quick.
+//! `TRUSO_SESSION_TIMEOUT_MS` sets, on Kafka, the consumer group session
+//! timeout. A node killed with SIGKILL stays a group member until its
+//! session expires (librdkafka's default is 45 s), and no other node gets
+//! its partitions before that; the chaos tests shorten it so that each
+//! restart is quick.
 //! librdkafka applies it to every client and warns that producers ignore it.
 //!
 //! `TRUSO_TOOL_URL` (a base URL) also registers the HTTP tools `idem`
@@ -28,8 +31,8 @@
 //! agent, allowed all three, under the name `TRUSO_TOOL_AGENT_NAME` (default
 //! `tool-agent`).
 //!
-//! `TRUSO_TRANSACTION_TIMEOUT_MS` sets the producers' transaction timeout
-//! (librdkafka's default is 60 s): how long the broker lets a transaction stay
+//! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka, the producers' transaction
+//! timeout (librdkafka's default is 60 s): how long the broker lets a transaction stay
 //! open before it aborts it, which by itself fences a stalled writer.
 
 use std::path::PathBuf;
@@ -45,10 +48,17 @@ use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
 use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
+use truso_storage::Storage;
+
+/// The only accepted value of `TRUSO_STORAGE`, and its default.
+const KAFKA: &str = "kafka";
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.
 #[derive(Parser)]
 struct Args {
+    /// Storage backend: `kafka` (the default and only value).
+    #[arg(long, env = "TRUSO_STORAGE", default_value = KAFKA)]
+    storage: String,
     /// Partition count of both agent types' topics.
     #[arg(long, env = "TRUSO_PARTITIONS")]
     partitions: i32,
@@ -58,10 +68,11 @@ struct Args {
     /// Agent type name of the echo-LLM agent.
     #[arg(long, env = "TRUSO_ECHO_LLM_NAME", default_value = "echo-llm")]
     echo_llm_name: String,
-    /// Consumer group session timeout in milliseconds; librdkafka's default if unset.
+    /// Kafka: consumer group session timeout in milliseconds; librdkafka's
+    /// default if unset.
     #[arg(long, env = "TRUSO_SESSION_TIMEOUT_MS")]
     session_timeout_ms: Option<u32>,
-    /// Transaction timeout in milliseconds; librdkafka's default if unset.
+    /// Kafka: transaction timeout in milliseconds; librdkafka's default if unset.
     #[arg(long, env = "TRUSO_TRANSACTION_TIMEOUT_MS")]
     transaction_timeout_ms: Option<u32>,
     /// Local state store: `memory`, `redb`, or `rocksdb` if built with that
@@ -101,23 +112,10 @@ async fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("TRUSO_STATE_DIR is required for the {store:?} store");
     }
-    let mut kafka = KafkaConfig::from_env()?;
-    if let Some(ms) = args.session_timeout_ms {
-        // Heartbeats well inside the session, as librdkafka recommends (at most a third).
-        let heartbeat = (ms / 6).max(100);
-        kafka.overrides.extend([
-            ("session.timeout.ms".to_owned(), ms.to_string()),
-            ("heartbeat.interval.ms".to_owned(), heartbeat.to_string()),
-        ]);
-    }
-    if let Some(ms) = args.transaction_timeout_ms {
-        kafka
-            .overrides
-            .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
-    }
+    let storage = storage(&args)?;
     let batch = args.batch.unwrap_or_default();
     let mut builder = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(kafka)))
+        .storage(storage)
         .llm(Arc::new(FakeLlm::new()))
         .register::<Counter>(
             AgentOptions::new(args.partitions)
@@ -149,6 +147,31 @@ async fn main() -> anyhow::Result<()> {
     let node = builder.build()?;
     node.run(ctrl_c()).await.context("node failed")?;
     Ok(())
+}
+
+/// The storage `TRUSO_STORAGE` selects, with the timeouts `args` set.
+fn storage(args: &Args) -> anyhow::Result<Arc<dyn Storage>> {
+    if args.storage != KAFKA {
+        anyhow::bail!(
+            "unknown storage `{}` (TRUSO_STORAGE): expected `{KAFKA}`",
+            args.storage
+        );
+    }
+    let mut kafka = KafkaConfig::from_env()?;
+    if let Some(ms) = args.session_timeout_ms {
+        // Heartbeats well inside the session, as librdkafka recommends (at most a third).
+        let heartbeat = (ms / 6).max(100);
+        kafka.overrides.extend([
+            ("session.timeout.ms".to_owned(), ms.to_string()),
+            ("heartbeat.interval.ms".to_owned(), heartbeat.to_string()),
+        ]);
+    }
+    if let Some(ms) = args.transaction_timeout_ms {
+        kafka
+            .overrides
+            .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
+    }
+    Ok(Arc::new(KafkaStorage::new(kafka)))
 }
 
 /// Resolves on Ctrl-C. If the signal handler cannot be installed, reports it

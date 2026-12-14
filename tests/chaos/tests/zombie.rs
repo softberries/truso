@@ -5,15 +5,15 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
-    kafka_storage, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup,
+    store,
 };
 use counter::Cmd;
 use counter_values::last_values;
-use truso_kafka::ensure_topics;
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
@@ -174,12 +174,7 @@ async fn send(
 #[tokio::test(flavor = "multi_thread")]
 async fn paused_owner_is_fenced_after_takeover() {
     let started = Instant::now();
-    let k = kafka().await;
-    let cfg = k.config();
-    let counter = k.unique_name("zombie");
-    let echo = k.unique_name("zombie-echo");
-    ensure_topics(&cfg, &counter, PARTITIONS).await.unwrap();
-    ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
+    let (storage, [counter, echo]) = setup(["zombie", "zombie-echo"], PARTITIONS).await;
     let partitions = PARTITIONS.to_string();
     let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     // Each node has a state directory of its own, used only if the store is
@@ -199,7 +194,7 @@ async fn paused_owner_is_fenced_after_takeover() {
         ("TRUSO_COUNTER_NAME", counter.as_str()),
         ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
     ];
-    let mut outputs = OutputCount::follow(&cfg, &counter).await;
+    let mut outputs = OutputCount::follow(storage.as_ref(), &counter).await;
     let release = cluster.log_dir().join("release");
     let release_str = release.to_str().expect("UTF-8 log dir").to_owned();
     let hold_spec = format!("after_send_before_commit:{HOLD_AT}:hold");
@@ -214,7 +209,7 @@ async fn paused_owner_is_fenced_after_takeover() {
         ("RUST_LOG", "info,truso_runtime=debug"),
     ]);
     let a = cluster.spawn(&a_env);
-    let client = CommandClient::new(kafka_storage(&cfg), &counter);
+    let client = CommandClient::new(Arc::clone(&storage), &counter);
     let mut model = BTreeMap::new();
     send(&client, &mut model, 0, FIRST).await;
 
@@ -258,7 +253,7 @@ async fn paused_owner_is_fenced_after_takeover() {
 
     // 6. A is alive, landed nothing after the takeover, and the history is clean.
     assert!(cluster.is_running(&a), "node A exited after being fenced");
-    let outs = all_outputs(&cfg, &counter, PARTITIONS).await;
+    let outs = all_outputs(storage.as_ref(), &counter, PARTITIONS).await;
     assert_eq!(
         outs.len(),
         FIRST + SECOND,
@@ -269,7 +264,7 @@ async fn paused_owner_is_fenced_after_takeover() {
         model,
         "a final value differs from the model"
     );
-    JournalChecker::check(kafka_storage(&cfg).as_ref(), &counter, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &counter, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();

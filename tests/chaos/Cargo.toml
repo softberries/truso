@@ -35,7 +35,6 @@ rocksdb = ["truso-runtime/rocksdb"]
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 truso-core = { path = "../../crates/truso-core" }
-truso-storage = { path = "../../crates/truso-storage" }
 truso-testkit = { path = "../../crates/truso-testkit" }
 
 [dependencies]
@@ -49,3 +48,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
 truso-kafka = { version = "0.0.0", path = "../../crates/truso-kafka" }
 truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime", features = ["failpoints"] }
+truso-storage = { version = "0.0.0", path = "../../crates/truso-storage" }

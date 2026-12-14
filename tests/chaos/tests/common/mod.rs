@@ -8,45 +8,53 @@ use std::time::Duration;
 
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
-use truso_kafka::{JournalReader, KafkaConfig, KafkaStorage, OutputTail};
 use truso_storage::{OutputMessage, Storage};
-use truso_testkit::{KafkaFixture, ProcessCluster, StorageFixture};
+use truso_testkit::{ProcessCluster, StorageFixture};
 
 /// Upper bound on any wait for a node or the broker.
 pub const T: Duration = Duration::from_secs(180);
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
-/// The storage fixture shared by the tests of one test file.
+/// The storage fixture shared by the tests of one test file, chosen by
+/// `TRUSO_TEST_STORAGE`. Its [`StorageFixture::node_env`] reaches every node
+/// through [`ProcessCluster::new`].
 pub async fn fixture() -> &'static StorageFixture {
     STORAGE.get_or_init(StorageFixture::start).await
 }
 
-/// The Kafka container shared by the tests of one test file.
-pub async fn kafka() -> &'static KafkaFixture {
-    fixture().await.kafka().expect("the Kafka fixture")
+/// Storage for one test's clients and readers (the nodes, separate
+/// processes, have their own), and a name for each prefix in `prefixes`,
+/// unique to this run, each set up with `partitions` partitions, so that
+/// commands sent before a node starts do not set it up with a default layout.
+pub async fn setup<const N: usize>(
+    prefixes: [&str; N],
+    partitions: i32,
+) -> (Arc<dyn Storage>, [String; N]) {
+    let f = fixture().await;
+    let storage = f.storage();
+    let names = prefixes.map(|p| f.unique_name(p));
+    for name in &names {
+        storage.ensure(name, partitions).await.unwrap();
+    }
+    (storage, names)
 }
 
-/// Storage on the Kafka cluster `cfg`.
-pub fn kafka_storage(cfg: &KafkaConfig) -> Arc<dyn Storage> {
-    Arc::new(KafkaStorage::new(cfg.clone()))
-}
-
-/// Follows an outputs topic in the background and publishes how many
-/// committed outputs it has read.
+/// Follows an agent type's committed outputs in the background and
+/// publishes how many it has read.
 pub struct OutputCount {
     count: watch::Receiver<usize>,
     task: JoinHandle<()>,
 }
 
 impl OutputCount {
-    /// Starts following the outputs of agent type `name` from the beginning.
-    pub async fn follow(cfg: &KafkaConfig, name: &str) -> OutputCount {
-        let mut tail = OutputTail::new(cfg, name).await.unwrap();
+    /// Starts following the outputs of agent type `name` from the first.
+    pub async fn follow(storage: &dyn Storage, name: &str) -> OutputCount {
+        let mut source = storage.outputs(name).await.unwrap();
         let (tx, count) = watch::channel(0);
         let task = tokio::spawn(async move {
             loop {
-                tail.next().await.expect("read output");
+                source.next().await.expect("read output");
                 tx.send_modify(|n| *n += 1);
             }
         });
@@ -81,12 +89,13 @@ impl Drop for OutputCount {
     }
 }
 
-/// Every committed output of agent type `name`, whose topics have
-/// `partitions` partitions, read to the end.
-pub async fn all_outputs(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec<OutputMessage> {
+/// Every committed output of agent type `name`, which has `partitions`
+/// partitions, read to the end.
+pub async fn all_outputs(storage: &dyn Storage, name: &str, partitions: i32) -> Vec<OutputMessage> {
+    let reader = storage.reader();
     let mut all = Vec::new();
     for p in 0..partitions {
-        all.extend(JournalReader::read_outputs(cfg, name, p).await.unwrap());
+        all.extend(reader.read_outputs(name, p).await.unwrap());
     }
     all
 }

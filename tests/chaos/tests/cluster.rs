@@ -29,16 +29,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
-    kafka_storage, store,
+    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup, store,
 };
 use counter::{Cmd, Output};
 use counter_values::last_values;
 use rng::Rng;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use truso_kafka::{KafkaConfig, OutputTail, ensure_topics};
-use truso_storage::partition_for;
+use truso_storage::{Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
@@ -190,8 +188,8 @@ struct Probes {
 impl Probes {
     /// Starts following the outputs of agent type `name`; outputs of agents
     /// in `agents` are recorded.
-    async fn follow(cfg: &KafkaConfig, name: &str, agents: BTreeSet<String>) -> Probes {
-        let mut tail = OutputTail::new(cfg, name).await.unwrap();
+    async fn follow(storage: &dyn Storage, name: &str, agents: BTreeSet<String>) -> Probes {
+        let mut tail = storage.outputs(name).await.unwrap();
         let (tx, seen) = watch::channel(ProbeSeen::new());
         let task = tokio::spawn(async move {
             loop {
@@ -270,12 +268,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         takeover_bound.as_millis()
     );
 
-    let k = kafka().await;
-    let cfg = k.config();
-    let name = k.unique_name("cluster");
-    let echo = k.unique_name("cluster-echo");
-    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
-    ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
+    let (storage, [name, echo]) = setup(["cluster", "cluster-echo"], PARTITIONS).await;
 
     // One probe agent per partition, found with the runtime's partitioner.
     let mut probe_of: BTreeMap<i32, String> = BTreeMap::new();
@@ -289,8 +282,13 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         }
     }
     let probe_agents: Vec<String> = probe_of.values().cloned().collect();
-    let mut probes = Probes::follow(&cfg, &name, probe_agents.iter().cloned().collect()).await;
-    let mut outputs = OutputCount::follow(&cfg, &name).await;
+    let mut probes = Probes::follow(
+        storage.as_ref(),
+        &name,
+        probe_agents.iter().cloned().collect(),
+    )
+    .await;
+    let mut outputs = OutputCount::follow(storage.as_ref(), &name).await;
 
     // The stream: COMMANDS_PER_AGENT rounds over all agents, random amounts.
     let mut model: BTreeMap<String, i64> = BTreeMap::new();
@@ -351,7 +349,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     // slice every SEND_TICK, the slice's sends concurrently.
     let sent = Arc::new(AtomicUsize::new(0));
     let sender = {
-        let client = Arc::new(CommandClient::new(kafka_storage(&cfg), &name));
+        let client = Arc::new(CommandClient::new(Arc::clone(&storage), &name));
         let sent = Arc::clone(&sent);
         let ticks = (STREAM_PER_KILL * kills as u32).as_millis() / SEND_TICK.as_millis();
         let per_tick = total.div_ceil(ticks as usize);
@@ -376,7 +374,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
 
     // Each kill: wait for the cluster to settle and for the kill point, kill
     // a random node, start its replacement, then probe every partition.
-    let probe_client = CommandClient::new(kafka_storage(&cfg), &name);
+    let probe_client = CommandClient::new(Arc::clone(&storage), &name);
     let mut takeovers = Vec::new();
     for (i, point) in kill_points.iter().enumerate() {
         let kill = i + 1;
@@ -450,7 +448,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     outputs.wait_for(expected, "all commands and probes").await;
     wait_settled(&cluster, &live, &name).await;
     assert_all_running(&mut cluster, &live, rng.seed);
-    let outs = all_outputs(&cfg, &name, PARTITIONS).await;
+    let outs = all_outputs(storage.as_ref(), &name, PARTITIONS).await;
     assert_eq!(
         outs.len(),
         expected,
@@ -463,7 +461,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         "a final value differs from the model; seed {}",
         rng.seed
     );
-    JournalChecker::check(kafka_storage(&cfg).as_ref(), &name, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();

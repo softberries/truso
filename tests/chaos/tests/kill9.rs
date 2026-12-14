@@ -9,17 +9,18 @@
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
-    kafka_storage, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup,
+    store,
 };
 use counter::Cmd;
 use counter_values::last_values;
 use rng::Rng;
 use tokio::sync::Mutex;
-use truso_kafka::{KafkaConfig, ensure_topics};
+use truso_storage::Storage;
 use truso_testkit::{CommandClient, JournalChecker, ProcessCluster};
 
 mod common;
@@ -70,22 +71,18 @@ impl Names {
     }
 }
 
-/// Creates both agent types' topics, so commands sent before a node starts
-/// do not auto-create them.
-async fn setup(prefix: &str) -> (KafkaConfig, Names) {
+/// Sets up both agent types' storage, so commands sent before a node starts
+/// do not set it up with a default layout; returns storage for the test's
+/// clients and readers.
+async fn setup_names(prefix: &str) -> (Arc<dyn Storage>, Names) {
     assert_eq!(PARTITIONS.to_string(), "8", "Names::env hard-codes 8");
-    let k = kafka().await;
-    let cfg = k.config();
+    let (storage, [counter, echo]) = setup([prefix, &format!("{prefix}-echo")], PARTITIONS).await;
     let names = Names {
-        counter: k.unique_name(prefix),
-        echo: k.unique_name(&format!("{prefix}-echo")),
+        counter,
+        echo,
         store: store("memory"),
     };
-    ensure_topics(&cfg, &names.counter, PARTITIONS)
-        .await
-        .unwrap();
-    ensure_topics(&cfg, &names.echo, PARTITIONS).await.unwrap();
-    (cfg, names)
+    (storage, names)
 }
 
 async fn cluster() -> ProcessCluster {
@@ -127,12 +124,12 @@ async fn add(client: &CommandClient, model: &mut BTreeMap<String, i64>, agent: &
 /// Checks every counter agent's final value against `model` (C4) and the
 /// committed history (C1, C2, C3, C6).
 async fn assert_counter_history(
-    cfg: &KafkaConfig,
+    storage: &dyn Storage,
     name: &str,
     model: &BTreeMap<String, i64>,
     outputs: usize,
 ) {
-    let outs = all_outputs(cfg, name, PARTITIONS).await;
+    let outs = all_outputs(storage, name, PARTITIONS).await;
     assert_eq!(
         outs.len(),
         outputs,
@@ -143,7 +140,7 @@ async fn assert_counter_history(
         model,
         "a final value differs from the model"
     );
-    JournalChecker::check(kafka_storage(cfg).as_ref(), name, PARTITIONS)
+    JournalChecker::check(storage, name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();
@@ -154,15 +151,15 @@ async fn assert_counter_history(
 async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let started = Instant::now();
-    let (cfg, names) = setup("kill9").await;
+    let (storage, names) = setup_names("kill9").await;
     let mut rng = Rng::new("kill9_at_random_points");
-    let mut outputs = OutputCount::follow(&cfg, &names.counter).await;
+    let mut outputs = OutputCount::follow(storage.as_ref(), &names.counter).await;
     let mut cluster = cluster().await;
     let state = state_dir(&cluster);
 
     // Sends COMMANDS Adds to random agents, recording the expected sum per agent.
     let sender = {
-        let client = CommandClient::new(kafka_storage(&cfg), &names.counter);
+        let client = CommandClient::new(Arc::clone(&storage), &names.counter);
         let mut rng = Rng::from_seed(rng.next());
         tokio::spawn(async move {
             let mut model = BTreeMap::new();
@@ -201,13 +198,13 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     // A final node finishes the work, then proves it is live with one more command.
     let _node = cluster.spawn(&names.env(&state));
     outputs.wait_for(COMMANDS, "final node").await;
-    let client = CommandClient::new(kafka_storage(&cfg), &names.counter);
+    let client = CommandClient::new(Arc::clone(&storage), &names.counter);
     add(&client, &mut model, "agent-0", 1).await;
     outputs
         .wait_for(COMMANDS + 1, "final node, probe command")
         .await;
 
-    assert_counter_history(&cfg, &names.counter, &model, COMMANDS + 1).await;
+    assert_counter_history(storage.as_ref(), &names.counter, &model, COMMANDS + 1).await;
     assert_store_used(&names.store, &state, &names.counter);
     assert_store_trusted(&names.store, &cluster);
     eprintln!(
@@ -234,11 +231,11 @@ async fn kill_at_every_fail_point() {
         "after_commit_before_apply",
     ] {
         for n in [1, 2, 7] {
-            let (cfg, names) = setup(&format!("fp-{n}")).await;
-            let mut outputs = OutputCount::follow(&cfg, &names.counter).await;
+            let (storage, names) = setup_names(&format!("fp-{n}")).await;
+            let mut outputs = OutputCount::follow(storage.as_ref(), &names.counter).await;
             let mut cluster = cluster().await;
             let state = state_dir(&cluster);
-            let client = CommandClient::new(kafka_storage(&cfg), &names.counter);
+            let client = CommandClient::new(Arc::clone(&storage), &names.counter);
             let spec = format!("{fp}:{n}");
             let mut env = names.env(&state);
             env.push(("TRUSO_FAILPOINT", &spec));
@@ -285,7 +282,9 @@ async fn kill_at_every_fail_point() {
             );
             let logged: usize = committed.iter().sum();
             assert_eq!(
-                all_outputs(&cfg, &names.counter, PARTITIONS).await.len(),
+                all_outputs(storage.as_ref(), &names.counter, PARTITIONS)
+                    .await
+                    .len(),
                 logged,
                 "{spec}: outputs committed before the abort"
             );
@@ -297,7 +296,7 @@ async fn kill_at_every_fail_point() {
             outputs.wait_for(sent, &spec).await;
             add(&client, &mut model, "fp-agent-0", 1).await;
             outputs.wait_for(sent + 1, &spec).await;
-            assert_counter_history(&cfg, &names.counter, &model, sent + 1).await;
+            assert_counter_history(storage.as_ref(), &names.counter, &model, sent + 1).await;
             assert_store_used(&names.store, &state, &names.counter);
             assert_store_trusted(&names.store, &cluster);
         }
@@ -315,12 +314,12 @@ async fn kill9_with_llm_calls_in_flight() {
     const ASKS: usize = 200;
     const KILLS: usize = 5;
     let started = Instant::now();
-    let (cfg, names) = setup("llm-kill9").await;
+    let (storage, names) = setup_names("llm-kill9").await;
     let mut rng = Rng::new("kill9_with_llm_calls_in_flight");
-    let mut outputs = OutputCount::follow(&cfg, &names.echo).await;
+    let mut outputs = OutputCount::follow(storage.as_ref(), &names.echo).await;
     let mut cluster = cluster().await;
     let state = state_dir(&cluster);
-    let client = CommandClient::new(kafka_storage(&cfg), &names.echo);
+    let client = CommandClient::new(Arc::clone(&storage), &names.echo);
     let mut asked: BTreeMap<String, usize> = BTreeMap::new();
     let ask = async |rng: &mut Rng, asked: &mut BTreeMap<String, usize>| {
         let agent = format!("chat-{}", rng.range(0, ECHO_AGENTS as u64));
@@ -347,7 +346,7 @@ async fn kill9_with_llm_calls_in_flight() {
     ask(&mut rng, &mut asked).await;
     outputs.wait_for(ASKS + 1, "final node, probe ask").await;
 
-    let outs = all_outputs(&cfg, &names.echo, PARTITIONS).await;
+    let outs = all_outputs(storage.as_ref(), &names.echo, PARTITIONS).await;
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
     for o in &outs {
         // A failed call also emits an output; the fake LLM never fails, so
@@ -365,7 +364,7 @@ async fn kill9_with_llm_calls_in_flight() {
         answered, asked,
         "answers per agent differ from asks per agent"
     );
-    JournalChecker::check(kafka_storage(&cfg).as_ref(), &names.echo, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &names.echo, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();

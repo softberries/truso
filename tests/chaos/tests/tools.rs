@@ -12,16 +12,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
-    kafka_storage, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup,
+    store,
 };
 use tokio::sync::Mutex;
 use tool_agent::{Cmd, Event, Outcome};
 use truso_core::{Envelope, Kind, ToolRequest};
-use truso_kafka::{JournalReader, KafkaConfig, ensure_topics};
+use truso_storage::Storage;
 use truso_testkit::{
     Behaviour, CommandClient, Invocation, JournalChecker, NodeHandle, ProcessCluster, ToolServer,
 };
@@ -102,7 +103,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
 /// One scenario: its agent types' names, its tool server and its nodes.
 struct Scenario {
-    cfg: KafkaConfig,
+    /// Storage for the test's clients and readers.
+    storage: Arc<dyn Storage>,
     counter: String,
     echo: String,
     /// The tool agent's type name.
@@ -118,24 +120,26 @@ struct Scenario {
 }
 
 impl Scenario {
-    /// Creates the three agent types' topics (so commands sent before a node
-    /// starts do not auto-create them) and starts a tool server.
+    /// Sets up the three agent types' storage (so commands sent before a
+    /// node starts do not set it up with a default layout) and starts a
+    /// tool server.
     async fn new(prefix: &str) -> Scenario {
-        let k = kafka().await;
-        let cfg = k.config();
-        let counter = k.unique_name(&format!("{prefix}-counter"));
-        let echo = k.unique_name(&format!("{prefix}-echo"));
-        let tools = k.unique_name(prefix);
-        for name in [&counter, &echo, &tools] {
-            ensure_topics(&cfg, name, PARTITIONS).await.unwrap();
-        }
+        let (storage, [counter, echo, tools]) = setup(
+            [
+                &format!("{prefix}-counter"),
+                &format!("{prefix}-echo"),
+                prefix,
+            ],
+            PARTITIONS,
+        )
+        .await;
         let server = ToolServer::start().await;
         let tool_url = server.url("").trim_end_matches('/').to_owned();
         let cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
         let release = cluster.log_dir().join("release");
         let release = release.to_str().expect("UTF-8 log dir").to_owned();
         Scenario {
-            cfg,
+            storage,
             counter,
             echo,
             tools,
@@ -209,11 +213,10 @@ impl Scenario {
 
     /// Every committed journal record of the tool agent.
     async fn journal(&self) -> Vec<Envelope> {
+        let reader = self.storage.reader();
         let mut journal = Vec::new();
         for p in 0..PARTITIONS {
-            let records = JournalReader::read_partition(&self.cfg, &self.tools, p, 0)
-                .await
-                .unwrap();
+            let records = reader.read_partition(&self.tools, p, 0).await.unwrap();
             journal.extend(records.into_iter().map(|(_, env)| env));
         }
         journal
@@ -243,10 +246,9 @@ impl Scenario {
     /// Checks the tool agent's committed history (C1, C2, C3, C4, C6) and
     /// the tool server's log against it (C5); panics on any violation.
     async fn assert_clean(&self) {
-        let mut report =
-            JournalChecker::check(kafka_storage(&self.cfg).as_ref(), &self.tools, PARTITIONS)
-                .await
-                .unwrap();
+        let mut report = JournalChecker::check(self.storage.as_ref(), &self.tools, PARTITIONS)
+            .await
+            .unwrap();
         // The log first: an invocation's intent, and the invocation of a
         // recorded result, are always committed before it is read.
         let invocations = self.server.invocations();
@@ -262,7 +264,7 @@ impl Scenario {
 
     /// The outcomes the tool agent emitted for `agent`, in seq order.
     async fn outcomes(&self, agent: &str) -> Vec<Outcome> {
-        let mut outs: Vec<_> = all_outputs(&self.cfg, &self.tools, PARTITIONS)
+        let mut outs: Vec<_> = all_outputs(self.storage.as_ref(), &self.tools, PARTITIONS)
             .await
             .into_iter()
             .filter(|o| o.agent_id == agent)
@@ -383,7 +385,7 @@ fn invocations_per_call(invocations: &[Invocation]) -> BTreeMap<&str, usize> {
 async fn crash_around(tool: &str, fail_point: &str) {
     let started = Instant::now();
     let mut s = Scenario::new(&format!("tools-{tool}")).await;
-    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
+    let client = CommandClient::new(Arc::clone(&s.storage), &s.tools);
     let spec = format!("{fail_point}:{FAIL_AT}");
 
     // 1. Node A runs until the fail point aborts it.
@@ -500,8 +502,8 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let started = Instant::now();
     let mut s = Scenario::new("tools-late").await;
-    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
-    let mut outputs = OutputCount::follow(&s.cfg, &s.tools).await;
+    let client = CommandClient::new(Arc::clone(&s.storage), &s.tools);
+    let mut outputs = OutputCount::follow(s.storage.as_ref(), &s.tools).await;
     let release = s.release.clone();
     let a = s.spawn(
         "a",
@@ -553,7 +555,7 @@ async fn paused_owner_does_not_start_a_queryable_tool_past_its_window() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let started = Instant::now();
     let mut s = Scenario::new("tools-window").await;
-    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
+    let client = CommandClient::new(Arc::clone(&s.storage), &s.tools);
     let release = s.release.clone();
     let a = s.spawn(
         "a",
@@ -612,8 +614,8 @@ async fn sigstop_during_a_hanging_at_most_once_call() {
     let started = Instant::now();
     let mut s = Scenario::new("tools-hang").await;
     s.server.respond("amo", Behaviour::DelayMs(HANG_MS));
-    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
-    let mut outputs = OutputCount::follow(&s.cfg, &s.tools).await;
+    let client = CommandClient::new(Arc::clone(&s.storage), &s.tools);
+    let mut outputs = OutputCount::follow(s.storage.as_ref(), &s.tools).await;
     let timeout = [("TRUSO_TOOL_TIMEOUT_MS", LONG_TOOL_TIMEOUT_MS)];
     let a = s.spawn("a", &timeout);
     s.wait_ready(&a).await;
