@@ -34,6 +34,17 @@ async fn fixture() -> &'static StorageFixture {
     STORAGE.get_or_init(StorageFixture::start).await
 }
 
+/// A new storage instance for one node, as each node process of a real
+/// cluster has its own clients; clients and readers of a test share the one
+/// from its setup.
+///
+/// # Panics
+///
+/// If the fixture is not started yet (every test's setup starts it).
+fn node_storage() -> Arc<dyn Storage> {
+    STORAGE.get().expect("the fixture is started").storage()
+}
+
 /// Partition count of every agent type in these tests.
 const PARTITIONS: i32 = 4;
 /// Upper bound on any wait for the node or the broker.
@@ -115,14 +126,14 @@ struct Running {
 }
 
 /// Starts node `node_id` running the counter as agent type `name`, with `stores`.
-fn start(storage: &Arc<dyn Storage>, name: &str, node_id: &str, stores: &Stores) -> Running {
+fn start(storage: Arc<dyn Storage>, name: &str, node_id: &str, stores: &Stores) -> Running {
     start_agent::<Counter>(storage, name, node_id, stores, None)
 }
 
 /// Starts node `node_id` running agent `A` as agent type `name`, with
 /// `stores` and, if given, `llm`.
 fn start_agent<A: Agent>(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     stores: &Stores,
@@ -131,7 +142,7 @@ fn start_agent<A: Agent>(
     Log::global();
     let stores = stores.clone();
     let mut builder = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .store_factory(move |_agent_type, p| {
@@ -393,7 +404,7 @@ async fn restart_with_store_replays_only_the_tail() {
     let stores = Stores::default();
     let agents: Vec<String> = (0..5).map(|n| format!("acct-{n}")).collect();
 
-    let node = start(&storage, &name, "n1", &stores);
+    let node = start(node_storage(), &name, "n1", &stores);
     for _ in 0..10 {
         for a in &agents {
             client.send_json(a, &add_one()).await;
@@ -403,7 +414,7 @@ async fn restart_with_store_replays_only_the_tail() {
     stop(node).await;
     assert_every_store_matches_journal(&stores, &storage, &name).await;
 
-    let node = start(&storage, &name, "n2", &stores);
+    let node = start(node_storage(), &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (p, r) in &recovered {
         assert_eq!(r, &Recovery::default(), "recovery of partition {p}");
@@ -426,7 +437,7 @@ async fn store_behind_by_one_transaction_catches_up() {
     let agent = "acct-1";
     let p = partition_for(agent, PARTITIONS);
 
-    let node = start(&storage, &name, "n1", &stores);
+    let node = start(node_storage(), &name, "n1", &stores);
     for _ in 0..9 {
         client.send_json(agent, &add_one()).await;
     }
@@ -449,7 +460,7 @@ async fn store_behind_by_one_transaction_catches_up() {
     assert!(txn_records > 0);
 
     // The restart replays exactly that transaction's records.
-    let node = start(&storage, &name, "n2", &stores);
+    let node = start(node_storage(), &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (q, r) in &recovered {
         let replayed = if *q == p { txn_records } else { 0 };
@@ -476,7 +487,7 @@ async fn foreign_store_is_wiped() {
     let (p, q) = (0, 1);
     let (a, b) = (agent_in(p), agent_in(q));
 
-    let node = start(&storage, &name, "n1", &stores);
+    let node = start(node_storage(), &name, "n1", &stores);
     for _ in 0..5 {
         client.send_json(&a, &add_one()).await;
         client.send_json(&b, &add_one()).await;
@@ -512,7 +523,7 @@ async fn foreign_store_is_wiped() {
     for (node_id, tamper, value, total) in tampers {
         tamper(&stores);
         let journal = journal_len(&storage, &name, p).await;
-        let node = start(&storage, &name, node_id, &stores);
+        let node = start(node_storage(), &name, node_id, &stores);
         let recovered = Log::recovered(&name, node_id).await;
         let wiped: BTreeSet<i32> = recovered
             .iter()
@@ -546,7 +557,7 @@ async fn store_of_a_recreated_journal_is_wiped() {
     let p = 2;
     let a = agent_in(p);
 
-    let node = start(&storage, &name, "n1", &stores);
+    let node = start(node_storage(), &name, "n1", &stores);
     for _ in 0..5 {
         client.send_json(&a, &add_one()).await;
     }
@@ -562,7 +573,7 @@ async fn store_of_a_recreated_journal_is_wiped() {
     stores.put(p, b"m/last", &serde_json::to_vec(&foreign).unwrap());
 
     let journal = journal_len(&storage, &name, p).await;
-    let node = start(&storage, &name, "n2", &stores);
+    let node = start(node_storage(), &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (q, r) in &recovered {
         let expected = if *q == p {
@@ -608,7 +619,7 @@ async fn pending_calls_restored_from_the_store_are_dispatched_once() {
     let ask = |text: &str| echo_llm::Cmd::Ask { text: text.into() };
 
     let stalled = Arc::new(Stalled::default());
-    let node = start_agent::<EchoLlm>(&storage, &name, "n1", &stores, Some(stalled.clone()));
+    let node = start_agent::<EchoLlm>(node_storage(), &name, "n1", &stores, Some(stalled.clone()));
     for a in &agents {
         client.send_json(a, &ask(a)).await;
     }
@@ -635,7 +646,7 @@ async fn pending_calls_restored_from_the_store_are_dispatched_once() {
 
     // The restart reads nothing from the journal: the calls come from the store.
     let llm = Arc::new(FakeLlm::new());
-    let node = start_agent::<EchoLlm>(&storage, &name, "n2", &stores, Some(llm.clone()));
+    let node = start_agent::<EchoLlm>(node_storage(), &name, "n2", &stores, Some(llm.clone()));
     let recovered = Log::recovered(&name, "n2").await;
     for (p, r) in &recovered {
         assert_eq!(r, &Recovery::default(), "recovery of partition {p}");

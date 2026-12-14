@@ -1,6 +1,7 @@
 //! The storage backend integration tests run on, chosen by `TRUSO_TEST_STORAGE`.
 
 use std::fmt;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,11 +25,19 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// Every backend, the default ([`Backend::Kafka`]) first.
+    pub const ALL: [Backend; 1] = [Backend::Kafka];
+
     /// The backend's name, as `TRUSO_TEST_STORAGE` and `TRUSO_STORAGE` spell it.
     pub fn name(self) -> &'static str {
         match self {
             Backend::Kafka => "kafka",
         }
+    }
+
+    /// The backend named `name`, if any.
+    pub fn from_name(name: &str) -> Option<Backend> {
+        Backend::ALL.into_iter().find(|b| b.name() == name)
     }
 }
 
@@ -75,15 +84,23 @@ impl StorageFixture {
         }
     }
 
-    /// Storage on the backend, with its default settings.
+    /// A new storage instance on the backend, with its default settings.
+    ///
+    /// Every call builds a new instance with clients of its own (Kafka: its
+    /// own producers, consumers and owner-map publisher), sharing nothing
+    /// with instances returned before. Give each node of a test its own, as
+    /// each node process of a real cluster has; clients and readers of one
+    /// test may share one.
     pub fn storage(&self) -> Arc<dyn Storage> {
         match &self.inner {
             Inner::Kafka(k) => Arc::new(KafkaStorage::new(k.config())),
         }
     }
 
-    /// Storage on the backend whose [`Storage::max_record_bytes`] is `bytes`.
-    /// Kafka: the clients' `message.max.bytes`; the topics keep their limit.
+    /// A new storage instance on the backend whose
+    /// [`Storage::max_record_bytes`] is `bytes`; a new instance on every
+    /// call, as [`StorageFixture::storage`]. Kafka: the clients'
+    /// `message.max.bytes`; the topics keep their limit.
     pub fn storage_with_record_limit(&self, bytes: usize) -> Arc<dyn Storage> {
         match &self.inner {
             Inner::Kafka(k) => {
@@ -95,9 +112,10 @@ impl StorageFixture {
         }
     }
 
-    /// Storage on the backend on which a node that stops calling
-    /// [`truso_storage::CommandSource::next`] is taken for gone after
-    /// `timeout`, so its partitions move sooner than by default. Kafka: the
+    /// A new storage instance on the backend on which a node that stops
+    /// calling [`truso_storage::CommandSource::next`] is taken for gone after
+    /// `timeout`, so its partitions move sooner than by default; a new
+    /// instance on every call, as [`StorageFixture::storage`]. Kafka: the
     /// consumer group's `session.timeout.ms` (the broker's minimum is 6 s).
     pub fn storage_with_liveness_timeout(&self, timeout: Duration) -> Arc<dyn Storage> {
         match &self.inner {
@@ -135,28 +153,40 @@ impl StorageFixture {
     }
 }
 
-/// Whether a test that needs `backend` must return early: prints
-/// `skipped on <backend>: <why>` and returns `true` if the fixture runs
-/// another backend, else returns `false`.
+/// Whether a test that needs `backend` must return early: writes
+/// `skipped on <backend>: <why>` to standard error and returns `true` if the
+/// fixture runs another backend, else returns `false`.
+///
+/// The line goes to the process's standard error, not through the test
+/// harness's captured output, so a normal `cargo test` run shows it next to
+/// the test's `ok`.
 pub fn skip_unless(fixture: &StorageFixture, backend: Backend, why: &str) -> bool {
     let running = fixture.backend();
     if running == backend {
         return false;
     }
-    println!("skipped on {running}: {why}");
+    // A failed write only loses the notice; the test is skipped either way.
+    let _ = writeln!(std::io::stderr().lock(), "skipped on {running}: {why}");
     true
 }
 
-/// The backend a value of `TRUSO_TEST_STORAGE` selects; `None` (unset) is Kafka.
+/// The backend a value of `TRUSO_TEST_STORAGE` selects; `None` (unset) is
+/// the first of [`Backend::ALL`].
 ///
 /// # Panics
 ///
 /// If the value names no backend; the message lists the accepted values.
 fn select(value: Option<&str>) -> Backend {
-    match value {
-        None | Some("kafka") => Backend::Kafka,
-        Some(other) => panic!("{SELECTOR_ENV}={other}: expected `kafka`"),
-    }
+    let Some(value) = value else {
+        return Backend::ALL[0];
+    };
+    Backend::from_name(value).unwrap_or_else(|| {
+        let accepted: Vec<String> = Backend::ALL.iter().map(|b| format!("`{b}`")).collect();
+        panic!(
+            "{SELECTOR_ENV}={value}: expected one of {}",
+            accepted.join(", ")
+        )
+    })
 }
 
 /// The environment a node process needs to reach a Kafka at `bootstrap_servers`.
@@ -181,9 +211,18 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "kafka")]
+    #[should_panic(expected = "expected one of `kafka`")]
     fn unknown_selector_panics_with_the_accepted_values() {
         select(Some("mongodb"));
+    }
+
+    #[test]
+    fn every_backend_is_selected_by_its_name() {
+        for backend in Backend::ALL {
+            assert_eq!(select(Some(backend.name())), backend);
+            assert_eq!(Backend::from_name(backend.name()), Some(backend));
+        }
+        assert_eq!(Backend::from_name("postgres"), None);
     }
 
     #[test]

@@ -32,6 +32,17 @@ async fn fixture() -> &'static StorageFixture {
     STORAGE.get_or_init(StorageFixture::start).await
 }
 
+/// A new storage instance for one node, as each node process of a real
+/// cluster has its own clients; clients and readers of a test share the one
+/// from its setup.
+///
+/// # Panics
+///
+/// If the fixture is not started yet (every test's setup starts it).
+fn node_storage() -> Arc<dyn Storage> {
+    STORAGE.get().expect("the fixture is started").storage()
+}
+
 /// Partition count of every agent type in these tests.
 const PARTITIONS: i32 = 4;
 /// Upper bound on any wait for the node or the broker.
@@ -53,14 +64,14 @@ async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
     (storage, name, client)
 }
 
-fn start(storage: &Arc<dyn Storage>, name: &str) -> Running {
+fn start(storage: Arc<dyn Storage>, name: &str) -> Running {
     start_agent::<Counter>(storage, name)
 }
 
 /// Starts a node running agent `A` as agent type `name`.
-fn start_agent<A: Agent>(storage: &Arc<dyn Storage>, name: &str) -> Running {
+fn start_agent<A: Agent>(storage: Arc<dyn Storage>, name: &str) -> Running {
     let node = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .build()
         .unwrap();
@@ -136,8 +147,8 @@ fn count_kind(journal: &[Envelope], kind: Kind) -> usize {
 
 #[tokio::test]
 async fn processes_commands_and_emits_outputs() {
-    let (storage, name, client) = setup("process").await;
-    let node = start(&storage, &name);
+    let (_storage, name, client) = setup("process").await;
+    let node = start(node_storage(), &name);
     for a in ["a1", "a2", "a3"] {
         for _ in 0..5 {
             client.send_json(a, &add(1)).await;
@@ -153,15 +164,15 @@ async fn processes_commands_and_emits_outputs() {
 
 #[tokio::test]
 async fn restart_recovers_state_from_journal() {
-    let (storage, name, client) = setup("recover").await;
-    let node = start(&storage, &name);
+    let (_storage, name, client) = setup("recover").await;
+    let node = start(node_storage(), &name);
     for _ in 0..5 {
         client.send_json("a1", &add(1)).await;
     }
     assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
     stop(node).await;
 
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     client.send_json("a1", &add(1)).await;
     let outs = client.outputs::<Output>(6, T).await;
     assert_eq!(outs.len(), 6);
@@ -172,7 +183,7 @@ async fn restart_recovers_state_from_journal() {
 #[tokio::test]
 async fn restart_does_not_reprocess_committed_commands() {
     let (storage, name, client) = setup("no-reprocess").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     for _ in 0..5 {
         client.send_json("a1", &add(1)).await;
     }
@@ -181,7 +192,7 @@ async fn restart_does_not_reprocess_committed_commands() {
 
     // One more command after the restart: its output proves the node is live
     // and has processed everything it is going to before it stops.
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     client.send_json("a1", &add(1)).await;
     let outs = client.outputs::<Output>(6, T).await;
     assert_eq!(outs.len(), 6);
@@ -199,7 +210,7 @@ async fn restart_does_not_reprocess_committed_commands() {
 #[tokio::test]
 async fn poison_command_is_rejected_and_loop_continues() {
     let (storage, name, client) = setup("poison").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     client.send_json("a1", &add(1)).await;
     client.send_raw("a1", b"not json").await;
     client.send_json("a1", &add(1)).await;
@@ -214,7 +225,7 @@ async fn poison_command_is_rejected_and_loop_continues() {
 #[tokio::test]
 async fn journal_seq_is_contiguous_per_agent() {
     let (storage, name, client) = setup("contiguous").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let agents = ["c1", "c2", "c3", "c4", "c5"];
     for i in 0..6 {
         // The undecodable command goes first: an output of the same agent
@@ -249,7 +260,7 @@ async fn startup_fails_on_partition_mismatch() {
     let (storage, name) = (f.storage(), f.unique_name("mismatch"));
     storage.ensure(&name, 4).await.unwrap();
     let node = Node::builder()
-        .storage(storage)
+        .storage(node_storage())
         .register::<Counter>(AgentOptions::new(8).name(name.as_str()))
         .build()
         .unwrap();
@@ -271,7 +282,7 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
     const PER_AGENT: i64 = 40;
     let agents = ["g1", "g2", "g3"];
     let (storage, name, client) = setup("shutdown").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let sender = {
         let client = CommandClient::new(Arc::clone(&storage), &name);
         tokio::spawn(async move {
@@ -291,7 +302,7 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
     let journal = read_all_journal(&storage, &name, PARTITIONS).await;
     assert!(count_kind(&journal, Kind::InputReceived) < agents.len() * PER_AGENT as usize);
 
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let total = agents.len() * PER_AGENT as usize;
     let outs = client.outputs::<Output>(total, T).await;
     assert_eq!(outs.len(), total);
@@ -305,9 +316,9 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
 // ---- LLM effects -----------------------------------------------------------
 
 /// Starts a node running `EchoLlm` as agent type `name` with `llm` as its provider.
-fn start_llm(storage: &Arc<dyn Storage>, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
+fn start_llm(storage: Arc<dyn Storage>, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
     let node = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .llm(llm)
         .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(name))
         .build()
@@ -403,7 +414,7 @@ impl LlmProvider for Broken {
 #[tokio::test]
 async fn failed_llm_call_is_journaled_and_delivered() {
     let (storage, name, client) = setup("llm-failed").await;
-    let node = start_llm(&storage, &name, Arc::new(Broken));
+    let node = start_llm(node_storage(), &name, Arc::new(Broken));
     client.send_json("chat-1", &ask("hi")).await;
     let outs = client.outputs::<echo_llm::FailedOutput>(1, T).await;
     assert_eq!(outs.len(), 1, "the failure never reached the agent");
@@ -438,7 +449,7 @@ async fn failed_llm_call_is_journaled_and_delivered() {
 #[tokio::test]
 async fn llm_intent_and_result_are_journaled() {
     let (storage, name, client) = setup("llm-journal").await;
-    let node = start_llm(&storage, &name, Arc::new(FakeLlm::new()));
+    let node = start_llm(node_storage(), &name, Arc::new(FakeLlm::new()));
     client.send_json("chat-1", &ask("hi")).await;
     let outs = client.outputs::<echo_llm::Output>(1, T).await;
     assert_eq!(outs.len(), 1);
@@ -465,9 +476,9 @@ async fn llm_intent_and_result_are_journaled() {
 
 #[tokio::test]
 async fn replay_does_not_call_the_llm_again() {
-    let (storage, name, client) = setup("llm-replay").await;
+    let (_storage, name, client) = setup("llm-replay").await;
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&storage, &name, llm.clone());
+    let node = start_llm(node_storage(), &name, llm.clone());
     client.send_json("chat-1", &ask("hi")).await;
     assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
     assert_eq!(llm.calls(), 1);
@@ -476,7 +487,7 @@ async fn replay_does_not_call_the_llm_again() {
     // A fresh provider for the restarted node: a second Ask, answered, proves
     // the node is live and past recovery; only that one call may reach it.
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&storage, &name, llm.clone());
+    let node = start_llm(node_storage(), &name, llm.clone());
     client.send_json("chat-1", &ask("again")).await;
     let outs = client.outputs::<echo_llm::Output>(2, T).await;
     assert_eq!(outs.len(), 2);
@@ -491,7 +502,7 @@ async fn pending_call_is_redispatched_after_restart_and_handled_once() {
     let stalled = Arc::new(Stalled {
         started: Notify::new(),
     });
-    let node = start_llm(&storage, &name, stalled.clone());
+    let node = start_llm(node_storage(), &name, stalled.clone());
     client.send_json("chat-1", &ask("hi")).await;
     timeout(T, stalled.started.notified())
         .await
@@ -501,7 +512,7 @@ async fn pending_call_is_redispatched_after_restart_and_handled_once() {
     assert_eq!(pending.pending_calls.len(), 1);
 
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&storage, &name, llm.clone());
+    let node = start_llm(node_storage(), &name, llm.clone());
     let outs = client.outputs::<echo_llm::Output>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.answer, "echo: hi");
@@ -518,7 +529,7 @@ async fn pending_call_is_redispatched_after_restart_and_handled_once() {
 #[tokio::test]
 async fn duplicate_result_is_journaled_as_ignored() {
     let (storage, name, client) = setup("llm-duplicate").await;
-    let node = start_llm(&storage, &name, Arc::new(FakeLlm::new()));
+    let node = start_llm(node_storage(), &name, Arc::new(FakeLlm::new()));
     client.send_json("chat-1", &ask("hi")).await;
     assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
 
@@ -557,7 +568,7 @@ async fn duplicate_result_is_journaled_as_ignored() {
 async fn misplaced_ask_is_dead_lettered_without_calling_the_llm() {
     let (storage, name, client) = setup("llm-placement").await;
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&storage, &name, llm.clone());
+    let node = start_llm(node_storage(), &name, llm.clone());
     let agent = "chat-1";
     let placed = (partition_for(agent, PARTITIONS) + 1) % PARTITIONS;
     let producer = storage.command_sink(&name).unwrap();
@@ -687,12 +698,8 @@ async fn assert_history_clean(storage: &Arc<dyn Storage>, name: &str) {
 
 #[tokio::test]
 async fn keyless_record_is_dead_lettered_and_node_continues() {
-    let why = "asserts the Kafka layout of the dead-source header (`<topic>:<partition>:<offset>`)";
-    if skip_unless(fixture().await, Backend::Kafka, why) {
-        return;
-    }
     let (storage, name, client) = setup("dead-keyless").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let producer = storage.command_sink(&name).unwrap();
     let p = partition_for("a", PARTITIONS);
     let (_, keyless) = producer
@@ -712,11 +719,15 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
     assert_eq!(dead[0].reason, DeadReason::NoKey);
     assert_eq!((dead[0].partition, dead[0].offset), (p, keyless));
     assert_eq!(dead[0].key, None);
-    let source = format!("{}:{p}:{keyless}", TopicSet::new(&name).commands);
-    assert_eq!(
-        header(&dead[0], headers::DEAD_SOURCE),
-        Some(source.as_str())
-    );
+    // The dead-source header's value is the backend's own spelling of the
+    // record's place; on Kafka, `<commands topic>:<partition>:<offset>`.
+    if fixture().await.backend() == Backend::Kafka {
+        let source = format!("{}:{p}:{keyless}", TopicSet::new(&name).commands);
+        assert_eq!(
+            header(&dead[0], headers::DEAD_SOURCE),
+            Some(source.as_str())
+        );
+    }
     assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("no_key"));
     let committed = storage
         .reader()
@@ -730,7 +741,7 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
 #[tokio::test]
 async fn misplaced_command_is_dead_lettered() {
     let (storage, name, client) = setup("dead-misplaced").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let producer = storage.command_sink(&name).unwrap();
     let home = partition_for("a", PARTITIONS);
     let other = (home + 1) % PARTITIONS;
@@ -769,7 +780,7 @@ async fn misplaced_command_is_dead_lettered() {
 #[tokio::test]
 async fn panicking_agent_is_dead_lettered() {
     let (storage, name, client) = setup("dead-panic").await;
-    let node = start_agent::<Bomb>(&storage, &name);
+    let node = start_agent::<Bomb>(node_storage(), &name);
     let producer = storage.command_sink(&name).unwrap();
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
     let (_, boom) = send_cmd(&producer, "a", &BombCmd::Boom).await;
@@ -807,7 +818,7 @@ async fn oversized_journal_record_is_dead_lettered() {
     let (storage, name, client) = setup("dead-large").await;
     // The node's clients refuse records over 10 000 bytes.
     let small = fixture().await.storage_with_record_limit(10_000);
-    let node = start_agent::<Bomb>(&small, &name);
+    let node = start_agent::<Bomb>(small, &name);
     let producer = storage.command_sink(&name).unwrap();
     let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 20_000 }).await;
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
@@ -832,7 +843,7 @@ async fn oversized_journal_record_is_dead_lettered() {
 #[tokio::test]
 async fn restart_does_not_reprocess_dead_records() {
     let (storage, name, client) = setup("dead-restart").await;
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     let producer = storage.command_sink(&name).unwrap();
     let home = partition_for("a", PARTITIONS);
     producer.send_raw(home, None, b"{}", &[]).await.unwrap();
@@ -846,7 +857,7 @@ async fn restart_does_not_reprocess_dead_records() {
 
     // A command after the restart: its output proves the node is live and
     // past recovery.
-    let node = start(&storage, &name);
+    let node = start(node_storage(), &name);
     send_cmd(&producer, "a", &add(1)).await;
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(last_value(&outs, "a"), 1);
@@ -864,7 +875,7 @@ async fn dead_record_too_large_is_written_without_its_payload() {
     // about 1 MB. The command fits the topic, but its InputReceived record
     // (which carries the payload) and its dead copy do not fit the node.
     let small = fixture().await.storage_with_record_limit(10_000);
-    let node = start(&small, &name);
+    let node = start(small, &name);
     let padded = format!(r#"{{"Add":{{"amount":5}}{}}}"#, " ".repeat(20_000));
     let len = padded.len();
     client.send_raw("a", padded.as_bytes()).await;
@@ -904,7 +915,7 @@ async fn journal_record_refused_by_the_broker_is_dead_lettered() {
     k.alter_topic_config(&TopicSet::new(&name).journal, "max.message.bytes", "2000");
     // A dynamic topic config reaches the broker shortly after the tool returns.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let node = start_agent::<Bomb>(&storage, &name);
+    let node = start_agent::<Bomb>(node_storage(), &name);
     let producer = storage.command_sink(&name).unwrap();
     let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 5_000 }).await;
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
@@ -1039,7 +1050,7 @@ impl Tool for Counted {
 /// Starts a node running `Caller` as agent type `name`, with `tools`
 /// registered and only `allowed` on its allow-list.
 fn start_caller(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     tools: &[&Arc<Counted>],
     allowed: &[&str],
@@ -1051,12 +1062,12 @@ fn start_caller(
 /// Starts a node running `Caller` as agent type `name`, with `tools`
 /// registered and only `allowed` on its allow-list.
 fn start_caller_with(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     tools: impl IntoIterator<Item = Arc<dyn Tool>>,
     allowed: &[&str],
 ) -> Running {
-    let mut builder = Node::builder().storage(Arc::clone(storage));
+    let mut builder = Node::builder().storage(storage);
     for tool in tools {
         builder = builder.tool(tool);
     }
@@ -1109,7 +1120,7 @@ async fn send_tool_result(
 async fn tool_call_round_trip() {
     let (storage, name, client) = setup("tool-round-trip").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
+    let node = start_caller(node_storage(), &name, &[&pay], &["pay"]);
     client
         .send_json("a1", &call_tool("pay", serde_json::json!({"n": 7})))
         .await;
@@ -1143,7 +1154,7 @@ async fn rejected_tool_call_is_journaled_and_never_executed() {
     let (storage, name, client) = setup("tool-rejected").await;
     let lookup = Counted::new("lookup", Semantics::Idempotent);
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&storage, &name, &[&lookup, &pay], &["lookup"]);
+    let node = start_caller(node_storage(), &name, &[&lookup, &pay], &["lookup"]);
     // Not on the allow-list, not registered, and arguments that fail the schema.
     let calls = [
         (
@@ -1193,7 +1204,7 @@ async fn rejected_tool_call_is_journaled_and_never_executed() {
 async fn duplicate_tool_result_is_ignored() {
     let (storage, name, client) = setup("tool-duplicate").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
+    let node = start_caller(node_storage(), &name, &[&pay], &["pay"]);
     client
         .send_json("a1", &call_tool("pay", serde_json::json!({"n": 1})))
         .await;
@@ -1216,7 +1227,7 @@ async fn duplicate_tool_result_is_ignored() {
 async fn result_for_a_call_never_made_is_rejected() {
     let (storage, name, client) = setup("tool-never-made").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
+    let node = start_caller(node_storage(), &name, &[&pay], &["pay"]);
     send_tool_result(&storage, &name, "a1", "a1:99", &serde_json::json!("forged")).await;
     let j = await_journal_kind(&storage, &name, "a1", Kind::ResultRejected, 1).await;
     assert_eq!(kinds(&j), [Kind::ResultRejected]);
@@ -1233,7 +1244,7 @@ async fn result_for_a_call_never_made_is_rejected() {
 async fn tool_call_on_a_node_without_tools_is_rejected() {
     let (storage, name, client) = setup("tool-none").await;
     // No tools and no LLM provider.
-    let node = start_caller(&storage, &name, &[], &[]);
+    let node = start_caller(node_storage(), &name, &[], &[]);
     client
         .send_json("a1", &call_tool("lookup", serde_json::json!({})))
         .await;
@@ -1324,7 +1335,7 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
     });
     let node = {
         let node = Node::builder()
-            .storage(Arc::clone(&storage))
+            .storage(node_storage())
             .tool(tool.clone())
             .register::<Caller>(AgentOptions::new(PARTITIONS).name(&name).tools(["rerun"]))
             .build()
@@ -1535,7 +1546,12 @@ async fn take_over_with<F: Future<Output = ()>>(
     before_second: impl FnOnce(String) -> F,
 ) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
     let first = Takeover::blocking(semantics, effect);
-    let node = start_caller_with(storage, name, [Arc::clone(&first) as Arc<dyn Tool>], &["t"]);
+    let node = start_caller_with(
+        node_storage(),
+        name,
+        [Arc::clone(&first) as Arc<dyn Tool>],
+        &["t"],
+    );
     client
         .send_json("a1", &call_tool("t", serde_json::json!({"n": 1})))
         .await;
@@ -1550,7 +1566,7 @@ async fn take_over_with<F: Future<Output = ()>>(
 
     let second = Takeover::working(semantics, effect);
     let node = start_caller_with(
-        storage,
+        node_storage(),
         name,
         [Arc::clone(&second) as Arc<dyn Tool>],
         &["t"],

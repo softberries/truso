@@ -32,6 +32,23 @@ async fn fixture() -> &'static StorageFixture {
     STORAGE.get_or_init(StorageFixture::start).await
 }
 
+/// On Kafka, the group session timeout: the broker's minimum.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// A new storage instance for one node, with the [`LIVENESS_TIMEOUT`], as
+/// each node process of a real cluster has its own clients; clients and
+/// readers of a test share the one from its setup.
+///
+/// # Panics
+///
+/// If the fixture is not started yet (every test's setup starts it).
+fn node_storage() -> Arc<dyn Storage> {
+    STORAGE
+        .get()
+        .expect("the fixture is started")
+        .storage_with_liveness_timeout(LIVENESS_TIMEOUT)
+}
+
 /// Partition count of every agent type in these tests.
 const PARTITIONS: i32 = 12;
 /// Counter agents in the join-and-leave test.
@@ -48,7 +65,7 @@ const T: Duration = Duration::from_secs(120);
 /// the agent type's name.
 async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
     let f = fixture().await;
-    let storage = f.storage_with_liveness_timeout(Duration::from_secs(6));
+    let storage = f.storage_with_liveness_timeout(LIVENESS_TIMEOUT);
     let name = f.unique_name(prefix);
     storage.ensure(&name, PARTITIONS).await.unwrap();
     let client = CommandClient::new(Arc::clone(&storage), &name);
@@ -71,13 +88,13 @@ impl Running {
 
 /// Starts node `node_id` running agent `A` as agent type `name`.
 fn start<A: Agent>(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     llm: Option<Arc<dyn LlmProvider>>,
 ) -> Running {
     let mut builder = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name));
     if let Some(llm) = llm {
@@ -221,14 +238,14 @@ async fn partitions_spread_and_move_on_join_and_leave() {
     let mut reference = BTreeMap::new();
 
     // Node 1 alone owns every partition.
-    let node1 = start::<Counter>(&storage, &name, "node-1", None);
+    let node1 = start::<Counter>(node_storage(), &name, "node-1", None);
     send_phase(&client, &mut reference, 0).await;
     assert_outputs(&client, PHASE).await;
     assert_eq!(recoveries.of(&name, "node-1").len(), PARTITIONS as usize);
 
     // Nodes 2 and 3 join while commands arrive: each takes partitions over.
-    let node2 = start::<Counter>(&storage, &name, "node-2", None);
-    let node3 = start::<Counter>(&storage, &name, "node-3", None);
+    let node2 = start::<Counter>(node_storage(), &name, "node-2", None);
+    let node3 = start::<Counter>(node_storage(), &name, "node-3", None);
     send_phase(&client, &mut reference, PHASE).await;
     assert_outputs(&client, 2 * PHASE).await;
     wait_until("nodes 2 and 3 own partitions", || {
@@ -340,7 +357,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
     let (llm1, llm2) = (GatedLlm::new(&gate), GatedLlm::new(&gate));
 
     // Node 1 owns every partition and starts every call; none can finish.
-    let node1 = start::<EchoLlm>(&storage, &name, "node-1", Some(llm1.clone()));
+    let node1 = start::<EchoLlm>(node_storage(), &name, "node-1", Some(llm1.clone()));
     for i in 0..CALLS {
         let ask = echo_llm::Cmd::Ask {
             text: format!("q{i}"),
@@ -352,7 +369,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
     // Node 2 joins and takes partitions over: node 1 cancels their calls
     // and node 2 runs them again. Without the cancellation node 1 would
     // keep all of its calls and the total would stay above CALLS.
-    let node2 = start::<EchoLlm>(&storage, &name, "node-2", Some(llm2.clone()));
+    let node2 = start::<EchoLlm>(node_storage(), &name, "node-2", Some(llm2.clone()));
     wait_until("the moved calls run on node 2 only", || {
         llm2.running() > 0 && llm1.running() + llm2.running() == CALLS
     })
@@ -441,13 +458,13 @@ async fn owners_until(
 
 /// Starts node `node_id` advertising `address`, running the counter as `name`.
 fn start_advertising(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     address: &str,
 ) -> Running {
     let node = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .node_id(node_id)
         .advertise(address)
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
@@ -466,7 +483,7 @@ async fn map_lists_every_partition_after_start() {
     let ids = ["node-1", "node-2", "node-3"];
     let nodes: Vec<_> = ids
         .iter()
-        .map(|id| start_advertising(&storage, &name, id, &format!("http://{id}:7000")))
+        .map(|id| start_advertising(node_storage(), &name, id, &format!("http://{id}:7000")))
         .collect();
 
     // Each node publishes its partitions as it opens them; the map settles
@@ -495,8 +512,8 @@ async fn map_lists_every_partition_after_start() {
 #[tokio::test]
 async fn map_converges_after_a_node_stops() {
     let (storage, name, _client) = setup("cluster-converge").await;
-    let node1 = start_advertising(&storage, &name, "node-1", "http://node-1:7000");
-    let node2 = start_advertising(&storage, &name, "node-2", "http://node-2:7000");
+    let node1 = start_advertising(node_storage(), &name, "node-1", "http://node-1:7000");
+    let node2 = start_advertising(node_storage(), &name, "node-2", "http://node-2:7000");
     let both_listed = |owners: &BTreeMap<i32, (String, String)>| {
         owners.len() == PARTITIONS as usize
             && ["node-1", "node-2"]
@@ -571,11 +588,11 @@ impl OpenGate {
 /// so a takeover does not take the sum of the partitions' open times.
 #[tokio::test]
 async fn assigned_partitions_open_concurrently() {
-    let (storage, name, _client) = setup("cluster-open").await;
+    let (_storage, name, _client) = setup("cluster-open").await;
     let gate = OpenGate::default();
     let factory_gate = gate.clone();
     let node = Node::builder()
-        .storage(Arc::clone(&storage))
+        .storage(node_storage())
         .node_id("node-1")
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
         .store_factory(move |_, _| factory_gate.open(PARTITIONS as usize))

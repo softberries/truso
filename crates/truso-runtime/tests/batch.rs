@@ -27,6 +27,23 @@ async fn fixture() -> &'static StorageFixture {
     STORAGE.get_or_init(StorageFixture::start).await
 }
 
+/// On Kafka, the group session timeout: the broker's minimum.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// A new storage instance for one node, with the [`LIVENESS_TIMEOUT`], as
+/// each node process of a real cluster has its own clients; clients and
+/// readers of a test share the one from its setup.
+///
+/// # Panics
+///
+/// If the fixture is not started yet (every test's setup starts it).
+fn node_storage() -> Arc<dyn Storage> {
+    STORAGE
+        .get()
+        .expect("the fixture is started")
+        .storage_with_liveness_timeout(LIVENESS_TIMEOUT)
+}
+
 /// Partition count of every agent type in these tests.
 const PARTITIONS: i32 = 4;
 /// Upper bound on any wait for a node or the broker. Rebalances wait for
@@ -48,7 +65,7 @@ async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
 /// [`setup`] with `partitions` partitions.
 async fn setup_with(prefix: &str, partitions: i32) -> (Arc<dyn Storage>, String, CommandClient) {
     let f = fixture().await;
-    let storage = f.storage_with_liveness_timeout(Duration::from_secs(6));
+    let storage = f.storage_with_liveness_timeout(LIVENESS_TIMEOUT);
     let name = f.unique_name(prefix);
     storage.ensure(&name, partitions).await.unwrap();
     let client = CommandClient::new(Arc::clone(&storage), &name);
@@ -76,14 +93,14 @@ impl Running {
 /// Starts node `node_id` running agent `A` as agent type `name` with
 /// `opts` and, if given, `clock`.
 fn start_with<A: Agent>(
-    storage: &Arc<dyn Storage>,
+    storage: Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     opts: AgentOptions,
     clock: Option<ManualClock>,
 ) -> Running {
     let mut builder = Node::builder()
-        .storage(Arc::clone(storage))
+        .storage(storage)
         .node_id(node_id)
         .register::<A>(opts.name(name));
     if let Some(clock) = clock {
@@ -98,7 +115,7 @@ fn start_with<A: Agent>(
 }
 
 /// Starts node `node_id` running the counter as agent type `name`, batching on.
-fn start(storage: &Arc<dyn Storage>, name: &str, node_id: &str) -> Running {
+fn start(storage: Arc<dyn Storage>, name: &str, node_id: &str) -> Running {
     let opts = AgentOptions::new(PARTITIONS).batch(BATCH);
     start_with::<Counter>(storage, name, node_id, opts, None)
 }
@@ -270,7 +287,7 @@ async fn batch_commits_several_commands_in_one_transaction() {
     for _ in 0..64 {
         client.send_json("a", &Cmd::Add { amount: 1 }).await;
     }
-    let node = start(&storage, &name, "node-1");
+    let node = start(node_storage(), &name, "node-1");
     let outs = client.outputs::<Output>(64, T).await;
     assert_eq!(outs.len(), 64);
     node.stop().await;
@@ -305,7 +322,7 @@ async fn poison_command_in_a_batch() {
             client.send_json("a", &Cmd::Add { amount: n }).await;
         }
     }
-    let node = start(&storage, &name, "node-1");
+    let node = start(node_storage(), &name, "node-1");
     let outs = client.outputs::<Output>(7, T).await;
     assert_eq!(outs.len(), 7);
     let dead = await_dead(&storage, &name, 1).await;
@@ -347,7 +364,7 @@ async fn misplaced_command_shares_its_batch_transaction() {
             client.send_json("a", &Cmd::Add { amount: n }).await;
         }
     }
-    let node = start(&storage, &name, "node-1");
+    let node = start(node_storage(), &name, "node-1");
     assert_eq!(client.outputs::<Output>(7, T).await.len(), 7);
     let dead = await_dead(&storage, &name, 1).await;
     node.stop().await;
@@ -383,7 +400,7 @@ async fn revoked_batch_is_processed_once_by_the_new_owner() {
     let (storage, name, client) = setup("batch-revoke").await;
     let start = |node_id| {
         let opts = AgentOptions::new(PARTITIONS).batch(REVOKE_BATCH);
-        start_with::<Counter>(&storage, &name, node_id, opts, None)
+        start_with::<Counter>(node_storage(), &name, node_id, opts, None)
     };
     let mut reference: BTreeMap<String, AgentHarness<Counter>> = BTreeMap::new();
     let node1 = start("node-1");
@@ -448,7 +465,7 @@ async fn interleaved_stream_is_batched() {
     let commits = Commits::global();
     let (storage, name, client) = setup_with("batch-interleaved", PARTS).await;
     let node = start_with::<Counter>(
-        &storage,
+        node_storage(),
         &name,
         "node-1",
         AgentOptions::new(PARTS).batch(BATCH),
@@ -565,7 +582,7 @@ async fn slow_handle_is_counted() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let clock = SLOW_CLOCK.get_or_init(ManualClock::new).clone();
-    let (storage, name, client) = setup("batch-slow").await;
+    let (_storage, name, client) = setup("batch-slow").await;
     // Batching off: an open batch closes when the node's clock passes its
     // deadline, and this clock moves only in `handle`.
     let opts = AgentOptions::new(PARTITIONS)
@@ -574,7 +591,7 @@ async fn slow_handle_is_counted() {
             max_wait: Duration::ZERO,
         })
         .slow_handle(Duration::from_millis(1));
-    let node = start_with::<Slow>(&storage, &name, "node-1", opts, Some(clock));
+    let node = start_with::<Slow>(node_storage(), &name, "node-1", opts, Some(clock));
     client.send_json("s", &()).await;
     assert_eq!(client.outputs::<()>(1, T).await.len(), 1);
     node.stop().await;
