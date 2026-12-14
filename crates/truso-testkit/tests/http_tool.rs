@@ -144,12 +144,11 @@ fn response(status: &str, body: &str) -> Option<String> {
     ))
 }
 
-/// An address nothing listens on: a port the OS handed out, then released.
-async fn refused_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}/tools/lookup")
+/// An address nothing listens on. Port 1 is below the range the OS hands
+/// out, so no other test's server can take it; a port bound and released
+/// here could be given to one.
+fn refused_url() -> String {
+    "http://127.0.0.1:1/tools/lookup".to_owned()
 }
 
 #[tokio::test]
@@ -526,11 +525,8 @@ async fn connection_closed_after_the_request_is_ambiguous() {
 
 #[tokio::test]
 async fn connection_refused_is_not_executed() {
-    let result = run(
-        &tool(refused_url().await, Semantics::Idempotent),
-        &call("c-1", json!({})),
-    )
-    .await;
+    let url = refused_url();
+    let result = run(&tool(url, Semantics::Idempotent), &call("c-1", json!({}))).await;
     assert!(
         matches!(result, Err(ToolError::NotExecuted(_))),
         "{result:?}"
@@ -621,7 +617,7 @@ async fn status_maps_done_failed_and_not_done() {
             "{reply:?}: {status:?}"
         );
     }
-    let status = status_at(refused_url().await).await;
+    let status = status_at(refused_url()).await;
     assert!(matches!(status, ToolStatus::Unknown(_)), "{status:?}");
 }
 
