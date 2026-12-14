@@ -16,10 +16,10 @@ use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
 use truso_kafka::{
-    CommandConsumer, CommandProducer, JournalReader, KafkaConfig, OutputTail, TopicSet, TxnWriter,
-    ensure_topics,
+    CLUSTER_TOPIC, CommandConsumer, CommandProducer, JournalReader, KafkaConfig, KafkaStorage,
+    OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
-use truso_storage::{CommandRecord, ConsumerEvent, StorageError, partition_for};
+use truso_storage::{CommandRecord, ConsumerEvent, Storage, StorageError, partition_for};
 use truso_testkit::KafkaFixture;
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
@@ -263,6 +263,34 @@ async fn existing_topics_created_as_ensure_topics_would_are_accepted() {
     )
     .await;
     ensure_topics(&cfg, &name, 2).await.unwrap();
+}
+
+/// A node fails at startup, in [`KafkaStorage::ensure`], if the cluster
+/// topic exists with a configuration `ensure_cluster_topic` rejects (here
+/// not compacted), rather than at its first owner-map publish.
+///
+/// The cluster topic is one per broker. This test creates it misconfigured
+/// on this binary's broker, so no other test here may use the owner map or
+/// [`KafkaStorage::ensure`], which need a valid one; none does.
+#[tokio::test]
+async fn ensure_fails_on_a_misconfigured_cluster_topic() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("cluster-topic"));
+    create_topic(&cfg, CLUSTER_TOPIC, 1, &[("cleanup.policy", "delete")]).await;
+    let err = KafkaStorage::new(cfg).ensure(&name, 4).await.unwrap_err();
+    match err {
+        StorageError::LayoutMismatch {
+            topic,
+            setting,
+            expected,
+            found,
+        } => {
+            assert_eq!(topic, CLUSTER_TOPIC);
+            assert_eq!(setting, "cleanup.policy");
+            assert_eq!((expected.as_str(), found.as_str()), ("compact", "delete"));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
