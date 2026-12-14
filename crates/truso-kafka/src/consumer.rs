@@ -1,6 +1,5 @@
 //! The command consumer: consumer-group membership and command records.
 
-use std::fmt;
 use std::sync::Arc;
 
 use rdkafka::Message;
@@ -17,23 +16,6 @@ use crate::config::KafkaConfig;
 use crate::dead::{dead_from_message, raw_headers};
 use crate::error::kafka;
 use crate::topics::TopicSet;
-
-/// The consumer group's metadata, passed to [`crate::TxnWriter::commit`] so the
-/// command offset commits inside the transaction.
-pub struct GroupMetadata(Arc<ConsumerGroupMetadata>);
-
-impl GroupMetadata {
-    /// A handle to the metadata that can move to a blocking task.
-    pub(crate) fn shared(&self) -> Arc<ConsumerGroupMetadata> {
-        Arc::clone(&self.0)
-    }
-}
-
-impl fmt::Debug for GroupMetadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GroupMetadata(..)")
-    }
-}
 
 /// Forwards rebalance notifications from the client's poll thread to [`CommandConsumer::next`].
 struct RebalanceForwarder {
@@ -118,11 +100,12 @@ impl CommandConsumer {
         self.events.try_lock().ok()?.try_recv().ok()
     }
 
-    /// The group metadata to pass to [`crate::TxnWriter::commit`].
-    pub fn group_metadata(&self) -> Result<GroupMetadata, StorageError> {
+    /// The consumer group's metadata, with which [`crate::TxnWriter::commit`]
+    /// commits the command offset inside the transaction.
+    pub(crate) fn group_metadata(&self) -> Result<Arc<ConsumerGroupMetadata>, StorageError> {
         self.consumer
             .group_metadata()
-            .map(|g| GroupMetadata(Arc::new(g)))
+            .map(Arc::new)
             .ok_or_else(|| StorageError::Fatal("consumer has no group metadata".into()))
     }
 }

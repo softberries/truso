@@ -25,7 +25,7 @@ pub enum StorageError {
     #[error("writer fenced by a newer instance")]
     Fenced,
     /// The open unit of work failed and must be aborted; the writer stays usable.
-    #[error("abortable transaction error: {0}")]
+    #[error("abortable storage error: {0}")]
     Abortable(String),
     /// Any other failure.
     #[error("storage error: {0}")]

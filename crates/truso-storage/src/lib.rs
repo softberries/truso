@@ -5,6 +5,8 @@
 //! hands out. The contracts are stated on the traits; a backend states how it
 //! meets them in its own crate.
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
 mod error;
 pub mod headers;
 mod partitioner;

@@ -9,7 +9,13 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+## The backend-independent conformance suite (`conformance` module and
+## `conformance_tests!`), for a backend's tests.
+conformance = ["dep:tokio"]
+
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "time"], optional = true }
 truso-core = { version = "0.0.0", path = "../truso-core" }

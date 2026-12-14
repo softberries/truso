@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 rdkafka = "0.40.0"
-serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
@@ -20,4 +19,5 @@ truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
+truso-storage = { path = "../truso-storage", features = ["conformance"] }
 truso-testkit = { path = "../truso-testkit" }

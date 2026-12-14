@@ -122,7 +122,7 @@ impl TxnWrite for TxnWriter {
         next_offset: i64,
         consumer: &CommandConsumer,
     ) -> Result<CommitInfo, StorageError> {
-        TxnWriter::commit(self, next_offset, &consumer.group_metadata()?).await
+        TxnWriter::commit(self, next_offset, consumer).await
     }
 
     async fn abort(&self) -> Result<(), StorageError> {

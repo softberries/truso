@@ -2,7 +2,7 @@
 //! read-only views of the commands and outputs topics and of the consumer
 //! group's committed offsets, for checking an agent type's history.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, StreamConsumer};
@@ -19,8 +19,11 @@ use crate::error::{blocking, kafka};
 use crate::outputs::output_message;
 use crate::topics::{TopicSet, topic_partitions};
 
-/// Timeout of the committed-offsets request.
+/// Timeout of the committed-offsets request, retries included.
 const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause before asking again for committed offsets while the group's
+/// coordinator is not ready.
+const COORDINATOR_RETRY: Duration = Duration::from_millis(100);
 
 /// Reads partitions of an agent type's topics from a given offset to their end.
 pub struct JournalReader;
@@ -138,10 +141,18 @@ impl JournalReader {
         for p in 0..partitions {
             tpl.add_partition(&topic, p);
         }
+        // The group's coordinator may not be ready yet, for example on a
+        // fresh cluster before its offsets topic exists: retry until it is.
+        let deadline = Instant::now() + OFFSETS_TIMEOUT;
         let committed = blocking(move || {
-            consumer
-                .committed_offsets(tpl, OFFSETS_TIMEOUT)
-                .map_err(kafka)
+            loop {
+                match consumer.committed_offsets(tpl.clone(), OFFSETS_TIMEOUT) {
+                    Err(e) if coordinator_not_ready(&e) && Instant::now() < deadline => {
+                        std::thread::sleep(COORDINATOR_RETRY);
+                    }
+                    res => return res.map_err(kafka),
+                }
+            }
         })
         .await?;
         (0..partitions)
@@ -200,6 +211,19 @@ pub(crate) async fn read_to_end<T>(
     }
 }
 
+/// Whether `error` says the consumer group's coordinator is not ready yet,
+/// which passes once the broker has set it up.
+fn coordinator_not_ready(error: &KafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
+        Some(
+            RDKafkaErrorCode::NotCoordinator
+                | RDKafkaErrorCode::CoordinatorLoadInProgress
+                | RDKafkaErrorCode::CoordinatorNotAvailable
+        )
+    )
+}
+
 /// Client context of a read-to-end consumer. Partition EOF is how such a read
 /// ends, yet librdkafka also reports it as a client-level error, which the
 /// default context logs at ERROR; this context drops it and reports every
@@ -228,6 +252,21 @@ fn is_partition_eof(error: &KafkaError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_not_ready_is_recognised_and_nothing_else_is() {
+        for code in [
+            RDKafkaErrorCode::NotCoordinator,
+            RDKafkaErrorCode::CoordinatorLoadInProgress,
+            RDKafkaErrorCode::CoordinatorNotAvailable,
+        ] {
+            assert!(coordinator_not_ready(&KafkaError::MetadataFetch(code)));
+        }
+        assert!(!coordinator_not_ready(&KafkaError::MetadataFetch(
+            RDKafkaErrorCode::GroupAuthorizationFailed
+        )));
+        assert!(!coordinator_not_ready(&KafkaError::PartitionEOF(0)));
+    }
 
     #[test]
     fn partition_eof_is_recognised_in_both_shapes_and_nothing_else_is() {

@@ -2,9 +2,12 @@
 //!
 //! Terms used in the contracts below:
 //!
-//! - An agent type's storage has a fixed number of *partitions*. Commands,
-//!   journal, outputs and dead letters of an agent are all in the partition
-//!   [`crate::partition_for`] its id maps to.
+//! - An agent type's storage has a fixed number of *partitions*. An agent's
+//!   commands, journal, outputs and dead letters are placed by
+//!   [`crate::partition_for`] of its id. A command may be sent to another
+//!   partition ([`CommandSink::send_to_partition`], [`CommandSink::send_raw`]);
+//!   it is then dead-lettered as [`crate::DeadReason::Misplaced`] in the
+//!   partition it was read from.
 //! - An *offset* is an `i64` position in a partition. Offsets increase in
 //!   commit order; they need not be dense.
 //! - A record is *committed* once the [`PartitionWriter::commit`] that wrote
@@ -89,8 +92,9 @@ pub trait Storage: Send + Sync + 'static {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>>;
 
-    /// Largest payload a single record can carry. An append over it fails
-    /// with [`StorageError::RecordTooLarge`], at the append or at the commit.
+    /// Largest record, key, payload and headers together, that can be
+    /// stored. An append of a larger record fails with
+    /// [`StorageError::RecordTooLarge`], at the append or at the commit.
     fn max_record_bytes(&self) -> usize;
 }
 
@@ -167,8 +171,9 @@ pub trait PartitionWriter: Send + Sync {
     ///
     /// Returns the offset of each journal record of the unit of work, in
     /// append order. Fails with [`StorageError::Fenced`] if a newer writer of
-    /// the partition was opened: then none of the records becomes visible and
-    /// this writer must not be used again. Fails with
+    /// the partition was opened: then none of the records becomes visible,
+    /// and every later call of this writer fails with
+    /// [`StorageError::Fenced`] too. Fails with
     /// [`StorageError::RecordTooLarge`] or [`StorageError::Abortable`] if the
     /// unit of work cannot commit and must be aborted; the writer stays
     /// usable. With any other error, whether the unit of work committed is

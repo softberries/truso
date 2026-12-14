@@ -3807,7 +3807,6 @@ name = "truso-kafka"
 version = "0.0.0"
 dependencies = [
  "rdkafka",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3856,6 +3855,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "thiserror",
+ "tokio",
  "truso-core",
 ]
 

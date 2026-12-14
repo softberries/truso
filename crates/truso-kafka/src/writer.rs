@@ -15,7 +15,7 @@ use truso_storage::headers::{
 use truso_storage::{CommitInfo, DeadRecord, StorageError};
 
 use crate::config::KafkaConfig;
-use crate::consumer::GroupMetadata;
+use crate::consumer::CommandConsumer;
 use crate::dead::dead_source;
 use crate::error::{blocking, kafka};
 use crate::topics::TopicSet;
@@ -222,9 +222,10 @@ impl TxnWriter {
         Ok(())
     }
 
-    /// Adds the consumer offset `next_command_offset` of this writer's commands
-    /// partition to the transaction, then commits it, and returns the offsets
-    /// its journal records were written at.
+    /// Adds the offset `next_command_offset` of this writer's commands
+    /// partition to the transaction, as the committed offset of `consumer`'s
+    /// group, then commits it, and returns the offsets its journal records
+    /// were written at.
     ///
     /// Fails with [`StorageError::RecordTooLarge`] if the broker refused a
     /// record of the transaction as too large for its topic; the transaction
@@ -234,8 +235,9 @@ impl TxnWriter {
     pub async fn commit(
         &self,
         next_command_offset: i64,
-        group: &GroupMetadata,
+        consumer: &CommandConsumer,
     ) -> Result<CommitInfo, StorageError> {
+        let group = consumer.group_metadata()?;
         let mut offsets = TopicPartitionList::new();
         offsets
             .add_partition_offset(
@@ -265,7 +267,7 @@ impl TxnWriter {
                 journal.push(report);
             }
         }
-        let (p, group) = (Arc::clone(&self.producer), group.shared());
+        let p = Arc::clone(&self.producer);
         blocking(move || {
             p.send_offsets_to_transaction(&offsets, &group, TXN_TIMEOUT)
                 .map_err(|e| txn_error(&p, e))?;
