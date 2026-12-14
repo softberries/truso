@@ -79,6 +79,7 @@ macro_rules! conformance_tests {
             timestamp_is_stable_across_redelivery,
             hostile_names_round_trip,
             send_to_an_unknown_agent_type_is_a_config_error,
+            long_partitions_read_back_whole_and_in_order,
         );
     };
 }
@@ -1701,4 +1702,69 @@ pub async fn send_to_an_unknown_agent_type_is_a_config_error(make: StorageFactor
     let more = timeout(QUIET, source.next()).await;
     assert!(more.is_err(), "delivered to a known type: {more:?}");
     assert!(commands_of(storage.as_ref(), &name, 0).await.is_empty());
+}
+
+/// Records read back by a reader of another instance from partitions
+/// longer than one read of a backend may return at once (PostgreSQL pages
+/// its reads): the journal from the first offset and from offsets inside
+/// it, the outputs and the commands, each whole, once and in order.
+pub async fn long_partitions_read_back_whole_and_in_order(make: StorageFactory, name: String) {
+    const RECORDS: u64 = 1_201;
+    const SENDERS: u64 = 8;
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut offsets = Vec::new();
+    for unit in [0..500, 500..1_000, 1_000..RECORDS] {
+        w.begin().unwrap();
+        for seq in unit {
+            w.append_journal(&env(seq)).unwrap();
+            w.append_output(AGENT, &out(seq, "json")).unwrap();
+        }
+        offsets.extend(w.commit(0).await.unwrap().journal_offsets);
+    }
+    let mut senders = tokio::task::JoinSet::new();
+    for s in 0..SENDERS {
+        let sink = storage.command_sink(&name).unwrap();
+        senders.spawn(async move {
+            for i in (s..RECORDS).step_by(SENDERS as usize) {
+                let payload = i.to_string().into_bytes();
+                sink.send_to_partition(0, "a", &payload, &[]).await.unwrap();
+            }
+        });
+    }
+    senders.join_all().await;
+
+    let reader = make().await.reader();
+    let journal = reader.read_partition(&name, 0, 0).await.unwrap();
+    assert_eq!(seqs(&journal), (0..RECORDS).collect::<Vec<_>>());
+    let read: Vec<i64> = journal.iter().map(|(o, _)| *o).collect();
+    assert_eq!(read, offsets, "offsets read are not the offsets committed");
+    for from in [1, 499, 500, 501, 1_000, 1_200] {
+        let tail = reader
+            .read_partition(&name, 0, offsets[from])
+            .await
+            .unwrap();
+        assert_eq!(
+            seqs(&tail),
+            (from as u64..RECORDS).collect::<Vec<_>>(),
+            "from the offset of record {from}"
+        );
+    }
+    let outputs = reader.read_outputs(&name, 0).await.unwrap();
+    let out_seqs: Vec<u64> = outputs.iter().map(|m| m.seq).collect();
+    assert_eq!(out_seqs, (0..RECORDS).collect::<Vec<_>>());
+    assert!(outputs.windows(2).all(|p| p[0].offset < p[1].offset));
+    let commands = reader.read_commands(&name, 0).await.unwrap();
+    let commands: Vec<CommandRecord> = commands
+        .into_iter()
+        .map(|c| c.expect("a command, not a dead record"))
+        .collect();
+    assert!(commands.windows(2).all(|p| p[0].offset < p[1].offset));
+    let mut payloads: Vec<u64> = commands
+        .iter()
+        .map(|c| String::from_utf8_lossy(&c.payload).parse().unwrap())
+        .collect();
+    payloads.sort_unstable();
+    assert_eq!(payloads, (0..RECORDS).collect::<Vec<_>>());
 }

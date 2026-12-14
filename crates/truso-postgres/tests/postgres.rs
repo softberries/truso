@@ -16,7 +16,9 @@ use sqlx::{AssertSqlSafe, Connection};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
-use truso_postgres::{COMMANDS_CHANNEL, OUTPUTS_CHANNEL, PostgresConfig, PostgresStorage};
+use truso_postgres::{
+    COMMANDS_CHANNEL, OUTPUTS_CHANNEL, POLL_BATCH, PostgresConfig, PostgresStorage,
+};
 use truso_storage::{
     CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner, Storage,
     StorageError, headers, partition_for,
@@ -703,9 +705,11 @@ async fn reader_reads_rows_a_writer_stored() {
         .await
         .unwrap();
     }
+    // The counters move with the rows, as the commit statement moves them:
+    // readers stop at them.
     sqlx::query(
-        "UPDATE truso.partitions SET journal_next = 2, committed = 5 \
-         WHERE agent_type = $1 AND partition = 1",
+        "UPDATE truso.partitions SET journal_next = 2, output_next = 1, dead_next = 1, \
+         committed = 5 WHERE agent_type = $1 AND partition = 1",
     )
     .bind(&name)
     .execute(&db)
@@ -1930,4 +1934,201 @@ async fn a_live_members_claim_is_not_taken_over() {
     })
     .await
     .unwrap_or_else(|_| panic!("not shared: {owned:?}"));
+}
+
+/// A TCP proxy in front of the test server that reads the server's side of
+/// every connection through it as PostgreSQL protocol messages, and
+/// records the rows (`DataRow`) of each statement (ended by
+/// `CommandComplete`): how many statements completed and the most rows one
+/// returned. Needs `sslmode=disable`: an encrypted stream cannot be read.
+struct RowCountingProxy {
+    port: u16,
+    counts: Arc<std::sync::Mutex<RowCounts>>,
+}
+
+/// What [`RowCountingProxy`] saw since its last reset.
+#[derive(Default, Clone, Copy, Debug)]
+struct RowCounts {
+    statements: usize,
+    max_rows: usize,
+}
+
+impl RowCountingProxy {
+    /// Listens on a free local port, forwarding to the server at `upstream_port`.
+    async fn start(upstream_port: u16) -> RowCountingProxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counts = Arc::new(std::sync::Mutex::new(RowCounts::default()));
+        let shared = Arc::clone(&counts);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port))
+                    .await
+                    .unwrap();
+                let (mut client_rd, mut client_wr) = client.into_split();
+                let (mut server_rd, mut server_wr) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_rd, &mut server_wr).await;
+                });
+                let counts = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let _ = relay_counting(&mut server_rd, &mut client_wr, &counts).await;
+                });
+            }
+        });
+        RowCountingProxy { port, counts }
+    }
+
+    /// Forgets what was seen so far.
+    fn reset(&self) {
+        *self.counts.lock().unwrap() = RowCounts::default();
+    }
+
+    fn counts(&self) -> RowCounts {
+        *self.counts.lock().unwrap()
+    }
+}
+
+/// Copies server messages to the client one by one, counting the rows of
+/// each statement into `counts`.
+async fn relay_counting(
+    server: &mut tokio::net::tcp::OwnedReadHalf,
+    client: &mut tokio::net::tcp::OwnedWriteHalf,
+    counts: &std::sync::Mutex<RowCounts>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut rows = 0usize;
+    loop {
+        let mut head = [0u8; 5];
+        server.read_exact(&mut head).await?;
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        server.read_exact(&mut body).await?;
+        match head[0] {
+            b'D' => rows += 1,
+            b'C' => {
+                let mut c = counts.lock().unwrap();
+                c.statements += 1;
+                c.max_rows = c.max_rows.max(rows);
+                rows = 0;
+            }
+            _ => {}
+        }
+        client.write_all(&head).await?;
+        client.write_all(&body).await?;
+    }
+}
+
+/// The port of a `postgres://user:password@127.0.0.1:<port>/db` URL.
+fn url_port(url: &str) -> u16 {
+    let after_host = url.split("@127.0.0.1:").nth(1).expect("a local URL");
+    after_host.split('/').next().unwrap().parse().unwrap()
+}
+
+/// Records of a partition more than [`POLL_BATCH`] long are read in pages
+/// of at most [`POLL_BATCH`] rows, each its own statement (no read
+/// statement runs long enough to meet the transaction timeout), and read
+/// back whole and in order: the journal (also from an offset on a page
+/// boundary), the outputs, the commands and the dead letters.
+///
+/// Counted at the protocol level by a proxy, not by timing a long replay:
+/// the rows a statement returns are exact, where a replay's duration
+/// depends on the machine.
+#[tokio::test]
+async fn reads_longer_than_a_batch_are_paged() {
+    let pg = pg().await;
+    let proxy = RowCountingProxy::start(url_port(pg.url())).await;
+    let url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable",
+        proxy.port
+    );
+    let s = PostgresStorage::connect(PostgresConfig::new(url))
+        .await
+        .unwrap();
+    let name = pg.unique_name("paged");
+    s.ensure(&name, 1).await.unwrap();
+
+    let n = 2 * POLL_BATCH + 1;
+    let n64 = i64::try_from(n).unwrap();
+    let envs: Vec<Vec<u8>> = (0..n)
+        .map(|i| env(u64::try_from(i).unwrap(), 8).encode_to_vec())
+        .collect();
+    let db = admin().await;
+    for stmt in [
+        r#"INSERT INTO truso.journal (agent_type, partition, "offset", agent_id, envelope)
+           SELECT $1, 0, o - 1, 'agent', e FROM unnest($2::bytea[]) WITH ORDINALITY AS u(e, o)"#,
+        r#"INSERT INTO truso.outputs (agent_type, partition, "offset", agent_id, seq, codec, payload)
+           SELECT $1, 0, g, 'agent', g, 'json', '' FROM generate_series(0, $3 - 1) AS g"#,
+        r#"INSERT INTO truso.commands (agent_type, partition, "offset", key, payload,
+               header_names, header_values, timestamp_ms)
+           SELECT $1, 0, g, 'a', convert_to(g::text, 'UTF8'), '{}', '{}', 0
+           FROM generate_series(0, $3 - 1) AS g"#,
+        "INSERT INTO truso.dead (agent_type, partition, dead_offset, source_offset, key, \
+             payload, header_names, header_values, reason, truncated) \
+         SELECT $1, 0, g, g, 'k', '', '{}', '{}', 'no_key', NULL FROM generate_series(0, $3 - 1) AS g",
+        "UPDATE truso.partitions SET journal_next = $3, output_next = $3, dead_next = $3 \
+         WHERE agent_type = $1 AND partition = 0",
+        "UPDATE truso.command_heads SET next = $3 WHERE agent_type = $1 AND partition = 0",
+    ] {
+        sqlx::query(AssertSqlSafe(stmt))
+            .bind(&name)
+            .bind(&envs)
+            .bind(n64)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    let r = s.reader();
+    let pages = n.div_ceil(POLL_BATCH);
+    let check = |what: &str, got: Vec<i64>, from: i64| {
+        let counts = proxy.counts();
+        assert_eq!(
+            got,
+            (from..n64).collect::<Vec<_>>(),
+            "{what}: not whole or not in order"
+        );
+        assert!(
+            counts.max_rows <= POLL_BATCH,
+            "{what}: one statement returned {} rows, more than {POLL_BATCH}",
+            counts.max_rows
+        );
+        assert!(
+            counts.statements >= pages,
+            "{what}: {} statements for {pages} pages",
+            counts.statements
+        );
+        proxy.reset();
+    };
+    proxy.reset();
+    let journal = r.read_partition(&name, 0, 0).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .all(|(o, e)| u64::try_from(*o).unwrap() == e.seq)
+    );
+    check("journal", journal.iter().map(|(o, _)| *o).collect(), 0);
+    let boundary = i64::try_from(POLL_BATCH).unwrap();
+    let journal = r.read_partition(&name, 0, boundary).await.unwrap();
+    // From the page boundary: fewer rows, so only the order is checked.
+    assert_eq!(
+        journal.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+        (boundary..n64).collect::<Vec<_>>()
+    );
+    proxy.reset();
+    let outputs = r.read_outputs(&name, 0).await.unwrap();
+    assert!(
+        outputs
+            .iter()
+            .all(|m| u64::try_from(m.offset).unwrap() == m.seq)
+    );
+    check("outputs", outputs.iter().map(|m| m.offset).collect(), 0);
+    let commands = r.read_commands(&name, 0).await.unwrap();
+    let offsets = commands
+        .iter()
+        .map(|c| c.as_ref().map(|c| c.offset).expect("a command"))
+        .collect();
+    check("commands", offsets, 0);
+    let dead = r.read_dead(&name).await.unwrap();
+    check("dead letters", dead.iter().map(|d| d.offset).collect(), 0);
 }

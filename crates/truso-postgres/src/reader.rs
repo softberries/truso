@@ -1,4 +1,11 @@
 //! Reading committed records: plain `SELECT`s, nothing locked.
+//!
+//! Every read of a stored sequence of records is paged: one autocommit
+//! statement per page of at most [`POLL_BATCH`] rows, the next page
+//! starting after the last row of the one before (keyset pagination). No
+//! statement grows with the length of a partition, so none runs into the
+//! transaction timeout every pooled connection has (the liveness timeout),
+//! however long the history a replay reads.
 
 use std::sync::Arc;
 
@@ -10,9 +17,12 @@ use truso_storage::{
     commands_store, headers,
 };
 
-use crate::Db;
 use crate::error::{corrupt, sql};
-use crate::schema::partition_count;
+use crate::schema::{Stmt, partition_count};
+use crate::{Db, POLL_BATCH};
+
+/// [`POLL_BATCH`], the most rows one read statement returns, as bound.
+const PAGE: i64 = POLL_BATCH as i64;
 
 /// Reads every agent type's records.
 pub(crate) struct PgReader {
@@ -34,23 +44,28 @@ impl JournalRead for PgReader {
                     "journal {agent_type}/{partition}: offset {from_offset} is below the first, 0"
                 )));
             }
-            let rows = sqlx::query(self.db.stmts.select_journal.sql())
-                .bind(agent_type)
-                .bind(partition)
-                .bind(from_offset)
-                .fetch_all(&self.db.pool)
-                .await
-                .map_err(sql)?;
-            rows.iter()
-                .map(|row| {
+            let stmts = &self.db.stmts;
+            let Some(end) =
+                next_of(&self.db, &stmts.select_journal_next, agent_type, partition).await?
+            else {
+                return Ok(Vec::new());
+            };
+            read_range(
+                &self.db,
+                &stmts.select_journal,
+                agent_type,
+                partition,
+                from_offset..end,
+                |row| {
                     let offset: i64 = row.try_get(0).map_err(sql)?;
                     let bytes: &[u8] = row.try_get(1).map_err(sql)?;
                     let env = Envelope::decode_from(bytes).map_err(|e| {
                         corrupt(format!("journal {agent_type}/{partition}/{offset}: {e}"))
                     })?;
-                    Ok((offset, env))
-                })
-                .collect()
+                    Ok((offset, (offset, env)))
+                },
+            )
+            .await
         })
     }
 
@@ -82,15 +97,26 @@ impl JournalRead for PgReader {
         partition: i32,
     ) -> BoxFuture<'a, Result<Vec<Result<CommandRecord, DeadRecord>>, StorageError>> {
         Box::pin(async move {
-            let rows = sqlx::query(self.db.stmts.select_commands.sql())
-                .bind(agent_type)
-                .bind(partition)
-                .fetch_all(&self.db.pool)
-                .await
-                .map_err(sql)?;
-            rows.iter()
-                .map(|row| command_from_row(partition, row))
-                .collect()
+            let stmts = &self.db.stmts;
+            let Some(end) =
+                next_of(&self.db, &stmts.select_commands_next, agent_type, partition).await?
+            else {
+                return Ok(Vec::new());
+            };
+            read_range(
+                &self.db,
+                &stmts.select_commands,
+                agent_type,
+                partition,
+                0..end,
+                |row| {
+                    Ok((
+                        row.try_get(0).map_err(sql)?,
+                        command_from_row(partition, row)?,
+                    ))
+                },
+            )
+            .await
         })
     }
 
@@ -103,13 +129,29 @@ impl JournalRead for PgReader {
     ) -> BoxFuture<'a, Result<Vec<DeadRecord>, StorageError>> {
         Box::pin(async move {
             partition_count(&self.db.pool, &self.db.stmts, agent_type).await?;
-            let rows = sqlx::query(self.db.stmts.select_dead.sql())
-                .bind(agent_type)
-                .fetch_all(&self.db.pool)
-                .await
-                .map_err(sql)?;
             let source = commands_store(agent_type);
-            rows.iter().map(|row| dead_from_row(&source, row)).collect()
+            let mut dead = Vec::new();
+            // Position (partition, dead offset) of the last row read.
+            let mut after = (-1i32, -1i64);
+            loop {
+                let rows = sqlx::query(self.db.stmts.select_dead.sql())
+                    .bind(agent_type)
+                    .bind(after.0)
+                    .bind(after.1)
+                    .bind(PAGE)
+                    .fetch_all(&self.db.pool)
+                    .await
+                    .map_err(sql)?;
+                if let Some(last) = rows.last() {
+                    after = (last.try_get(0).map_err(sql)?, last.try_get(8).map_err(sql)?);
+                }
+                for row in &rows {
+                    dead.push(dead_from_row(&source, row)?);
+                }
+                if rows.len() < POLL_BATCH {
+                    return Ok(dead);
+                }
+            }
         })
     }
 
@@ -119,13 +161,24 @@ impl JournalRead for PgReader {
         partition: i32,
     ) -> BoxFuture<'a, Result<Vec<OutputMessage>, StorageError>> {
         Box::pin(async move {
-            let rows = sqlx::query(self.db.stmts.select_outputs.sql())
-                .bind(agent_type)
-                .bind(partition)
-                .fetch_all(&self.db.pool)
-                .await
-                .map_err(sql)?;
-            rows.iter().map(output_from_row).collect()
+            let stmts = &self.db.stmts;
+            let Some(end) =
+                next_of(&self.db, &stmts.select_outputs_next, agent_type, partition).await?
+            else {
+                return Ok(Vec::new());
+            };
+            read_range(
+                &self.db,
+                &stmts.select_outputs,
+                agent_type,
+                partition,
+                0..end,
+                |row| {
+                    let m = output_from_row(row)?;
+                    Ok((m.offset, m))
+                },
+            )
+            .await
         })
     }
 
@@ -154,6 +207,65 @@ impl JournalRead for PgReader {
             Ok(committed)
         })
     }
+}
+
+/// The single `bigint` that `stmt` (`$1` agent type, `$2` partition)
+/// returns for one partition: the offset its next record will get. `None`
+/// if the partition is not set up.
+async fn next_of(
+    db: &Db,
+    stmt: &Stmt,
+    agent_type: &str,
+    partition: i32,
+) -> Result<Option<i64>, StorageError> {
+    let row = sqlx::query(stmt.sql())
+        .bind(agent_type)
+        .bind(partition)
+        .fetch_optional(&db.pool)
+        .await
+        .map_err(sql)?;
+    row.map(|row| row.try_get(0).map_err(sql)).transpose()
+}
+
+/// The records of one partition with offsets in `range`, in offset order,
+/// read by `stmt` (`$1` agent type, `$2` partition, `$3`..`$4` the offsets,
+/// `$5` the most rows) in pages of at most [`POLL_BATCH`] rows, one
+/// statement per page. `decode` returns a row's offset and its record.
+///
+/// Every record below a counter read beforehand (`range.end`) was
+/// committed by the statement that moved the counter past it, so each page
+/// sees all of its range that exists, and the pages together the whole
+/// range, read at whatever moment each page runs.
+async fn read_range<T>(
+    db: &Db,
+    stmt: &Stmt,
+    agent_type: &str,
+    partition: i32,
+    range: std::ops::Range<i64>,
+    decode: impl Fn(&PgRow) -> Result<(i64, T), StorageError>,
+) -> Result<Vec<T>, StorageError> {
+    let mut records = Vec::new();
+    let mut next = range.start;
+    while next < range.end {
+        let rows = sqlx::query(stmt.sql())
+            .bind(agent_type)
+            .bind(partition)
+            .bind(next)
+            .bind(range.end)
+            .bind(PAGE)
+            .fetch_all(&db.pool)
+            .await
+            .map_err(sql)?;
+        for row in &rows {
+            let (offset, record) = decode(row)?;
+            next = offset + 1;
+            records.push(record);
+        }
+        if rows.len() < POLL_BATCH {
+            break;
+        }
+    }
+    Ok(records)
 }
 
 /// Headers stored as two parallel arrays, zipped back in order.

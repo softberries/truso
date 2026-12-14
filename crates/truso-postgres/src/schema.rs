@@ -219,26 +219,47 @@ WITH head AS (
 SELECT cmd."offset", pg_notify('{commands}', $1 || ':' || $2::text) FROM cmd
 "#;
 
-/// `$1` agent type, `$2` partition, `$3` first offset.
+/// One page of a partition's journal: the records with offsets in
+/// `$3..$4`, at most `$5`. `$1` agent type, `$2` partition.
 const SELECT_JOURNAL: &str = r#"SELECT "offset", envelope FROM {s}.journal
-     WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 ORDER BY "offset""#;
+     WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 AND "offset" < $4
+     ORDER BY "offset" LIMIT $5"#;
 
 /// `$1` agent type, `$2` partition.
 const SELECT_JOURNAL_NEXT: &str =
     "SELECT journal_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
 
-/// `$1` agent type, `$2` partition.
+/// One page of a partition's commands: those with offsets in `$3..$4`, at
+/// most `$5`. `$1` agent type, `$2` partition.
 const SELECT_COMMANDS: &str = r#"SELECT "offset", key, payload, header_names, header_values, timestamp_ms
-     FROM {s}.commands WHERE agent_type = $1 AND partition = $2 ORDER BY "offset""#;
+     FROM {s}.commands
+     WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 AND "offset" < $4
+     ORDER BY "offset" LIMIT $5"#;
 
-/// `$1` agent type.
+/// The offset of the next command sent to a partition. `$1` agent type,
+/// `$2` partition.
+const SELECT_COMMANDS_NEXT: &str =
+    "SELECT next FROM {s}.command_heads WHERE agent_type = $1 AND partition = $2";
+
+/// One page of an agent type's dead letters: those after position
+/// (`$2` partition, `$3` dead offset), in that order, at most `$4`. `$1`
+/// agent type.
 const SELECT_DEAD: &str = "SELECT partition, source_offset, key, payload, header_names, \
-     header_values, reason, truncated FROM {s}.dead WHERE agent_type = $1 \
-     ORDER BY partition, dead_offset";
+     header_values, reason, truncated, dead_offset FROM {s}.dead \
+     WHERE agent_type = $1 AND (partition, dead_offset) > ($2, $3) \
+     ORDER BY partition, dead_offset LIMIT $4";
 
-/// `$1` agent type, `$2` partition.
+/// One page of a partition's outputs: those with offsets in `$3..$4`, at
+/// most `$5`. `$1` agent type, `$2` partition.
 const SELECT_OUTPUTS: &str = r#"SELECT partition, "offset", agent_id, seq, codec, payload
-     FROM {s}.outputs WHERE agent_type = $1 AND partition = $2 ORDER BY "offset""#;
+     FROM {s}.outputs
+     WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 AND "offset" < $4
+     ORDER BY "offset" LIMIT $5"#;
+
+/// The offset of the next output of a partition. `$1` agent type, `$2`
+/// partition.
+const SELECT_OUTPUTS_NEXT: &str =
+    "SELECT output_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
 
 /// The outputs at or past each partition's cursor, at most `$4` per
 /// partition. `$1` agent type, `$2` partitions, `$3` their cursors.
@@ -476,8 +497,10 @@ pub(crate) struct Statements {
     pub(crate) select_journal: Stmt,
     pub(crate) select_journal_next: Stmt,
     pub(crate) select_commands: Stmt,
+    pub(crate) select_commands_next: Stmt,
     pub(crate) select_dead: Stmt,
     pub(crate) select_outputs: Stmt,
+    pub(crate) select_outputs_next: Stmt,
     pub(crate) select_outputs_after: Stmt,
     pub(crate) select_committed: Stmt,
     pub(crate) upsert_owner: Stmt,
@@ -509,8 +532,10 @@ impl Statements {
             select_journal: s(SELECT_JOURNAL),
             select_journal_next: s(SELECT_JOURNAL_NEXT),
             select_commands: s(SELECT_COMMANDS),
+            select_commands_next: s(SELECT_COMMANDS_NEXT),
             select_dead: s(SELECT_DEAD),
             select_outputs: s(SELECT_OUTPUTS),
+            select_outputs_next: s(SELECT_OUTPUTS_NEXT),
             select_outputs_after: s(SELECT_OUTPUTS_AFTER),
             select_committed: s(SELECT_COMMITTED),
             upsert_owner: s(UPSERT_OWNER),
