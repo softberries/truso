@@ -183,6 +183,45 @@ impl KafkaFixture {
         );
     }
 
+    /// Freezes the broker's processes (`docker pause`): its connections stay
+    /// open, but nothing it is sent is answered until [`KafkaFixture::unpause`].
+    /// Every client of the broker is affected, so a test that pauses it needs
+    /// a fixture of its own, in a test binary of its own.
+    ///
+    /// # Panics
+    ///
+    /// If `docker pause` cannot run or fails.
+    pub fn pause(&self) {
+        self.docker_on_broker("pause");
+    }
+
+    /// Resumes a broker frozen by [`KafkaFixture::pause`] (`docker unpause`).
+    ///
+    /// # Panics
+    ///
+    /// If `docker unpause` cannot run or fails.
+    pub fn unpause(&self) {
+        self.docker_on_broker("unpause");
+    }
+
+    /// Runs `docker <command> <broker container>`; panics on failure.
+    fn docker_on_broker(&self, command: &str) {
+        let container = match &self.broker {
+            Broker::Kafka(container) => container.id(),
+            Broker::Redpanda => REDPANDA_CONTAINER,
+        };
+        let out = Command::new("docker")
+            .args([command, container])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("run docker {command}: {e}"));
+        assert!(
+            out.status.success(),
+            "docker {command} {container} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// A name no other call on this fixture returns, valid as an agent type
     /// name in topic names: `<prefix>-<run>-<n>`.
     pub fn unique_name(&self, prefix: &str) -> String {

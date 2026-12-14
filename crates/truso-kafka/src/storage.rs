@@ -30,7 +30,9 @@
 //!   it when heartbeats stop for `session.timeout.ms` (default 45 s).
 //! - `begin` and the appends only change client state and queue records
 //!   (`send_result` does not wait for room in the queue); the records are
-//!   sent in the background and awaited in `commit`.
+//!   sent in the background and awaited in `commit`. With the broker
+//!   paused they still return at once (test
+//!   `begin_and_appends_return_at_once_with_the_broker_paused`).
 //! - Each topic partition is an offset space of its own. Commands keep
 //!   their broker-assigned `LogAppendTime` timestamp on every read.
 //! - Commands are kept for the commands topic's retention (the broker's
