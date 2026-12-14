@@ -87,6 +87,12 @@ impl CommandSink for PgCommandSink {
         headers: &'a [(&'a str, &'a str)],
     ) -> BoxFuture<'a, Result<(i32, i64), StorageError>> {
         Box::pin(async move {
+            // Before the partition count is read: an oversized record is
+            // refused before any statement.
+            let header_bytes: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+            if agent_id.len() + payload.len() + header_bytes > self.db.max_record_bytes {
+                return Err(StorageError::RecordTooLarge);
+            }
             let partitions = *self
                 .partitions
                 .get_or_try_init(|| {

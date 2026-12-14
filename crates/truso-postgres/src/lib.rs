@@ -79,6 +79,8 @@ pub(crate) struct Db {
     pub(crate) pool: PgPool,
     pub(crate) stmts: Statements,
     pub(crate) max_record_bytes: usize,
+    /// [`PostgresConfig::liveness_timeout`].
+    pub(crate) liveness_timeout: Duration,
 }
 
 /// Storage on a PostgreSQL database, in one schema.
@@ -123,6 +125,7 @@ impl PostgresStorage {
                 pool,
                 stmts,
                 max_record_bytes: cfg.max_record_bytes,
+                liveness_timeout: cfg.liveness_timeout,
             }),
         })
     }
@@ -134,12 +137,7 @@ impl Storage for PostgresStorage {
         agent_type: &'a str,
         partitions: i32,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(ensure(
-            &self.db.pool,
-            &self.db.stmts,
-            agent_type,
-            partitions,
-        ))
+        Box::pin(ensure(&self.db, agent_type, partitions))
     }
 
     fn partition_count<'a>(

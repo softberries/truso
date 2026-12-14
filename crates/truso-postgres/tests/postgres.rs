@@ -6,8 +6,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sqlx::AssertSqlSafe;
-use sqlx::postgres::{PgListener, PgPool};
+use sqlx::postgres::{PgConnection, PgListener, PgPool};
+use sqlx::{AssertSqlSafe, Connection};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind};
@@ -120,6 +120,141 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
     // Once more, sequentially: still nothing new.
     s.ensure(&name, 4).await.unwrap();
     assert_eq!(count("partitions").await, 4);
+}
+
+/// Table-level lock modes a plain row insert takes, or weaker.
+const ROW_LOCK_MODES: [&str; 3] = ["AccessShareLock", "RowShareLock", "RowExclusiveLock"];
+
+/// An `ensure` on a schema that is already set up takes no table-level lock
+/// stronger than a row insert's: held open in the middle (blocked on an
+/// agent-type row another session inserted), it lets a writer insert an
+/// output at once.
+#[tokio::test]
+async fn ensure_on_an_existing_schema_blocks_no_writer() {
+    let p = pg().await;
+    let schema = p.unique_name("nolock");
+    let cfg = PostgresConfig {
+        schema: schema.clone(),
+        ..p.config()
+    };
+    let s = PostgresStorage::connect(cfg.clone()).await.unwrap();
+    s.ensure(&p.unique_name("t"), 2).await.unwrap();
+
+    // Another session's uncommitted row for the next agent type holds the
+    // next `ensure` inside its transaction, after any schema statement.
+    let second = p.unique_name("t");
+    let mut holder = PgConnection::connect(p.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".agent_types (name, partitions) VALUES ($1, 2)"
+    )))
+    .bind(&second)
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    let ensuring = {
+        let cfg = cfg.clone();
+        let second = second.clone();
+        tokio::spawn(async move {
+            PostgresStorage::connect(cfg)
+                .await?
+                .ensure(&second, 2)
+                .await
+        })
+    };
+
+    let db = admin().await;
+    let ensure_pid: i32 = timeout(WAIT, async {
+        loop {
+            let pid = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder_pid)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ensure never waited on the held row");
+
+    let locks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, l.mode FROM pg_locks l \
+         JOIN pg_class c ON c.oid = l.relation \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE l.pid = $1 AND n.nspname = $2",
+    )
+    .bind(ensure_pid)
+    .bind(&schema)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let strong: Vec<_> = locks
+        .iter()
+        .filter(|(_, mode)| !ROW_LOCK_MODES.contains(&mode.as_str()))
+        .collect();
+    assert!(
+        strong.is_empty(),
+        "ensure holds {strong:?} (all: {locks:?})"
+    );
+
+    // A writer of outputs is not blocked.
+    let mut writer = PgConnection::connect(p.url()).await.unwrap();
+    sqlx::raw_sql("SET lock_timeout = '2s'")
+        .execute(&mut writer)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".outputs (agent_type, partition, \"offset\", agent_id, seq, codec, payload) \
+         VALUES ('w', 0, 0, 'a', 1, 'json', '')"
+    )))
+    .execute(&mut writer)
+    .await
+    .expect("output insert blocked by ensure");
+
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    timeout(WAIT, ensuring).await.unwrap().unwrap().unwrap();
+    assert_eq!(s.partition_count(&second).await.unwrap(), 2);
+}
+
+/// An `ensure` behind another one that stalls holding the schema's lock
+/// gives up after its lock timeout instead of waiting for the statement
+/// timeout.
+#[tokio::test]
+async fn ensure_behind_a_stalled_ensure_times_out() {
+    let p = pg().await;
+    let schema = p.unique_name("stalled");
+    let cfg = PostgresConfig {
+        schema: schema.clone(),
+        liveness_timeout: Duration::from_secs(1),
+        ..p.config()
+    };
+    let s = PostgresStorage::connect(cfg).await.unwrap();
+    s.ensure(&p.unique_name("t"), 1).await.unwrap();
+    let mut holder = PgConnection::connect(p.url()).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+        .bind(format!("truso.ensure.{schema}"))
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let res = timeout(Duration::from_secs(10), s.ensure(&p.unique_name("t"), 1))
+        .await
+        .expect("ensure waited past its lock timeout");
+    assert!(
+        matches!(&res, Err(StorageError::Fatal(m)) if m.contains("55P03")),
+        "{res:?}"
+    );
 }
 
 #[tokio::test]
@@ -268,6 +403,12 @@ async fn oversized_send_stores_nothing() {
     ));
     assert!(matches!(
         sink.send_raw(0, None, &vec![b'x'; LIMIT + 1], &[]).await,
+        Err(StorageError::RecordTooLarge)
+    ));
+    // Refused before any statement: also to an agent type never set up.
+    let unknown = s.command_sink(&format!("{name}-unknown")).unwrap();
+    assert!(matches!(
+        unknown.send("k", &payload, &header).await,
         Err(StorageError::RecordTooLarge)
     ));
     assert!(s.reader().read_commands(&name, 0).await.unwrap().is_empty());

@@ -6,9 +6,12 @@
 
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use truso_storage::StorageError;
 
+use crate::Db;
 use crate::error::sql;
 
 /// Longest identifier PostgreSQL keeps whole (`NAMEDATALEN - 1`); a longer
@@ -97,6 +100,32 @@ CREATE TABLE IF NOT EXISTS {s}.members (
     PRIMARY KEY (agent_type, member_id)
 );
 "#;
+
+/// Every relation [`CREATE`] makes, by name within the schema.
+const RELATIONS: [&str; 10] = [
+    "agent_types",
+    "partitions",
+    "command_heads",
+    "commands",
+    "journal",
+    "outputs",
+    "outputs_agent_seq",
+    "dead",
+    "owners",
+    "members",
+];
+
+/// How many of the relations `$1` (qualified names) exist. `to_regclass`
+/// looks a name up and returns NULL if there is none; run in autocommit,
+/// outside `ensure`'s transaction.
+const COUNT_EXISTING: &str =
+    "SELECT count(*) FROM unnest($1::text[]) AS r(name) WHERE to_regclass(r.name) IS NOT NULL";
+
+/// Bounds `ensure`'s transaction: the session is ended if it sits idle in
+/// the transaction for `$1` ms (a stopped client), and a lock wait fails
+/// after `$2` ms. Both only for this transaction (`is_local`).
+const TIMEOUTS: &str = "SELECT set_config('idle_in_transaction_session_timeout', $1, true), \
+     set_config('lock_timeout', $2, true)";
 
 /// Serializes concurrent `ensure` calls on one schema until their
 /// transaction ends. `$1`: a key naming the schema.
@@ -278,31 +307,53 @@ impl Statements {
 /// `partitions` partitions and their writer and counter rows, or checks
 /// that its stored partition count is `partitions`.
 ///
-/// The one transaction of the crate: an advisory lock on the schema makes
-/// concurrent callers run one after another (concurrent `CREATE ... IF NOT
-/// EXISTS` of one object can fail with a unique violation), and a failed
-/// check leaves nothing behind.
-pub(crate) async fn ensure(
-    pool: &PgPool,
-    stmts: &Statements,
-    agent_type: &str,
-    partitions: i32,
-) -> Result<(), StorageError> {
+/// The one transaction of the crate. Once every relation exists (checked
+/// first, in autocommit), it runs no schema statement: `CREATE INDEX IF
+/// NOT EXISTS` takes a `SHARE` lock on its table even when the index
+/// exists, which would block every writer of outputs until the transaction
+/// ends. What remains takes row locks only. An advisory lock on the schema
+/// makes concurrent callers run one after another (concurrent `CREATE ...
+/// IF NOT EXISTS` of one object can fail with a unique violation). The transaction ends the session if its
+/// client stops for `liveness_timeout`, and a lock wait in it fails after
+/// twice that, so that a waiter outlasts a stopped holder. A failed check
+/// leaves nothing behind.
+pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result<(), StorageError> {
     if partitions <= 0 {
         return Err(StorageError::Config(format!(
             "agent type {agent_type}: partitions must be positive, got {partitions}"
         )));
     }
-    let mut tx = pool.begin().await.map_err(sql)?;
+    let stmts = &db.stmts;
+    let names: Vec<String> = RELATIONS
+        .iter()
+        .map(|r| format!("\"{}\".{r}", stmts.schema))
+        .collect();
+    let existing: i64 = sqlx::query_scalar(COUNT_EXISTING)
+        .bind(&names)
+        .fetch_one(&db.pool)
+        .await
+        .map_err(sql)?;
+    let created = usize::try_from(existing).is_ok_and(|n| n == RELATIONS.len());
+
+    let mut tx = db.pool.begin().await.map_err(sql)?;
+    let ms = |d: Duration| d.as_millis().to_string();
+    sqlx::query(TIMEOUTS)
+        .bind(ms(db.liveness_timeout))
+        .bind(ms(db.liveness_timeout.saturating_mul(2)))
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
     sqlx::query(LOCK)
         .bind(format!("truso.ensure.{}", stmts.schema))
         .execute(&mut *tx)
         .await
         .map_err(sql)?;
-    sqlx::raw_sql(stmts.create.sql())
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
+    if !created {
+        sqlx::raw_sql(stmts.create.sql())
+            .execute(&mut *tx)
+            .await
+            .map_err(sql)?;
+    }
     sqlx::query(stmts.insert_agent_type.sql())
         .bind(agent_type)
         .bind(partitions)
