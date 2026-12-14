@@ -2111,9 +2111,10 @@ fn url_port(url: &str) -> u16 {
 /// statement runs long enough to meet the transaction timeout), and read
 /// back whole and in order: the journal (also from an offset on a page
 /// boundary), the outputs, the commands and the dead letters, which span
-/// two partitions. Dead letters stored past a partition's `dead_next` (as
-/// if committed after the read began) are not read: each partition is read
-/// up to the counter read first.
+/// two partitions. Rows stored past each counter (`journal_next`,
+/// `output_next`, the command head, each partition's `dead_next`; as if
+/// committed after the read began) are not read: each read ends at the
+/// counter it read first.
 ///
 /// Counted at the protocol level by a proxy, not by timing a long replay:
 /// the rows a statement returns are exact, where a replay's duration
@@ -2137,7 +2138,8 @@ async fn reads_longer_than_a_batch_are_paged() {
 
     let n = 2 * POLL_BATCH + 1;
     let n64 = i64::try_from(n).unwrap();
-    let envs: Vec<Vec<u8>> = (0..n)
+    // Journal, outputs and commands: five rows past the counter (`n`).
+    let envs: Vec<Vec<u8>> = (0..n + 5)
         .map(|i| env(u64::try_from(i).unwrap(), 8).encode_to_vec())
         .collect();
     let db = admin().await;
@@ -2145,11 +2147,11 @@ async fn reads_longer_than_a_batch_are_paged() {
         r#"INSERT INTO truso.journal (agent_type, partition, "offset", agent_id, envelope)
            SELECT $1, 0, o - 1, 'agent', e FROM unnest($2::bytea[]) WITH ORDINALITY AS u(e, o)"#,
         r#"INSERT INTO truso.outputs (agent_type, partition, "offset", agent_id, seq, codec, payload)
-           SELECT $1, 0, g, 'agent', g, 'json', '' FROM generate_series(0, $3 - 1) AS g"#,
+           SELECT $1, 0, g, 'agent', g, 'json', '' FROM generate_series(0, $3 - 1 + 5) AS g"#,
         r#"INSERT INTO truso.commands (agent_type, partition, "offset", key, payload,
                header_names, header_values, timestamp_ms)
            SELECT $1, 0, g, 'a', convert_to(g::text, 'UTF8'), '{}', '{}', 0
-           FROM generate_series(0, $3 - 1) AS g"#,
+           FROM generate_series(0, $3 - 1 + 5) AS g"#,
         // Partition 1: five rows past its counter.
         "INSERT INTO truso.dead (agent_type, partition, dead_offset, source_offset, key, \
              payload, header_names, header_values, reason, truncated) \
@@ -2176,7 +2178,7 @@ async fn reads_longer_than_a_batch_are_paged() {
         assert_eq!(
             got,
             (from..n64).collect::<Vec<_>>(),
-            "{what}: not whole or not in order"
+            "{what}: not whole, not in order, or read past its counter"
         );
         assert!(
             counts.max_rows <= POLL_BATCH,
@@ -2203,7 +2205,8 @@ async fn reads_longer_than_a_batch_are_paged() {
     // From the page boundary: fewer rows, so only the order is checked.
     assert_eq!(
         journal.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
-        (boundary..n64).collect::<Vec<_>>()
+        (boundary..n64).collect::<Vec<_>>(),
+        "journal from a page boundary: not whole, not in order, or read past its counter"
     );
     proxy.reset();
     let outputs = r.read_outputs(&name, 0).await.unwrap();
