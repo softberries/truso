@@ -10,6 +10,47 @@
 //!   transaction. The command position is the offset of the consumer group
 //!   `truso.<name>`, committed inside the transaction.
 //! - Membership is the consumer group; readers use `read_committed`.
+//!
+//! The clauses of the `truso-storage` contracts, as Kafka meets them:
+//!
+//! - Opening a partition, once its producer has fenced the earlier ones,
+//!   reads the group's committed offset of the partition (stable offsets,
+//!   so a transaction the fence aborted or completed is settled) and, if the
+//!   partition is assigned to this member and nothing at or past that
+//!   offset was yielded since the assignment, seeks the member to it. The
+//!   member fetched the committed offset at the assignment, before a writer
+//!   fenced later could commit; without the seek, the commands such a
+//!   commit consumed were yielded again.
+//! - The group uses the `cooperative-sticky` assignor, so an assignment
+//!   names only partitions added to the member. librdkafka drops the
+//!   records fetched for a partition before it was revoked or sought.
+//! - Liveness is librdkafka's: a background thread heartbeats, and the
+//!   member leaves the group when [`CommandSource::next`] has not been
+//!   called for `max.poll.interval.ms` (default 300 s), or the broker drops
+//!   it when heartbeats stop for `session.timeout.ms` (default 45 s).
+//! - `begin` and the appends only change client state and queue records
+//!   (`send_result` does not wait for room in the queue); the records are
+//!   sent in the background and awaited in `commit`.
+//! - Each topic partition is an offset space of its own. Commands keep
+//!   their broker-assigned `LogAppendTime` timestamp on every read.
+//! - Commands are kept for the commands topic's retention (the broker's
+//!   `log.retention.*`, 7 days by default): an older command is no longer
+//!   returned by `read_commands`.
+//! - A send over [`Storage::max_record_bytes`], key, payload and headers
+//!   together, is refused before it reaches the client, with
+//!   [`StorageError::RecordTooLarge`], the error librdkafka's own size check
+//!   maps to as well. A topic's `max.message.bytes` below the client's
+//!   `message.max.bytes` makes the broker refuse smaller records.
+//! - A send to an agent type never set up is not refused: with the
+//!   producer's default `allow.auto.create.topics=true` and a broker that
+//!   allows it, the broker creates `truso.<name>.commands` with its default
+//!   layout; otherwise the send fails once librdkafka gives up on the topic.
+//!   Either way nothing reaches another agent type.
+//! - The transaction coordinator answers a commit once the commit is in its
+//!   log and writes the transaction markers to the partitions after
+//!   answering, so a `read_committed` reader may for a moment after `commit`
+//!   returns not see what it wrote. Not observed on a single broker (0 of
+//!   300 immediate reads); the stable committed offsets are waited for.
 
 use std::sync::Arc;
 
@@ -29,9 +70,6 @@ use crate::producer::CommandProducer;
 use crate::reader::JournalReader;
 use crate::topics::{ensure_cluster_topic, ensure_topics, partition_count};
 use crate::writer::TxnWriter;
-
-/// The client's `message.max.bytes` if not overridden (librdkafka's default).
-const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 
 /// Storage on a Kafka cluster.
 pub struct KafkaStorage {
@@ -64,7 +102,7 @@ impl KafkaStorage {
 
 impl Storage for KafkaStorage {
     /// Creates or verifies the agent type's topics ([`crate::ensure_topics`])
-    /// and the cluster topic ([`crate::ensure_cluster_topic`]), so a node
+    /// and the cluster topic [`crate::CLUSTER_TOPIC`], so a node
     /// fails at startup if the owner map cannot be created or is
     /// misconfigured.
     fn ensure<'a>(
@@ -127,13 +165,7 @@ impl Storage for KafkaStorage {
     /// librdkafka's default. A topic's `max.message.bytes` below it makes the
     /// broker refuse a smaller record, reported at the commit.
     fn max_record_bytes(&self) -> usize {
-        self.cfg
-            .overrides
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "message.max.bytes")
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .unwrap_or(DEFAULT_MESSAGE_MAX_BYTES)
+        self.cfg.max_record_bytes()
     }
 }
 
@@ -161,6 +193,9 @@ impl CommandSource for KafkaCommandSource {
     ) -> BoxFuture<'_, Result<Box<dyn PartitionWriter>, StorageError>> {
         Box::pin(async move {
             let writer = TxnWriter::new(&self.cfg, &self.name, partition).await?;
+            // Every earlier writer is fenced now: whatever it committed
+            // after this member's assignment is the position to resume at.
+            self.consumer.restart_at_committed(partition).await?;
             Ok(Box::new(KafkaPartitionWriter {
                 writer,
                 consumer: Arc::clone(&self.consumer),

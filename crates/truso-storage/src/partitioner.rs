@@ -40,3 +40,43 @@ fn murmur2(data: &[u8]) -> i32 {
     h ^= h >> 15;
     h as i32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (key, partitions, expected partition). Computed from this
+    /// implementation as of commit 8c157e5 and, independently, from a
+    /// transcription of the Java client's `Utils.murmur2`; the first three
+    /// are the keys whose broker placement the Kafka backend's test
+    /// `key_partition_matches_java_murmur2` checks.
+    const VECTORS: &[(&str, i32, i32)] = &[
+        ("acct-1", 12, 2),
+        ("acct-2", 12, 11),
+        ("chargeback-42", 12, 11),
+        ("", 1, 0),
+        ("", 7, 2),
+        ("a", 3, 1),
+        ("agent-1", 100, 95),
+        ("zażółć", 16, 0),
+        ("it's \"q\"; %", 256, 175),
+        ("the quick brown fox jumps over", 5, 2),
+    ];
+
+    #[test]
+    fn partition_for_matches_known_vectors() {
+        for &(key, partitions, expected) in VECTORS {
+            assert_eq!(
+                partition_for(key, partitions),
+                expected,
+                "partition_for({key:?}, {partitions})"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "partition count must be positive")]
+    fn partition_for_refuses_no_partitions() {
+        partition_for("a", 0);
+    }
+}

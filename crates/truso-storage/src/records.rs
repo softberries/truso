@@ -26,7 +26,10 @@ pub struct CommandRecord {
     pub partition: i32,
     /// Offset in that partition.
     pub offset: i64,
-    /// Storage-assigned (append) timestamp in milliseconds, `-1` if absent.
+    /// Milliseconds since the Unix epoch, assigned by storage when the
+    /// command was stored, not by the sender; the same on every delivery of
+    /// the command and in [`crate::JournalRead::read_commands`]. `-1` if
+    /// storage recorded none.
     pub timestamp_ms: i64,
     /// Every header of the record as received, in order; a header with no
     /// value has an empty one.
@@ -56,7 +59,11 @@ pub enum ConsumerEvent {
     /// A record that cannot be decoded as a command (no key, or a key or
     /// `truso-*` header that is not UTF-8); it is to be dead-lettered.
     Dead(DeadRecord),
-    /// Commands partitions newly assigned to this node.
+    /// Commands partitions newly assigned to this node: only partitions the
+    /// source did not hold. Delivery of each restarts at its committed
+    /// position, and nothing fetched before this event is yielded after it.
+    /// The caller opens each ([`crate::CommandSource::open_partition`])
+    /// before calling [`crate::CommandSource::next`] again.
     Assigned(Vec<i32>),
     /// Commands partitions being taken away from this node.
     Revoked(Vec<i32>),

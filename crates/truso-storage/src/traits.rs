@@ -8,11 +8,18 @@
 //!   partition ([`CommandSink::send_to_partition`], [`CommandSink::send_raw`]);
 //!   it is then dead-lettered as [`crate::DeadReason::Misplaced`] in the
 //!   partition it was read from.
-//! - An *offset* is an `i64` position in a partition. Offsets increase in
-//!   commit order; they need not be dense.
+//! - An *offset* is an `i64` position in a partition. Commands, journal,
+//!   outputs and dead letters each have an offset space of their own in each
+//!   partition. Within one, offsets are unique and increase in commit order
+//!   (for commands, in the order sends are stored); they need not be dense.
 //! - A record is *committed* once the [`PartitionWriter::commit`] that wrote
 //!   it has returned `Ok`. Readers never see a record that is not committed,
-//!   nor one whose unit of work was aborted or fenced.
+//!   nor one whose unit of work was aborted or fenced. A committed record is
+//!   visible to every reader, of any storage instance, no later than its
+//!   commit returns; it may be visible slightly earlier.
+//! - Commands are retained: consuming them (a commit past them) does not
+//!   remove them, and [`JournalRead::read_commands`] returns every command
+//!   ever sent to the partition.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,6 +34,13 @@ use crate::{
 
 /// A boxed future that can move between threads.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Makes storage instances of one backend on one database (one cluster).
+///
+/// Each call yields an independent instance, as a separate process would
+/// create: it shares no clients, connections, caches or in-memory state with
+/// the instances returned before, only what the backend stores.
+pub type StorageFactory = Arc<dyn Fn() -> BoxFuture<'static, Arc<dyn Storage>> + Send + Sync>;
 
 /// The owner of each (agent type, partition), as [`OwnerMap::load`] returns it.
 pub type Owners = HashMap<(String, i32), Owner>;
@@ -67,7 +81,7 @@ pub trait Storage: Send + Sync + 'static {
     /// or at its first command if nothing is committed. Commands past that
     /// position are delivered again after a reassignment or restart, so
     /// delivery is at least once; a commit makes the effect of a command
-    /// exactly once.
+    /// exactly once. [`CommandSource`] states when the position is read.
     fn commands<'a>(
         &'a self,
         agent_type: &'a str,
@@ -94,7 +108,10 @@ pub trait Storage: Send + Sync + 'static {
 
     /// Largest record, key, payload and headers together, that can be
     /// stored. An append of a larger record fails with
-    /// [`StorageError::RecordTooLarge`], at the append or at the commit.
+    /// [`StorageError::RecordTooLarge`], at the append or at the commit; a
+    /// send of one fails with it too ([`CommandSink`]). A record of this
+    /// size less 4,096 bytes is accepted by a send and by
+    /// [`PartitionWriter::append_journal`] plus [`PartitionWriter::commit`].
     ///
     /// The conformance suite tests this limit only up to 64 MiB: above it,
     /// its over-limit case is skipped rather than allocate such a record.
@@ -109,14 +126,26 @@ pub trait Storage: Send + Sync + 'static {
 /// it alive. Callers drop a source's writers first, or together with it;
 /// until the membership ends, the partitions are not shared out again
 /// without it.
+///
+/// After [`ConsumerEvent::Assigned`] names a partition, the caller calls
+/// [`CommandSource::open_partition`] for it before calling
+/// [`CommandSource::next`] again. Commands of the partition yielded after
+/// that open returned start at its committed position as of the fence: no
+/// command consumed by a commit of an earlier writer is yielded, also when
+/// that writer committed after the assignment.
+///
+/// Liveness: a source stays a member while [`CommandSource::next`] is called
+/// at least every 60 s. A backend may judge liveness by a heartbeat of its
+/// own, and must drop a member whose `next` has not been called for a bound
+/// the backend states, so that its partitions are shared out again.
 pub trait CommandSource: Send + Sync {
     /// The next event. Cancel safe. A queued assignment change is yielded before any command.
     ///
     /// Commands of one partition are yielded in offset order, committed
     /// commands only. A record that cannot be decoded as a command is yielded
     /// as [`ConsumerEvent::Dead`], in its place in that order. Must be called
-    /// regularly: a node that stops calling it may be taken for gone and lose
-    /// its partitions.
+    /// regularly (see the liveness rule above): a node that stops calling it
+    /// is taken for gone and loses its partitions.
     fn next(&self) -> BoxFuture<'_, Result<ConsumerEvent, StorageError>>;
 
     /// An assignment change already queued, without waiting.
@@ -134,6 +163,9 @@ pub trait CommandSource: Send + Sync {
     /// aborted, so a read of the partition after this returns
     /// ([`JournalRead::read_partition`], [`JournalRead::offsets`]) sees every
     /// committed record and nothing that can still commit.
+    ///
+    /// May fail with [`StorageError::Fenced`] when it loses a race with a
+    /// newer open of the same partition.
     fn open_partition(
         &self,
         partition: i32,
@@ -146,6 +178,9 @@ pub trait CommandSource: Send + Sync {
 /// Records are appended to a unit of work, opened by
 /// [`PartitionWriter::begin`] and ended by [`PartitionWriter::commit`] or
 /// [`PartitionWriter::abort`]. Nothing appended is visible before the commit.
+///
+/// `begin` and the `append_*` methods do not block on I/O: a backend may
+/// buffer what is appended and write all of it in `commit`.
 pub trait PartitionWriter: Send + Sync {
     /// Opens a unit of work.
     fn begin(&self) -> Result<(), StorageError>;
@@ -178,6 +213,10 @@ pub trait PartitionWriter: Send + Sync {
     /// Makes everything appended since `begin` visible, together with the fact that
     /// this partition's commands below `next_offset` are consumed. All or nothing.
     ///
+    /// The position stored is `next_offset` as given, also when it is lower
+    /// than the previous one. What the commit wrote is visible to readers no
+    /// later than it returns `Ok`.
+    ///
     /// Returns the offset of each journal record of the unit of work, in
     /// append order. Fails with [`StorageError::Fenced`] if a newer writer of
     /// the partition was opened: then none of the records becomes visible,
@@ -198,6 +237,12 @@ pub trait PartitionWriter: Send + Sync {
 /// readable by [`CommandSource::next`] once it returns `Ok`. A send retried
 /// after an error may store the command twice: delivery is at least once,
 /// and receivers tell duplicates apart by a command id header.
+///
+/// A record over [`Storage::max_record_bytes`] (key, payload and headers
+/// together) fails with [`StorageError::RecordTooLarge`] and stores nothing;
+/// one of `max_record_bytes() - 4096` bytes is accepted. A sink of, or a
+/// send to, an agent type [`Storage::ensure`] has not set up may fail with
+/// [`StorageError::Config`]; it never delivers to another agent type.
 pub trait CommandSink: Send + Sync {
     /// Sends a command keyed by `agent_id` with the given headers (for example
     /// [`crate::headers::KIND`], [`crate::headers::CODEC`],
@@ -262,9 +307,9 @@ pub trait JournalRead: Send + Sync {
         partition: i32,
     ) -> BoxFuture<'a, Result<(i64, i64), StorageError>>;
 
-    /// Every record of one commands partition, from the first. A record
-    /// [`CommandSource::next`] would yield as [`ConsumerEvent::Dead`] is an
-    /// `Err` with its reason.
+    /// Every record of one commands partition, from the first: every command
+    /// ever sent to it, consumed or not. A record [`CommandSource::next`]
+    /// would yield as [`ConsumerEvent::Dead`] is an `Err` with its reason.
     fn read_commands<'a>(
         &'a self,
         agent_type: &'a str,

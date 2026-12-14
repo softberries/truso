@@ -217,7 +217,7 @@ pub(crate) async fn read_to_end<T>(
 
 /// Whether `error` says the consumer group's coordinator is not ready yet,
 /// which passes once the broker has set it up.
-fn coordinator_not_ready(error: &KafkaError) -> bool {
+pub(crate) fn coordinator_not_ready(error: &KafkaError) -> bool {
     matches!(
         error.rdkafka_error_code(),
         Some(

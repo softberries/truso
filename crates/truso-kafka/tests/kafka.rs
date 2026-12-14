@@ -661,3 +661,79 @@ async fn output_tail_sees_committed_outputs_only() {
         "tail yielded more than the committed output"
     );
 }
+
+/// Liveness by `next`: a member that keeps calling `next` within
+/// `max.poll.interval.ms` stays in the group, one that stops calling it
+/// leaves within that bound although its process (and its heartbeat
+/// thread) lives on, and its partitions go to the other member. The bound
+/// is scaled down here from librdkafka's default of 300 s.
+#[tokio::test]
+async fn source_that_stops_calling_next_loses_its_partitions() {
+    const POLL_BOUND_MS: u64 = 8_000;
+    let k = kafka().await;
+    let mut cfg = k.config();
+    cfg.overrides.extend([
+        ("session.timeout.ms".into(), "6000".into()),
+        ("max.poll.interval.ms".into(), POLL_BOUND_MS.to_string()),
+    ]);
+    let name = k.unique_name("liveness");
+    // `ensure_topics`, not `Storage::ensure`: another test of this binary
+    // leaves the shared broker's cluster topic misconfigured on purpose.
+    ensure_topics(&cfg, &name, 2).await.unwrap();
+    let a = KafkaStorage::new(cfg.clone());
+    let b = KafkaStorage::new(cfg);
+    let first = a.commands(&name).await.unwrap();
+    let mut held_a = std::collections::BTreeSet::new();
+    timeout(WAIT, async {
+        while held_a.len() < 2 {
+            if let ConsumerEvent::Assigned(p) = first.next().await.unwrap() {
+                held_a.extend(p);
+            }
+        }
+    })
+    .await
+    .expect("first source not assigned both partitions");
+
+    // Both keep calling `next`, each call well within the bound: the
+    // partitions are shared, and stay shared past the bound.
+    let second = b.commands(&name).await.unwrap();
+    let mut held_b = std::collections::BTreeSet::new();
+    let apply = |held: &mut std::collections::BTreeSet<i32>, e: ConsumerEvent| match e {
+        ConsumerEvent::Assigned(p) => held.extend(p),
+        ConsumerEvent::Revoked(p) => p.iter().for_each(|p| {
+            held.remove(p);
+        }),
+        other => panic!("unexpected {other:?}"),
+    };
+    let shared_until = tokio::time::Instant::now() + Duration::from_millis(2 * POLL_BOUND_MS);
+    let mut shared = false;
+    while tokio::time::Instant::now() < shared_until || !shared {
+        tokio::select! {
+            e = first.next() => apply(&mut held_a, e.unwrap()),
+            e = second.next() => apply(&mut held_b, e.unwrap()),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        shared = held_a.len() == 1 && held_b.len() == 1;
+        assert!(
+            tokio::time::Instant::now() < shared_until + WAIT,
+            "partitions not shared: {held_a:?} {held_b:?}"
+        );
+    }
+    assert_eq!((held_a.len(), held_b.len()), (1, 1), "a member was dropped");
+
+    // The first stops calling `next` but stays alive: within the bound and
+    // a rebalance, the second holds both partitions.
+    let stopped = tokio::time::Instant::now();
+    timeout(WAIT + Duration::from_millis(POLL_BOUND_MS), async {
+        while held_b.len() < 2 {
+            apply(&mut held_b, second.next().await.unwrap());
+        }
+    })
+    .await
+    .expect("partitions of the stopped member not reassigned");
+    assert!(
+        stopped.elapsed() >= Duration::from_millis(POLL_BOUND_MS / 2),
+        "reassigned before the member could be judged gone"
+    );
+    drop(first);
+}

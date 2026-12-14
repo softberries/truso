@@ -1,13 +1,17 @@
 //! The contract of the storage traits as tests every backend must pass.
 //!
-//! Each case is a `pub async fn` taking a backend and a fresh agent-type
-//! name, and panics if the backend breaks the contract. Cases use only the
-//! traits and types of this crate. [`conformance_tests!`](crate::conformance_tests)
-//! turns them into one `#[tokio::test]` each; the calling crate needs `tokio`
-//! with its `macros` and `rt` features.
+//! Each case is a `pub async fn` taking a [`StorageFactory`] and a fresh
+//! agent-type name, and panics if the backend breaks the contract. A case
+//! calls the factory once for each independent instance it needs, as
+//! separate processes would create them: two writers, sources or readers
+//! built from different instances share nothing but the backend's stored
+//! state. Cases use only the traits and types of this crate.
+//! [`conformance_tests!`](crate::conformance_tests) turns them into one
+//! `#[tokio::test]` each; the calling crate needs `tokio` with its `macros`
+//! and `rt` features.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::io::Write;
 use std::time::Duration;
 
 use tokio::time::{sleep, timeout};
@@ -15,22 +19,23 @@ use truso_core::{Envelope, Kind, OutputRecord};
 
 use crate::{
     CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
-    PartitionWriter, Storage, StorageError, headers, partition_for,
+    PartitionWriter, Storage, StorageError, StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
 /// case against the backend `$make` yields.
 ///
-/// `$make` is an async expression yielding `(Arc<dyn Storage>, String)`: the
-/// backend and a fresh agent-type name. It is evaluated once per test.
+/// `$make` is an async expression yielding `(StorageFactory, String)`: a
+/// factory of independent instances of the backend, all on the same stored
+/// state, and a fresh agent-type name. It is evaluated once per test.
 #[macro_export]
 macro_rules! conformance_tests {
     (@cases $make:expr; $($case:ident),* $(,)?) => {
         $(
             #[tokio::test]
             async fn $case() {
-                let (storage, name) = $make.await;
-                $crate::conformance::$case(storage, name).await;
+                let (make, name) = $make.await;
+                $crate::conformance::$case(make, name).await;
             }
         )*
     };
@@ -58,6 +63,22 @@ macro_rules! conformance_tests {
             outputs_are_read_in_order_with_seq_and_codec,
             published_owner_is_loaded,
             committed_offsets_report_the_consumed_position,
+            commit_between_assignment_and_open_is_not_redelivered,
+            second_instance_fences_the_first,
+            uncommitted_records_are_invisible_to_another_instance,
+            reassigned_partition_restarts_at_its_committed_position,
+            concurrent_senders_lose_and_reorder_nothing,
+            reader_never_sees_a_partial_commit,
+            reopening_an_idle_partition_changes_nothing,
+            empty_commit_only_moves_the_position,
+            abort_with_nothing_appended_is_ok,
+            commit_position_may_move_backwards,
+            record_just_under_the_limit_is_accepted,
+            oversized_send_is_refused_and_stores_nothing,
+            consumed_commands_are_still_readable,
+            timestamp_is_stable_across_redelivery,
+            hostile_names_round_trip,
+            send_to_an_unknown_agent_type_is_a_config_error,
         );
     };
 }
@@ -75,6 +96,16 @@ const AGENT: &str = "agent-1";
 /// Largest [`Storage::max_record_bytes`] the over-limit case tests (64 MiB):
 /// it allocates a record one byte over the limit.
 const MAX_TESTED_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Writes `skipped: <why>` to standard error, for a case that returns early.
+///
+/// The line goes to the process's standard error, not through the test
+/// harness's captured output, so a normal `cargo test` run shows it next to
+/// the test's `ok`.
+fn skipped(why: &str) {
+    // A failed write only loses the notice; the case is skipped either way.
+    let _ = writeln!(std::io::stderr().lock(), "skipped: {why}");
+}
 
 /// Journal record number `seq` of [`AGENT`].
 fn env(seq: u64) -> Envelope {
@@ -128,10 +159,18 @@ async fn next_dead(source: &dyn CommandSource) -> DeadRecord {
     }
 }
 
-/// Applies an assignment change to `owned`; panics on a command or dead record.
+/// Applies an assignment change to `owned`; panics on a command or dead
+/// record, and on an assignment naming a partition already held.
 fn apply(owned: &mut BTreeSet<i32>, event: ConsumerEvent) {
     match event {
-        ConsumerEvent::Assigned(p) => owned.extend(p),
+        ConsumerEvent::Assigned(p) => {
+            let held: Vec<i32> = p.iter().filter(|p| owned.contains(p)).copied().collect();
+            assert!(
+                held.is_empty(),
+                "assignment {p:?} names partitions already held: {held:?}"
+            );
+            owned.extend(p);
+        }
         ConsumerEvent::Revoked(p) => {
             for p in p {
                 owned.remove(&p);
@@ -148,6 +187,33 @@ async fn wait_assigned(source: &dyn CommandSource, partitions: i32) {
     while owned != all {
         apply(&mut owned, next_event(source).await);
     }
+}
+
+/// Polls `first`, which holds all `partitions` partitions, and `second`,
+/// which just joined, until each holds some and every partition is held by
+/// exactly one; returns what each holds. Panics on a command or dead record.
+async fn share(
+    first: &dyn CommandSource,
+    second: &dyn CommandSource,
+    partitions: i32,
+) -> (BTreeSet<i32>, BTreeSet<i32>) {
+    let all: BTreeSet<i32> = (0..partitions).collect();
+    let mut owned = (all.clone(), BTreeSet::new());
+    timeout(WAIT, async {
+        while owned.0.is_empty()
+            || owned.1.is_empty()
+            || !owned.0.is_disjoint(&owned.1)
+            || owned.0.union(&owned.1).cloned().collect::<BTreeSet<_>>() != all
+        {
+            tokio::select! {
+                e = first.next() => apply(&mut owned.0, e.expect("first source")),
+                e = second.next() => apply(&mut owned.1, e.expect("second source")),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("partitions not shared within timeout: {owned:?}"));
+    owned
 }
 
 /// Sets up `name` with `partitions` partitions and joins its command
@@ -181,7 +247,8 @@ fn seqs(records: &[(i64, Envelope)]) -> Vec<u64> {
 /// `ensure` succeeds again, also concurrently, and sets the partition count;
 /// a count that is not positive and an agent type never set up are
 /// configuration errors.
-pub async fn ensure_is_idempotent(storage: Arc<dyn Storage>, name: String) {
+pub async fn ensure_is_idempotent(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 4).await.expect("first ensure");
     storage.ensure(&name, 4).await.expect("second ensure");
     let (a, b) = tokio::join!(storage.ensure(&name, 4), storage.ensure(&name, 4));
@@ -204,10 +271,8 @@ pub async fn ensure_is_idempotent(storage: Arc<dyn Storage>, name: String) {
 
 /// `ensure` with another partition count than the existing one is a
 /// [`StorageError::LayoutMismatch`] on `partitions`.
-pub async fn ensure_with_another_partition_count_is_an_error(
-    storage: Arc<dyn Storage>,
-    name: String,
-) {
+pub async fn ensure_with_another_partition_count_is_an_error(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 4).await.unwrap();
     match storage.ensure(&name, 8).await.unwrap_err() {
         StorageError::LayoutMismatch {
@@ -230,9 +295,10 @@ pub async fn ensure_with_another_partition_count_is_an_error(
 /// A dead letter reads back with its key, payload and headers as received,
 /// plus its reason and source; one from another partition is refused.
 pub async fn commit_makes_journal_outputs_dead_and_position_visible_together(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     storage.ensure(&name, 2).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let (partition, offset) = sink
@@ -310,7 +376,8 @@ pub async fn commit_makes_journal_outputs_dead_and_position_visible_together(
 
 /// An aborted unit of work leaves no journal record, output, dead letter or
 /// command position; the writer then commits as usual.
-pub async fn aborted_step_leaves_nothing(storage: Arc<dyn Storage>, name: String) {
+pub async fn aborted_step_leaves_nothing(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 1).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     sink.send("a", b"{}", &[]).await.unwrap();
@@ -339,7 +406,8 @@ pub async fn aborted_step_leaves_nothing(storage: Arc<dyn Storage>, name: String
 }
 
 /// A reader sees the committed units of work and not the one still open.
-pub async fn reader_sees_only_committed_records(storage: Arc<dyn Storage>, name: String) {
+pub async fn reader_sees_only_committed_records(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let reader = storage.reader();
     let w = source.open_partition(0).await.unwrap();
@@ -371,7 +439,8 @@ pub async fn reader_sees_only_committed_records(storage: Arc<dyn Storage>, name:
 
 /// Journal records read back in append order, at strictly increasing
 /// offsets, which are the offsets their commits reported.
-pub async fn journal_offsets_increase_in_append_order(storage: Arc<dyn Storage>, name: String) {
+pub async fn journal_offsets_increase_in_append_order(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let w = source.open_partition(0).await.unwrap();
     let mut reported = commit_journal(w.as_ref(), 1..=3, 0).await;
@@ -389,9 +458,10 @@ pub async fn journal_offsets_increase_in_append_order(storage: Arc<dyn Storage>,
 /// `read_partition` from a record's offset returns that record and every
 /// later one; from the end, nothing.
 pub async fn read_partition_from_an_offset_returns_that_record_onward(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let w = source.open_partition(0).await.unwrap();
     commit_journal(w.as_ref(), 1..=2, 0).await;
@@ -416,7 +486,8 @@ pub async fn read_partition_from_an_offset_returns_that_record_onward(
 
 /// `offsets` brackets the records: the start is at or below the first
 /// record and the end above the last; a read from the start returns them all.
-pub async fn offsets_bracket_the_partition(storage: Arc<dyn Storage>, name: String) {
+pub async fn offsets_bracket_the_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let w = source.open_partition(0).await.unwrap();
     let reader = storage.reader();
@@ -445,7 +516,8 @@ pub async fn offsets_bracket_the_partition(storage: Arc<dyn Storage>, name: Stri
 /// Opening a partition again fences the earlier writer: its commit is
 /// [`StorageError::Fenced`] and none of its records becomes visible; the new
 /// writer commits.
-pub async fn second_writer_fences_the_first(storage: Arc<dyn Storage>, name: String) {
+pub async fn second_writer_fences_the_first(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let reader = storage.reader();
     let a = source.open_partition(0).await.unwrap();
@@ -469,7 +541,8 @@ pub async fn second_writer_fences_the_first(storage: Arc<dyn Storage>, name: Str
 }
 
 /// A fenced writer fails every later call with [`StorageError::Fenced`].
-pub async fn fenced_writer_stays_fenced(storage: Arc<dyn Storage>, name: String) {
+pub async fn fenced_writer_stays_fenced(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let a = source.open_partition(0).await.unwrap();
     a.begin().unwrap();
@@ -503,9 +576,10 @@ pub async fn fenced_writer_stays_fenced(storage: Arc<dyn Storage>, name: String)
 /// Two agents in two partitions: the commands of each partition arrive in
 /// the order they were sent, at the offsets their sends returned.
 pub async fn commands_are_delivered_in_send_order_per_partition(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     const PARTITIONS: i32 = 2;
     storage.ensure(&name, PARTITIONS).await.unwrap();
     let a = "agent-a".to_owned();
@@ -543,9 +617,10 @@ pub async fn commands_are_delivered_in_send_order_per_partition(
 /// A command whose unit of work was aborted, not committed, is delivered
 /// again to the source that joins after the first one left.
 pub async fn uncommitted_command_is_redelivered_to_the_next_source(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     storage.ensure(&name, 1).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let (_, first) = sink.send("a", b"first", &[]).await.unwrap();
@@ -570,7 +645,8 @@ pub async fn uncommitted_command_is_redelivered_to_the_next_source(
 
 /// A command whose unit of work committed past it is not delivered again to
 /// the source that joins after the first one left.
-pub async fn committed_command_is_not_redelivered(storage: Arc<dyn Storage>, name: String) {
+pub async fn committed_command_is_not_redelivered(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 1).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let (_, first) = sink.send("a", b"first", &[]).await.unwrap();
@@ -595,7 +671,8 @@ pub async fn committed_command_is_not_redelivered(storage: Arc<dyn Storage>, nam
 
 /// Every send keyed by one agent id lands in one partition, the one
 /// [`partition_for`] gives.
-pub async fn same_agent_id_always_maps_to_one_partition(storage: Arc<dyn Storage>, name: String) {
+pub async fn same_agent_id_always_maps_to_one_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
     const PARTITIONS: i32 = 12;
     storage.ensure(&name, PARTITIONS).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
@@ -616,7 +693,8 @@ pub async fn same_agent_id_always_maps_to_one_partition(storage: Arc<dyn Storage
 }
 
 /// `send_to_partition` writes to the given partition whatever the key maps to.
-pub async fn send_to_partition_lands_in_that_partition(storage: Arc<dyn Storage>, name: String) {
+pub async fn send_to_partition_lands_in_that_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 4).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let other = (partition_for("acct-1", 4) + 1) % 4;
@@ -635,7 +713,8 @@ pub async fn send_to_partition_lands_in_that_partition(storage: Arc<dyn Storage>
 
 /// A command's `truso-*` headers arrive in their fields, with defaults where
 /// absent, and every header arrives as sent, in order.
-pub async fn headers_round_trip(storage: Arc<dyn Storage>, name: String) {
+pub async fn headers_round_trip(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 1).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let plain_at = sink.send("acct-1", b"{\"x\":1}", &[]).await.unwrap();
@@ -677,7 +756,8 @@ pub async fn headers_round_trip(storage: Arc<dyn Storage>, name: String) {
 /// Records that cannot be decoded as commands (no key, a key or a `truso-*`
 /// header that is not UTF-8) arrive as dead, as sent and in their place;
 /// a non-UTF-8 value of another header is no reason. `read_commands` agrees.
-pub async fn record_without_a_key_arrives_as_dead(storage: Arc<dyn Storage>, name: String) {
+pub async fn record_without_a_key_arrives_as_dead(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 1).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
     let bad_utf8: &[u8] = &[0xff, 0xfe];
@@ -755,17 +835,18 @@ pub async fn record_without_a_key_arrives_as_dead(storage: Arc<dyn Storage>, nam
 /// Skipped, with a printed reason, if the limit is over 64 MiB: the case
 /// allocates a record over it.
 pub async fn record_over_max_record_bytes_is_too_large_and_the_writer_recovers(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     let limit = storage.max_record_bytes();
     let over = match limit.checked_add(1) {
         Some(over) if limit <= MAX_TESTED_RECORD_BYTES => over,
         _ => {
-            println!(
-                "skipped: max_record_bytes {limit} is over {MAX_TESTED_RECORD_BYTES}, \
+            skipped(&format!(
+                "max_record_bytes {limit} is over {MAX_TESTED_RECORD_BYTES}, \
                  the largest record this case allocates"
-            );
+            ));
             return;
         }
     };
@@ -805,29 +886,16 @@ pub async fn record_over_max_record_bytes_is_too_large_and_the_writer_recovers(
 /// Two sources share the partitions between them, each partition held by
 /// one; when one stops, the other is assigned them all.
 pub async fn two_sources_share_the_partitions_and_one_takes_all_when_the_other_stops(
-    storage: Arc<dyn Storage>,
+    make: StorageFactory,
     name: String,
 ) {
+    let storage = make().await;
     const PARTITIONS: i32 = 4;
     let all: BTreeSet<i32> = (0..PARTITIONS).collect();
     let first = joined(storage.as_ref(), &name, PARTITIONS).await;
     let second = storage.commands(&name).await.unwrap();
 
-    let mut owned = (all.clone(), BTreeSet::new());
-    timeout(WAIT, async {
-        while owned.0.is_empty()
-            || owned.1.is_empty()
-            || !owned.0.is_disjoint(&owned.1)
-            || owned.0.union(&owned.1).cloned().collect::<BTreeSet<_>>() != all
-        {
-            tokio::select! {
-                e = first.next() => apply(&mut owned.0, e.expect("first source")),
-                e = second.next() => apply(&mut owned.1, e.expect("second source")),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("partitions not shared within timeout: {owned:?}"));
+    let mut owned = share(first.as_ref(), second.as_ref(), PARTITIONS).await;
 
     drop(second);
     timeout(WAIT, async {
@@ -842,7 +910,8 @@ pub async fn two_sources_share_the_partitions_and_one_takes_all_when_the_other_s
 /// The output source yields committed outputs, not aborted ones, in order,
 /// with their agent, seq, payload, codec and position; `read_outputs`
 /// returns the same. An agent type never set up has no outputs to follow.
-pub async fn outputs_are_read_in_order_with_seq_and_codec(storage: Arc<dyn Storage>, name: String) {
+pub async fn outputs_are_read_in_order_with_seq_and_codec(make: StorageFactory, name: String) {
+    let storage = make().await;
     let source = joined(storage.as_ref(), &name, 2).await;
     let w = source.open_partition(1).await.unwrap();
     w.begin().unwrap();
@@ -891,7 +960,8 @@ pub async fn outputs_are_read_in_order_with_seq_and_codec(storage: Arc<dyn Stora
 
 /// A published owner is loaded back, by this and by another owner map;
 /// publishing again replaces it.
-pub async fn published_owner_is_loaded(storage: Arc<dyn Storage>, name: String) {
+pub async fn published_owner_is_loaded(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 2).await.unwrap();
     let owner = |node: &str, since_ms| Owner {
         node_id: node.into(),
@@ -913,10 +983,8 @@ pub async fn published_owner_is_loaded(storage: Arc<dyn Storage>, name: String) 
 
 /// `committed_offsets` reports the command position of each partition's
 /// last commit, `None` before any, and not that of a unit of work still open.
-pub async fn committed_offsets_report_the_consumed_position(
-    storage: Arc<dyn Storage>,
-    name: String,
-) {
+pub async fn committed_offsets_report_the_consumed_position(make: StorageFactory, name: String) {
+    let storage = make().await;
     storage.ensure(&name, 2).await.unwrap();
     let reader = storage.reader();
     assert_eq!(
@@ -948,4 +1016,689 @@ pub async fn committed_offsets_report_the_consumed_position(
         reader.committed_offsets(&name, 2).await.unwrap(),
         [None, Some(second + 1)]
     );
+}
+
+/// Milliseconds since the Unix epoch, by this machine's clock.
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before 1970");
+    i64::try_from(since.as_millis()).expect("clock past i64 milliseconds")
+}
+
+/// Every command of one partition [`crate::JournalRead::read_commands`]
+/// returns; panics on a dead record.
+async fn commands_of(storage: &dyn Storage, name: &str, partition: i32) -> Vec<CommandRecord> {
+    storage
+        .reader()
+        .read_commands(name, partition)
+        .await
+        .expect("read_commands")
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|d| panic!("dead record {d:?}")))
+        .collect()
+}
+
+/// A stale writer commits after its partition was assigned to another
+/// source but before that source opened it. The new owner's delivery starts
+/// at the committed position as of its open: the command the stale commit
+/// consumed is not delivered again.
+pub async fn commit_between_assignment_and_open_is_not_redelivered(
+    make: StorageFactory,
+    name: String,
+) {
+    const PARTITIONS: i32 = 2;
+    let (a, b) = (make().await, make().await);
+    let first = joined(a.as_ref(), &name, PARTITIONS).await;
+    let stale: Vec<Box<dyn PartitionWriter>> = {
+        let mut writers = Vec::new();
+        for p in 0..PARTITIONS {
+            writers.push(first.open_partition(p).await.unwrap());
+        }
+        writers
+    };
+    let sink = a.command_sink(&name).unwrap();
+    let mut sent = Vec::new();
+    for p in 0..PARTITIONS {
+        sent.push(
+            sink.send_to_partition(p, "a", b"first", &[])
+                .await
+                .unwrap()
+                .1,
+        );
+    }
+    for _ in 0..PARTITIONS {
+        let c = next_command(first.as_ref()).await;
+        assert_eq!(c.offset, sent[c.partition as usize], "{c:?}");
+    }
+    for (p, w) in stale.iter().enumerate() {
+        w.begin().unwrap();
+        w.append_journal(&env(p as u64 + 1)).unwrap();
+    }
+
+    let second = b.commands(&name).await.unwrap();
+    let (kept, moved) = share(first.as_ref(), second.as_ref(), PARTITIONS).await;
+    assert_eq!(moved.len(), 1, "{kept:?} {moved:?}");
+    let p = *moved.first().unwrap();
+    let q = *kept.first().unwrap();
+    // Let the new owner settle on its assignment before the stale commit.
+    sleep(SETTLE).await;
+    stale[p as usize]
+        .commit(sent[p as usize] + 1)
+        .await
+        .expect("commit of the writer opened before the reassignment");
+    stale[q as usize].abort().await.unwrap();
+
+    let w = second.open_partition(p).await.unwrap();
+    let reader = make().await.reader();
+    let committed = reader.committed_offsets(&name, PARTITIONS).await.unwrap();
+    assert_eq!(committed[p as usize], Some(sent[p as usize] + 1));
+    let (_, next) = sink
+        .send_to_partition(p, "a", b"second", &[])
+        .await
+        .unwrap();
+    let c = next_command(second.as_ref()).await;
+    assert_eq!(
+        (c.partition, c.offset, c.payload.as_slice()),
+        (p, next, &b"second"[..]),
+        "the command the stale writer consumed was delivered again"
+    );
+    commit_journal(w.as_ref(), [10], next + 1).await;
+    let journal = reader.read_partition(&name, p, 0).await.unwrap();
+    assert_eq!(seqs(&journal), [p as u64 + 1, 10]);
+}
+
+/// A writer opened through one storage instance is fenced by an open of its
+/// partition through another: its commit is [`StorageError::Fenced`] and
+/// none of its records becomes visible to a third instance. A writer of
+/// another partition is not fenced.
+pub async fn second_instance_fences_the_first(make: StorageFactory, name: String) {
+    const PARTITIONS: i32 = 2;
+    let (a, b, c) = (make().await, make().await, make().await);
+    let first = joined(a.as_ref(), &name, PARTITIONS).await;
+    let mut old = Vec::new();
+    for p in 0..PARTITIONS {
+        let w = first.open_partition(p).await.unwrap();
+        w.begin().unwrap();
+        w.append_journal(&env(1)).unwrap();
+        w.append_output(AGENT, &out(1, "json")).unwrap();
+        old.push(w);
+    }
+    sleep(SETTLE).await;
+
+    let second = b.commands(&name).await.unwrap();
+    let (kept, moved) = share(first.as_ref(), second.as_ref(), PARTITIONS).await;
+    let (p, q) = (*moved.first().unwrap(), *kept.first().unwrap());
+    let new = second.open_partition(p).await.unwrap();
+    let res = old[p as usize].commit(1).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+    let reader = c.reader();
+    assert!(reader.read_partition(&name, p, 0).await.unwrap().is_empty());
+    assert!(reader.read_outputs(&name, p).await.unwrap().is_empty());
+    assert_eq!(
+        reader.committed_offsets(&name, PARTITIONS).await.unwrap()[p as usize],
+        None
+    );
+
+    old[q as usize]
+        .commit(0)
+        .await
+        .expect("writer of the kept partition");
+    commit_journal(new.as_ref(), [2], 0).await;
+    assert_eq!(
+        seqs(&reader.read_partition(&name, p, 0).await.unwrap()),
+        [2]
+    );
+    assert_eq!(
+        seqs(&reader.read_partition(&name, q, 0).await.unwrap()),
+        [1]
+    );
+}
+
+/// What a unit of work appends is invisible to a reader of another storage
+/// instance until the commit, and visible to it once the commit returns.
+pub async fn uncommitted_records_are_invisible_to_another_instance(
+    make: StorageFactory,
+    name: String,
+) {
+    let (a, b) = (make().await, make().await);
+    let source = joined(a.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = a.command_sink(&name).unwrap();
+    let (_, offset) = sink.send("a", b"{}", &[]).await.unwrap();
+    assert_eq!(next_command(source.as_ref()).await.offset, offset);
+    let reader = b.reader();
+
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_output(AGENT, &out(1, "json")).unwrap();
+    sleep(SETTLE).await;
+    assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
+    assert!(reader.read_outputs(&name, 0).await.unwrap().is_empty());
+    assert_eq!(reader.committed_offsets(&name, 1).await.unwrap(), [None]);
+
+    w.commit(offset + 1).await.unwrap();
+    assert_eq!(
+        seqs(&reader.read_partition(&name, 0, 0).await.unwrap()),
+        [1]
+    );
+    assert_eq!(reader.read_outputs(&name, 0).await.unwrap().len(), 1);
+    assert_eq!(
+        reader.committed_offsets(&name, 1).await.unwrap(),
+        [Some(offset + 1)]
+    );
+}
+
+/// A source that loses a partition and is assigned it again is told so by
+/// an assignment naming it alone, and after opening it is delivered its
+/// commands from the committed position on, as another source left it:
+/// nothing below the position again, nothing at or above it skipped.
+pub async fn reassigned_partition_restarts_at_its_committed_position(
+    make: StorageFactory,
+    name: String,
+) {
+    const PARTITIONS: i32 = 2;
+    const PER_PARTITION: usize = 6;
+    let (a, b) = (make().await, make().await);
+    let first = joined(a.as_ref(), &name, PARTITIONS).await;
+    let mut writers = Vec::new();
+    for p in 0..PARTITIONS {
+        writers.push(first.open_partition(p).await.unwrap());
+    }
+    let sink = a.command_sink(&name).unwrap();
+    let mut sent: Vec<Vec<i64>> = vec![Vec::new(); PARTITIONS as usize];
+    for i in 0..PER_PARTITION {
+        for p in 0..PARTITIONS {
+            let payload = format!("{p}-{i}");
+            let (_, o) = sink
+                .send_to_partition(p, "a", payload.as_bytes(), &[])
+                .await
+                .unwrap();
+            sent[p as usize].push(o);
+        }
+    }
+    let mut received: Vec<Vec<i64>> = vec![Vec::new(); PARTITIONS as usize];
+    for _ in 0..PER_PARTITION * PARTITIONS as usize {
+        let c = next_command(first.as_ref()).await;
+        received[c.partition as usize].push(c.offset);
+    }
+    assert_eq!(received, sent);
+    // Commands 0 to 2 of each partition are consumed; 3 to 5 were yielded
+    // but not consumed.
+    for p in 0..PARTITIONS as usize {
+        commit_journal(writers[p].as_ref(), [1], sent[p][3]).await;
+    }
+
+    let second = b.commands(&name).await.unwrap();
+    let (mut owned, moved) = share(first.as_ref(), second.as_ref(), PARTITIONS).await;
+    let p = *moved.first().unwrap();
+    let w = second.open_partition(p).await.unwrap();
+    let c = next_command(second.as_ref()).await;
+    assert_eq!((c.partition, c.offset), (p, sent[p as usize][3]));
+    commit_journal(w.as_ref(), [2], sent[p as usize][4]).await;
+    drop(w);
+    drop(second);
+
+    timeout(WAIT, async {
+        while !owned.contains(&p) {
+            apply(&mut owned, first.next().await.expect("first source"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("partition {p} not assigned again: {owned:?}"));
+    let _w = first.open_partition(p).await.unwrap();
+    for want in &sent[p as usize][4..] {
+        let c = next_command(first.as_ref()).await;
+        assert_eq!((c.partition, c.offset), (p, *want), "{c:?}");
+    }
+    let more = timeout(QUIET, first.next()).await;
+    assert!(more.is_err(), "more than the unconsumed commands: {more:?}");
+}
+
+/// Eight senders, each its own storage instance, send 200 commands each to
+/// one partition while a source reads it. Every send returns its own offset,
+/// each sender's in increasing order, and the source yields all 1,600, in
+/// offset order, each at the offset its send returned.
+pub async fn concurrent_senders_lose_and_reorder_nothing(make: StorageFactory, name: String) {
+    const SENDERS: usize = 8;
+    const PER_SENDER: usize = 200;
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let _w = source.open_partition(0).await.unwrap();
+
+    let mut senders = tokio::task::JoinSet::new();
+    for s in 0..SENDERS {
+        let sink = make().await.command_sink(&name).unwrap();
+        senders.spawn(async move {
+            let mut sent = Vec::with_capacity(PER_SENDER);
+            for i in 0..PER_SENDER {
+                let payload = format!("{s}-{i}").into_bytes();
+                let (p, o) = sink.send_to_partition(0, "a", &payload, &[]).await.unwrap();
+                assert_eq!(p, 0);
+                sent.push((o, payload));
+            }
+            sent
+        });
+    }
+    let read = async {
+        let mut received = Vec::with_capacity(SENDERS * PER_SENDER);
+        while received.len() < SENDERS * PER_SENDER {
+            let c = next_command(source.as_ref()).await;
+            received.push((c.offset, c.payload));
+        }
+        received
+    };
+    let (received, sent) = tokio::join!(read, senders.join_all());
+
+    let mut all = Vec::new();
+    for s in sent {
+        assert!(s.windows(2).all(|w| w[0].0 < w[1].0), "a sender's order");
+        all.extend(s);
+    }
+    all.sort();
+    let unique: BTreeSet<i64> = all.iter().map(|(o, _)| *o).collect();
+    assert_eq!(unique.len(), SENDERS * PER_SENDER, "offsets not unique");
+    assert!(
+        received.windows(2).all(|w| w[0].0 < w[1].0),
+        "not yielded in offset order"
+    );
+    assert_eq!(received, all);
+    let more = timeout(QUIET, source.next()).await;
+    assert!(more.is_err(), "more than was sent: {more:?}");
+}
+
+/// A reader of another storage instance, reading while a writer commits
+/// units of 50 journal records, sees whole units only.
+pub async fn reader_never_sees_a_partial_commit(make: StorageFactory, name: String) {
+    const UNIT: usize = 50;
+    const UNITS: usize = 20;
+    let (a, b) = (make().await, make().await);
+    let source = joined(a.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let reader = b.reader();
+
+    let write = async {
+        for u in 0..UNITS {
+            let first = (u * UNIT) as u64 + 1;
+            commit_journal(w.as_ref(), first..first + UNIT as u64, 0).await;
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let read = async {
+        let mut reads = 0;
+        loop {
+            let records = reader.read_partition(&name, 0, 0).await.unwrap();
+            reads += 1;
+            assert_eq!(records.len() % UNIT, 0, "partial unit: {}", records.len());
+            assert!(
+                seqs(&records).into_iter().eq(1..=records.len() as u64),
+                "records out of order"
+            );
+            if records.len() == UNIT * UNITS {
+                return reads;
+            }
+        }
+    };
+    let ((), reads) = timeout(WAIT, async { tokio::join!(write, read) })
+        .await
+        .expect("units not all read within timeout");
+    assert!(reads > 0);
+}
+
+/// Opening a partition again while its writer is idle changes no record, no
+/// offset and no position, and the commands already yielded are not
+/// yielded again; the new writer then commits as usual.
+pub async fn reopening_an_idle_partition_changes_nothing(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let (_, first) = sink.send("a", b"first", &[]).await.unwrap();
+    let cmd = next_command(source.as_ref()).await;
+    assert_eq!(cmd.offset, first);
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_output(AGENT, &out(1, "json")).unwrap();
+    w.append_dead(&cmd.into_dead(DeadReason::Misplaced))
+        .unwrap();
+    w.commit(first + 1).await.unwrap();
+
+    let reader = make().await.reader();
+    let snapshot = || async {
+        (
+            reader.read_partition(&name, 0, 0).await.unwrap(),
+            reader.offsets(&name, 0).await.unwrap(),
+            reader.read_outputs(&name, 0).await.unwrap(),
+            reader.read_dead(&name).await.unwrap(),
+            reader.committed_offsets(&name, 1).await.unwrap(),
+        )
+    };
+    let before = snapshot().await;
+    let again = source.open_partition(0).await.unwrap();
+    assert_eq!(snapshot().await, before);
+
+    let (_, second) = sink.send("a", b"second", &[]).await.unwrap();
+    let cmd = next_command(source.as_ref()).await;
+    assert_eq!(
+        (cmd.offset, cmd.payload.as_slice()),
+        (second, &b"second"[..])
+    );
+    commit_journal(again.as_ref(), [2], second + 1).await;
+    assert_eq!(
+        seqs(&reader.read_partition(&name, 0, 0).await.unwrap()),
+        [1, 2]
+    );
+}
+
+/// A commit with nothing appended stores the command position and nothing
+/// else: no journal record, output or dead letter, and the journal's
+/// offsets unchanged.
+pub async fn empty_commit_only_moves_the_position(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let (_, offset) = sink.send("a", b"{}", &[]).await.unwrap();
+    assert_eq!(next_command(source.as_ref()).await.offset, offset);
+    let reader = make().await.reader();
+    let offsets = reader.offsets(&name, 0).await.unwrap();
+
+    w.begin().unwrap();
+    let info = w.commit(offset + 1).await.unwrap();
+    assert!(info.journal_offsets.is_empty(), "{info:?}");
+    assert_eq!(
+        reader.committed_offsets(&name, 1).await.unwrap(),
+        [Some(offset + 1)]
+    );
+    assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
+    assert!(reader.read_outputs(&name, 0).await.unwrap().is_empty());
+    assert!(reader.read_dead(&name).await.unwrap().is_empty());
+    assert_eq!(reader.offsets(&name, 0).await.unwrap(), offsets);
+}
+
+/// Aborting a unit of work with nothing appended succeeds, also twice in a
+/// row, leaves no position, and the writer then commits as usual.
+pub async fn abort_with_nothing_appended_is_ok(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    for _ in 0..2 {
+        w.begin().unwrap();
+        w.abort().await.expect("abort of an empty unit of work");
+    }
+    let reader = storage.reader();
+    assert_eq!(reader.committed_offsets(&name, 1).await.unwrap(), [None]);
+    commit_journal(w.as_ref(), [1], 0).await;
+    assert_eq!(
+        seqs(&reader.read_partition(&name, 0, 0).await.unwrap()),
+        [1]
+    );
+}
+
+/// `commit` stores the position given even when it is below the last one,
+/// and the next source is delivered commands from it.
+pub async fn commit_position_may_move_backwards(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let mut sent = Vec::new();
+    for i in 0..3 {
+        sent.push(
+            sink.send("a", format!("{i}").as_bytes(), &[])
+                .await
+                .unwrap()
+                .1,
+        );
+    }
+    for o in &sent {
+        assert_eq!(next_command(source.as_ref()).await.offset, *o);
+    }
+    let reader = storage.reader();
+    commit_journal(w.as_ref(), [1], sent[2] + 1).await;
+    assert_eq!(
+        reader.committed_offsets(&name, 1).await.unwrap(),
+        [Some(sent[2] + 1)]
+    );
+    commit_journal(w.as_ref(), [2], sent[0] + 1).await;
+    assert_eq!(
+        reader.committed_offsets(&name, 1).await.unwrap(),
+        [Some(sent[0] + 1)]
+    );
+    drop(w);
+    drop(source);
+
+    let next = joined(make().await.as_ref(), &name, 1).await;
+    let _w = next.open_partition(0).await.unwrap();
+    for o in &sent[1..] {
+        assert_eq!(next_command(next.as_ref()).await.offset, *o);
+    }
+}
+
+/// A record of [`Storage::max_record_bytes`] less 4,096 bytes is accepted by
+/// a send and by `append_journal` plus `commit`, and reads back whole.
+///
+/// Skipped, with a notice on standard error, if the limit is over 64 MiB or
+/// under 8 KiB.
+pub async fn record_just_under_the_limit_is_accepted(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let limit = storage.max_record_bytes();
+    if !(8 * 1024..=MAX_TESTED_RECORD_BYTES).contains(&limit) {
+        skipped(&format!(
+            "max_record_bytes {limit} is outside 8 KiB to {MAX_TESTED_RECORD_BYTES}, \
+             the records this case allocates"
+        ));
+        return;
+    }
+    let size = limit - 4096;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let (_, offset) = sink
+        .send("a", &vec![b'c'; size], &[])
+        .await
+        .expect("send just under the limit");
+    let commands = commands_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        (commands[0].offset, commands[0].payload.len()),
+        (offset, size)
+    );
+
+    let mut big = env(1);
+    big.payload = vec![b'j'; size];
+    w.begin().unwrap();
+    w.append_journal(&big).expect("append just under the limit");
+    w.commit(offset + 1)
+        .await
+        .expect("commit just under the limit");
+    let records = storage.reader().read_partition(&name, 0, 0).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1, big);
+}
+
+/// A send of a record over [`Storage::max_record_bytes`], by its payload or
+/// by its key, payload and headers together, fails with
+/// [`StorageError::RecordTooLarge`] and stores nothing; the sink then sends
+/// as usual.
+///
+/// Skipped, with a notice on standard error, if the limit is over 64 MiB.
+pub async fn oversized_send_is_refused_and_stores_nothing(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let limit = storage.max_record_bytes();
+    if limit > MAX_TESTED_RECORD_BYTES {
+        skipped(&format!(
+            "max_record_bytes {limit} is over {MAX_TESTED_RECORD_BYTES}, \
+             the largest record this case allocates"
+        ));
+        return;
+    }
+    storage.ensure(&name, 1).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let over = vec![b'x'; limit + 1];
+    let res = sink.send("a", &over, &[]).await;
+    assert!(
+        matches!(res, Err(StorageError::RecordTooLarge)),
+        "send: {res:?}"
+    );
+    let res = sink.send_to_partition(0, "a", &over, &[]).await;
+    assert!(
+        matches!(res, Err(StorageError::RecordTooLarge)),
+        "send_to_partition: {res:?}"
+    );
+    let res = sink.send_raw(0, None, &over, &[]).await;
+    assert!(
+        matches!(res, Err(StorageError::RecordTooLarge)),
+        "send_raw: {res:?}"
+    );
+    // Under the limit by its payload, over it with its key and headers.
+    let payload = vec![b'x'; limit - 8];
+    let value = "v".repeat(64);
+    let res = sink.send("a", &payload, &[("x-big", value.as_str())]).await;
+    assert!(
+        matches!(res, Err(StorageError::RecordTooLarge)),
+        "send with headers: {res:?}"
+    );
+    assert!(commands_of(storage.as_ref(), &name, 0).await.is_empty());
+
+    let (_, offset) = sink.send("a", b"small", &[]).await.unwrap();
+    let commands = commands_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        (commands[0].offset, commands[0].payload.as_slice()),
+        (offset, &b"small"[..])
+    );
+}
+
+/// Commands stay readable after a commit consumed them: `read_commands`, of
+/// another storage instance too, returns every command sent.
+pub async fn consumed_commands_are_still_readable(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let mut sent = Vec::new();
+    for i in 0..3 {
+        let payload = format!("{i}").into_bytes();
+        let (_, o) = sink.send("a", &payload, &[]).await.unwrap();
+        sent.push((o, payload));
+    }
+    for (o, _) in &sent {
+        assert_eq!(next_command(source.as_ref()).await.offset, *o);
+    }
+    commit_journal(w.as_ref(), [1], sent[2].0 + 1).await;
+
+    for s in [storage, make().await] {
+        let read: Vec<(i64, Vec<u8>)> = commands_of(s.as_ref(), &name, 0)
+            .await
+            .into_iter()
+            .map(|c| (c.offset, c.payload))
+            .collect();
+        assert_eq!(read, sent);
+    }
+}
+
+/// A command's timestamp is set by storage when the command is stored (near
+/// the time of the send), and is the same on a delivery after a
+/// reassignment, to a source of another storage instance, and in
+/// `read_commands`.
+pub async fn timestamp_is_stable_across_redelivery(make: StorageFactory, name: String) {
+    /// Allowed difference between this machine's clock and storage's.
+    const SKEW_MS: i64 = 5 * 60 * 1000;
+    let (a, b) = (make().await, make().await);
+    let source = joined(a.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = a.command_sink(&name).unwrap();
+    let before = now_ms();
+    let (_, offset) = sink.send("a", b"{}", &[]).await.unwrap();
+    let after = now_ms();
+    let first = next_command(source.as_ref()).await;
+    assert_eq!(first.offset, offset);
+    assert!(
+        (before - SKEW_MS..=after + SKEW_MS).contains(&first.timestamp_ms),
+        "timestamp {} not near the send ({before}..{after})",
+        first.timestamp_ms
+    );
+    // Wait so that a timestamp taken at delivery would differ.
+    sleep(Duration::from_millis(1100)).await;
+    drop(w);
+    drop(source);
+
+    let next = joined(b.as_ref(), &name, 1).await;
+    let _w = next.open_partition(0).await.unwrap();
+    let again = next_command(next.as_ref()).await;
+    assert_eq!(again.offset, offset);
+    assert_eq!(again.timestamp_ms, first.timestamp_ms);
+    let read = commands_of(b.as_ref(), &name, 0).await;
+    assert_eq!(read[0].timestamp_ms, first.timestamp_ms);
+}
+
+/// An agent id and header values holding quotes, a semicolon, a percent
+/// sign, a backslash, a newline and non-ASCII characters come back
+/// byte-equal: in delivered and read commands, journal records, outputs and
+/// dead letters.
+pub async fn hostile_names_round_trip(make: StorageFactory, name: String) {
+    const PARTITIONS: i32 = 4;
+    const HOSTILE: &str = "it's \"q\"; DROP TABLE t; -- 100% \\ \n zażółć 日本 _%";
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, PARTITIONS).await;
+    let p = partition_for(HOSTILE, PARTITIONS);
+    let w = source.open_partition(p).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let sent = [(headers::COMMAND_ID, HOSTILE), ("x-hostile", HOSTILE)];
+    let (partition, offset) = sink.send(HOSTILE, HOSTILE.as_bytes(), &sent).await.unwrap();
+    assert_eq!(partition, p);
+    let want_headers: Vec<(String, Vec<u8>)> = sent
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+        .collect();
+
+    let cmd = next_command(source.as_ref()).await;
+    let read = commands_of(make().await.as_ref(), &name, p).await;
+    for c in [&cmd, &read[0]] {
+        assert_eq!((c.partition, c.offset), (p, offset));
+        assert_eq!(c.agent_id, HOSTILE);
+        assert_eq!(c.payload, HOSTILE.as_bytes());
+        assert_eq!(c.command_id.as_deref(), Some(HOSTILE));
+        assert_eq!(c.headers, want_headers);
+    }
+
+    let mut journal = env(1);
+    journal.agent_id = HOSTILE.into();
+    w.begin().unwrap();
+    w.append_journal(&journal).unwrap();
+    w.append_output(HOSTILE, &out(1, "json")).unwrap();
+    w.append_dead(&cmd.clone().into_dead(DeadReason::Misplaced))
+        .unwrap();
+    w.commit(offset + 1).await.unwrap();
+
+    let reader = make().await.reader();
+    let records = reader.read_partition(&name, p, 0).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1, journal);
+    let outputs = reader.read_outputs(&name, p).await.unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].agent_id, HOSTILE);
+    let dead = reader.read_dead(&name).await.unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].key.as_deref(), Some(HOSTILE.as_bytes()));
+    assert_eq!(dead[0].payload, HOSTILE.as_bytes());
+    assert_eq!(dead[0].headers[..want_headers.len()], want_headers[..]);
+}
+
+/// A command sink of, or a send to, an agent type never set up may fail
+/// with [`StorageError::Config`]; whatever it does, nothing is delivered to
+/// an agent type that is set up.
+pub async fn send_to_an_unknown_agent_type_is_a_config_error(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let _w = source.open_partition(0).await.unwrap();
+    let unknown = format!("{name}-unknown");
+    // Not asserted: the contract allows success and any failure here.
+    if let Ok(sink) = storage.command_sink(&unknown) {
+        let _ = timeout(WAIT, sink.send("a", b"stray", &[])).await;
+    }
+    let more = timeout(QUIET, source.next()).await;
+    assert!(more.is_err(), "delivered to a known type: {more:?}");
+    assert!(commands_of(storage.as_ref(), &name, 0).await.is_empty());
 }

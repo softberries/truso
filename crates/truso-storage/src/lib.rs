@@ -20,5 +20,5 @@ pub use records::{
 };
 pub use traits::{
     BoxFuture, CommandSink, CommandSource, JournalRead, OutputSource, OwnerMap, Owners,
-    PartitionWriter, Storage,
+    PartitionWriter, Storage, StorageFactory,
 };

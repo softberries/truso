@@ -17,6 +17,8 @@ const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct CommandProducer {
     producer: FutureProducer,
     topic: String,
+    /// The largest record sent: [`truso_storage::Storage::max_record_bytes`].
+    max_record_bytes: usize,
 }
 
 impl CommandProducer {
@@ -28,6 +30,7 @@ impl CommandProducer {
         Ok(CommandProducer {
             producer: c.create().map_err(kafka)?,
             topic: TopicSet::new(name).commands,
+            max_record_bytes: cfg.max_record_bytes(),
         })
     }
 
@@ -86,6 +89,13 @@ impl CommandProducer {
     }
 
     /// Sends one record with raw key and header values.
+    ///
+    /// Fails with [`StorageError::RecordTooLarge`], sending nothing, if its
+    /// key, payload, header names and header values together are over the
+    /// client's `message.max.bytes`. librdkafka refuses such a record too,
+    /// with `MSG_SIZE_TOO_LARGE`, which maps to the same error; it counts
+    /// its wire framing as well, so it can also refuse a record a little
+    /// under the limit.
     async fn produce(
         &self,
         partition: Option<i32>,
@@ -93,6 +103,9 @@ impl CommandProducer {
         payload: &[u8],
         headers: &[(&str, &[u8])],
     ) -> Result<(i32, i64), StorageError> {
+        if record_size(key, payload, headers) > self.max_record_bytes {
+            return Err(StorageError::RecordTooLarge);
+        }
         let owned = headers.iter().fold(
             OwnedHeaders::new_with_capacity(headers.len()),
             |h, (k, v)| {
@@ -113,5 +126,27 @@ impl CommandProducer {
             .await
             .map_err(|(e, _)| kafka(e))?;
         Ok((delivery.partition, delivery.offset))
+    }
+}
+
+/// The bytes of a record that count against the size limit: its key,
+/// payload, header names and header values.
+fn record_size(key: Option<&[u8]>, payload: &[u8], headers: &[(&str, &[u8])]) -> usize {
+    let headers: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+    key.map_or(0, <[u8]>::len) + payload.len() + headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_size_counts_key_payload_and_headers() {
+        assert_eq!(record_size(None, b"", &[]), 0);
+        assert_eq!(record_size(Some(b"key"), b"payload", &[]), 10);
+        assert_eq!(
+            record_size(Some(b"k"), b"p", &[("ab", b"cde"), ("f", b"")]),
+            8
+        );
     }
 }

@@ -17,5 +17,5 @@ conformance = ["dep:tokio"]
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "time"], optional = true }
+tokio = { version = "1.54.1", features = ["macros", "rt", "time"], optional = true }
 truso-core = { version = "0.0.0", path = "../truso-core" }

@@ -7,6 +7,8 @@ use truso_storage::StorageError;
 
 /// Environment variable holding the Kafka bootstrap servers.
 const BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
+/// The client's `message.max.bytes` if not overridden (librdkafka's default).
+const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 /// What `Debug` prints in place of an override value.
 const REDACTED: &str = "<redacted>";
 
@@ -33,6 +35,17 @@ impl KafkaConfig {
             }),
             _ => Err(StorageError::Config(format!("{BOOTSTRAP_ENV} is not set"))),
         }
+    }
+
+    /// The largest record the clients send: the last `message.max.bytes`
+    /// override, else librdkafka's default.
+    pub(crate) fn max_record_bytes(&self) -> usize {
+        self.overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "message.max.bytes")
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_MESSAGE_MAX_BYTES)
     }
 
     /// Base client configuration: bootstrap servers, then the overrides.

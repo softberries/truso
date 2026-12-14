@@ -1,21 +1,29 @@
 //! The command consumer: consumer-group membership and command records.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use rdkafka::Message;
-use rdkafka::TopicPartitionList;
 use rdkafka::client::ClientContext;
 use rdkafka::consumer::{
     BaseConsumer, Consumer, ConsumerContext, ConsumerGroupMetadata, Rebalance, StreamConsumer,
 };
+use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::{BorrowedMessage, Headers};
+use rdkafka::{Message, Offset, TopicPartitionList};
 use tokio::sync::{Mutex, mpsc};
 use truso_storage::{CommandRecord, ConsumerEvent, DeadReason, DeadRecord, StorageError, headers};
 
 use crate::config::KafkaConfig;
 use crate::dead::{dead_from_message, raw_headers};
-use crate::error::kafka;
+use crate::error::{blocking, kafka};
+use crate::reader::coordinator_not_ready;
 use crate::topics::TopicSet;
+
+/// How long [`CommandConsumer::restart_at_committed`] may take, retries included.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause before retrying a step of [`CommandConsumer::restart_at_committed`]
+/// that the client cannot do yet.
+const RESTART_RETRY: Duration = Duration::from_millis(10);
 
 /// Forwards rebalance notifications from the client's poll thread to [`CommandConsumer::next`].
 struct RebalanceForwarder {
@@ -54,6 +62,8 @@ impl ConsumerContext for RebalanceForwarder {
 pub struct CommandConsumer {
     consumer: StreamConsumer<RebalanceForwarder>,
     events: Mutex<mpsc::UnboundedReceiver<ConsumerEvent>>,
+    /// The commands topic.
+    topic: String,
 }
 
 impl CommandConsumer {
@@ -69,12 +79,12 @@ impl CommandConsumer {
         let consumer: StreamConsumer<RebalanceForwarder> = c
             .create_with_context(RebalanceForwarder { events: tx })
             .map_err(kafka)?;
-        consumer
-            .subscribe(&[&TopicSet::new(name).commands])
-            .map_err(kafka)?;
+        let topic = TopicSet::new(name).commands;
+        consumer.subscribe(&[&topic]).map_err(kafka)?;
         Ok(CommandConsumer {
             consumer,
             events: Mutex::new(rx),
+            topic,
         })
     }
 
@@ -98,6 +108,94 @@ impl CommandConsumer {
     /// not touched, so their order is unchanged.
     pub fn try_rebalance(&self) -> Option<ConsumerEvent> {
         self.events.try_lock().ok()?.try_recv().ok()
+    }
+
+    /// Moves delivery of `partition` to the group's committed offset as of
+    /// now, if the partition is assigned to this member and nothing at or
+    /// past that offset has been yielded since its assignment.
+    ///
+    /// The member fetched the committed offset when the partition was
+    /// assigned. A writer fenced after that may have committed a later one
+    /// in between; without this, the commands it consumed would be yielded
+    /// again. Called once the partition's writer is open, so no earlier
+    /// writer can commit any more. The committed offset is read as stable
+    /// (`read_committed`): an offset of a transaction still being completed
+    /// is waited for. A seek drops the records fetched before it (librdkafka
+    /// bumps the partition's op version), and is retried while the
+    /// partition's fetcher is still starting, which librdkafka reports as
+    /// `__STATE`.
+    pub(crate) async fn restart_at_committed(
+        self: &Arc<Self>,
+        partition: i32,
+    ) -> Result<(), StorageError> {
+        let this = Arc::clone(self);
+        blocking(move || this.restart_at_committed_blocking(partition)).await
+    }
+
+    /// [`CommandConsumer::restart_at_committed`], blocking.
+    fn restart_at_committed_blocking(&self, partition: i32) -> Result<(), StorageError> {
+        let deadline = Instant::now() + RESTART_TIMEOUT;
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(&self.topic, partition);
+        let committed = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.consumer.committed_offsets(tpl.clone(), left) {
+                Err(e) if coordinator_not_ready(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(RESTART_RETRY);
+                }
+                res => break res.map_err(kafka)?,
+            }
+        };
+        let elem = committed
+            .find_partition(&self.topic, partition)
+            .ok_or_else(|| StorageError::Fatal(format!("no committed offset for {partition}")))?;
+        elem.error().map_err(kafka)?;
+        let Offset::Offset(target) = elem.offset() else {
+            // Nothing committed: delivery starts at the first command anyway.
+            return Ok(());
+        };
+        let assigned = self.consumer.assignment().map_err(kafka)?;
+        if assigned.find_partition(&self.topic, partition).is_none() {
+            return Ok(());
+        }
+        let position = self.consumer.position().map_err(kafka)?;
+        let yielded = position
+            .find_partition(&self.topic, partition)
+            .map(|e| e.offset());
+        if let Some(Offset::Offset(next)) = yielded
+            && next >= target
+        {
+            return Ok(());
+        }
+        let mut seek = TopicPartitionList::new();
+        seek.add_partition_offset(&self.topic, partition, Offset::Offset(target))
+            .map_err(kafka)?;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let done = self
+                .consumer
+                .seek_partitions(seek.clone(), left)
+                .map_err(kafka)?;
+            let result = done
+                .find_partition(&self.topic, partition)
+                .ok_or_else(|| StorageError::Fatal(format!("no seek result for {partition}")))?
+                .error();
+            match result {
+                Err(e)
+                    if e.rdkafka_error_code() == Some(RDKafkaErrorCode::State)
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(RESTART_RETRY);
+                }
+                Err(e) => {
+                    return Err(StorageError::Fatal(format!(
+                        "seek of {} {partition} to {target}: {e}",
+                        self.topic
+                    )));
+                }
+                Ok(()) => return Ok(()),
+            }
+        }
     }
 
     /// The consumer group's metadata, with which [`crate::TxnWriter::commit`]
