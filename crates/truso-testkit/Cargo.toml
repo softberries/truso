@@ -3,7 +3,7 @@ name = "truso-testkit"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
-description = "Test support for Truso: in-memory agent harness, Kafka container fixture and HTTP tool server"
+description = "Test support for Truso: in-memory agent harness, Kafka and PostgreSQL container fixtures and HTTP tool server"
 publish = false
 
 [lints]
@@ -20,10 +20,11 @@ serde_json = "1.0.157"
 # `aws-lc-rs`, not the default `ring`: `truso-effects`' reqwest uses rustls
 # with aws-lc-rs, and with both providers in one build rustls has no default
 # provider for bollard's Docker-over-TLS client.
-testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka"] }
+testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka", "postgres"] }
 tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
+truso-postgres = { version = "0.0.0", path = "../truso-postgres" }
 truso-runtime = { version = "0.0.0", path = "../truso-runtime", default-features = false }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 

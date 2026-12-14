@@ -390,7 +390,7 @@ fn remove_attempt_containers(attempt_id: &str) -> Vec<(String, String)> {
 /// exited. A fixture kept in a `static` is never dropped, so without it the
 /// container would outlive the test run. Best effort: needs `sh` and the
 /// `docker` CLI; on failure the container is left running and a warning printed.
-fn remove_after_exit(container_id: &str) {
+pub(crate) fn remove_after_exit(container_id: &str) {
     let script = format!(
         "trap '' INT TERM HUP; while kill -0 {pid} 2>/dev/null; do sleep 1; done; docker rm -f {container_id}",
         pid = std::process::id(),
@@ -402,7 +402,7 @@ fn remove_after_exit(container_id: &str) {
         .stderr(Stdio::null())
         .spawn();
     if let Err(e) = spawned {
-        eprintln!("KafkaFixture: cannot watch container {container_id} for removal: {e}");
+        eprintln!("testkit: cannot watch container {container_id} for removal: {e}");
     }
 }
 

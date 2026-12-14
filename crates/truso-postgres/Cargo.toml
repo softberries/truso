@@ -1,0 +1,22 @@
+[package]
+name = "truso-postgres"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "PostgreSQL storage backend for Truso: tables, single-statement writes, readers"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# PostgreSQL only, on tokio; rustls with aws-lc-rs, the provider the rest of
+# the workspace uses. No macros, migrations, `any` or JSON.
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-storage = { version = "0.0.0", path = "../truso-storage" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+truso-testkit = { path = "../truso-testkit" }

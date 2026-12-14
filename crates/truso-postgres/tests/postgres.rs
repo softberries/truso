@@ -1,0 +1,601 @@
+//! Integration tests of the PostgreSQL backend against a real server:
+//! schema creation, the send statement, readers, the owner map and the
+//! outputs source. The backend-independent contract is tested by the
+//! conformance suite once the command source exists.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlx::AssertSqlSafe;
+use sqlx::postgres::{PgListener, PgPool};
+use tokio::sync::OnceCell;
+use tokio::time::timeout;
+use truso_core::{Envelope, Kind};
+use truso_postgres::{COMMANDS_CHANNEL, OUTPUTS_CHANNEL, PostgresConfig, PostgresStorage};
+use truso_storage::{
+    DeadReason, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
+};
+use truso_testkit::PostgresFixture;
+
+static PG: OnceCell<PostgresFixture> = OnceCell::const_new();
+
+const WAIT: Duration = Duration::from_secs(30);
+
+async fn pg() -> &'static PostgresFixture {
+    PG.get_or_init(PostgresFixture::start).await
+}
+
+/// A storage instance on the shared server, default schema.
+async fn storage() -> PostgresStorage {
+    PostgresStorage::connect(pg().await.config()).await.unwrap()
+}
+
+/// A pool of the test's own, for statements the backend does not offer.
+async fn admin() -> PgPool {
+    PgPool::connect(pg().await.url()).await.unwrap()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fixture_connects_and_selects_one() {
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&admin().await)
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+}
+
+#[tokio::test]
+async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers() {
+    let p = pg().await;
+    // A schema of its own, so that the callers race on creating it too.
+    let schema = p.unique_name("ensure");
+    let name = p.unique_name("t");
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let cfg = PostgresConfig {
+            schema: schema.clone(),
+            ..p.config()
+        };
+        let name = name.clone();
+        tasks.push(tokio::spawn(async move {
+            let s = PostgresStorage::connect(cfg).await?;
+            s.ensure(&name, 4).await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+
+    let db = admin().await;
+    let mut tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = $1",
+    )
+    .bind(&schema)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    tables.sort();
+    assert_eq!(
+        tables,
+        [
+            "agent_types",
+            "command_heads",
+            "commands",
+            "dead",
+            "journal",
+            "members",
+            "outputs",
+            "owners",
+            "partitions"
+        ]
+    );
+    let count = |table: &str| {
+        let q = format!("SELECT count(*) FROM \"{schema}\".{table} WHERE agent_type = $1");
+        let db = db.clone();
+        let name = name.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(AssertSqlSafe(q))
+                .bind(name)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count("partitions").await, 4);
+    assert_eq!(count("command_heads").await, 4);
+    let s = PostgresStorage::connect(PostgresConfig {
+        schema: schema.clone(),
+        ..p.config()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.partition_count(&name).await.unwrap(), 4);
+    // Once more, sequentially: still nothing new.
+    s.ensure(&name, 4).await.unwrap();
+    assert_eq!(count("partitions").await, 4);
+}
+
+#[tokio::test]
+async fn ensure_with_another_partition_count_is_a_layout_mismatch() {
+    let s = storage().await;
+    let name = pg().await.unique_name("layout");
+    s.ensure(&name, 2).await.unwrap();
+    match s.ensure(&name, 3).await {
+        Err(StorageError::LayoutMismatch {
+            object,
+            setting,
+            expected,
+            found,
+        }) => {
+            assert_eq!(object, format!("agent type {name}"));
+            assert_eq!(setting, "partitions");
+            assert_eq!((expected.as_str(), found.as_str()), ("3", "2"));
+        }
+        other => panic!("expected a layout mismatch, got {other:?}"),
+    }
+    assert_eq!(s.partition_count(&name).await.unwrap(), 2);
+    assert!(matches!(
+        s.ensure(&name, 0).await,
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        s.partition_count("never-set-up").await,
+        Err(StorageError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn schema_name_with_a_quote_is_rejected() {
+    for schema in ["tru\"so", "truso\"; DROP SCHEMA truso; --", "Truso", ""] {
+        let cfg = PostgresConfig {
+            schema: schema.into(),
+            ..pg().await.config()
+        };
+        let res = PostgresStorage::connect(cfg).await;
+        assert!(
+            matches!(res, Err(StorageError::Config(_))),
+            "{schema:?} accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_assigns_increasing_offsets_per_partition() {
+    let s = storage().await;
+    let name = pg().await.unique_name("offsets");
+    s.ensure(&name, 2).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    for want in 0..3 {
+        assert_eq!(
+            sink.send_to_partition(0, "a", b"x", &[]).await.unwrap(),
+            (0, want)
+        );
+    }
+    assert_eq!(
+        sink.send_to_partition(1, "a", b"x", &[]).await.unwrap(),
+        (1, 0)
+    );
+    let p = partition_for("agent-7", 2);
+    let (partition, offset) = sink.send("agent-7", b"x", &[]).await.unwrap();
+    assert_eq!(partition, p);
+    assert_eq!(offset, if p == 0 { 3 } else { 1 });
+
+    // Concurrent senders of one partition: every offset once, none skipped.
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let sink = Arc::clone(&sink);
+        tasks.push(tokio::spawn(async move {
+            let mut got = Vec::new();
+            for _ in 0..25 {
+                got.push(sink.send_to_partition(1, "b", b"y", &[]).await.unwrap().1);
+            }
+            got
+        }));
+    }
+    let mut offsets = Vec::new();
+    for t in tasks {
+        let got = t.await.unwrap();
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+        offsets.extend(got);
+    }
+    offsets.sort();
+    let first = if p == 1 { 2 } else { 1 };
+    assert_eq!(offsets, (first..first + 200).collect::<Vec<i64>>());
+    let read = s.reader().read_commands(&name, 1).await.unwrap();
+    let read: Vec<i64> = read.iter().map(|r| r.as_ref().unwrap().offset).collect();
+    assert_eq!(read, (0..first + 200).collect::<Vec<i64>>());
+}
+
+#[tokio::test]
+async fn send_to_an_unknown_agent_type_is_a_config_error() {
+    let s = storage().await;
+    let name = pg().await.unique_name("known");
+    s.ensure(&name, 1).await.unwrap();
+    let unknown = s.command_sink(&format!("{name}-unknown")).unwrap();
+    assert!(matches!(
+        unknown.send("a", b"x", &[]).await,
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        unknown.send_to_partition(0, "a", b"x", &[]).await,
+        Err(StorageError::Config(_))
+    ));
+    let sink = s.command_sink(&name).unwrap();
+    assert!(matches!(
+        sink.send_to_partition(1, "a", b"x", &[]).await,
+        Err(StorageError::Config(_))
+    ));
+    assert!(matches!(
+        sink.send_raw(-1, None, b"x", &[]).await,
+        Err(StorageError::Config(_))
+    ));
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM truso.commands WHERE agent_type IN ($1, $1 || '-unknown')",
+    )
+    .bind(&name)
+    .fetch_one(&admin().await)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[tokio::test]
+async fn oversized_send_stores_nothing() {
+    const LIMIT: usize = 1000;
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_record_bytes: LIMIT,
+        ..pg().await.config()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.max_record_bytes(), LIMIT);
+    let name = pg().await.unique_name("oversized");
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    // Key 1 + payload 990 + header 5 + 5 = 1001 bytes.
+    let payload = vec![b'x'; 990];
+    let header = [("hhhhh", "vvvvv")];
+    assert!(matches!(
+        sink.send("k", &payload, &header).await,
+        Err(StorageError::RecordTooLarge)
+    ));
+    assert!(matches!(
+        sink.send_raw(0, None, &vec![b'x'; LIMIT + 1], &[]).await,
+        Err(StorageError::RecordTooLarge)
+    ));
+    assert!(s.reader().read_commands(&name, 0).await.unwrap().is_empty());
+    // At the limit: stored, at the first offset (the refused sends took none).
+    assert_eq!(
+        sink.send("k", &payload[1..], &header).await.unwrap(),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn read_commands_returns_headers_key_and_timestamp() {
+    const HOSTILE: &str = "it's \"q\"; DROP TABLE t; -- 100% \\ zażółć";
+    let s = storage().await;
+    let name = pg().await.unique_name("read");
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    let sent = [
+        (headers::KIND, "llm_result"),
+        (headers::CODEC, "text"),
+        (headers::CALL_ID, "c-1"),
+        (headers::COMMAND_ID, HOSTILE),
+        ("x-empty", ""),
+        (headers::CODEC, "bytes"),
+    ];
+    let before = now_ms();
+    sink.send_to_partition(0, HOSTILE, b"payload", &sent)
+        .await
+        .unwrap();
+    let after = now_ms();
+
+    let read = s.reader().read_commands(&name, 0).await.unwrap();
+    assert_eq!(read.len(), 1);
+    let c = read[0].as_ref().unwrap();
+    assert_eq!(c.agent_id, HOSTILE);
+    assert_eq!(c.payload, b"payload");
+    assert_eq!((c.partition, c.offset), (0, 0));
+    assert_eq!(c.kind, "llm_result");
+    // The last of two headers of one name wins, as on Kafka.
+    assert_eq!(c.codec, "bytes");
+    assert_eq!(c.call_id.as_deref(), Some("c-1"));
+    assert_eq!(c.command_id.as_deref(), Some(HOSTILE));
+    assert_eq!(c.reason, None);
+    let want: Vec<(String, Vec<u8>)> = sent
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    assert_eq!(c.headers, want);
+    // The database's clock, close to this host's (same machine).
+    assert!(
+        c.timestamp_ms >= before - 1000 && c.timestamp_ms <= after + 1000,
+        "{before} <= {} <= {after}",
+        c.timestamp_ms
+    );
+    // Stable: read again, the same.
+    let again = s.reader().read_commands(&name, 0).await.unwrap();
+    assert_eq!(again[0].as_ref().unwrap(), c);
+}
+
+#[tokio::test]
+async fn keyless_record_reads_back_as_dead() {
+    let s = storage().await;
+    let name = pg().await.unique_name("keyless");
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    let raw: [(&str, &[u8]); 1] = [("x-h", b"\xff")];
+    sink.send_raw(0, None, b"no key", &raw).await.unwrap();
+    sink.send_raw(0, Some(b"\xff\xfe"), b"bad key", &[])
+        .await
+        .unwrap();
+    sink.send_raw(0, Some(b"a"), b"bad header", &[(headers::KIND, b"\xff")])
+        .await
+        .unwrap();
+    sink.send_raw(0, Some(b"a"), b"fine", &raw).await.unwrap();
+
+    let read = s.reader().read_commands(&name, 0).await.unwrap();
+    assert_eq!(read.len(), 4);
+    let dead = |i: usize| read[i].as_ref().unwrap_err();
+    assert_eq!(dead(0).reason, DeadReason::NoKey);
+    assert_eq!(dead(0).key, None);
+    assert_eq!(dead(0).payload, b"no key");
+    assert_eq!(dead(0).headers, [("x-h".to_owned(), b"\xff".to_vec())]);
+    assert_eq!((dead(0).partition, dead(0).offset), (0, 0));
+    assert_eq!(dead(1).reason, DeadReason::BadKey);
+    assert_eq!(dead(1).key.as_deref(), Some(&b"\xff\xfe"[..]));
+    assert_eq!(dead(2).reason, DeadReason::BadHeader);
+    assert_eq!(dead(2).offset, 2);
+    // A header that is not UTF-8 but not `truso-*` is fine.
+    let fine = read[3].as_ref().unwrap();
+    assert_eq!(fine.agent_id, "a");
+    assert_eq!(fine.headers, [("x-h".to_owned(), b"\xff".to_vec())]);
+}
+
+#[tokio::test]
+async fn send_notifies_the_commands_channel() {
+    let s = storage().await;
+    let name = pg().await.unique_name("notify");
+    s.ensure(&name, 3).await.unwrap();
+    let mut listener = PgListener::connect(pg().await.url()).await.unwrap();
+    listener.listen(COMMANDS_CHANNEL).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    sink.send_to_partition(2, "a", b"x", &[]).await.unwrap();
+    let want = format!("{name}:2");
+    timeout(WAIT, async {
+        loop {
+            let n = listener.recv().await.unwrap();
+            // Other tests send concurrently on the same channel.
+            if n.payload() == want {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("no notification on truso_commands");
+}
+
+#[tokio::test]
+async fn owner_round_trips() {
+    let name = pg().await.unique_name("owners");
+    let s = storage().await;
+    s.ensure(&name, 2).await.unwrap();
+    let owner = |node: &str, since_ms| Owner {
+        node_id: node.into(),
+        address: format!("{node}:7000"),
+        since_ms,
+    };
+    let owners = s.owners();
+    owners.publish(&name, 0, &owner("a", 1)).await.unwrap();
+    owners.publish(&name, 1, &owner("b", 2)).await.unwrap();
+    owners.publish(&name, 0, &owner("c", 3)).await.unwrap();
+    for map in [owners, storage().await.owners()] {
+        let loaded = map.load().await.unwrap();
+        assert_eq!(loaded.get(&(name.clone(), 0)), Some(&owner("c", 3)));
+        assert_eq!(loaded.get(&(name.clone(), 1)), Some(&owner("b", 2)));
+        assert_eq!(loaded.keys().filter(|(t, _)| *t == name).count(), 2);
+    }
+}
+
+/// Inserts an output row as a writer would.
+async fn insert_output(db: &PgPool, name: &str, partition: i32, offset: i64, seq: i64) {
+    sqlx::query(
+        r#"INSERT INTO truso.outputs (agent_type, partition, "offset", agent_id, seq, codec, payload)
+           VALUES ($1, $2, $3, 'agent', $4, 'json', $5)"#,
+    )
+    .bind(name)
+    .bind(partition)
+    .bind(offset)
+    .bind(seq)
+    .bind(format!("out-{partition}-{offset}").into_bytes())
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outputs_source_starts_from_the_first_output() {
+    let s = storage().await;
+    let name = pg().await.unique_name("outputs");
+    s.ensure(&name, 2).await.unwrap();
+    let db = admin().await;
+    for offset in 0..3 {
+        insert_output(&db, &name, 0, offset, offset + 1).await;
+    }
+    insert_output(&db, &name, 1, 0, 7).await;
+
+    let mut source = s.outputs(&name).await.unwrap();
+    let mut got: Vec<OutputMessage> = Vec::new();
+    for _ in 0..4 {
+        got.push(timeout(WAIT, source.next()).await.unwrap().unwrap());
+    }
+    let of = |p: i32| -> Vec<(i64, u64)> {
+        got.iter()
+            .filter(|m| m.partition == p)
+            .map(|m| (m.offset, m.seq))
+            .collect()
+    };
+    assert_eq!(of(0), [(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(of(1), [(0, 7)]);
+    assert_eq!(got[0].agent_id, "agent");
+    assert_eq!(got[0].codec, "json");
+    let first = got.iter().find(|m| m.partition == 0).unwrap();
+    assert_eq!(first.payload, b"out-0-0");
+
+    // A later output, with a notification, arrives; nothing is repeated.
+    insert_output(&db, &name, 1, 1, 8).await;
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(OUTPUTS_CHANNEL)
+        .bind(format!("{name}:1"))
+        .execute(&db)
+        .await
+        .unwrap();
+    let next = timeout(WAIT, source.next()).await.unwrap().unwrap();
+    assert_eq!((next.partition, next.offset, next.seq), (1, 1, 8));
+
+    // Another source starts from the first output again.
+    let mut again = s.outputs(&name).await.unwrap();
+    let first_again = timeout(WAIT, again.next()).await.unwrap().unwrap();
+    assert_eq!(first_again.offset, 0);
+    assert!(matches!(
+        s.outputs("never-set-up").await.map(|_| ()),
+        Err(StorageError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn reader_reads_rows_a_writer_stored() {
+    let s = storage().await;
+    let name = pg().await.unique_name("reader");
+    s.ensure(&name, 2).await.unwrap();
+    let r = s.reader();
+    assert_eq!(r.offsets(&name, 1).await.unwrap(), (0, 0));
+    assert_eq!(r.committed_offsets(&name, 2).await.unwrap(), [None, None]);
+    assert!(r.read_partition(&name, 1, 0).await.unwrap().is_empty());
+    assert!(r.read_dead(&name).await.unwrap().is_empty());
+    assert!(matches!(
+        r.read_dead("never-set-up").await,
+        Err(StorageError::Config(_))
+    ));
+
+    let db = admin().await;
+    let envs: Vec<Envelope> = (1..=2)
+        .map(|seq| Envelope {
+            schema_version: 1,
+            agent_id: "agent".into(),
+            seq,
+            kind: Kind::Event as i32,
+            payload: format!("{{\"n\":{seq}}}").into_bytes(),
+            payload_codec: "json".into(),
+            ..Default::default()
+        })
+        .collect();
+    for (offset, env) in envs.iter().enumerate() {
+        sqlx::query(
+            r#"INSERT INTO truso.journal (agent_type, partition, "offset", agent_id, envelope)
+               VALUES ($1, 1, $2, 'agent', $3)"#,
+        )
+        .bind(&name)
+        .bind(i64::try_from(offset).unwrap())
+        .bind(env.encode_to_vec())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE truso.partitions SET journal_next = 2, committed = 5 \
+         WHERE agent_type = $1 AND partition = 1",
+    )
+    .bind(&name)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO truso.dead (agent_type, partition, dead_offset, source_offset, key, \
+         payload, header_names, header_values, reason, truncated) \
+         VALUES ($1, 1, 0, 4, 'k', '', ARRAY['x-h'], ARRAY['v'::bytea], 'too_large', 9)",
+    )
+    .bind(&name)
+    .execute(&db)
+    .await
+    .unwrap();
+    insert_output(&db, &name, 1, 0, 1).await;
+
+    assert_eq!(r.offsets(&name, 1).await.unwrap(), (0, 2));
+    assert_eq!(
+        r.committed_offsets(&name, 2).await.unwrap(),
+        [None, Some(5)]
+    );
+    let journal = r.read_partition(&name, 1, 0).await.unwrap();
+    assert_eq!(journal, [(0, envs[0].clone()), (1, envs[1].clone())]);
+    assert_eq!(r.read_partition(&name, 1, 1).await.unwrap().len(), 1);
+    assert!(r.read_partition(&name, 1, -1).await.is_err());
+    let outputs = r.read_outputs(&name, 1).await.unwrap();
+    assert_eq!((outputs.len(), outputs[0].seq), (1, 1));
+
+    let dead = r.read_dead(&name).await.unwrap();
+    assert_eq!(dead.len(), 1);
+    let d = &dead[0];
+    assert_eq!((d.partition, d.offset), (1, 4));
+    assert_eq!(d.reason, DeadReason::TooLarge);
+    assert_eq!(d.truncated, Some(9));
+    assert_eq!(d.key.as_deref(), Some(&b"k"[..]));
+    let source = format!("{}:1:4", truso_storage::commands_store(&name));
+    let want: Vec<(String, Vec<u8>)> = vec![
+        ("x-h".into(), b"v".to_vec()),
+        (headers::DEAD_REASON.into(), b"too_large".to_vec()),
+        (headers::DEAD_SOURCE.into(), source.into_bytes()),
+        (headers::DEAD_TRUNCATED.into(), b"9".to_vec()),
+    ];
+    assert_eq!(d.headers, want);
+}
+
+#[tokio::test]
+async fn commands_is_not_implemented_yet() {
+    let s = storage().await;
+    assert!(matches!(
+        s.commands("any").await.map(|_| ()),
+        Err(StorageError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn debug_and_errors_hide_the_password() {
+    const MARKER: &str = "Marker-Pa55word-7f3a";
+    // Port 1: nothing listens, so the connection is refused.
+    let cfg = PostgresConfig {
+        liveness_timeout: Duration::from_secs(1),
+        ..PostgresConfig::new(format!("postgres://truso:{MARKER}@127.0.0.1:1/truso"))
+    };
+    let err = match PostgresStorage::connect(cfg.clone()).await {
+        Ok(_) => panic!("connected to a refused port"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, StorageError::Fatal(_)), "{err:?}");
+    for text in [
+        err.to_string(),
+        format!("{err:?}"),
+        format!("{cfg:?}"),
+        format!("{cfg:#?}"),
+    ] {
+        assert!(!text.contains(MARKER), "password shown: {text}");
+        assert!(!text.contains("127.0.0.1:1"), "URL shown: {text}");
+    }
+    // An unparseable URL holding the marker: refused without echoing it.
+    let bad = PostgresConfig::new(format!("postgres://truso:{MARKER}@[bad/truso"));
+    let err = match PostgresStorage::connect(bad).await {
+        Ok(_) => panic!("connected with a bad URL"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, StorageError::Config(_)), "{err:?}");
+    assert!(!format!("{err} {err:?}").contains(MARKER));
+}
