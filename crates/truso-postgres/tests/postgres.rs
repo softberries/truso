@@ -1735,9 +1735,80 @@ impl Driven {
     }
 }
 
+/// A writer whose commit is `Fenced` (another node opened its partition,
+/// here by the same epoch bump `open_partition` runs) makes its source
+/// yield `Revoked` of that partition alone; the partition is then assigned
+/// to the source again, and the writer opened then is the one holder that
+/// commits. The other partition's writer is not disturbed.
+#[tokio::test]
+async fn fenced_commit_revokes_the_partition_and_it_ends_with_one_committing_holder() {
+    let name = pg().await.unique_name("fencedrevoke");
+    let s = PostgresStorage::connect(fast(Duration::from_secs(2)).await)
+        .await
+        .unwrap();
+    s.ensure(&name, 2).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(
+        source.as_ref(),
+        &mut BTreeSet::new(),
+        &BTreeSet::from([0, 1]),
+    )
+    .await;
+    let kept = source.open_partition(0).await.unwrap();
+    let old = source.open_partition(1).await.unwrap();
+    for w in [&kept, &old] {
+        w.begin().unwrap();
+        w.commit(0).await.unwrap();
+    }
+
+    // Another owner opens partition 1.
+    let db = admin().await;
+    sqlx::query(
+        "UPDATE truso.partitions SET epoch = epoch + 1 WHERE agent_type = $1 AND partition = 1",
+    )
+    .bind(&name)
+    .execute(&db)
+    .await
+    .unwrap();
+    old.begin().unwrap();
+    let r = old.commit(0).await;
+    assert!(matches!(r, Err(StorageError::Fenced)), "{r:?}");
+
+    let e = timeout(WAIT, source.next())
+        .await
+        .expect("no event after a fenced commit")
+        .unwrap();
+    assert_eq!(e, ConsumerEvent::Revoked(vec![1]));
+    drop(old);
+    let e = timeout(WAIT, source.next())
+        .await
+        .expect("partition 1 not assigned again")
+        .unwrap();
+    assert_eq!(e, ConsumerEvent::Assigned(vec![1]));
+    let new = source.open_partition(1).await.unwrap();
+    new.begin().unwrap();
+    new.commit(0).await.unwrap();
+    kept.begin().unwrap();
+    kept.commit(0).await.unwrap();
+    let holders: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT member_id::text FROM truso.claims WHERE agent_type = $1 ORDER BY partition",
+    )
+    .bind(&name)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(
+        holders.len() == 2 && holders[0].is_some() && holders[0] == holders[1],
+        "claims: {holders:?}"
+    );
+}
+
 /// Two sources started together, each opening a writer on `Assigned`, 50
 /// times: in the end every partition has exactly one holder, and its writer
-/// commits (is not fenced).
+/// commits (is not fenced). Whether a writer is fenced in a round depends on
+/// timing; that a fenced writer's partition is revoked is tested
+/// deterministically by
+/// `fenced_commit_revokes_the_partition_and_it_ends_with_one_committing_holder`.
 #[tokio::test]
 async fn sources_started_together_end_with_one_committing_holder_per_partition() {
     const PARTITIONS: i32 = 4;
@@ -1796,8 +1867,6 @@ async fn sources_started_together_end_with_one_committing_holder_per_partition()
         }
         fenced += x.fenced + y.fenced;
     }
-    // The case under test happened: a writer opened late was fenced.
-    assert!(fenced > 0, "no writer was ever fenced");
     eprintln!("writers fenced at their first commit: {fenced}");
 }
 
