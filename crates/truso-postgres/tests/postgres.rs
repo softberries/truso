@@ -33,9 +33,21 @@ async fn pg() -> &'static PostgresFixture {
     PG.get_or_init(PostgresFixture::start).await
 }
 
+/// Connections of each storage pool a test opens: the tests run at once
+/// against one server (`max_connections` 100), and none depends on more.
+const POOL_CONNECTIONS: u32 = 2;
+
+/// The fixture's configuration, with a pool of [`POOL_CONNECTIONS`].
+async fn config() -> PostgresConfig {
+    PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        ..pg().await.config()
+    }
+}
+
 /// A storage instance on the shared server, default schema.
 async fn storage() -> PostgresStorage {
-    PostgresStorage::connect(pg().await.config()).await.unwrap()
+    PostgresStorage::connect(config().await).await.unwrap()
 }
 
 /// A pool of the test's own, for statements the backend does not offer.
@@ -69,7 +81,7 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
     for _ in 0..8 {
         let cfg = PostgresConfig {
             schema: schema.clone(),
-            ..p.config()
+            ..config().await
         };
         let name = name.clone();
         tasks.push(tokio::spawn(async move {
@@ -123,7 +135,7 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
     assert_eq!(count("claims").await, 4);
     let s = PostgresStorage::connect(PostgresConfig {
         schema: schema.clone(),
-        ..p.config()
+        ..config().await
     })
     .await
     .unwrap();
@@ -146,7 +158,7 @@ async fn ensure_on_an_existing_schema_blocks_no_writer() {
     let schema = p.unique_name("nolock");
     let cfg = PostgresConfig {
         schema: schema.clone(),
-        ..p.config()
+        ..config().await
     };
     let s = PostgresStorage::connect(cfg.clone()).await.unwrap();
     s.ensure(&p.unique_name("t"), 2).await.unwrap();
@@ -249,7 +261,7 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
     let cfg = PostgresConfig {
         schema: schema.clone(),
         liveness_timeout: Duration::from_secs(1),
-        ..p.config()
+        ..config().await
     };
     let s = PostgresStorage::connect(cfg).await.unwrap();
     s.ensure(&p.unique_name("t"), 1).await.unwrap();
@@ -277,7 +289,7 @@ async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
     let schema = p.unique_name("version");
     let s = PostgresStorage::connect(PostgresConfig {
         schema: schema.clone(),
-        ..p.config()
+        ..config().await
     })
     .await
     .unwrap();
@@ -344,7 +356,7 @@ async fn schema_name_with_a_quote_is_rejected() {
     for schema in ["tru\"so", "truso\"; DROP SCHEMA truso; --", "Truso", ""] {
         let cfg = PostgresConfig {
             schema: schema.into(),
-            ..pg().await.config()
+            ..config().await
         };
         let res = PostgresStorage::connect(cfg).await;
         assert!(
@@ -439,7 +451,7 @@ async fn oversized_send_stores_nothing() {
     const LIMIT: usize = 1000;
     let s = PostgresStorage::connect(PostgresConfig {
         max_record_bytes: LIMIT,
-        ..pg().await.config()
+        ..config().await
     })
     .await
     .unwrap();
@@ -1211,7 +1223,7 @@ async fn fast(liveness: Duration) -> PostgresConfig {
     PostgresConfig {
         liveness_timeout: liveness,
         heartbeat_interval: Duration::from_millis(100),
-        ..pg().await.config()
+        ..config().await
     }
 }
 
@@ -1344,7 +1356,7 @@ async fn delivery_survives_a_dropped_listener_connection() {
     let name = pg().await.unique_name("listener");
     let slow = PostgresConfig {
         poll_interval: Duration::from_secs(60),
-        ..pg().await.config()
+        ..config().await
     };
     let s = PostgresStorage::connect(slow).await.unwrap();
     s.ensure(&name, 1).await.unwrap();
@@ -1390,7 +1402,7 @@ async fn delivery_survives_a_dropped_listener_connection() {
         member_count(&db, &name).await == 0
     })
     .await;
-    let polling = PostgresStorage::connect(pg().await.config()).await.unwrap();
+    let polling = PostgresStorage::connect(config().await).await.unwrap();
     let source = polling.commands(&name).await.unwrap();
     wait_owned(source.as_ref(), &mut BTreeSet::new(), &[0].into()).await;
     let _w = source.open_partition(0).await.unwrap();
@@ -1574,7 +1586,7 @@ async fn a_session_stalled_before_sync_cannot_hold_the_partition_past_the_livene
     let name = pg().await.unique_name("stalled");
     let s = PostgresStorage::connect(PostgresConfig {
         liveness_timeout: LIVENESS,
-        ..pg().await.config()
+        ..config().await
     })
     .await
     .unwrap();
@@ -1646,7 +1658,7 @@ async fn next_calls_do_not_heartbeat() {
     let name = pg().await.unique_name("beats");
     let s = PostgresStorage::connect(PostgresConfig {
         heartbeat_interval: Duration::from_secs(60),
-        ..pg().await.config()
+        ..config().await
     })
     .await
     .unwrap();
@@ -2114,9 +2126,12 @@ async fn reads_longer_than_a_batch_are_paged() {
         "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable",
         proxy.port
     );
-    let s = PostgresStorage::connect(PostgresConfig::new(url))
-        .await
-        .unwrap();
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        ..PostgresConfig::new(url)
+    })
+    .await
+    .unwrap();
     let name = pg.unique_name("paged");
     s.ensure(&name, 2).await.unwrap();
 
