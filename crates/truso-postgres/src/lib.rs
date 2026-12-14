@@ -137,32 +137,34 @@ impl PostgresStorage {
     /// if no connection can be opened within `cfg.liveness_timeout`. No
     /// error names the URL.
     pub async fn connect(cfg: PostgresConfig) -> Result<PostgresStorage, StorageError> {
-        let stmts = Statements::new(&cfg.schema)?;
-        cfg.validate()?;
-        if cfg.max_connections == 0 {
-            return Err(StorageError::Config(
-                "max_connections must be positive".into(),
-            ));
-        }
-        // The parse error is not passed on: the URL is never echoed.
-        let options: PgConnectOptions = cfg
-            .url
-            .parse()
-            .map_err(|_| StorageError::Config("the database URL is not valid".into()))?;
-        let options = options.application_name(APPLICATION_NAME).options([
-            (
-                "statement_timeout",
-                STATEMENT_TIMEOUT.min(cfg.liveness_timeout).as_millis(),
-            ),
-            ("transaction_timeout", cfg.liveness_timeout.as_millis()),
-        ]);
-        let pool = PgPoolOptions::new()
-            .max_connections(cfg.max_connections)
-            .acquire_timeout(cfg.liveness_timeout)
+        let (pool_options, options, stmts) = pool_options(&cfg)?;
+        let pool = pool_options
             .connect_with(options)
             .await
             .map_err(connect_error)?;
-        Ok(PostgresStorage {
+        Ok(PostgresStorage::with_pool(pool, stmts, &cfg))
+    }
+
+    /// As [`PostgresStorage::connect`], but opens no connection now: the
+    /// first operation that needs one does, and fails then if the server
+    /// cannot be reached or is older than PostgreSQL 17. For callers that
+    /// cannot wait here, such as test fixtures handing out storage
+    /// instances synchronously. Fails at once, as `connect` does, on an
+    /// invalid configuration.
+    ///
+    /// # Panics
+    ///
+    /// If called outside a Tokio runtime: the pool spawns its maintenance
+    /// task here.
+    pub fn connect_lazy(cfg: PostgresConfig) -> Result<PostgresStorage, StorageError> {
+        let (pool_options, options, stmts) = pool_options(&cfg)?;
+        let pool = pool_options.connect_lazy_with(options);
+        Ok(PostgresStorage::with_pool(pool, stmts, &cfg))
+    }
+
+    /// The storage of `pool` and the schema's `stmts`, configured by `cfg`.
+    fn with_pool(pool: PgPool, stmts: Statements, cfg: &PostgresConfig) -> PostgresStorage {
+        PostgresStorage {
             db: Arc::new(Db {
                 pool,
                 stmts,
@@ -172,8 +174,39 @@ impl PostgresStorage {
                 max_poll_gap: cfg.max_poll_gap,
                 poll_interval: cfg.poll_interval,
             }),
-        })
+        }
     }
+}
+
+/// The pool settings, the per-connection settings (see
+/// [`PostgresStorage::connect`]) and the statements of `cfg`, after checking
+/// it. No error names the URL.
+fn pool_options(
+    cfg: &PostgresConfig,
+) -> Result<(PgPoolOptions, PgConnectOptions, Statements), StorageError> {
+    let stmts = Statements::new(&cfg.schema)?;
+    cfg.validate()?;
+    if cfg.max_connections == 0 {
+        return Err(StorageError::Config(
+            "max_connections must be positive".into(),
+        ));
+    }
+    // The parse error is not passed on: the URL is never echoed.
+    let options: PgConnectOptions = cfg
+        .url
+        .parse()
+        .map_err(|_| StorageError::Config("the database URL is not valid".into()))?;
+    let options = options.application_name(APPLICATION_NAME).options([
+        (
+            "statement_timeout",
+            STATEMENT_TIMEOUT.min(cfg.liveness_timeout).as_millis(),
+        ),
+        ("transaction_timeout", cfg.liveness_timeout.as_millis()),
+    ]);
+    let pool_options = PgPoolOptions::new()
+        .max_connections(cfg.max_connections)
+        .acquire_timeout(cfg.liveness_timeout);
+    Ok((pool_options, options, stmts))
 }
 
 /// SQLSTATE `undefined_object`: at connect, a startup parameter the server
@@ -268,5 +301,57 @@ impl Storage for PostgresStorage {
     /// [`PostgresConfig::max_record_bytes`].
     fn max_record_bytes(&self) -> usize {
         self.db.max_record_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configuration of a server nothing listens on, with a short
+    /// liveness timeout, so a connection attempt fails quickly.
+    fn unreachable() -> PostgresConfig {
+        PostgresConfig {
+            liveness_timeout: Duration::from_millis(500),
+            ..PostgresConfig::new("postgres://u:hunter2@127.0.0.1:1/db")
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_lazy_opens_no_connection_until_used() {
+        let storage = PostgresStorage::connect_lazy(unreachable()).expect("no connection yet");
+        match storage.partition_count("t").await {
+            Err(StorageError::Fatal(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
+            other => panic!("expected a Fatal error at first use, got {other:?}"),
+        }
+        assert!(matches!(
+            PostgresStorage::connect(unreachable()).await,
+            Err(StorageError::Fatal(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_lazy_checks_the_configuration_at_once() {
+        for cfg in [
+            PostgresConfig {
+                schema: "Bad-Schema".into(),
+                ..unreachable()
+            },
+            PostgresConfig {
+                liveness_timeout: Duration::ZERO,
+                ..unreachable()
+            },
+            PostgresConfig {
+                max_connections: 0,
+                ..unreachable()
+            },
+            PostgresConfig::new("postgres://u:hunter2@h:port/db"),
+        ] {
+            match PostgresStorage::connect_lazy(cfg) {
+                Err(StorageError::Config(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
+                Err(e) => panic!("expected a Config error, got {e:?}"),
+                Ok(_) => panic!("expected a Config error"),
+            }
+        }
     }
 }

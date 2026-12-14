@@ -1,11 +1,13 @@
 //! Runs the echo-LLM agent on a Truso node, with a fake LLM, until Ctrl-C.
 //!
-//! Reads the Kafka connection from `TRUSO_KAFKA_BOOTSTRAP`, the partition
-//! count from `TRUSO_PARTITIONS` (required) and an optional agent type name
-//! from `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, `redb`, or `rocksdb` if
-//! built with that feature) and `TRUSO_STATE_DIR` choose the local state
-//! store; without `TRUSO_STORE` the library default applies: redb with a
-//! state directory, memory without.
+//! Reads the storage from `TRUSO_STORAGE` (`kafka`, the default, reached
+//! through `TRUSO_KAFKA_BOOTSTRAP`; or `postgres`, through
+//! `TRUSO_POSTGRES_URL`; see `truso-backends`), the partition count from
+//! `TRUSO_PARTITIONS` (required) and an optional agent type name from
+//! `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, `redb`, or `rocksdb` if built
+//! with that feature) and `TRUSO_STATE_DIR` choose the local state store;
+//! without `TRUSO_STORE` the library default applies: redb with a state
+//! directory, memory without.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +17,6 @@ use clap::Parser;
 use echo_llm::EchoLlm;
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
-use truso_kafka::KafkaStorage;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the echo-LLM agent with a fake LLM until Ctrl-C.
@@ -54,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
         opts = opts.name(name);
     }
     let mut builder = Node::builder()
-        .storage(Arc::new(KafkaStorage::from_env()?))
+        .storage(truso_backends::from_env().await?)
         .llm(Arc::new(FakeLlm::new()))
         .register::<EchoLlm>(opts);
     if let Some(store) = args.store {

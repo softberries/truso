@@ -27,7 +27,8 @@
 //! - Liveness is librdkafka's: a background thread heartbeats, and the
 //!   member leaves the group when [`CommandSource::next`] has not been
 //!   called for `max.poll.interval.ms` (default 300 s), or the broker drops
-//!   it when heartbeats stop for `session.timeout.ms` (default 45 s).
+//!   it when heartbeats stop for `session.timeout.ms` (default 45 s;
+//!   [`KafkaConfig::from_env`] sets it from `TRUSO_LIVENESS_TIMEOUT_MS`).
 //! - `begin` and the appends only change client state and queue records
 //!   (`send_result` does not wait for room in the queue); the records are
 //!   sent in the background and awaited in `commit`. With the broker

@@ -73,15 +73,21 @@ impl PostgresConfig {
     /// [`LIVENESS_TIMEOUT`], must be positive); every other setting is at
     /// its default.
     pub fn from_env() -> Result<Self, StorageError> {
-        let url = match std::env::var(URL_ENV) {
-            Ok(v) if !v.trim().is_empty() => v,
+        Self::from_vars(|key| std::env::var(key).ok())
+    }
+
+    /// As [`PostgresConfig::from_env`], with the variables read through
+    /// `var` instead of the process environment.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, StorageError> {
+        let url = match var(URL_ENV) {
+            Some(v) if !v.trim().is_empty() => v,
             _ => return Err(StorageError::Config(format!("{URL_ENV} is not set"))),
         };
         let mut cfg = PostgresConfig::new(url);
-        if let Ok(schema) = std::env::var(SCHEMA_ENV) {
+        if let Some(schema) = var(SCHEMA_ENV) {
             cfg.schema = schema;
         }
-        if let Ok(ms) = std::env::var(LIVENESS_ENV) {
+        if let Some(ms) = var(LIVENESS_ENV) {
             let ms: u64 = ms.trim().parse().map_err(|_| {
                 StorageError::Config(format!("{LIVENESS_ENV}={ms}: expected milliseconds"))
             })?;
@@ -167,6 +173,53 @@ mod tests {
                 matches!(cfg.validate(), Err(StorageError::Config(_))),
                 "{cfg:?}"
             );
+        }
+    }
+
+    /// A lookup of the given variables only.
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |key| {
+            set.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn from_vars_reads_url_schema_and_liveness_timeout() {
+        let cfg = PostgresConfig::from_vars(vars(&[
+            ("TRUSO_POSTGRES_URL", "postgres://h/db"),
+            ("TRUSO_POSTGRES_SCHEMA", "other"),
+            ("TRUSO_LIVENESS_TIMEOUT_MS", "2500"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.url, "postgres://h/db");
+        assert_eq!(cfg.schema, "other");
+        assert_eq!(cfg.liveness_timeout, Duration::from_millis(2500));
+        let cfg =
+            PostgresConfig::from_vars(vars(&[("TRUSO_POSTGRES_URL", "postgres://h/db")])).unwrap();
+        assert_eq!(cfg, PostgresConfig::new("postgres://h/db"));
+    }
+
+    #[test]
+    fn zero_or_unparsable_liveness_timeout_is_a_config_error() {
+        for value in ["0", "", "ten", "-1"] {
+            let r = PostgresConfig::from_vars(vars(&[
+                ("TRUSO_POSTGRES_URL", "postgres://u:hunter2@h/db"),
+                ("TRUSO_LIVENESS_TIMEOUT_MS", value),
+            ]));
+            match r {
+                Err(StorageError::Config(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
+                other => panic!("{value}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_url_is_a_config_error_naming_the_variable() {
+        match PostgresConfig::from_vars(vars(&[])) {
+            Err(StorageError::Config(msg)) => assert!(msg.contains("TRUSO_POSTGRES_URL"), "{msg}"),
+            other => panic!("{other:?}"),
         }
     }
 

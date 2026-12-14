@@ -19,8 +19,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+truso-backends = { version = "0.0.0", path = "../truso-backends" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
-truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]

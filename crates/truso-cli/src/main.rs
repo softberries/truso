@@ -5,13 +5,19 @@
 //! - `truso journal <type> <agent-id>` prints one agent's journal.
 //! - `truso dead <type>` prints the records the node dead-lettered.
 //!
-//! Storage is chosen by `--storage` or `TRUSO_STORAGE`: `kafka`, the default
-//! and only value, reached through `--bootstrap` or `TRUSO_KAFKA_BOOTSTRAP`.
+//! Storage is chosen by `--storage` or `TRUSO_STORAGE` (through
+//! `truso-backends`): `kafka`, the default, reached through `--bootstrap` or
+//! `TRUSO_KAFKA_BOOTSTRAP`; or `postgres`, reached through `--postgres-url`
+//! or `TRUSO_POSTGRES_URL`, in the schema `--postgres-schema` or
+//! `TRUSO_POSTGRES_SCHEMA` (default `truso`). Each option sets only its own
+//! backend's setting; `TRUSO_LIVENESS_TIMEOUT_MS` is read as the backends
+//! read it.
 //!
 //! Human-readable results go to stdout, errors to stderr. Exit codes: 0 on
 //! success, 1 on a runtime failure (storage unreachable, unknown agent type),
-//! 2 on a usage error (bad arguments, unknown storage, no bootstrap address,
-//! invalid JSON).
+//! 2 on a usage error (bad arguments, unknown storage, a missing or invalid
+//! storage setting such as no bootstrap address or database URL, invalid
+//! JSON). No message names the database URL.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -24,27 +30,42 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_core::{Envelope, Kind};
-use truso_kafka::{KafkaConfig, KafkaStorage};
-use truso_storage::{DeadRecord, OutputMessage, Owner, Storage, headers, partition_for};
+use truso_storage::{
+    DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
+};
 
-/// The only accepted value of `--storage` / `TRUSO_STORAGE`, and its default.
-const KAFKA: &str = "kafka";
+/// Variable naming the storage backend (`--storage`).
+const STORAGE_ENV: &str = "TRUSO_STORAGE";
+/// Variable holding the Kafka bootstrap servers (`--bootstrap`).
+const KAFKA_BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
+/// Variable holding the PostgreSQL database URL (`--postgres-url`).
+const POSTGRES_URL_ENV: &str = "TRUSO_POSTGRES_URL";
+/// Variable holding the PostgreSQL schema (`--postgres-schema`).
+const POSTGRES_SCHEMA_ENV: &str = "TRUSO_POSTGRES_SCHEMA";
 
 /// Poke at a locally running Truso node: send commands, follow outputs, print journals.
 #[derive(Parser)]
 #[command(name = "truso", version)]
 struct Cli {
-    /// Storage backend: `kafka` (the default and only value).
-    #[arg(long, global = true, value_name = "BACKEND", env = "TRUSO_STORAGE")]
+    /// Storage backend: `kafka` (the default) or `postgres`.
+    #[arg(long, global = true, value_name = "BACKEND", env = STORAGE_ENV)]
     storage: Option<String>,
-    /// Kafka bootstrap servers, `host:port[,host:port...]`.
+    /// Kafka bootstrap servers, `host:port[,host:port...]` (backend `kafka`).
+    #[arg(long, global = true, value_name = "HOST:PORT", env = KAFKA_BOOTSTRAP_ENV)]
+    bootstrap: Option<String>,
+    /// PostgreSQL connection URL (backend `postgres`). Prefer the variable:
+    /// a password given as an option is visible to other local users.
     #[arg(
         long,
         global = true,
-        value_name = "HOST:PORT",
-        env = "TRUSO_KAFKA_BOOTSTRAP"
+        value_name = "URL",
+        env = POSTGRES_URL_ENV,
+        hide_env_values = true
     )]
-    bootstrap: Option<String>,
+    postgres_url: Option<String>,
+    /// PostgreSQL schema holding Truso's tables (backend `postgres`); default `truso`.
+    #[arg(long, global = true, value_name = "SCHEMA", env = POSTGRES_SCHEMA_ENV)]
+    postgres_schema: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -141,32 +162,29 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-/// The storage `--storage` / `TRUSO_STORAGE` selects, unset meaning Kafka.
-fn storage(cli: &Cli) -> anyhow::Result<Arc<dyn Storage>> {
-    match cli.storage.as_deref() {
-        None | Some(KAFKA) => {}
-        Some(other) => {
-            return Err(Usage(format!(
-                "unknown storage `{other}` (--storage or TRUSO_STORAGE): expected `{KAFKA}`"
-            ))
-            .into());
-        }
-    }
-    let bootstrap = cli
-        .bootstrap
-        .clone()
-        .filter(|b| !b.trim().is_empty())
-        .ok_or_else(|| {
-            Usage("no Kafka bootstrap address: pass --bootstrap <host:port> or set TRUSO_KAFKA_BOOTSTRAP".into())
-        })?;
-    Ok(Arc::new(KafkaStorage::new(KafkaConfig {
-        bootstrap_servers: bootstrap,
-        overrides: Vec::new(),
-    })))
+/// The storage `--storage` / `TRUSO_STORAGE` selects (unset: Kafka), from
+/// `truso-backends`, with each backend option standing in for its own
+/// variable; a missing or invalid setting is a usage error.
+async fn storage(cli: &Cli) -> anyhow::Result<Arc<dyn Storage>> {
+    let var = |key: &str| match key {
+        STORAGE_ENV => cli.storage.clone(),
+        KAFKA_BOOTSTRAP_ENV => cli.bootstrap.clone(),
+        POSTGRES_URL_ENV => cli.postgres_url.clone(),
+        POSTGRES_SCHEMA_ENV => cli.postgres_schema.clone(),
+        other => std::env::var(other).ok(),
+    };
+    truso_backends::from_vars(var).await.map_err(|e| match e {
+        StorageError::Config(msg) => Usage(format!(
+            "{msg} (storage options: --storage, --bootstrap for kafka, \
+             --postgres-url and --postgres-schema for postgres)"
+        ))
+        .into(),
+        other => anyhow::Error::from(other).context("cannot open the storage"),
+    })
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
-    let storage = storage(&cli)?;
+    let storage = storage(&cli).await?;
     let s = storage.as_ref();
     match cli.command {
         Command::Send {

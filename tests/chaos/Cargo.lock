@@ -583,8 +583,8 @@ dependencies = [
  "serde",
  "tokio",
  "tracing-subscriber",
+ "truso-backends",
  "truso-core",
- "truso-kafka",
  "truso-runtime",
 ]
 
@@ -754,9 +754,9 @@ dependencies = [
  "serde",
  "tokio",
  "tracing-subscriber",
+ "truso-backends",
  "truso-core",
  "truso-effects",
- "truso-kafka",
  "truso-runtime",
 ]
 
@@ -3555,9 +3555,9 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing-subscriber",
+ "truso-backends",
  "truso-core",
  "truso-effects",
- "truso-kafka",
  "truso-runtime",
 ]
 
@@ -3670,6 +3670,15 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "truso-backends"
+version = "0.0.0"
+dependencies = [
+ "truso-kafka",
+ "truso-postgres",
+ "truso-storage",
 ]
 
 [[package]]

@@ -1,8 +1,8 @@
 //! Test support for Truso: an in-memory agent harness, the storage fixture
-//! integration tests run on (by `TRUSO_TEST_STORAGE`) and its Kafka
-//! container, a PostgreSQL container, a command client, a journal invariant
-//! checker, node processes for crash tests, a manual clock for nodes and an
-//! HTTP tool server that logs every call.
+//! integration tests run on (by `TRUSO_TEST_STORAGE`: a Kafka or a
+//! PostgreSQL container), a command client, a journal invariant checker,
+//! node processes for crash tests, a manual clock for nodes and an HTTP tool
+//! server that logs every call.
 
 mod checker;
 mod client;

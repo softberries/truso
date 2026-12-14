@@ -5,10 +5,11 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use truso_kafka::KafkaStorage;
+use truso_kafka::{KafkaConfig, KafkaStorage};
+use truso_postgres::{PostgresConfig, PostgresStorage};
 use truso_storage::Storage;
 
-use crate::KafkaFixture;
+use crate::{KafkaFixture, PostgresFixture};
 
 /// Environment variable selecting the backend tests run on.
 const SELECTOR_ENV: &str = "TRUSO_TEST_STORAGE";
@@ -16,22 +17,28 @@ const SELECTOR_ENV: &str = "TRUSO_TEST_STORAGE";
 const NODE_SELECTOR_ENV: &str = "TRUSO_STORAGE";
 /// Environment variable holding a Kafka node's bootstrap servers.
 const KAFKA_BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
+/// Environment variable holding a PostgreSQL node's database URL.
+const POSTGRES_URL_ENV: &str = "TRUSO_POSTGRES_URL";
 
 /// A storage backend tests can run on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// Kafka (or Redpanda, by `TRUSO_TEST_BROKER`), through `truso-kafka`.
     Kafka,
+    /// PostgreSQL (image tag by `TRUSO_TEST_POSTGRES_TAG`), through
+    /// `truso-postgres`.
+    Postgres,
 }
 
 impl Backend {
     /// Every backend, the default ([`Backend::Kafka`]) first.
-    pub const ALL: [Backend; 1] = [Backend::Kafka];
+    pub const ALL: [Backend; 2] = [Backend::Kafka, Backend::Postgres];
 
     /// The backend's name, as `TRUSO_TEST_STORAGE` and `TRUSO_STORAGE` spell it.
     pub fn name(self) -> &'static str {
         match self {
             Backend::Kafka => "kafka",
+            Backend::Postgres => "postgres",
         }
     }
 
@@ -50,6 +57,8 @@ impl fmt::Display for Backend {
 /// The running backend behind a [`StorageFixture`].
 enum Inner {
     Kafka(KafkaFixture),
+    /// Boxed: the container handle is far larger than the Kafka fixture.
+    Postgres(Box<PostgresFixture>),
 }
 
 /// The storage backend of a test binary, chosen by `TRUSO_TEST_STORAGE`.
@@ -62,52 +71,73 @@ pub struct StorageFixture {
 }
 
 impl StorageFixture {
-    /// Starts the backend `TRUSO_TEST_STORAGE` selects: `kafka`, the default
-    /// when it is unset, starts a [`KafkaFixture`].
+    /// Starts the backend `TRUSO_TEST_STORAGE` selects, and only that one:
+    /// `kafka`, the default when it is unset, starts a [`KafkaFixture`];
+    /// `postgres` a [`PostgresFixture`].
     ///
     /// # Panics
     ///
     /// If `TRUSO_TEST_STORAGE` holds another value (the message names the
     /// accepted values), or the backend does not start.
     pub async fn start() -> StorageFixture {
-        match select(std::env::var(SELECTOR_ENV).ok().as_deref()) {
-            Backend::Kafka => StorageFixture {
-                inner: Inner::Kafka(KafkaFixture::start().await),
-            },
-        }
+        let inner = match select(std::env::var(SELECTOR_ENV).ok().as_deref()) {
+            Backend::Kafka => Inner::Kafka(KafkaFixture::start().await),
+            Backend::Postgres => Inner::Postgres(Box::new(PostgresFixture::start().await)),
+        };
+        StorageFixture { inner }
     }
 
     /// The backend tests run on.
     pub fn backend(&self) -> Backend {
         match self.inner {
             Inner::Kafka(_) => Backend::Kafka,
+            Inner::Postgres(_) => Backend::Postgres,
         }
     }
 
     /// A new storage instance on the backend, with its default settings.
     ///
     /// Every call builds a new instance with clients of its own (Kafka: its
-    /// own producers, consumers and owner-map publisher), sharing nothing
+    /// own producers, consumers and owner-map publisher; PostgreSQL: its own
+    /// connection pool, in the default schema `truso`), sharing nothing
     /// with instances returned before. Give each node of a test its own, as
     /// each node process of a real cluster has; clients and readers of one
     /// test may share one.
+    ///
+    /// PostgreSQL's pool connects on first use; an unreachable server fails
+    /// that use, not this call.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime, on PostgreSQL.
     pub fn storage(&self) -> Arc<dyn Storage> {
         match &self.inner {
-            Inner::Kafka(k) => Arc::new(KafkaStorage::new(k.config())),
+            Inner::Kafka(k) => kafka_storage(k.config()),
+            Inner::Postgres(p) => postgres_storage(p.config()),
         }
     }
 
     /// A new storage instance on the backend whose
     /// [`Storage::max_record_bytes`] is `bytes`; a new instance on every
     /// call, as [`StorageFixture::storage`]. Kafka: the clients'
-    /// `message.max.bytes`; the topics keep their limit.
+    /// `message.max.bytes`; the topics keep their limit. PostgreSQL:
+    /// [`PostgresConfig::max_record_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime, on PostgreSQL.
     pub fn storage_with_record_limit(&self, bytes: usize) -> Arc<dyn Storage> {
         match &self.inner {
             Inner::Kafka(k) => {
                 let mut cfg = k.config();
                 cfg.overrides
                     .push(("message.max.bytes".into(), bytes.to_string()));
-                Arc::new(KafkaStorage::new(cfg))
+                kafka_storage(cfg)
+            }
+            Inner::Postgres(p) => {
+                let mut cfg = p.config();
+                cfg.max_record_bytes = bytes;
+                postgres_storage(cfg)
             }
         }
     }
@@ -117,31 +147,45 @@ impl StorageFixture {
     /// `timeout`, so its partitions move sooner than by default; a new
     /// instance on every call, as [`StorageFixture::storage`]. Kafka: the
     /// consumer group's `session.timeout.ms` (the broker's minimum is 6 s).
+    /// PostgreSQL: [`PostgresConfig::liveness_timeout`].
+    ///
+    /// # Panics
+    ///
+    /// On PostgreSQL: outside a Tokio runtime, or if `timeout` is zero.
     pub fn storage_with_liveness_timeout(&self, timeout: Duration) -> Arc<dyn Storage> {
         match &self.inner {
             Inner::Kafka(k) => {
                 let mut cfg = k.config();
                 cfg.overrides
                     .push(("session.timeout.ms".into(), timeout.as_millis().to_string()));
-                Arc::new(KafkaStorage::new(cfg))
+                kafka_storage(cfg)
+            }
+            Inner::Postgres(p) => {
+                let mut cfg = p.config();
+                cfg.liveness_timeout = timeout;
+                postgres_storage(cfg)
             }
         }
     }
 
     /// A name no other call on this fixture returns, valid as an agent type
-    /// name: `<prefix>-<run>-<n>`.
+    /// name: Kafka `<prefix>-<run>-<n>`, PostgreSQL `<prefix>_<run>_<n>`.
     pub fn unique_name(&self, prefix: &str) -> String {
         match &self.inner {
             Inner::Kafka(k) => k.unique_name(prefix),
+            Inner::Postgres(p) => p.unique_name(prefix),
         }
     }
 
     /// The environment a node process needs to reach this backend:
     /// `TRUSO_STORAGE` naming it, and its address (Kafka:
-    /// `TRUSO_KAFKA_BOOTSTRAP`; client overrides are not passed on).
+    /// `TRUSO_KAFKA_BOOTSTRAP`, client overrides are not passed on;
+    /// PostgreSQL: `TRUSO_POSTGRES_URL`, with the container's credentials,
+    /// and the default schema). Do not print the PostgreSQL URL.
     pub fn node_env(&self) -> Vec<(String, String)> {
         match &self.inner {
             Inner::Kafka(k) => kafka_node_env(&k.config().bootstrap_servers),
+            Inner::Postgres(p) => postgres_node_env(p.url()),
         }
     }
 
@@ -149,8 +193,37 @@ impl StorageFixture {
     pub fn kafka(&self) -> Option<&KafkaFixture> {
         match &self.inner {
             Inner::Kafka(k) => Some(k),
+            Inner::Postgres(_) => None,
         }
     }
+
+    /// The PostgreSQL fixture, for tests that need PostgreSQL itself; `None`
+    /// on another backend.
+    pub fn postgres(&self) -> Option<&PostgresFixture> {
+        match &self.inner {
+            Inner::Postgres(p) => Some(p),
+            Inner::Kafka(_) => None,
+        }
+    }
+}
+
+/// A new Kafka storage instance of `cfg`.
+fn kafka_storage(cfg: KafkaConfig) -> Arc<dyn Storage> {
+    Arc::new(KafkaStorage::new(cfg))
+}
+
+/// A new PostgreSQL storage instance of `cfg`, with a pool of its own that
+/// connects on first use ([`PostgresStorage::connect_lazy`]).
+///
+/// # Panics
+///
+/// If `cfg` is invalid (the message does not name the URL), or outside a
+/// Tokio runtime.
+fn postgres_storage(cfg: PostgresConfig) -> Arc<dyn Storage> {
+    Arc::new(
+        PostgresStorage::connect_lazy(cfg)
+            .unwrap_or_else(|e| panic!("PostgreSQL storage settings: {e}")),
+    )
 }
 
 /// Whether a test that needs `backend` must return early: writes
@@ -191,12 +264,20 @@ fn select(value: Option<&str>) -> Backend {
 
 /// The environment a node process needs to reach a Kafka at `bootstrap_servers`.
 pub(crate) fn kafka_node_env(bootstrap_servers: &str) -> Vec<(String, String)> {
+    node_env(Backend::Kafka, KAFKA_BOOTSTRAP_ENV, bootstrap_servers)
+}
+
+/// The environment a node process needs to reach a PostgreSQL at `url`, in
+/// the default schema.
+fn postgres_node_env(url: &str) -> Vec<(String, String)> {
+    node_env(Backend::Postgres, POSTGRES_URL_ENV, url)
+}
+
+/// `TRUSO_STORAGE` naming `backend`, and the variable `address_env` holding `address`.
+fn node_env(backend: Backend, address_env: &str, address: &str) -> Vec<(String, String)> {
     vec![
-        (
-            NODE_SELECTOR_ENV.to_owned(),
-            Backend::Kafka.name().to_owned(),
-        ),
-        (KAFKA_BOOTSTRAP_ENV.to_owned(), bootstrap_servers.to_owned()),
+        (NODE_SELECTOR_ENV.to_owned(), backend.name().to_owned()),
+        (address_env.to_owned(), address.to_owned()),
     ]
 }
 
@@ -222,7 +303,14 @@ mod tests {
             assert_eq!(select(Some(backend.name())), backend);
             assert_eq!(Backend::from_name(backend.name()), Some(backend));
         }
-        assert_eq!(Backend::from_name("postgres"), None);
+        let names: Vec<&str> = Backend::ALL.iter().map(|b| b.name()).collect();
+        assert_eq!(names, ["kafka", "postgres"]);
+        assert_eq!(
+            select(Some("postgres")).name(),
+            "postgres",
+            "TRUSO_TEST_STORAGE=postgres selects PostgreSQL"
+        );
+        assert_eq!(Backend::from_name("mongodb"), None);
     }
 
     #[test]
@@ -231,5 +319,15 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("TRUSO_STORAGE"), Some("kafka"));
         assert_eq!(get("TRUSO_KAFKA_BOOTSTRAP"), Some("127.0.0.1:9092"));
+        assert_eq!(env.len(), 2);
+
+        let env = postgres_node_env("postgres://u:p@127.0.0.1:5/db");
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("TRUSO_STORAGE"), Some("postgres"));
+        assert_eq!(
+            get("TRUSO_POSTGRES_URL"),
+            Some("postgres://u:p@127.0.0.1:5/db")
+        );
+        assert_eq!(env.len(), 2);
     }
 }

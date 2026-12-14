@@ -1,0 +1,18 @@
+[package]
+name = "truso-backends"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Selects a Truso storage backend by name or by TRUSO_STORAGE"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
+truso-postgres = { version = "0.0.0", path = "../truso-postgres" }
+truso-storage = { version = "0.0.0", path = "../truso-storage" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

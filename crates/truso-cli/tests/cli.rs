@@ -25,6 +25,15 @@ const T: Duration = Duration::from_secs(120);
 /// An `Add` command for the counter.
 const ADD_2: &str = r#"{"Add":{"amount":2}}"#;
 
+/// The variables that choose and configure the binary's storage.
+const STORAGE_VARS: [&str; 5] = [
+    "TRUSO_STORAGE",
+    "TRUSO_KAFKA_BOOTSTRAP",
+    "TRUSO_POSTGRES_URL",
+    "TRUSO_POSTGRES_SCHEMA",
+    "TRUSO_LIVENESS_TIMEOUT_MS",
+];
+
 /// Runs the binary against the Kafka `bootstrap`, with `TRUSO_STORAGE` unset.
 async fn truso_with_bootstrap(bootstrap: &str, args: &[&str]) -> Output {
     run(&[("TRUSO_KAFKA_BOOTSTRAP", bootstrap)], args).await
@@ -37,14 +46,15 @@ async fn truso(f: &StorageFixture, args: &[&str]) -> Output {
     run(&env, args).await
 }
 
-/// Runs the binary with `env`, `TRUSO_STORAGE` and `TRUSO_KAFKA_BOOTSTRAP`
-/// otherwise unset.
+/// Runs the binary with `env`, and otherwise none of the storage variables
+/// ([`STORAGE_VARS`]) set.
 async fn run(env: &[(&str, &str)], args: &[&str]) -> Output {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_truso"));
-    cmd.args(args)
-        .env_remove("TRUSO_STORAGE")
-        .env_remove("TRUSO_KAFKA_BOOTSTRAP")
-        .envs(env.iter().copied());
+    cmd.args(args);
+    for var in STORAGE_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.envs(env.iter().copied());
     timeout(T, cmd.output())
         .await
         .expect("truso did not exit")
@@ -255,6 +265,36 @@ async fn unknown_storage_is_a_usage_error() {
         "{}",
         stderr(&out)
     );
+}
+
+#[tokio::test]
+async fn storage_postgres_is_accepted() {
+    // Nothing listens on port 1: the backend is accepted, its settings are
+    // read and the connection is tried and fails (a runtime error, after
+    // the 1 s liveness timeout bounds the connection attempts).
+    let password = "s3cret-pw";
+    let url = format!("postgres://truso:{password}@127.0.0.1:1/truso");
+    for (storage_env, args) in [
+        (
+            vec![("TRUSO_STORAGE", "postgres")],
+            vec!["journal", "counter", "a"],
+        ),
+        (
+            vec![],
+            vec!["--storage", "postgres", "journal", "counter", "a"],
+        ),
+    ] {
+        let mut env = storage_env;
+        env.push(("TRUSO_POSTGRES_URL", url.as_str()));
+        env.push(("TRUSO_LIVENESS_TIMEOUT_MS", "1000"));
+        let out = run(&env, &args).await;
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(!err.contains("unknown storage"), "{err}");
+        assert!(!err.contains(password), "{err}");
+        assert!(!err.contains(&url), "{err}");
+        assert!(err.contains("connection"), "{err}");
+    }
 }
 
 #[tokio::test]
