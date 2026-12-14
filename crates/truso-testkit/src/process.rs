@@ -7,7 +7,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use truso_kafka::KafkaConfig;
+use crate::StorageFixture;
 
 /// Counter making each [`ProcessCluster`]'s log directory unique within the process.
 static NEXT_CLUSTER: AtomicU64 = AtomicU64::new(0);
@@ -16,8 +16,8 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 
 /// Node processes started from one binary, killed and reaped by the test.
 ///
-/// Each node gets `TRUSO_KAFKA_BOOTSTRAP` from the cluster's [`KafkaConfig`]
-/// (its overrides are not passed on) plus the environment given to
+/// Each node gets the fixture's [`StorageFixture::node_env`] (`TRUSO_STORAGE`
+/// and the backend's address) plus the environment given to
 /// [`ProcessCluster::spawn`]. Its stdout and stderr go to
 /// `node-<n>.log` in [`ProcessCluster::log_dir`].
 ///
@@ -26,7 +26,8 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 /// unless a panic is in progress.
 pub struct ProcessCluster {
     binary: PathBuf,
-    bootstrap_servers: String,
+    /// Passed to every node before the environment given to `spawn`.
+    node_env: Vec<(String, String)>,
     log_dir: PathBuf,
     nodes: BTreeMap<u64, Child>,
     next_node: u64,
@@ -46,12 +47,17 @@ impl NodeHandle {
 }
 
 impl ProcessCluster {
-    /// A cluster running `binary` against the Kafka cluster `cfg`, with no nodes yet.
+    /// A cluster running `binary` against the fixture's storage, with no nodes yet.
     ///
     /// # Panics
     ///
     /// If the log directory cannot be created.
-    pub fn new(binary: &Path, cfg: &KafkaConfig) -> Self {
+    pub fn new(binary: &Path, fixture: &StorageFixture) -> Self {
+        Self::with_node_env(binary, fixture.node_env())
+    }
+
+    /// A cluster running `binary` with `node_env` given to every node.
+    fn with_node_env(binary: &Path, node_env: Vec<(String, String)>) -> Self {
         let log_dir = std::env::temp_dir().join(format!(
             "truso-cluster-{}-{}",
             std::process::id(),
@@ -60,7 +66,7 @@ impl ProcessCluster {
         std::fs::create_dir_all(&log_dir).expect("create node log directory");
         ProcessCluster {
             binary: binary.to_owned(),
-            bootstrap_servers: cfg.bootstrap_servers.clone(),
+            node_env,
             log_dir,
             nodes: BTreeMap::new(),
             next_node: 0,
@@ -93,7 +99,7 @@ impl ProcessCluster {
         let log = File::create(self.log_dir.join(format!("node-{id}.log")))
             .expect("create node log file");
         let child = Command::new(&self.binary)
-            .env("TRUSO_KAFKA_BOOTSTRAP", &self.bootstrap_servers)
+            .envs(self.node_env.iter().map(|(k, v)| (k, v)))
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(log.try_clone().expect("clone node log file"))
@@ -219,11 +225,8 @@ mod tests {
     /// then exits with `$CODE`, aborts, sleeps, or prints `tick` every 20 ms,
     /// as `$MODE` says.
     fn script_cluster() -> ProcessCluster {
-        let cfg = KafkaConfig {
-            bootstrap_servers: "127.0.0.1:9".into(),
-            overrides: Vec::new(),
-        };
-        let mut c = ProcessCluster::new(Path::new("unset"), &cfg);
+        let env = crate::fixture::kafka_node_env("127.0.0.1:9");
+        let mut c = ProcessCluster::with_node_env(Path::new("unset"), env);
         let script = c.log_dir().join("node.sh");
         std::fs::write(
             &script,

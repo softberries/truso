@@ -1,5 +1,5 @@
-//! Several nodes sharing an agent type, in one process, against a real Apache
-//! Kafka broker: partitions spread and move as nodes join and leave, and a
+//! Several nodes sharing an agent type, in one process, on the storage of
+//! `TRUSO_TEST_STORAGE`: partitions spread and move as nodes join and leave, and a
 //! node that loses a partition cancels the partition's running LLM calls, the
 //! cluster topic maps each partition to its node, and a node opens the
 //! partitions of one assignment at once.
@@ -21,16 +21,15 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Kind, LlmRequest};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
-use truso_kafka::{ClusterMap, JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{MemoryStore, StateError, StateStore};
-use truso_storage::headers;
-use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture};
+use truso_storage::{Storage, headers};
+use truso_testkit::{AgentHarness, CommandClient, JournalChecker, StorageFixture};
 
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
-async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
+async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
 }
 
 /// Partition count of every agent type in these tests.
@@ -44,17 +43,16 @@ const PHASE: usize = 120;
 /// session timeout.
 const T: Duration = Duration::from_secs(120);
 
-/// Creates the topics and returns the connection settings, with a 6 s group
-/// session timeout (the broker's minimum), and the agent type's name.
-async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
-    let k = kafka().await;
-    let mut cfg = k.config();
-    cfg.overrides
-        .push(("session.timeout.ms".into(), "6000".into()));
-    let name = k.unique_name(prefix);
-    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
-    let client = CommandClient::new(cfg.clone(), &name);
-    (cfg, name, client)
+/// Sets up the agent type's storage and returns it, with a 6 s liveness
+/// timeout (on Kafka, the group session timeout: the broker's minimum), and
+/// the agent type's name.
+async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
+    let f = fixture().await;
+    let storage = f.storage_with_liveness_timeout(Duration::from_secs(6));
+    let name = f.unique_name(prefix);
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    (storage, name, client)
 }
 
 /// A node running in a spawned task.
@@ -73,13 +71,13 @@ impl Running {
 
 /// Starts node `node_id` running agent `A` as agent type `name`.
 fn start<A: Agent>(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     llm: Option<Arc<dyn LlmProvider>>,
 ) -> Running {
     let mut builder = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name));
     if let Some(llm) = llm {
@@ -219,18 +217,18 @@ async fn assert_outputs(client: &CommandClient, expected: usize) {
 #[tokio::test]
 async fn partitions_spread_and_move_on_join_and_leave() {
     let recoveries = Recoveries::global();
-    let (cfg, name, client) = setup("cluster-move").await;
+    let (storage, name, client) = setup("cluster-move").await;
     let mut reference = BTreeMap::new();
 
     // Node 1 alone owns every partition.
-    let node1 = start::<Counter>(&cfg, &name, "node-1", None);
+    let node1 = start::<Counter>(&storage, &name, "node-1", None);
     send_phase(&client, &mut reference, 0).await;
     assert_outputs(&client, PHASE).await;
     assert_eq!(recoveries.of(&name, "node-1").len(), PARTITIONS as usize);
 
     // Nodes 2 and 3 join while commands arrive: each takes partitions over.
-    let node2 = start::<Counter>(&cfg, &name, "node-2", None);
-    let node3 = start::<Counter>(&cfg, &name, "node-3", None);
+    let node2 = start::<Counter>(&storage, &name, "node-2", None);
+    let node3 = start::<Counter>(&storage, &name, "node-3", None);
     send_phase(&client, &mut reference, PHASE).await;
     assert_outputs(&client, 2 * PHASE).await;
     wait_until("nodes 2 and 3 own partitions", || {
@@ -256,7 +254,7 @@ async fn partitions_spread_and_move_on_join_and_leave() {
     stopped(node2.request_stop()).await;
     stopped(node3.request_stop()).await;
 
-    JournalChecker::check(&cfg, &name, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();
@@ -265,7 +263,7 @@ async fn partitions_spread_and_move_on_join_and_leave() {
     let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     let mut count = 0;
     for p in 0..PARTITIONS {
-        for o in JournalReader::read_outputs(&cfg, &name, p).await.unwrap() {
+        for o in storage.reader().read_outputs(&name, p).await.unwrap() {
             let out: Output = serde_json::from_slice(&o.payload).unwrap();
             count += 1;
             let entry = last.entry(o.agent_id).or_insert((0, 0));
@@ -337,12 +335,12 @@ impl LlmProvider for GatedLlm {
 #[tokio::test]
 async fn revoked_partition_cancels_its_llm_calls() {
     const CALLS: u32 = 24;
-    let (cfg, name, client) = setup("cluster-cancel").await;
+    let (storage, name, client) = setup("cluster-cancel").await;
     let (gate, _) = watch::channel(false);
     let (llm1, llm2) = (GatedLlm::new(&gate), GatedLlm::new(&gate));
 
     // Node 1 owns every partition and starts every call; none can finish.
-    let node1 = start::<EchoLlm>(&cfg, &name, "node-1", Some(llm1.clone()));
+    let node1 = start::<EchoLlm>(&storage, &name, "node-1", Some(llm1.clone()));
     for i in 0..CALLS {
         let ask = echo_llm::Cmd::Ask {
             text: format!("q{i}"),
@@ -354,7 +352,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
     // Node 2 joins and takes partitions over: node 1 cancels their calls
     // and node 2 runs them again. Without the cancellation node 1 would
     // keep all of its calls and the total would stay above CALLS.
-    let node2 = start::<EchoLlm>(&cfg, &name, "node-2", Some(llm2.clone()));
+    let node2 = start::<EchoLlm>(&storage, &name, "node-2", Some(llm2.clone()));
     wait_until("the moved calls run on node 2 only", || {
         llm2.running() > 0 && llm1.running() + llm2.running() == CALLS
     })
@@ -373,7 +371,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
     let mut journaled: BTreeMap<String, usize> = BTreeMap::new();
     let mut duplicates = 0;
     for p in 0..PARTITIONS {
-        for rec in JournalReader::read_commands(&cfg, &name, p).await.unwrap() {
+        for rec in storage.reader().read_commands(&name, p).await.unwrap() {
             let rec = rec.expect("no undecodable command");
             if rec.kind == headers::KIND_LLM_RESULT {
                 *sent
@@ -381,10 +379,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
                     .or_default() += 1;
             }
         }
-        for (_, env) in JournalReader::read_partition(&cfg, &name, p, 0)
-            .await
-            .unwrap()
-        {
+        for (_, env) in storage.reader().read_partition(&name, p, 0).await.unwrap() {
             match env.kind() {
                 Kind::LlmResult => {
                     let call = env.call_id.clone().expect("LlmResult call id");
@@ -399,7 +394,7 @@ async fn revoked_partition_cancels_its_llm_calls() {
     assert!(sent.values().all(|&n| n == 1), "{sent:?}");
     assert_eq!(journaled, sent);
     assert_eq!(duplicates, 0);
-    JournalChecker::check(&cfg, &name, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();
@@ -408,8 +403,10 @@ async fn revoked_partition_cancels_its_llm_calls() {
 /// The owners the cluster topic holds for agent type `name`, by partition,
 /// as (node id, address). The topic is shared by every test, so entries of
 /// other agent types are left out.
-async fn owners_of(cfg: &KafkaConfig, name: &str) -> BTreeMap<i32, (String, String)> {
-    ClusterMap::load(cfg)
+async fn owners_of(storage: &Arc<dyn Storage>, name: &str) -> BTreeMap<i32, (String, String)> {
+    storage
+        .owners()
+        .load()
         .await
         .unwrap()
         .into_iter()
@@ -421,14 +418,14 @@ async fn owners_of(cfg: &KafkaConfig, name: &str) -> BTreeMap<i32, (String, Stri
 /// Polls the cluster topic every 200 ms until `done` holds for the owners of
 /// `name`, for at most `limit`; returns the owners last read.
 async fn owners_until(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     limit: Duration,
     done: impl Fn(&BTreeMap<i32, (String, String)>) -> bool,
 ) -> Result<BTreeMap<i32, (String, String)>, BTreeMap<i32, (String, String)>> {
     let polled = timeout(limit, async {
         loop {
-            let owners = owners_of(cfg, name).await;
+            let owners = owners_of(storage, name).await;
             if done(&owners) {
                 return owners;
             }
@@ -438,14 +435,19 @@ async fn owners_until(
     .await;
     match polled {
         Ok(owners) => Ok(owners),
-        Err(_) => Err(owners_of(cfg, name).await),
+        Err(_) => Err(owners_of(storage, name).await),
     }
 }
 
 /// Starts node `node_id` advertising `address`, running the counter as `name`.
-fn start_advertising(cfg: &KafkaConfig, name: &str, node_id: &str, address: &str) -> Running {
+fn start_advertising(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    node_id: &str,
+    address: &str,
+) -> Running {
     let node = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .node_id(node_id)
         .advertise(address)
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(name))
@@ -460,11 +462,11 @@ fn start_advertising(cfg: &KafkaConfig, name: &str, node_id: &str, address: &str
 
 #[tokio::test]
 async fn map_lists_every_partition_after_start() {
-    let (cfg, name, _client) = setup("cluster-map").await;
+    let (storage, name, _client) = setup("cluster-map").await;
     let ids = ["node-1", "node-2", "node-3"];
     let nodes: Vec<_> = ids
         .iter()
-        .map(|id| start_advertising(&cfg, &name, id, &format!("http://{id}:7000")))
+        .map(|id| start_advertising(&storage, &name, id, &format!("http://{id}:7000")))
         .collect();
 
     // Each node publishes its partitions as it opens them; the map settles
@@ -475,7 +477,7 @@ async fn map_lists_every_partition_after_start() {
                 .iter()
                 .all(|id| owners.values().any(|(node, _)| node == id))
     };
-    let owners = owners_until(&cfg, &name, T, all_nodes_listed)
+    let owners = owners_until(&storage, &name, T, all_nodes_listed)
         .await
         .unwrap_or_else(|last| panic!("map did not list every partition and node: {last:?}"));
     assert_eq!(
@@ -492,16 +494,16 @@ async fn map_lists_every_partition_after_start() {
 
 #[tokio::test]
 async fn map_converges_after_a_node_stops() {
-    let (cfg, name, _client) = setup("cluster-converge").await;
-    let node1 = start_advertising(&cfg, &name, "node-1", "http://node-1:7000");
-    let node2 = start_advertising(&cfg, &name, "node-2", "http://node-2:7000");
+    let (storage, name, _client) = setup("cluster-converge").await;
+    let node1 = start_advertising(&storage, &name, "node-1", "http://node-1:7000");
+    let node2 = start_advertising(&storage, &name, "node-2", "http://node-2:7000");
     let both_listed = |owners: &BTreeMap<i32, (String, String)>| {
         owners.len() == PARTITIONS as usize
             && ["node-1", "node-2"]
                 .iter()
                 .all(|id| owners.values().any(|(node, _)| node == id))
     };
-    owners_until(&cfg, &name, T, both_listed)
+    owners_until(&storage, &name, T, both_listed)
         .await
         .unwrap_or_else(|last| panic!("map did not list both nodes: {last:?}"));
 
@@ -511,7 +513,7 @@ async fn map_converges_after_a_node_stops() {
     let only_node2 = |owners: &BTreeMap<i32, (String, String)>| {
         owners.len() == PARTITIONS as usize && owners.values().all(|(node, _)| node == "node-2")
     };
-    let owners = owners_until(&cfg, &name, Duration::from_secs(20), only_node2).await;
+    let owners = owners_until(&storage, &name, Duration::from_secs(20), only_node2).await;
     assert!(owners.is_ok(), "stale entries stayed: {owners:?}");
     stopped(node2.request_stop()).await;
 }
@@ -569,11 +571,11 @@ impl OpenGate {
 /// so a takeover does not take the sum of the partitions' open times.
 #[tokio::test]
 async fn assigned_partitions_open_concurrently() {
-    let (cfg, name, _client) = setup("cluster-open").await;
+    let (storage, name, _client) = setup("cluster-open").await;
     let gate = OpenGate::default();
     let factory_gate = gate.clone();
     let node = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(&storage))
         .node_id("node-1")
         .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
         .store_factory(move |_, _| factory_gate.open(PARTITIONS as usize))

@@ -1,17 +1,23 @@
-//! Test support for Truso: an in-memory agent harness, a Kafka container
-//! fixture, a journal invariant checker, node processes for crash tests, a
-//! manual clock for nodes and an HTTP tool server that logs every call.
+//! Test support for Truso: an in-memory agent harness, the storage fixture
+//! integration tests run on (by `TRUSO_TEST_STORAGE`) and its Kafka
+//! container, a command client, a journal invariant checker, node processes
+//! for crash tests, a manual clock for nodes and an HTTP tool server that
+//! logs every call.
 
 mod checker;
+mod client;
 mod clock;
+mod fixture;
 mod harness;
 mod kafka;
 mod process;
 mod tool_server;
 
 pub use checker::{CheckReport, JournalChecker, Violation};
+pub use client::CommandClient;
 pub use clock::ManualClock;
+pub use fixture::{Backend, StorageFixture, skip_unless};
 pub use harness::AgentHarness;
-pub use kafka::{CommandClient, KafkaFixture};
+pub use kafka::KafkaFixture;
 pub use process::{NodeHandle, ProcessCluster};
 pub use tool_server::{Behaviour, Invocation, ToolServer};

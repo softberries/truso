@@ -1,4 +1,4 @@
-//! Batched transactions against a real Apache Kafka broker: several commands
+//! Batched transactions, on the storage of `TRUSO_TEST_STORAGE`: several commands
 //! of one partition commit in one transaction, a poison command in a batch
 //! is dead-lettered without affecting the rest, a batch whose partition
 //! moves is processed once, and slow steps are counted.
@@ -17,15 +17,14 @@ use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Ctx, Decision, Input};
-use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, BatchOptions, Node, RuntimeError};
-use truso_storage::{DeadReason, DeadRecord, partition_for};
-use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture, ManualClock};
+use truso_storage::{DeadReason, DeadRecord, Storage, partition_for};
+use truso_testkit::{AgentHarness, CommandClient, JournalChecker, ManualClock, StorageFixture};
 
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
-async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
+async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
 }
 
 /// Partition count of every agent type in these tests.
@@ -39,22 +38,21 @@ const BATCH: BatchOptions = BatchOptions {
     max_wait: Duration::from_millis(20),
 };
 
-/// Creates the topics, so commands sent before a node starts do not
-/// auto-create them, with a 6 s group session timeout (the broker's minimum).
-async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
+/// Sets up the agent type's storage, so commands sent before a node starts
+/// do not set it up with a default layout, with a 6 s liveness timeout (on
+/// Kafka, the group session timeout: the broker's minimum).
+async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
     setup_with(prefix, PARTITIONS).await
 }
 
 /// [`setup`] with `partitions` partitions.
-async fn setup_with(prefix: &str, partitions: i32) -> (KafkaConfig, String, CommandClient) {
-    let k = kafka().await;
-    let mut cfg = k.config();
-    cfg.overrides
-        .push(("session.timeout.ms".into(), "6000".into()));
-    let name = k.unique_name(prefix);
-    ensure_topics(&cfg, &name, partitions).await.unwrap();
-    let client = CommandClient::new(cfg.clone(), &name);
-    (cfg, name, client)
+async fn setup_with(prefix: &str, partitions: i32) -> (Arc<dyn Storage>, String, CommandClient) {
+    let f = fixture().await;
+    let storage = f.storage_with_liveness_timeout(Duration::from_secs(6));
+    let name = f.unique_name(prefix);
+    storage.ensure(&name, partitions).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    (storage, name, client)
 }
 
 /// A node running in a spawned task.
@@ -78,14 +76,14 @@ impl Running {
 /// Starts node `node_id` running agent `A` as agent type `name` with
 /// `opts` and, if given, `clock`.
 fn start_with<A: Agent>(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     opts: AgentOptions,
     clock: Option<ManualClock>,
 ) -> Running {
     let mut builder = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .node_id(node_id)
         .register::<A>(opts.name(name));
     if let Some(clock) = clock {
@@ -100,9 +98,9 @@ fn start_with<A: Agent>(
 }
 
 /// Starts node `node_id` running the counter as agent type `name`, batching on.
-fn start(cfg: &KafkaConfig, name: &str, node_id: &str) -> Running {
+fn start(storage: &Arc<dyn Storage>, name: &str, node_id: &str) -> Running {
     let opts = AgentOptions::new(PARTITIONS).batch(BATCH);
-    start_with::<Counter>(cfg, name, node_id, opts, None)
+    start_with::<Counter>(storage, name, node_id, opts, None)
 }
 
 /// One `transaction committed` line of the runner.
@@ -221,12 +219,12 @@ impl<S: tracing::Subscriber> Layer<S> for Commits {
     }
 }
 
-async fn assert_history_clean(cfg: &KafkaConfig, name: &str) {
-    assert_history_clean_with(cfg, name, PARTITIONS).await;
+async fn assert_history_clean(storage: &Arc<dyn Storage>, name: &str) {
+    assert_history_clean_with(storage, name, PARTITIONS).await;
 }
 
-async fn assert_history_clean_with(cfg: &KafkaConfig, name: &str, partitions: i32) {
-    timeout(T, JournalChecker::check(cfg, name, partitions))
+async fn assert_history_clean_with(storage: &Arc<dyn Storage>, name: &str, partitions: i32) {
+    timeout(T, JournalChecker::check(storage.as_ref(), name, partitions))
         .await
         .expect("check did not finish")
         .unwrap()
@@ -234,11 +232,11 @@ async fn assert_history_clean_with(cfg: &KafkaConfig, name: &str, partitions: i3
 }
 
 /// Each counter agent's last value, from every committed output, read to the end.
-async fn final_values(cfg: &KafkaConfig, name: &str) -> (usize, BTreeMap<String, i64>) {
+async fn final_values(storage: &Arc<dyn Storage>, name: &str) -> (usize, BTreeMap<String, i64>) {
     let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
     let mut count = 0;
     for p in 0..PARTITIONS {
-        for o in JournalReader::read_outputs(cfg, name, p).await.unwrap() {
+        for o in storage.reader().read_outputs(name, p).await.unwrap() {
             let out: Output = serde_json::from_slice(&o.payload).unwrap();
             count += 1;
             let entry = last.entry(o.agent_id).or_insert((0, 0));
@@ -251,10 +249,10 @@ async fn final_values(cfg: &KafkaConfig, name: &str) -> (usize, BTreeMap<String,
 }
 
 /// Waits until `n` records are dead-lettered, and returns them.
-async fn await_dead(cfg: &KafkaConfig, name: &str, n: usize) -> Vec<DeadRecord> {
+async fn await_dead(storage: &Arc<dyn Storage>, name: &str, n: usize) -> Vec<DeadRecord> {
     timeout(T, async {
         loop {
-            let dead = JournalReader::read_dead(cfg, name).await.unwrap();
+            let dead = storage.reader().read_dead(name).await.unwrap();
             if dead.len() >= n {
                 return dead;
             }
@@ -268,11 +266,11 @@ async fn await_dead(cfg: &KafkaConfig, name: &str, n: usize) -> Vec<DeadRecord> 
 #[tokio::test]
 async fn batch_commits_several_commands_in_one_transaction() {
     let commits = Commits::global();
-    let (cfg, name, client) = setup("batch-several").await;
+    let (storage, name, client) = setup("batch-several").await;
     for _ in 0..64 {
         client.send_json("a", &Cmd::Add { amount: 1 }).await;
     }
-    let node = start(&cfg, &name, "node-1");
+    let node = start(&storage, &name, "node-1");
     let outs = client.outputs::<Output>(64, T).await;
     assert_eq!(outs.len(), 64);
     node.stop().await;
@@ -286,16 +284,16 @@ async fn batch_commits_several_commands_in_one_transaction() {
         committed.len()
     );
     assert!(committed.iter().all(|c| c.commands <= 16), "{committed:?}");
-    let (count, finals) = final_values(&cfg, &name).await;
+    let (count, finals) = final_values(&storage, &name).await;
     assert_eq!(count, 64);
     assert_eq!(finals, BTreeMap::from([("a".to_owned(), 64)]));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn poison_command_in_a_batch() {
-    let (cfg, name, client) = setup("batch-poison").await;
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (storage, name, client) = setup("batch-poison").await;
+    let producer = storage.command_sink(&name).unwrap();
     let p = partition_for("a", PARTITIONS);
     let mut keyless = None;
     for n in 1..=8 {
@@ -307,30 +305,32 @@ async fn poison_command_in_a_batch() {
             client.send_json("a", &Cmd::Add { amount: n }).await;
         }
     }
-    let node = start(&cfg, &name, "node-1");
+    let node = start(&storage, &name, "node-1");
     let outs = client.outputs::<Output>(7, T).await;
     assert_eq!(outs.len(), 7);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     node.stop().await;
 
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].reason, DeadReason::NoKey);
     assert_eq!((dead[0].partition, Some(dead[0].offset)), (p, keyless));
-    let (count, finals) = final_values(&cfg, &name).await;
+    let (count, finals) = final_values(&storage, &name).await;
     assert_eq!(count, 7);
     assert_eq!(finals, BTreeMap::from([("a".to_owned(), 36 - 5)]));
-    let committed = JournalReader::committed_offsets(&cfg, &name, PARTITIONS)
+    let committed = storage
+        .reader()
+        .committed_offsets(&name, PARTITIONS)
         .await
         .unwrap();
     assert_eq!(committed[p as usize], keyless.map(|k| k + 4));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn misplaced_command_shares_its_batch_transaction() {
     let commits = Commits::global();
-    let (cfg, name, client) = setup("batch-misplaced").await;
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (storage, name, client) = setup("batch-misplaced").await;
+    let producer = storage.command_sink(&name).unwrap();
     let p = partition_for("a", PARTITIONS);
     let elsewhere = (0..)
         .map(|i| format!("b{i}"))
@@ -347,9 +347,9 @@ async fn misplaced_command_shares_its_batch_transaction() {
             client.send_json("a", &Cmd::Add { amount: n }).await;
         }
     }
-    let node = start(&cfg, &name, "node-1");
+    let node = start(&storage, &name, "node-1");
     assert_eq!(client.outputs::<Output>(7, T).await.len(), 7);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     node.stop().await;
 
     assert_eq!(dead.len(), 1);
@@ -361,9 +361,9 @@ async fn misplaced_command_shares_its_batch_transaction() {
         committed.iter().any(|c| c.dead == 1 && c.commands > 1),
         "{committed:?}"
     );
-    let (_, finals) = final_values(&cfg, &name).await;
+    let (_, finals) = final_values(&storage, &name).await;
     assert_eq!(finals, BTreeMap::from([("a".to_owned(), 36 - 5)]));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
@@ -380,10 +380,10 @@ async fn revoked_batch_is_processed_once_by_the_new_owner() {
         max_wait: Duration::from_secs(2),
     };
     let commits = Commits::global();
-    let (cfg, name, client) = setup("batch-revoke").await;
+    let (storage, name, client) = setup("batch-revoke").await;
     let start = |node_id| {
         let opts = AgentOptions::new(PARTITIONS).batch(REVOKE_BATCH);
-        start_with::<Counter>(&cfg, &name, node_id, opts, None)
+        start_with::<Counter>(&storage, &name, node_id, opts, None)
     };
     let mut reference: BTreeMap<String, AgentHarness<Counter>> = BTreeMap::new();
     let node1 = start("node-1");
@@ -425,8 +425,8 @@ async fn revoked_batch_is_processed_once_by_the_new_owner() {
     node1.stop().await;
     node2.expect("node 2 started").stop().await;
 
-    assert_history_clean(&cfg, &name).await;
-    let (count, finals) = final_values(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
+    let (count, finals) = final_values(&storage, &name).await;
     assert_eq!(count, sent, "an output is missing or was committed twice");
     let expected: BTreeMap<String, i64> = reference
         .iter()
@@ -446,9 +446,9 @@ async fn interleaved_stream_is_batched() {
     const AGENTS: usize = 200;
     const COMMANDS: usize = 1_600;
     let commits = Commits::global();
-    let (cfg, name, client) = setup_with("batch-interleaved", PARTS).await;
+    let (storage, name, client) = setup_with("batch-interleaved", PARTS).await;
     let node = start_with::<Counter>(
-        &cfg,
+        &storage,
         &name,
         "node-1",
         AgentOptions::new(PARTS).batch(BATCH),
@@ -517,7 +517,7 @@ async fn interleaved_stream_is_batched() {
         })
         .collect();
     assert_eq!(seen, expected);
-    assert_history_clean_with(&cfg, &name, PARTS).await;
+    assert_history_clean_with(&storage, &name, PARTS).await;
 
     let committed = commits.of(&name);
     let commands: u64 = committed.iter().map(|c| c.commands).sum();
@@ -565,7 +565,7 @@ async fn slow_handle_is_counted() {
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let clock = SLOW_CLOCK.get_or_init(ManualClock::new).clone();
-    let (cfg, name, client) = setup("batch-slow").await;
+    let (storage, name, client) = setup("batch-slow").await;
     // Batching off: an open batch closes when the node's clock passes its
     // deadline, and this clock moves only in `handle`.
     let opts = AgentOptions::new(PARTITIONS)
@@ -574,7 +574,7 @@ async fn slow_handle_is_counted() {
             max_wait: Duration::ZERO,
         })
         .slow_handle(Duration::from_millis(1));
-    let node = start_with::<Slow>(&cfg, &name, "node-1", opts, Some(clock));
+    let node = start_with::<Slow>(&storage, &name, "node-1", opts, Some(clock));
     client.send_json("s", &()).await;
     assert_eq!(client.outputs::<()>(1, T).await.len(), 1);
     node.stop().await;

@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, kafka, store,
+    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
+    kafka_storage, store,
 };
 use counter::{Cmd, Output};
 use counter_values::last_values;
@@ -325,7 +326,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
     };
-    let mut cluster = ProcessCluster::new(Path::new(NODE), &cfg);
+    let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     let spawn = |cluster: &mut ProcessCluster, label: &str| -> Live {
         let dir = cluster.state_dir(label);
         let state_dir = dir.to_str().expect("UTF-8 state dir").to_owned();
@@ -350,7 +351,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     // slice every SEND_TICK, the slice's sends concurrently.
     let sent = Arc::new(AtomicUsize::new(0));
     let sender = {
-        let client = Arc::new(CommandClient::new(cfg.clone(), &name));
+        let client = Arc::new(CommandClient::new(kafka_storage(&cfg), &name));
         let sent = Arc::clone(&sent);
         let ticks = (STREAM_PER_KILL * kills as u32).as_millis() / SEND_TICK.as_millis();
         let per_tick = total.div_ceil(ticks as usize);
@@ -375,7 +376,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
 
     // Each kill: wait for the cluster to settle and for the kill point, kill
     // a random node, start its replacement, then probe every partition.
-    let probe_client = CommandClient::new(cfg.clone(), &name);
+    let probe_client = CommandClient::new(kafka_storage(&cfg), &name);
     let mut takeovers = Vec::new();
     for (i, point) in kill_points.iter().enumerate() {
         let kill = i + 1;
@@ -462,7 +463,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
         "a final value differs from the model; seed {}",
         rng.seed
     );
-    JournalChecker::check(&cfg, &name, PARTITIONS)
+    JournalChecker::check(kafka_storage(&cfg).as_ref(), &name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();

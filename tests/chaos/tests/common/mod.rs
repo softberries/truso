@@ -1,24 +1,35 @@
-//! Helpers shared by the chaos test files: the Kafka fixture, an output
+//! Helpers shared by the chaos test files: the storage fixture, an output
 //! counter, a reader of committed outputs, node log fields and checks that a
 //! disk state store was used and trusted.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
-use truso_kafka::{JournalReader, KafkaConfig, OutputTail};
-use truso_storage::OutputMessage;
-use truso_testkit::{KafkaFixture, ProcessCluster};
+use truso_kafka::{JournalReader, KafkaConfig, KafkaStorage, OutputTail};
+use truso_storage::{OutputMessage, Storage};
+use truso_testkit::{KafkaFixture, ProcessCluster, StorageFixture};
 
 /// Upper bound on any wait for a node or the broker.
 pub const T: Duration = Duration::from_secs(180);
 
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
+
+/// The storage fixture shared by the tests of one test file.
+pub async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
+}
 
 /// The Kafka container shared by the tests of one test file.
 pub async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
+    fixture().await.kafka().expect("the Kafka fixture")
+}
+
+/// Storage on the Kafka cluster `cfg`.
+pub fn kafka_storage(cfg: &KafkaConfig) -> Arc<dyn Storage> {
+    Arc::new(KafkaStorage::new(cfg.clone()))
 }
 
 /// Follows an outputs topic in the background and publishes how many

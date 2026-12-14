@@ -5,12 +5,17 @@
 //! - `truso journal <type> <agent-id>` prints one agent's journal.
 //! - `truso dead <type>` prints the records the node dead-lettered.
 //!
+//! Storage is chosen by `--storage` or `TRUSO_STORAGE`: `kafka`, the default
+//! and only value, reached through `--bootstrap` or `TRUSO_KAFKA_BOOTSTRAP`.
+//!
 //! Human-readable results go to stdout, errors to stderr. Exit codes: 0 on
-//! success, 1 on a runtime failure (Kafka unreachable, unknown agent type),
-//! 2 on a usage error (bad arguments, no bootstrap address, invalid JSON).
+//! success, 1 on a runtime failure (storage unreachable, unknown agent type),
+//! 2 on a usage error (bad arguments, unknown storage, no bootstrap address,
+//! invalid JSON).
 
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -19,15 +24,19 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_core::{Envelope, Kind};
-use truso_kafka::{
-    ClusterMap, CommandProducer, JournalReader, KafkaConfig, OutputTail, partition_count,
-};
-use truso_storage::{DeadRecord, OutputMessage, Owner, headers, partition_for};
+use truso_kafka::{KafkaConfig, KafkaStorage};
+use truso_storage::{DeadRecord, OutputMessage, Owner, Storage, headers, partition_for};
+
+/// The only accepted value of `--storage` / `TRUSO_STORAGE`, and its default.
+const KAFKA: &str = "kafka";
 
 /// Poke at a locally running Truso node: send commands, follow outputs, print journals.
 #[derive(Parser)]
 #[command(name = "truso", version)]
 struct Cli {
+    /// Storage backend: `kafka` (the default and only value).
+    #[arg(long, global = true, value_name = "BACKEND", env = "TRUSO_STORAGE")]
+    storage: Option<String>,
     /// Kafka bootstrap servers, `host:port[,host:port...]`.
     #[arg(
         long,
@@ -132,17 +141,33 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
+/// The storage `--storage` / `TRUSO_STORAGE` selects, unset meaning Kafka.
+fn storage(cli: &Cli) -> anyhow::Result<Arc<dyn Storage>> {
+    match cli.storage.as_deref() {
+        None | Some(KAFKA) => {}
+        Some(other) => {
+            return Err(Usage(format!(
+                "unknown storage `{other}` (--storage or TRUSO_STORAGE): expected `{KAFKA}`"
+            ))
+            .into());
+        }
+    }
     let bootstrap = cli
         .bootstrap
+        .clone()
         .filter(|b| !b.trim().is_empty())
         .ok_or_else(|| {
             Usage("no Kafka bootstrap address: pass --bootstrap <host:port> or set TRUSO_KAFKA_BOOTSTRAP".into())
         })?;
-    let cfg = KafkaConfig {
+    Ok(Arc::new(KafkaStorage::new(KafkaConfig {
         bootstrap_servers: bootstrap,
         overrides: Vec::new(),
-    };
+    })))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let storage = storage(&cli)?;
+    let s = storage.as_ref();
     match cli.command {
         Command::Send {
             r#type,
@@ -150,25 +175,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             json,
             command_id,
             raw,
-        } => send(&cfg, &r#type, &agent_id, &json, command_id.as_deref(), raw).await,
+        } => send(s, &r#type, &agent_id, &json, command_id.as_deref(), raw).await,
         Command::Outputs {
             r#type,
             agent,
             max,
             timeout,
-        } => outputs(&cfg, &r#type, agent.as_deref(), max, timeout).await,
+        } => outputs(s, &r#type, agent.as_deref(), max, timeout).await,
         Command::Journal {
             r#type,
             agent_id,
             json,
-        } => journal(&cfg, &r#type, &agent_id, json).await,
-        Command::Dead { r#type } => dead(&cfg, &r#type).await,
-        Command::Owners { r#type } => owners(&cfg, &r#type).await,
+        } => journal(s, &r#type, &agent_id, json).await,
+        Command::Dead { r#type } => dead(s, &r#type).await,
+        Command::Owners { r#type } => owners(s, &r#type).await,
     }
 }
 
 async fn send(
-    cfg: &KafkaConfig,
+    storage: &dyn Storage,
     name: &str,
     agent_id: &str,
     payload: &str,
@@ -181,29 +206,31 @@ async fn send(
         ))
         .into());
     }
-    // Sending to a missing type would make the broker auto-create its topic
-    // with the broker's default partition count; fail instead.
-    partition_count(cfg, name)
+    // Sending to a type that is not set up could create it with a default
+    // layout (Kafka auto-creates the topic); fail instead.
+    storage
+        .partition_count(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
-    let producer = CommandProducer::new(cfg, name)?;
+    let sink = storage.command_sink(name)?;
     let mut extra = Vec::new();
     if let Some(id) = command_id {
         extra.push((headers::COMMAND_ID, id));
     }
-    let (partition, offset) = producer.send(agent_id, payload.as_bytes(), &extra).await?;
+    let (partition, offset) = sink.send(agent_id, payload.as_bytes(), &extra).await?;
     println!("sent partition={partition} offset={offset}");
     Ok(())
 }
 
 async fn outputs(
-    cfg: &KafkaConfig,
+    storage: &dyn Storage,
     name: &str,
     agent: Option<&str>,
     max: Option<u64>,
     timeout: Option<u64>,
 ) -> anyhow::Result<()> {
-    let mut tail = OutputTail::new(cfg, name)
+    let mut tail = storage
+        .outputs(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
     let follow = async {
@@ -234,16 +261,19 @@ async fn outputs(
 }
 
 async fn journal(
-    cfg: &KafkaConfig,
+    storage: &dyn Storage,
     name: &str,
     agent_id: &str,
     as_json: bool,
 ) -> anyhow::Result<()> {
-    let partitions = partition_count(cfg, name)
+    let partitions = storage
+        .partition_count(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
     let partition = partition_for(agent_id, partitions);
-    let mut records: Vec<_> = JournalReader::read_partition(cfg, name, partition, 0)
+    let mut records: Vec<_> = storage
+        .reader()
+        .read_partition(name, partition, 0)
         .await?
         .into_iter()
         .map(|(_, env)| env)
@@ -261,8 +291,10 @@ async fn journal(
     Ok(())
 }
 
-async fn dead(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
-    let records = JournalReader::read_dead(cfg, name)
+async fn dead(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
+    let records = storage
+        .reader()
+        .read_dead(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
     let mut out = io::stdout().lock();
@@ -272,11 +304,12 @@ async fn dead(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn owners(cfg: &KafkaConfig, name: &str) -> anyhow::Result<()> {
-    partition_count(cfg, name)
+async fn owners(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
+    storage
+        .partition_count(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
-    let map = ClusterMap::load(cfg).await?;
+    let map = storage.owners().load().await?;
     let mut owned: Vec<_> = map
         .into_iter()
         .filter(|((n, _), _)| n == name)

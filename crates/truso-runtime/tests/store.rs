@@ -1,4 +1,4 @@
-//! The local state store against a real Apache Kafka broker: a restart
+//! The local state store, on the storage of `TRUSO_TEST_STORAGE`: a restart
 //! replays only the journal tail, a store one transaction behind catches up,
 //! and a store that does not match the journal is wiped and rebuilt.
 //!
@@ -23,16 +23,15 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, AgentCell, Kind, LlmRequest, apply_journal};
 use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
-use truso_kafka::{JournalReader, KafkaConfig, KafkaStorage, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
-use truso_storage::partition_for;
-use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
+use truso_storage::{Storage, partition_for};
+use truso_testkit::{CommandClient, JournalChecker, StorageFixture};
 
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
-async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
+async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
 }
 
 /// Partition count of every agent type in these tests.
@@ -40,13 +39,14 @@ const PARTITIONS: i32 = 4;
 /// Upper bound on any wait for the node or the broker.
 const T: Duration = Duration::from_secs(60);
 
-/// Creates the topics, so commands sent before the node starts do not auto-create them.
-async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
-    let k = kafka().await;
-    let (cfg, name) = (k.config(), k.unique_name(prefix));
-    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
-    let client = CommandClient::new(cfg.clone(), &name);
-    (cfg, name, client)
+/// Sets up the agent type's storage, so commands sent before the node starts
+/// do not set it up with a default layout.
+async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name(prefix));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    (storage, name, client)
 }
 
 /// The partition stores of one agent type, shared by every node of a test
@@ -115,14 +115,14 @@ struct Running {
 }
 
 /// Starts node `node_id` running the counter as agent type `name`, with `stores`.
-fn start(cfg: &KafkaConfig, name: &str, node_id: &str, stores: &Stores) -> Running {
-    start_agent::<Counter>(cfg, name, node_id, stores, None)
+fn start(storage: &Arc<dyn Storage>, name: &str, node_id: &str, stores: &Stores) -> Running {
+    start_agent::<Counter>(storage, name, node_id, stores, None)
 }
 
 /// Starts node `node_id` running agent `A` as agent type `name`, with
 /// `stores` and, if given, `llm`.
 fn start_agent<A: Agent>(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     node_id: &str,
     stores: &Stores,
@@ -131,7 +131,7 @@ fn start_agent<A: Agent>(
     Log::global();
     let stores = stores.clone();
     let mut builder = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .node_id(node_id)
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .store_factory(move |_agent_type, p| {
@@ -304,8 +304,13 @@ impl<S: tracing::Subscriber> Layer<S> for Log {
 
 /// Asserts that the store of partition `p` of counter agents holds what a
 /// full replay of the journal gives.
-async fn assert_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: &str, p: i32) {
-    assert_agent_store_matches_journal::<Counter>(stores, cfg, name, p).await;
+async fn assert_store_matches_journal(
+    stores: &Stores,
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    p: i32,
+) {
+    assert_agent_store_matches_journal::<Counter>(stores, storage, name, p).await;
 }
 
 /// Asserts that the store of partition `p` of agents `A` holds what a full
@@ -314,11 +319,11 @@ async fn assert_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: 
 /// record applied.
 async fn assert_agent_store_matches_journal<A: Agent>(
     stores: &Stores,
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     p: i32,
 ) {
-    let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+    let records = timeout(T, storage.reader().read_partition(name, p, 0))
         .await
         .expect("journal read did not reach the end")
         .unwrap();
@@ -364,14 +369,18 @@ async fn assert_agent_store_matches_journal<A: Agent>(
     assert_eq!(stored_last, last, "last applied record of partition {p}");
 }
 
-async fn assert_every_store_matches_journal(stores: &Stores, cfg: &KafkaConfig, name: &str) {
+async fn assert_every_store_matches_journal(
+    stores: &Stores,
+    storage: &Arc<dyn Storage>,
+    name: &str,
+) {
     for p in 0..PARTITIONS {
-        assert_store_matches_journal(stores, cfg, name, p).await;
+        assert_store_matches_journal(stores, storage, name, p).await;
     }
 }
 
-async fn journal_len(cfg: &KafkaConfig, name: &str, p: i32) -> u64 {
-    let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+async fn journal_len(storage: &Arc<dyn Storage>, name: &str, p: i32) -> u64 {
+    let records = timeout(T, storage.reader().read_partition(name, p, 0))
         .await
         .expect("journal read did not reach the end")
         .unwrap();
@@ -380,11 +389,11 @@ async fn journal_len(cfg: &KafkaConfig, name: &str, p: i32) -> u64 {
 
 #[tokio::test]
 async fn restart_with_store_replays_only_the_tail() {
-    let (cfg, name, client) = setup("store-tail").await;
+    let (storage, name, client) = setup("store-tail").await;
     let stores = Stores::default();
     let agents: Vec<String> = (0..5).map(|n| format!("acct-{n}")).collect();
 
-    let node = start(&cfg, &name, "n1", &stores);
+    let node = start(&storage, &name, "n1", &stores);
     for _ in 0..10 {
         for a in &agents {
             client.send_json(a, &add_one()).await;
@@ -392,9 +401,9 @@ async fn restart_with_store_replays_only_the_tail() {
     }
     assert_eq!(client.outputs::<Output>(50, T).await.len(), 50);
     stop(node).await;
-    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    assert_every_store_matches_journal(&stores, &storage, &name).await;
 
-    let node = start(&cfg, &name, "n2", &stores);
+    let node = start(&storage, &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (p, r) in &recovered {
         assert_eq!(r, &Recovery::default(), "recovery of partition {p}");
@@ -407,22 +416,22 @@ async fn restart_with_store_replays_only_the_tail() {
         assert_eq!(last_value(&outs, a), 10);
     }
     stop(node).await;
-    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    assert_every_store_matches_journal(&stores, &storage, &name).await;
 }
 
 #[tokio::test]
 async fn store_behind_by_one_transaction_catches_up() {
-    let (cfg, name, client) = setup("store-behind").await;
+    let (storage, name, client) = setup("store-behind").await;
     let stores = Stores::default();
     let agent = "acct-1";
     let p = partition_for(agent, PARTITIONS);
 
-    let node = start(&cfg, &name, "n1", &stores);
+    let node = start(&storage, &name, "n1", &stores);
     for _ in 0..9 {
         client.send_json(agent, &add_one()).await;
     }
     assert_eq!(client.outputs::<Output>(9, T).await.len(), 9);
-    let before = journal_len(&cfg, &name, p).await;
+    let before = journal_len(&storage, &name, p).await;
 
     // The tenth command commits, then its store write fails: the node stops.
     stores.fail_next_write.store(true, Ordering::SeqCst);
@@ -436,11 +445,11 @@ async fn store_behind_by_one_transaction_catches_up() {
             if *agent_type == name && *partition == p),
         "{result:?}"
     );
-    let txn_records = journal_len(&cfg, &name, p).await - before;
+    let txn_records = journal_len(&storage, &name, p).await - before;
     assert!(txn_records > 0);
 
     // The restart replays exactly that transaction's records.
-    let node = start(&cfg, &name, "n2", &stores);
+    let node = start(&storage, &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (q, r) in &recovered {
         let replayed = if *q == p { txn_records } else { 0 };
@@ -450,24 +459,24 @@ async fn store_behind_by_one_transaction_catches_up() {
         };
         assert_eq!(r, &expected, "recovery of partition {q}");
     }
-    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    assert_every_store_matches_journal(&stores, &storage, &name).await;
 
     client.send_json(agent, &add_one()).await;
     let outs = client.outputs::<Output>(11, T).await;
     assert_eq!(outs.len(), 11);
     assert_eq!(last_value(&outs, agent), 11);
     stop(node).await;
-    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    assert_every_store_matches_journal(&stores, &storage, &name).await;
 }
 
 #[tokio::test]
 async fn foreign_store_is_wiped() {
-    let (cfg, name, client) = setup("store-foreign").await;
+    let (storage, name, client) = setup("store-foreign").await;
     let stores = Stores::default();
     let (p, q) = (0, 1);
     let (a, b) = (agent_in(p), agent_in(q));
 
-    let node = start(&cfg, &name, "n1", &stores);
+    let node = start(&storage, &name, "n1", &stores);
     for _ in 0..5 {
         client.send_json(&a, &add_one()).await;
         client.send_json(&b, &add_one()).await;
@@ -502,8 +511,8 @@ async fn foreign_store_is_wiped() {
     ];
     for (node_id, tamper, value, total) in tampers {
         tamper(&stores);
-        let journal = journal_len(&cfg, &name, p).await;
-        let node = start(&cfg, &name, node_id, &stores);
+        let journal = journal_len(&storage, &name, p).await;
+        let node = start(&storage, &name, node_id, &stores);
         let recovered = Log::recovered(&name, node_id).await;
         let wiped: BTreeSet<i32> = recovered
             .iter()
@@ -526,18 +535,18 @@ async fn foreign_store_is_wiped() {
         assert_eq!(last_value(&outs, &a), value, "{node_id}");
         assert_eq!(last_value(&outs, &b), 5, "{node_id}");
         stop(node).await;
-        assert_every_store_matches_journal(&stores, &cfg, &name).await;
+        assert_every_store_matches_journal(&stores, &storage, &name).await;
     }
 }
 
 #[tokio::test]
 async fn store_of_a_recreated_journal_is_wiped() {
-    let (cfg, name, client) = setup("store-recreated").await;
+    let (storage, name, client) = setup("store-recreated").await;
     let stores = Stores::default();
     let p = 2;
     let a = agent_in(p);
 
-    let node = start(&cfg, &name, "n1", &stores);
+    let node = start(&storage, &name, "n1", &stores);
     for _ in 0..5 {
         client.send_json(&a, &add_one()).await;
     }
@@ -552,8 +561,8 @@ async fn store_of_a_recreated_journal_is_wiped() {
     let foreign = json!({ "offset": last["offset"], "agent_id": "ghost", "seq": last["seq"] });
     stores.put(p, b"m/last", &serde_json::to_vec(&foreign).unwrap());
 
-    let journal = journal_len(&cfg, &name, p).await;
-    let node = start(&cfg, &name, "n2", &stores);
+    let journal = journal_len(&storage, &name, p).await;
+    let node = start(&storage, &name, "n2", &stores);
     let recovered = Log::recovered(&name, "n2").await;
     for (q, r) in &recovered {
         let expected = if *q == p {
@@ -572,7 +581,7 @@ async fn store_of_a_recreated_journal_is_wiped() {
     assert_eq!(outs.len(), 6);
     assert_eq!(last_value(&outs, &a), 6);
     stop(node).await;
-    assert_every_store_matches_journal(&stores, &cfg, &name).await;
+    assert_every_store_matches_journal(&stores, &storage, &name).await;
 }
 
 /// A provider whose calls never complete; counts the calls it starts.
@@ -593,13 +602,13 @@ impl LlmProvider for Stalled {
 
 #[tokio::test]
 async fn pending_calls_restored_from_the_store_are_dispatched_once() {
-    let (cfg, name, client) = setup("store-pending").await;
+    let (storage, name, client) = setup("store-pending").await;
     let stores = Stores::default();
     let agents: Vec<String> = (0..4).map(|n| format!("chat-{n}")).collect();
     let ask = |text: &str| echo_llm::Cmd::Ask { text: text.into() };
 
     let stalled = Arc::new(Stalled::default());
-    let node = start_agent::<EchoLlm>(&cfg, &name, "n1", &stores, Some(stalled.clone()));
+    let node = start_agent::<EchoLlm>(&storage, &name, "n1", &stores, Some(stalled.clone()));
     for a in &agents {
         client.send_json(a, &ask(a)).await;
     }
@@ -621,12 +630,12 @@ async fn pending_calls_restored_from_the_store_are_dispatched_once() {
         .sum();
     assert_eq!(pending, agents.len());
     for p in 0..PARTITIONS {
-        assert_agent_store_matches_journal::<EchoLlm>(&stores, &cfg, &name, p).await;
+        assert_agent_store_matches_journal::<EchoLlm>(&stores, &storage, &name, p).await;
     }
 
     // The restart reads nothing from the journal: the calls come from the store.
     let llm = Arc::new(FakeLlm::new());
-    let node = start_agent::<EchoLlm>(&cfg, &name, "n2", &stores, Some(llm.clone()));
+    let node = start_agent::<EchoLlm>(&storage, &name, "n2", &stores, Some(llm.clone()));
     let recovered = Log::recovered(&name, "n2").await;
     for (p, r) in &recovered {
         assert_eq!(r, &Recovery::default(), "recovery of partition {p}");
@@ -639,9 +648,7 @@ async fn pending_calls_restored_from_the_store_are_dispatched_once() {
     // Every intent has exactly one result.
     let mut intents = BTreeMap::new();
     for p in 0..PARTITIONS {
-        let records = JournalReader::read_partition(&cfg, &name, p, 0)
-            .await
-            .unwrap();
+        let records = storage.reader().read_partition(&name, p, 0).await.unwrap();
         for (_, env) in records {
             let call = env.call_id.clone().unwrap_or_default();
             match env.kind() {
@@ -653,11 +660,11 @@ async fn pending_calls_restored_from_the_store_are_dispatched_once() {
     }
     assert_eq!(intents.len(), agents.len(), "{intents:?}");
     assert!(intents.values().all(|n| *n == 1), "{intents:?}");
-    JournalChecker::check(&cfg, &name, PARTITIONS)
+    JournalChecker::check(storage.as_ref(), &name, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();
     for p in 0..PARTITIONS {
-        assert_agent_store_matches_journal::<EchoLlm>(&stores, &cfg, &name, p).await;
+        assert_agent_store_matches_journal::<EchoLlm>(&stores, &storage, &name, p).await;
     }
 }

@@ -63,7 +63,10 @@ impl KafkaStorage {
 }
 
 impl Storage for KafkaStorage {
-    /// Creates or verifies the agent type's topics ([`crate::ensure_topics`]).
+    /// Creates or verifies the agent type's topics ([`crate::ensure_topics`])
+    /// and the cluster topic ([`crate::ensure_cluster_topic`]), so a node
+    /// fails at startup if the owner map cannot be created or is
+    /// misconfigured.
     fn ensure<'a>(
         &'a self,
         agent_type: &'a str,
@@ -71,7 +74,7 @@ impl Storage for KafkaStorage {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
             ensure_topics(&self.cfg, agent_type, partitions).await?;
-            Ok(())
+            ensure_cluster_topic(&self.cfg).await
         })
     }
 
@@ -308,7 +311,8 @@ struct KafkaOwners {
 
 impl OwnerMap for KafkaOwners {
     /// Publishes to the cluster topic, creating it
-    /// ([`crate::ensure_cluster_topic`]) on the first publish.
+    /// ([`crate::ensure_cluster_topic`]) on the first publish, for callers
+    /// that publish without [`Storage::ensure`].
     fn publish<'a>(
         &'a self,
         agent_type: &'a str,

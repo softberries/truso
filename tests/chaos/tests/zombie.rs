@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
+    kafka_storage, store,
 };
 use counter::Cmd;
 use counter_values::last_values;
@@ -180,7 +181,7 @@ async fn paused_owner_is_fenced_after_takeover() {
     ensure_topics(&cfg, &counter, PARTITIONS).await.unwrap();
     ensure_topics(&cfg, &echo, PARTITIONS).await.unwrap();
     let partitions = PARTITIONS.to_string();
-    let mut cluster = ProcessCluster::new(Path::new(NODE), &cfg);
+    let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     // Each node has a state directory of its own, used only if the store is
     // a disk store. The store is passed explicitly: with a state directory
     // and no store named, a node would use the library default (redb).
@@ -213,7 +214,7 @@ async fn paused_owner_is_fenced_after_takeover() {
         ("RUST_LOG", "info,truso_runtime=debug"),
     ]);
     let a = cluster.spawn(&a_env);
-    let client = CommandClient::new(cfg.clone(), &counter);
+    let client = CommandClient::new(kafka_storage(&cfg), &counter);
     let mut model = BTreeMap::new();
     send(&client, &mut model, 0, FIRST).await;
 
@@ -268,7 +269,7 @@ async fn paused_owner_is_fenced_after_takeover() {
         model,
         "a final value differs from the model"
     );
-    JournalChecker::check(&cfg, &counter, PARTITIONS)
+    JournalChecker::check(kafka_storage(&cfg).as_ref(), &counter, PARTITIONS)
         .await
         .unwrap()
         .assert_clean();

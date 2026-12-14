@@ -41,8 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
-use truso_kafka::{JournalReader, KafkaConfig};
-use truso_storage::{CommandRecord, DeadRecord, OutputMessage, StorageError};
+use truso_storage::{CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
 use crate::tool_server::Invocation;
 
@@ -258,27 +257,26 @@ impl CheckReport {
     }
 }
 
-/// Reads an agent type's committed history from Kafka and checks C1, C2, C3, C4 and C6.
+/// Reads an agent type's committed history from storage and checks C1, C2, C3, C4 and C6.
 pub struct JournalChecker;
 
 impl JournalChecker {
     /// Reads commands, journal, outputs and dead-letter records for `name` and
     /// checks C1, C2, C3, C4, C6.
     ///
-    /// Reads committed records only (`read_committed`). Run it once the
-    /// history is quiet: commands that arrive while it reads are checked only
-    /// if their offset was committed before the committed offsets were read.
+    /// Reads committed records only. Run it once the history is quiet:
+    /// commands that arrive while it reads are checked only if their offset
+    /// was committed before the committed offsets were read.
     pub async fn check(
-        cfg: &KafkaConfig,
+        storage: &dyn Storage,
         name: &str,
         partitions: i32,
     ) -> Result<CheckReport, StorageError> {
+        let reader = storage.reader();
         let mut history = History::default();
         // Offsets first: every command below them is already in the journal,
-        // because the journal records and the offset commit in one transaction.
-        for (p, offset) in
-            (0..partitions).zip(JournalReader::committed_offsets(cfg, name, partitions).await?)
-        {
+        // because the journal records and the command position commit together.
+        for (p, offset) in (0..partitions).zip(reader.committed_offsets(name, partitions).await?) {
             if let Some(o) = offset {
                 history.committed.insert(p, o);
             }
@@ -286,18 +284,17 @@ impl JournalChecker {
         for p in 0..partitions {
             history
                 .commands
-                .extend(JournalReader::read_commands(cfg, name, p).await?);
+                .extend(reader.read_commands(name, p).await?);
             history.journal.extend(
-                JournalReader::read_partition(cfg, name, p, 0)
+                reader
+                    .read_partition(name, p, 0)
                     .await?
                     .into_iter()
                     .map(|(_, env)| env),
             );
-            history
-                .outputs
-                .extend(JournalReader::read_outputs(cfg, name, p).await?);
+            history.outputs.extend(reader.read_outputs(name, p).await?);
         }
-        history.dead = JournalReader::read_dead(cfg, name).await?;
+        history.dead = reader.read_dead(name).await?;
         Ok(check_history(&history))
     }
 
@@ -387,7 +384,7 @@ impl JournalChecker {
     }
 }
 
-/// The committed history of one agent type, as read from Kafka.
+/// The committed history of one agent type, as read from storage.
 #[derive(Clone, Debug, Default)]
 struct History {
     /// Every commands record, in (partition, offset) order; `Err` for one

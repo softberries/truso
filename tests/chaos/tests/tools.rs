@@ -15,7 +15,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, kafka, store,
+    OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, kafka,
+    kafka_storage, store,
 };
 use tokio::sync::Mutex;
 use tool_agent::{Cmd, Event, Outcome};
@@ -130,7 +131,7 @@ impl Scenario {
         }
         let server = ToolServer::start().await;
         let tool_url = server.url("").trim_end_matches('/').to_owned();
-        let cluster = ProcessCluster::new(Path::new(NODE), &cfg);
+        let cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
         let release = cluster.log_dir().join("release");
         let release = release.to_str().expect("UTF-8 log dir").to_owned();
         Scenario {
@@ -242,9 +243,10 @@ impl Scenario {
     /// Checks the tool agent's committed history (C1, C2, C3, C4, C6) and
     /// the tool server's log against it (C5); panics on any violation.
     async fn assert_clean(&self) {
-        let mut report = JournalChecker::check(&self.cfg, &self.tools, PARTITIONS)
-            .await
-            .unwrap();
+        let mut report =
+            JournalChecker::check(kafka_storage(&self.cfg).as_ref(), &self.tools, PARTITIONS)
+                .await
+                .unwrap();
         // The log first: an invocation's intent, and the invocation of a
         // recorded result, are always committed before it is read.
         let invocations = self.server.invocations();
@@ -381,7 +383,7 @@ fn invocations_per_call(invocations: &[Invocation]) -> BTreeMap<&str, usize> {
 async fn crash_around(tool: &str, fail_point: &str) {
     let started = Instant::now();
     let mut s = Scenario::new(&format!("tools-{tool}")).await;
-    let client = CommandClient::new(s.cfg.clone(), &s.tools);
+    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
     let spec = format!("{fail_point}:{FAIL_AT}");
 
     // 1. Node A runs until the fail point aborts it.
@@ -498,7 +500,7 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let started = Instant::now();
     let mut s = Scenario::new("tools-late").await;
-    let client = CommandClient::new(s.cfg.clone(), &s.tools);
+    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
     let mut outputs = OutputCount::follow(&s.cfg, &s.tools).await;
     let release = s.release.clone();
     let a = s.spawn(
@@ -551,7 +553,7 @@ async fn paused_owner_does_not_start_a_queryable_tool_past_its_window() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let started = Instant::now();
     let mut s = Scenario::new("tools-window").await;
-    let client = CommandClient::new(s.cfg.clone(), &s.tools);
+    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
     let release = s.release.clone();
     let a = s.spawn(
         "a",
@@ -610,7 +612,7 @@ async fn sigstop_during_a_hanging_at_most_once_call() {
     let started = Instant::now();
     let mut s = Scenario::new("tools-hang").await;
     s.server.respond("amo", Behaviour::DelayMs(HANG_MS));
-    let client = CommandClient::new(s.cfg.clone(), &s.tools);
+    let client = CommandClient::new(kafka_storage(&s.cfg), &s.tools);
     let mut outputs = OutputCount::follow(&s.cfg, &s.tools).await;
     let timeout = [("TRUSO_TOOL_TIMEOUT_MS", LONG_TOOL_TIMEOUT_MS)];
     let a = s.spawn("a", &timeout);

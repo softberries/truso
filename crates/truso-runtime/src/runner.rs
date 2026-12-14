@@ -158,20 +158,37 @@ impl<A: Agent> Runner<A> {
         storage.ensure(name, self.config.partitions).await?;
         tracing::info!(node_id, agent_type = name, "storage ensured");
         let source = storage.commands(name).await?;
-        let commands_source = commands_source(name);
+        let served = self.serve(source.as_ref(), &mut stop).await;
+        // The writers first, on every exit: they hold the source's membership too.
+        self.parts.clear();
+        drop(source);
+        served?;
         tracing::info!(
-            node_id,
-            agent_type = name,
+            node_id = self.config.node_id,
+            agent_type = self.config.name,
+            "runner stopped"
+        );
+        Ok(())
+    }
+
+    /// Handles the events of `source` until `stop` turns true (`Ok`) or an
+    /// error stops the runner.
+    async fn serve(
+        &mut self,
+        source: &dyn CommandSource,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(), RuntimeError> {
+        let commands_source = commands_source(&self.config.name);
+        tracing::info!(
+            node_id = self.config.node_id,
+            agent_type = self.config.name,
             "runner started; polling commands"
         );
         // Open batches, one per partition; dropped uncommitted on stop.
         let mut batches = Batches::new(self.config.batch);
         loop {
-            let Some(next) = self
-                .poll(&mut Events(source.as_ref()), &mut batches, &mut stop)
-                .await
-            else {
-                break;
+            let Some(next) = self.poll(&mut Events(source), &mut batches, stop).await else {
+                return Ok(());
             };
             match next? {
                 // Nothing to handle: `poll` checked the fence marks.
@@ -185,7 +202,7 @@ impl<A: Agent> Runner<A> {
                         "partitions assigned"
                     );
                     self.unfence(&partitions);
-                    self.open(source.as_ref(), &partitions).await?;
+                    self.open(source, &partitions).await?;
                 }
                 Next::Revoked {
                     partitions,
@@ -213,15 +230,6 @@ impl<A: Agent> Runner<A> {
                 }
             }
         }
-        // The writers first: they hold the source's membership too.
-        self.parts.clear();
-        drop(source);
-        tracing::info!(
-            node_id = self.config.node_id,
-            agent_type = self.config.name,
-            "runner stopped"
-        );
-        Ok(())
     }
 
     /// Takes over the partitions in `partitions` that this node does not
@@ -1552,6 +1560,14 @@ mod tests {
             timestamp_ms: 1_700_000_000_123,
             headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn commands_source_is_the_kafka_commands_topic() {
+        assert_eq!(
+            commands_source("x"),
+            truso_kafka::TopicSet::new("x").commands
+        );
     }
 
     #[test]

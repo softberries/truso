@@ -1,4 +1,4 @@
-//! Integration tests for the node's processing loop against a real Apache Kafka broker.
+//! Integration tests for the node's processing loop, on the storage of `TRUSO_TEST_STORAGE`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,17 +19,17 @@ use truso_core::{
 use truso_effects::{
     FakeLlm, LlmError, LlmProvider, LlmResponse, Semantics, Tool, ToolCall, ToolError,
 };
-use truso_kafka::{
-    CommandProducer, JournalReader, KafkaConfig, KafkaStorage, TopicSet, ensure_topics,
-};
+use truso_kafka::TopicSet;
 use truso_runtime::{AgentOptions, Node, RuntimeError};
-use truso_storage::{DeadReason, DeadRecord, StorageError, headers, partition_for};
-use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
+use truso_storage::{
+    CommandSink, DeadReason, DeadRecord, Storage, StorageError, headers, partition_for,
+};
+use truso_testkit::{Backend, CommandClient, JournalChecker, StorageFixture, skip_unless};
 
-static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
-async fn kafka() -> &'static KafkaFixture {
-    KAFKA.get_or_init(KafkaFixture::start).await
+async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
 }
 
 /// Partition count of every agent type in these tests.
@@ -43,23 +43,24 @@ struct Running {
     handle: JoinHandle<Result<(), RuntimeError>>,
 }
 
-/// Creates the topics, so commands sent before the node starts do not auto-create them.
-async fn setup(prefix: &str) -> (KafkaConfig, String, CommandClient) {
-    let k = kafka().await;
-    let (cfg, name) = (k.config(), k.unique_name(prefix));
-    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
-    let client = CommandClient::new(cfg.clone(), &name);
-    (cfg, name, client)
+/// Sets up the agent type's storage, so commands sent before the node starts
+/// do not set it up with a default layout.
+async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name(prefix));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    (storage, name, client)
 }
 
-fn start(cfg: &KafkaConfig, name: &str) -> Running {
-    start_agent::<Counter>(cfg, name)
+fn start(storage: &Arc<dyn Storage>, name: &str) -> Running {
+    start_agent::<Counter>(storage, name)
 }
 
 /// Starts a node running agent `A` as agent type `name`.
-fn start_agent<A: Agent>(cfg: &KafkaConfig, name: &str) -> Running {
+fn start_agent<A: Agent>(storage: &Arc<dyn Storage>, name: &str) -> Running {
     let node = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .register::<A>(AgentOptions::new(PARTITIONS).name(name))
         .build()
         .unwrap();
@@ -93,10 +94,14 @@ fn last_value(outs: &[(String, u64, Output)], agent: &str) -> i64 {
 }
 
 /// Every committed journal record of the agent type, partition by partition, in offset order.
-async fn read_all_journal(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec<Envelope> {
+async fn read_all_journal(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    partitions: i32,
+) -> Vec<Envelope> {
     let mut all = Vec::new();
     for p in 0..partitions {
-        let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+        let records = timeout(T, storage.reader().read_partition(name, p, 0))
             .await
             .expect("journal read did not reach the end")
             .unwrap();
@@ -107,13 +112,13 @@ async fn read_all_journal(cfg: &KafkaConfig, name: &str, partitions: i32) -> Vec
 
 /// Every committed output of the agent type, decoded, read to the end of each partition.
 async fn read_all_outputs(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     partitions: i32,
 ) -> Vec<(String, u64, Output)> {
     let mut all = Vec::new();
     for p in 0..partitions {
-        let outs = timeout(T, JournalReader::read_outputs(cfg, name, p))
+        let outs = timeout(T, storage.reader().read_outputs(name, p))
             .await
             .expect("outputs read did not reach the end")
             .unwrap();
@@ -131,8 +136,8 @@ fn count_kind(journal: &[Envelope], kind: Kind) -> usize {
 
 #[tokio::test]
 async fn processes_commands_and_emits_outputs() {
-    let (cfg, name, client) = setup("process").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("process").await;
+    let node = start(&storage, &name);
     for a in ["a1", "a2", "a3"] {
         for _ in 0..5 {
             client.send_json(a, &add(1)).await;
@@ -148,15 +153,15 @@ async fn processes_commands_and_emits_outputs() {
 
 #[tokio::test]
 async fn restart_recovers_state_from_journal() {
-    let (cfg, name, client) = setup("recover").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("recover").await;
+    let node = start(&storage, &name);
     for _ in 0..5 {
         client.send_json("a1", &add(1)).await;
     }
     assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
     stop(node).await;
 
-    let node = start(&cfg, &name);
+    let node = start(&storage, &name);
     client.send_json("a1", &add(1)).await;
     let outs = client.outputs::<Output>(6, T).await;
     assert_eq!(outs.len(), 6);
@@ -166,8 +171,8 @@ async fn restart_recovers_state_from_journal() {
 
 #[tokio::test]
 async fn restart_does_not_reprocess_committed_commands() {
-    let (cfg, name, client) = setup("no-reprocess").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("no-reprocess").await;
+    let node = start(&storage, &name);
     for _ in 0..5 {
         client.send_json("a1", &add(1)).await;
     }
@@ -176,7 +181,7 @@ async fn restart_does_not_reprocess_committed_commands() {
 
     // One more command after the restart: its output proves the node is live
     // and has processed everything it is going to before it stops.
-    let node = start(&cfg, &name);
+    let node = start(&storage, &name);
     client.send_json("a1", &add(1)).await;
     let outs = client.outputs::<Output>(6, T).await;
     assert_eq!(outs.len(), 6);
@@ -184,17 +189,17 @@ async fn restart_does_not_reprocess_committed_commands() {
 
     // Read to the end: a reprocessed command would add an output and an input
     // record, and would push the last value past 6.
-    let outs = read_all_outputs(&cfg, &name, PARTITIONS).await;
+    let outs = read_all_outputs(&storage, &name, PARTITIONS).await;
     assert_eq!(outs.len(), 6, "committed commands were processed again");
     assert_eq!(last_value(&outs, "a1"), 6);
-    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let journal = read_all_journal(&storage, &name, PARTITIONS).await;
     assert_eq!(count_kind(&journal, Kind::InputReceived), 6);
 }
 
 #[tokio::test]
 async fn poison_command_is_rejected_and_loop_continues() {
-    let (cfg, name, client) = setup("poison").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("poison").await;
+    let node = start(&storage, &name);
     client.send_json("a1", &add(1)).await;
     client.send_raw("a1", b"not json").await;
     client.send_json("a1", &add(1)).await;
@@ -202,14 +207,14 @@ async fn poison_command_is_rejected_and_loop_continues() {
     assert_eq!(outs.len(), 2);
     assert_eq!(last_value(&outs, "a1"), 2);
     stop(node).await;
-    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let journal = read_all_journal(&storage, &name, PARTITIONS).await;
     assert_eq!(count_kind(&journal, Kind::InputRejected), 1);
 }
 
 #[tokio::test]
 async fn journal_seq_is_contiguous_per_agent() {
-    let (cfg, name, client) = setup("contiguous").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("contiguous").await;
+    let node = start(&storage, &name);
     let agents = ["c1", "c2", "c3", "c4", "c5"];
     for i in 0..6 {
         // The undecodable command goes first: an output of the same agent
@@ -225,7 +230,7 @@ async fn journal_seq_is_contiguous_per_agent() {
     assert_eq!(client.outputs::<Output>(30, T).await.len(), 30);
     stop(node).await;
 
-    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let journal = read_all_journal(&storage, &name, PARTITIONS).await;
     let mut seqs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for env in &journal {
         seqs.entry(env.agent_id.clone()).or_default().push(env.seq);
@@ -240,11 +245,11 @@ async fn journal_seq_is_contiguous_per_agent() {
 
 #[tokio::test]
 async fn startup_fails_on_partition_mismatch() {
-    let k = kafka().await;
-    let (cfg, name) = (k.config(), k.unique_name("mismatch"));
-    ensure_topics(&cfg, &name, 4).await.unwrap();
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name("mismatch"));
+    storage.ensure(&name, 4).await.unwrap();
     let node = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg)))
+        .storage(storage)
         .register::<Counter>(AgentOptions::new(8).name(name.as_str()))
         .build()
         .unwrap();
@@ -265,10 +270,10 @@ async fn startup_fails_on_partition_mismatch() {
 async fn graceful_shutdown_leaves_no_open_transaction() {
     const PER_AGENT: i64 = 40;
     let agents = ["g1", "g2", "g3"];
-    let (cfg, name, client) = setup("shutdown").await;
-    let node = start(&cfg, &name);
+    let (storage, name, client) = setup("shutdown").await;
+    let node = start(&storage, &name);
     let sender = {
-        let client = CommandClient::new(cfg.clone(), &name);
+        let client = CommandClient::new(Arc::clone(&storage), &name);
         tokio::spawn(async move {
             for _ in 0..PER_AGENT {
                 for a in agents {
@@ -283,10 +288,10 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
     sender.await.unwrap();
 
     // read_committed reads stop at the first open transaction; reaching the end proves there is none.
-    let journal = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let journal = read_all_journal(&storage, &name, PARTITIONS).await;
     assert!(count_kind(&journal, Kind::InputReceived) < agents.len() * PER_AGENT as usize);
 
-    let node = start(&cfg, &name);
+    let node = start(&storage, &name);
     let total = agents.len() * PER_AGENT as usize;
     let outs = client.outputs::<Output>(total, T).await;
     assert_eq!(outs.len(), total);
@@ -300,9 +305,9 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
 // ---- LLM effects -----------------------------------------------------------
 
 /// Starts a node running `EchoLlm` as agent type `name` with `llm` as its provider.
-fn start_llm(cfg: &KafkaConfig, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
+fn start_llm(storage: &Arc<dyn Storage>, name: &str, llm: Arc<dyn LlmProvider>) -> Running {
     let node = Node::builder()
-        .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+        .storage(Arc::clone(storage))
         .llm(llm)
         .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(name))
         .build()
@@ -319,9 +324,9 @@ fn ask(text: &str) -> echo_llm::Cmd {
 }
 
 /// Every committed journal record of `agent`, in seq order.
-async fn journal_for(cfg: &KafkaConfig, name: &str, agent: &str) -> Vec<Envelope> {
+async fn journal_for(storage: &Arc<dyn Storage>, name: &str, agent: &str) -> Vec<Envelope> {
     let p = partition_for(agent, PARTITIONS);
-    let records = timeout(T, JournalReader::read_partition(cfg, name, p, 0))
+    let records = timeout(T, storage.reader().read_partition(name, p, 0))
         .await
         .expect("journal read did not reach the end")
         .unwrap();
@@ -338,7 +343,7 @@ fn kinds(journal: &[Envelope]) -> Vec<Kind> {
 
 /// Waits until `agent`'s journal holds `n` records of `kind`, and returns it.
 async fn await_journal_kind(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     agent: &str,
     kind: Kind,
@@ -346,7 +351,7 @@ async fn await_journal_kind(
 ) -> Vec<Envelope> {
     let deadline = tokio::time::Instant::now() + T;
     loop {
-        let j = journal_for(cfg, name, agent).await;
+        let j = journal_for(storage, name, agent).await;
         if count_kind(&j, kind) >= n {
             return j;
         }
@@ -360,9 +365,9 @@ async fn await_journal_kind(
 }
 
 /// Folds `agent`'s committed journal into its state.
-async fn echo_state(cfg: &KafkaConfig, name: &str, agent: &str) -> AgentCell<EchoLlm> {
+async fn echo_state(storage: &Arc<dyn Storage>, name: &str, agent: &str) -> AgentCell<EchoLlm> {
     let mut cell = AgentCell::default();
-    for env in journal_for(cfg, name, agent).await {
+    for env in journal_for(storage, name, agent).await {
         apply_journal(&mut cell, &env).unwrap();
     }
     cell
@@ -397,14 +402,14 @@ impl LlmProvider for Broken {
 
 #[tokio::test]
 async fn failed_llm_call_is_journaled_and_delivered() {
-    let (cfg, name, client) = setup("llm-failed").await;
-    let node = start_llm(&cfg, &name, Arc::new(Broken));
+    let (storage, name, client) = setup("llm-failed").await;
+    let node = start_llm(&storage, &name, Arc::new(Broken));
     client.send_json("chat-1", &ask("hi")).await;
     let outs = client.outputs::<echo_llm::FailedOutput>(1, T).await;
     assert_eq!(outs.len(), 1, "the failure never reached the agent");
     stop(node).await;
 
-    let j = journal_for(&cfg, &name, "chat-1").await;
+    let j = journal_for(&storage, &name, "chat-1").await;
     let call_id = j[1].call_id.clone().unwrap();
     assert_eq!(outs[0].2.failed, call_id);
     assert_eq!(
@@ -423,7 +428,7 @@ async fn failed_llm_call_is_journaled_and_delivered() {
         j[3].reason.as_deref(),
         Some("permanent LLM error: bad request")
     );
-    let cell = echo_state(&cfg, &name, "chat-1").await;
+    let cell = echo_state(&storage, &name, "chat-1").await;
     assert!(
         cell.pending_calls.is_empty(),
         "the failed call is still pending"
@@ -432,14 +437,14 @@ async fn failed_llm_call_is_journaled_and_delivered() {
 
 #[tokio::test]
 async fn llm_intent_and_result_are_journaled() {
-    let (cfg, name, client) = setup("llm-journal").await;
-    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
+    let (storage, name, client) = setup("llm-journal").await;
+    let node = start_llm(&storage, &name, Arc::new(FakeLlm::new()));
     client.send_json("chat-1", &ask("hi")).await;
     let outs = client.outputs::<echo_llm::Output>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.answer, "echo: hi");
     stop(node).await;
-    let j = journal_for(&cfg, &name, "chat-1").await;
+    let j = journal_for(&storage, &name, "chat-1").await;
     assert_eq!(
         kinds(&j),
         [
@@ -460,9 +465,9 @@ async fn llm_intent_and_result_are_journaled() {
 
 #[tokio::test]
 async fn replay_does_not_call_the_llm_again() {
-    let (cfg, name, client) = setup("llm-replay").await;
+    let (storage, name, client) = setup("llm-replay").await;
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&cfg, &name, llm.clone());
+    let node = start_llm(&storage, &name, llm.clone());
     client.send_json("chat-1", &ask("hi")).await;
     assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
     assert_eq!(llm.calls(), 1);
@@ -471,7 +476,7 @@ async fn replay_does_not_call_the_llm_again() {
     // A fresh provider for the restarted node: a second Ask, answered, proves
     // the node is live and past recovery; only that one call may reach it.
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&cfg, &name, llm.clone());
+    let node = start_llm(&storage, &name, llm.clone());
     client.send_json("chat-1", &ask("again")).await;
     let outs = client.outputs::<echo_llm::Output>(2, T).await;
     assert_eq!(outs.len(), 2);
@@ -482,45 +487,45 @@ async fn replay_does_not_call_the_llm_again() {
 
 #[tokio::test]
 async fn pending_call_is_redispatched_after_restart_and_handled_once() {
-    let (cfg, name, client) = setup("llm-pending").await;
+    let (storage, name, client) = setup("llm-pending").await;
     let stalled = Arc::new(Stalled {
         started: Notify::new(),
     });
-    let node = start_llm(&cfg, &name, stalled.clone());
+    let node = start_llm(&storage, &name, stalled.clone());
     client.send_json("chat-1", &ask("hi")).await;
     timeout(T, stalled.started.notified())
         .await
         .expect("the LLM call was never started");
     stop(node).await;
-    let pending = echo_state(&cfg, &name, "chat-1").await;
+    let pending = echo_state(&storage, &name, "chat-1").await;
     assert_eq!(pending.pending_calls.len(), 1);
 
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&cfg, &name, llm.clone());
+    let node = start_llm(&storage, &name, llm.clone());
     let outs = client.outputs::<echo_llm::Output>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.answer, "echo: hi");
     stop(node).await;
 
     assert_eq!(llm.calls(), 1);
-    let cell = echo_state(&cfg, &name, "chat-1").await;
+    let cell = echo_state(&storage, &name, "chat-1").await;
     assert_eq!(cell.state.answers.len(), 1);
     assert!(cell.pending_calls.is_empty());
-    let j = journal_for(&cfg, &name, "chat-1").await;
+    let j = journal_for(&storage, &name, "chat-1").await;
     assert_eq!(count_kind(&j, Kind::LlmResult), 1);
 }
 
 #[tokio::test]
 async fn duplicate_result_is_journaled_as_ignored() {
-    let (cfg, name, client) = setup("llm-duplicate").await;
-    let node = start_llm(&cfg, &name, Arc::new(FakeLlm::new()));
+    let (storage, name, client) = setup("llm-duplicate").await;
+    let node = start_llm(&storage, &name, Arc::new(FakeLlm::new()));
     client.send_json("chat-1", &ask("hi")).await;
     assert_eq!(client.outputs::<echo_llm::Output>(1, T).await.len(), 1);
 
-    let j = journal_for(&cfg, &name, "chat-1").await;
+    let j = journal_for(&storage, &name, "chat-1").await;
     let intent = j.iter().find(|e| e.kind() == Kind::LlmIntent).unwrap();
     let call_id = intent.call_id.clone().unwrap();
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let producer = storage.command_sink(&name).unwrap();
     producer
         .send(
             "chat-1",
@@ -534,7 +539,7 @@ async fn duplicate_result_is_journaled_as_ignored() {
         .await
         .unwrap();
 
-    let j = await_journal_kind(&cfg, &name, "chat-1", Kind::DuplicateResultIgnored, 1).await;
+    let j = await_journal_kind(&storage, &name, "chat-1", Kind::DuplicateResultIgnored, 1).await;
     assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 1);
     assert_eq!(count_kind(&j, Kind::LlmResult), 1);
     let outs = client
@@ -550,18 +555,18 @@ async fn duplicate_result_is_journaled_as_ignored() {
 /// had to follow it there.
 #[tokio::test]
 async fn misplaced_ask_is_dead_lettered_without_calling_the_llm() {
-    let (cfg, name, client) = setup("llm-placement").await;
+    let (storage, name, client) = setup("llm-placement").await;
     let llm = Arc::new(FakeLlm::new());
-    let node = start_llm(&cfg, &name, llm.clone());
+    let node = start_llm(&storage, &name, llm.clone());
     let agent = "chat-1";
     let placed = (partition_for(agent, PARTITIONS) + 1) % PARTITIONS;
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let producer = storage.command_sink(&name).unwrap();
     let payload = serde_json::to_vec(&ask("hi")).unwrap();
     producer
         .send_to_partition(placed, agent, &payload, &[])
         .await
         .unwrap();
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     assert_eq!(dead[0].reason, DeadReason::Misplaced);
 
     // A well-placed Ask is answered: the node is live, and its one call is the only one.
@@ -572,10 +577,10 @@ async fn misplaced_ask_is_dead_lettered_without_calling_the_llm() {
     stop(node).await;
 
     assert_eq!(llm.calls(), 1, "the misplaced Ask called the LLM");
-    let all = read_all_journal(&cfg, &name, PARTITIONS).await;
+    let all = read_all_journal(&storage, &name, PARTITIONS).await;
     assert_eq!(count_kind(&all, Kind::LlmIntent), 1);
     assert_eq!(count_kind(&all, Kind::DuplicateResultIgnored), 0);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 // ---- Dead letters ------------------------------------------------------------
@@ -635,10 +640,10 @@ impl Agent for Bomb {
 }
 
 /// Waits until the dead-letter topic holds `n` records, and returns them.
-async fn await_dead(cfg: &KafkaConfig, name: &str, n: usize) -> Vec<DeadRecord> {
+async fn await_dead(storage: &Arc<dyn Storage>, name: &str, n: usize) -> Vec<DeadRecord> {
     let deadline = tokio::time::Instant::now() + T;
     loop {
-        let dead = timeout(T, JournalReader::read_dead(cfg, name))
+        let dead = timeout(T, storage.reader().read_dead(name))
             .await
             .expect("dead-letter read did not reach the end")
             .unwrap();
@@ -663,13 +668,17 @@ fn header<'a>(rec: &'a DeadRecord, name: &str) -> Option<&'a str> {
 }
 
 /// Sends `cmd` to `agent` and returns its commands partition and offset.
-async fn send_cmd(producer: &CommandProducer, agent: &str, cmd: &impl Serialize) -> (i32, i64) {
+async fn send_cmd(
+    producer: &Arc<dyn CommandSink>,
+    agent: &str,
+    cmd: &impl Serialize,
+) -> (i32, i64) {
     let payload = serde_json::to_vec(cmd).unwrap();
     producer.send(agent, &payload, &[]).await.unwrap()
 }
 
-async fn assert_history_clean(cfg: &KafkaConfig, name: &str) {
-    timeout(T, JournalChecker::check(cfg, name, PARTITIONS))
+async fn assert_history_clean(storage: &Arc<dyn Storage>, name: &str) {
+    timeout(T, JournalChecker::check(storage.as_ref(), name, PARTITIONS))
         .await
         .expect("check did not finish")
         .unwrap()
@@ -678,9 +687,13 @@ async fn assert_history_clean(cfg: &KafkaConfig, name: &str) {
 
 #[tokio::test]
 async fn keyless_record_is_dead_lettered_and_node_continues() {
-    let (cfg, name, client) = setup("dead-keyless").await;
-    let node = start(&cfg, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let why = "asserts the Kafka layout of the dead-source header (`<topic>:<partition>:<offset>`)";
+    if skip_unless(fixture().await, Backend::Kafka, why) {
+        return;
+    }
+    let (storage, name, client) = setup("dead-keyless").await;
+    let node = start(&storage, &name);
+    let producer = storage.command_sink(&name).unwrap();
     let p = partition_for("a", PARTITIONS);
     let (_, keyless) = producer
         .send_raw(p, None, b"{\"Add\":{\"amount\":5}}", &[])
@@ -692,7 +705,7 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(outs.len(), 1, "the node did not continue");
     assert_eq!(last_value(&outs, "a"), 1);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
@@ -705,18 +718,20 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
         Some(source.as_str())
     );
     assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("no_key"));
-    let committed = JournalReader::committed_offsets(&cfg, &name, PARTITIONS)
+    let committed = storage
+        .reader()
+        .committed_offsets(&name, PARTITIONS)
         .await
         .unwrap();
     assert_eq!(committed[p as usize], Some(good + 1));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn misplaced_command_is_dead_lettered() {
-    let (cfg, name, client) = setup("dead-misplaced").await;
-    let node = start(&cfg, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (storage, name, client) = setup("dead-misplaced").await;
+    let node = start(&storage, &name);
+    let producer = storage.command_sink(&name).unwrap();
     let home = partition_for("a", PARTITIONS);
     let other = (home + 1) % PARTITIONS;
     let payload = serde_json::to_vec(&add(10)).unwrap();
@@ -732,7 +747,7 @@ async fn misplaced_command_is_dead_lettered() {
         1,
         "the misplaced command was processed"
     );
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
@@ -740,7 +755,7 @@ async fn misplaced_command_is_dead_lettered() {
     assert_eq!((dead[0].partition, dead[0].offset), (other, misplaced));
     assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
     assert_eq!(dead[0].payload, payload);
-    let records = timeout(T, JournalReader::read_partition(&cfg, &name, other, 0))
+    let records = timeout(T, storage.reader().read_partition(&name, other, 0))
         .await
         .unwrap()
         .unwrap();
@@ -748,14 +763,14 @@ async fn misplaced_command_is_dead_lettered() {
         records.iter().all(|(_, e)| e.agent_id != "a"),
         "the misplaced command was journaled"
     );
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn panicking_agent_is_dead_lettered() {
-    let (cfg, name, client) = setup("dead-panic").await;
-    let node = start_agent::<Bomb>(&cfg, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (storage, name, client) = setup("dead-panic").await;
+    let node = start_agent::<Bomb>(&storage, &name);
+    let producer = storage.command_sink(&name).unwrap();
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
     let (_, boom) = send_cmd(&producer, "a", &BombCmd::Boom).await;
     send_cmd(&producer, "a", &BombCmd::Add { amount: 2 }).await;
@@ -763,13 +778,13 @@ async fn panicking_agent_is_dead_lettered() {
     let outs = client.outputs::<Output>(2, T).await;
     assert_eq!(outs.len(), 2);
     assert_eq!(last_value(&outs, "a"), 3);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].reason, DeadReason::AgentPanic);
     assert_eq!(dead[0].offset, boom);
-    let j = journal_for(&cfg, &name, "a").await;
+    let j = journal_for(&storage, &name, "a").await;
     let seqs: Vec<u64> = j.iter().map(|e| e.seq).collect();
     assert_eq!(seqs, (1..=6).collect::<Vec<_>>());
     assert_eq!(
@@ -784,44 +799,41 @@ async fn panicking_agent_is_dead_lettered() {
         ]
     );
     assert!(j.iter().all(|e| e.cause.as_ref().unwrap().offset != boom));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn oversized_journal_record_is_dead_lettered() {
-    let (cfg, name, client) = setup("dead-large").await;
+    let (storage, name, client) = setup("dead-large").await;
     // The node's clients refuse records over 10 000 bytes.
-    let mut small = cfg.clone();
-    small
-        .overrides
-        .push(("message.max.bytes".into(), "10000".into()));
+    let small = fixture().await.storage_with_record_limit(10_000);
     let node = start_agent::<Bomb>(&small, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let producer = storage.command_sink(&name).unwrap();
     let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 20_000 }).await;
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
 
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(last_value(&outs, "a"), 1);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].reason, DeadReason::TooLarge);
     assert_eq!(dead[0].offset, grow);
-    let j = journal_for(&cfg, &name, "a").await;
+    let j = journal_for(&storage, &name, "a").await;
     assert_eq!(
         kinds(&j),
         [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
     );
     assert_eq!(j[0].seq, 1, "seqs of the aborted step were used");
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn restart_does_not_reprocess_dead_records() {
-    let (cfg, name, client) = setup("dead-restart").await;
-    let node = start(&cfg, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let (storage, name, client) = setup("dead-restart").await;
+    let node = start(&storage, &name);
+    let producer = storage.command_sink(&name).unwrap();
     let home = partition_for("a", PARTITIONS);
     producer.send_raw(home, None, b"{}", &[]).await.unwrap();
     let payload = serde_json::to_vec(&add(10)).unwrap();
@@ -829,32 +841,29 @@ async fn restart_does_not_reprocess_dead_records() {
         .send_to_partition((home + 1) % PARTITIONS, "a", &payload, &[])
         .await
         .unwrap();
-    assert_eq!(await_dead(&cfg, &name, 2).await.len(), 2);
+    assert_eq!(await_dead(&storage, &name, 2).await.len(), 2);
     stop(node).await;
 
     // A command after the restart: its output proves the node is live and
     // past recovery.
-    let node = start(&cfg, &name);
+    let node = start(&storage, &name);
     send_cmd(&producer, "a", &add(1)).await;
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(last_value(&outs, "a"), 1);
     stop(node).await;
 
-    let dead = await_dead(&cfg, &name, 2).await;
+    let dead = await_dead(&storage, &name, 2).await;
     assert_eq!(dead.len(), 2, "dead records were dead-lettered again");
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn dead_record_too_large_is_written_without_its_payload() {
-    let (cfg, name, client) = setup("dead-truncated").await;
+    let (storage, name, client) = setup("dead-truncated").await;
     // The node's clients refuse records over 10 000 bytes; the topics accept
     // about 1 MB. The command fits the topic, but its InputReceived record
     // (which carries the payload) and its dead copy do not fit the node.
-    let mut small = cfg.clone();
-    small
-        .overrides
-        .push(("message.max.bytes".into(), "10000".into()));
+    let small = fixture().await.storage_with_record_limit(10_000);
     let node = start(&small, &name);
     let padded = format!(r#"{{"Add":{{"amount":5}}{}}}"#, " ".repeat(20_000));
     let len = padded.len();
@@ -864,7 +873,7 @@ async fn dead_record_too_large_is_written_without_its_payload() {
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(outs.len(), 1, "the node did not continue");
     assert_eq!(last_value(&outs, "a"), 1);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
@@ -878,40 +887,45 @@ async fn dead_record_too_large_is_written_without_its_payload() {
     );
     assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
     assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("too_large"));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn journal_record_refused_by_the_broker_is_dead_lettered() {
-    let k = kafka().await;
-    let (cfg, name, client) = setup("dead-broker-large").await;
+    let f = fixture().await;
+    let why = "sets the journal topic's max.message.bytes with alter_topic_config";
+    if skip_unless(f, Backend::Kafka, why) {
+        return;
+    }
+    let k = f.kafka().expect("the Kafka fixture");
+    let (storage, name, client) = setup("dead-broker-large").await;
     // The broker refuses journal records over 2 000 bytes; the node's client
     // allows 1 MB, so the refusal comes at commit.
     k.alter_topic_config(&TopicSet::new(&name).journal, "max.message.bytes", "2000");
     // A dynamic topic config reaches the broker shortly after the tool returns.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let node = start_agent::<Bomb>(&cfg, &name);
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let node = start_agent::<Bomb>(&storage, &name);
+    let producer = storage.command_sink(&name).unwrap();
     let (_, grow) = send_cmd(&producer, "a", &BombCmd::Grow { bytes: 5_000 }).await;
     send_cmd(&producer, "a", &BombCmd::Add { amount: 1 }).await;
 
     let outs = client.outputs::<Output>(1, T).await;
     assert_eq!(outs.len(), 1, "the node did not continue");
     assert_eq!(last_value(&outs, "a"), 1);
-    let dead = await_dead(&cfg, &name, 1).await;
+    let dead = await_dead(&storage, &name, 1).await;
     stop(node).await;
 
     assert_eq!(dead.len(), 1);
     assert_eq!(dead[0].reason, DeadReason::TooLarge);
     assert_eq!(dead[0].offset, grow);
     assert_eq!(dead[0].truncated, None);
-    let j = journal_for(&cfg, &name, "a").await;
+    let j = journal_for(&storage, &name, "a").await;
     assert_eq!(
         kinds(&j),
         [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
     );
     assert_eq!(j[0].seq, 1, "seqs of the aborted step were used");
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 // ---- Tool calls --------------------------------------------------------------
@@ -1025,24 +1039,24 @@ impl Tool for Counted {
 /// Starts a node running `Caller` as agent type `name`, with `tools`
 /// registered and only `allowed` on its allow-list.
 fn start_caller(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     tools: &[&Arc<Counted>],
     allowed: &[&str],
 ) -> Running {
     let tools = tools.iter().map(|t| Arc::clone(*t) as Arc<dyn Tool>);
-    start_caller_with(cfg, name, tools, allowed)
+    start_caller_with(storage, name, tools, allowed)
 }
 
 /// Starts a node running `Caller` as agent type `name`, with `tools`
 /// registered and only `allowed` on its allow-list.
 fn start_caller_with(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     tools: impl IntoIterator<Item = Arc<dyn Tool>>,
     allowed: &[&str],
 ) -> Running {
-    let mut builder = Node::builder().storage(Arc::new(KafkaStorage::new(cfg.clone())));
+    let mut builder = Node::builder().storage(Arc::clone(storage));
     for tool in tools {
         builder = builder.tool(tool);
     }
@@ -1070,13 +1084,13 @@ fn call_tool(tool: &str, args: serde_json::Value) -> CallTool {
 
 /// Sends a `tool_result` command with `value` for call `call_id` of `agent`.
 async fn send_tool_result(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     agent: &str,
     call_id: &str,
     value: &serde_json::Value,
 ) {
-    let producer = CommandProducer::new(cfg, name).unwrap();
+    let producer = storage.command_sink(name).unwrap();
     producer
         .send(
             agent,
@@ -1093,9 +1107,9 @@ async fn send_tool_result(
 
 #[tokio::test]
 async fn tool_call_round_trip() {
-    let (cfg, name, client) = setup("tool-round-trip").await;
+    let (storage, name, client) = setup("tool-round-trip").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
+    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
     client
         .send_json("a1", &call_tool("pay", serde_json::json!({"n": 7})))
         .await;
@@ -1103,7 +1117,7 @@ async fn tool_call_round_trip() {
     assert_eq!(outs.len(), 1);
     stop(node).await;
 
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(
         kinds(&j),
         [
@@ -1121,15 +1135,15 @@ async fn tool_call_round_trip() {
     assert_eq!(value, serde_json::json!({"echo": {"n": 7}}));
     assert_eq!(outs[0].2.call, call_id);
     assert_eq!(pay.calls(), 1, "the tool ran more than once");
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn rejected_tool_call_is_journaled_and_never_executed() {
-    let (cfg, name, client) = setup("tool-rejected").await;
+    let (storage, name, client) = setup("tool-rejected").await;
     let lookup = Counted::new("lookup", Semantics::Idempotent);
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&cfg, &name, &[&lookup, &pay], &["lookup"]);
+    let node = start_caller(&storage, &name, &[&lookup, &pay], &["lookup"]);
     // Not on the allow-list, not registered, and arguments that fail the schema.
     let calls = [
         (
@@ -1156,7 +1170,7 @@ async fn rejected_tool_call_is_journaled_and_never_executed() {
     stop(node).await;
 
     for (agent, _, reason) in calls {
-        let j = journal_for(&cfg, &name, agent).await;
+        let j = journal_for(&storage, &name, agent).await;
         assert_eq!(
             kinds(&j)[..4],
             [
@@ -1172,23 +1186,23 @@ async fn rejected_tool_call_is_journaled_and_never_executed() {
         assert!(j[3].payload.is_empty());
     }
     assert_eq!((lookup.calls(), pay.calls()), (0, 0), "a rejected call ran");
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn duplicate_tool_result_is_ignored() {
-    let (cfg, name, client) = setup("tool-duplicate").await;
+    let (storage, name, client) = setup("tool-duplicate").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
+    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
     client
         .send_json("a1", &call_tool("pay", serde_json::json!({"n": 1})))
         .await;
     assert_eq!(client.outputs::<CallerOutput>(1, T).await.len(), 1);
 
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     let call_id = j[1].call_id.clone().unwrap();
-    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("again")).await;
-    let j = await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    send_tool_result(&storage, &name, "a1", &call_id, &serde_json::json!("again")).await;
+    let j = await_journal_kind(&storage, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
     let outs = client
         .outputs::<CallerOutput>(2, Duration::from_secs(5))
@@ -1200,11 +1214,11 @@ async fn duplicate_tool_result_is_ignored() {
 
 #[tokio::test]
 async fn result_for_a_call_never_made_is_rejected() {
-    let (cfg, name, client) = setup("tool-never-made").await;
+    let (storage, name, client) = setup("tool-never-made").await;
     let pay = Counted::new("pay", Semantics::AtMostOnce);
-    let node = start_caller(&cfg, &name, &[&pay], &["pay"]);
-    send_tool_result(&cfg, &name, "a1", "a1:99", &serde_json::json!("forged")).await;
-    let j = await_journal_kind(&cfg, &name, "a1", Kind::ResultRejected, 1).await;
+    let node = start_caller(&storage, &name, &[&pay], &["pay"]);
+    send_tool_result(&storage, &name, "a1", "a1:99", &serde_json::json!("forged")).await;
+    let j = await_journal_kind(&storage, &name, "a1", Kind::ResultRejected, 1).await;
     assert_eq!(kinds(&j), [Kind::ResultRejected]);
     assert_eq!(j[0].reason.as_deref(), Some("unknown_call"));
     let outs = client
@@ -1217,9 +1231,9 @@ async fn result_for_a_call_never_made_is_rejected() {
 
 #[tokio::test]
 async fn tool_call_on_a_node_without_tools_is_rejected() {
-    let (cfg, name, client) = setup("tool-none").await;
+    let (storage, name, client) = setup("tool-none").await;
     // No tools and no LLM provider.
-    let node = start_caller(&cfg, &name, &[], &[]);
+    let node = start_caller(&storage, &name, &[], &[]);
     client
         .send_json("a1", &call_tool("lookup", serde_json::json!({})))
         .await;
@@ -1227,7 +1241,7 @@ async fn tool_call_on_a_node_without_tools_is_rejected() {
     assert_eq!(outs.len(), 1, "the rejection never reached the agent");
     stop(node).await;
 
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(
         kinds(&j)[..4],
         [
@@ -1238,7 +1252,7 @@ async fn tool_call_on_a_node_without_tools_is_rejected() {
         ]
     );
     assert_eq!(j[3].reason.as_deref(), Some("unregistered_tool: lookup"));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 /// A `Queryable` tool whose first call has an unknown outcome, whose status
@@ -1301,7 +1315,7 @@ impl Tool for Rerun {
 
 #[tokio::test]
 async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
-    let (cfg, name, client) = setup("tool-retry-dup").await;
+    let (storage, name, client) = setup("tool-retry-dup").await;
     let tool = Arc::new(Rerun {
         calls: AtomicU32::new(0),
         asked: AtomicU32::new(0),
@@ -1310,7 +1324,7 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
     });
     let node = {
         let node = Node::builder()
-            .storage(Arc::new(KafkaStorage::new(cfg.clone())))
+            .storage(Arc::clone(&storage))
             .tool(tool.clone())
             .register::<Caller>(AgentOptions::new(PARTITIONS).name(&name).tools(["rerun"]))
             .build()
@@ -1328,11 +1342,11 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
     timeout(T, tool.second_started.notified())
         .await
         .expect("the retry never ran");
-    let j = await_journal_kind(&cfg, &name, "a1", Kind::ToolRetry, 1).await;
+    let j = await_journal_kind(&storage, &name, "a1", Kind::ToolRetry, 1).await;
     let call_id = j[1].call_id.clone().unwrap();
 
     // A second copy of the order for retry 1, as a resent send would make.
-    let producer = CommandProducer::new(&cfg, &name).unwrap();
+    let producer = storage.command_sink(&name).unwrap();
     producer
         .send(
             "a1",
@@ -1346,13 +1360,13 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
         )
         .await
         .unwrap();
-    await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    await_journal_kind(&storage, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
     tool.gate.add_permits(1);
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1);
     stop(node).await;
 
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolRetry), 1);
     assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 1);
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
@@ -1362,7 +1376,7 @@ async fn duplicated_tool_retry_runs_the_tool_once_more_only() {
         "the call and its one retry"
     );
     assert_eq!(tool.asked.load(Ordering::SeqCst), 1);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 // ---- Pending tool calls at takeover -------------------------------------------
@@ -1501,19 +1515,19 @@ impl Tool for Takeover {
 /// node's call is dropped with its dispatcher), not a model for deployments,
 /// where a tool's `timeout()` must be the same contract on every node.
 async fn take_over(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     client: &CommandClient,
     semantics: Semantics,
     effect: &Arc<Effect>,
 ) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
-    take_over_with(cfg, name, client, semantics, effect, |_| async {}).await
+    take_over_with(storage, name, client, semantics, effect, |_| async {}).await
 }
 
 /// [`take_over`], running `before_second` with the call's id before the
 /// second node starts.
 async fn take_over_with<F: Future<Output = ()>>(
-    cfg: &KafkaConfig,
+    storage: &Arc<dyn Storage>,
     name: &str,
     client: &CommandClient,
     semantics: Semantics,
@@ -1521,7 +1535,7 @@ async fn take_over_with<F: Future<Output = ()>>(
     before_second: impl FnOnce(String) -> F,
 ) -> (Running, Arc<Takeover>, Arc<Takeover>, String) {
     let first = Takeover::blocking(semantics, effect);
-    let node = start_caller_with(cfg, name, [Arc::clone(&first) as Arc<dyn Tool>], &["t"]);
+    let node = start_caller_with(storage, name, [Arc::clone(&first) as Arc<dyn Tool>], &["t"]);
     client
         .send_json("a1", &call_tool("t", serde_json::json!({"n": 1})))
         .await;
@@ -1529,22 +1543,27 @@ async fn take_over_with<F: Future<Output = ()>>(
         .await
         .expect("the first node never called the tool");
     stop(node).await;
-    let j = journal_for(cfg, name, "a1").await;
+    let j = journal_for(storage, name, "a1").await;
     assert_eq!(kinds(&j), [Kind::InputReceived, Kind::ToolIntent]);
     let call_id = j[1].call_id.clone().unwrap();
     before_second(call_id.clone()).await;
 
     let second = Takeover::working(semantics, effect);
-    let node = start_caller_with(cfg, name, [Arc::clone(&second) as Arc<dyn Tool>], &["t"]);
+    let node = start_caller_with(
+        storage,
+        name,
+        [Arc::clone(&second) as Arc<dyn Tool>],
+        &["t"],
+    );
     (node, first, second, call_id)
 }
 
 #[tokio::test]
 async fn idempotent_call_runs_again_after_takeover() {
-    let (cfg, name, client) = setup("takeover-idem").await;
+    let (storage, name, client) = setup("takeover-idem").await;
     let effect = Arc::new(Effect::default());
     let (node, first, second, call_id) =
-        take_over(&cfg, &name, &client, Semantics::Idempotent, &effect).await;
+        take_over(&storage, &name, &client, Semantics::Idempotent, &effect).await;
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.call, call_id);
@@ -1555,17 +1574,17 @@ async fn idempotent_call_runs_again_after_takeover() {
     assert_eq!(effect.done.load(Ordering::SeqCst), 1);
     let keys = effect.keys.lock().unwrap().clone();
     assert_eq!(keys, [call_id.clone(), call_id], "not the same key");
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn at_most_once_call_is_unknown_after_takeover() {
-    let (cfg, name, client) = setup("takeover-amo").await;
+    let (storage, name, client) = setup("takeover-amo").await;
     let effect = Arc::new(Effect::default());
     let (node, first, second, call_id) =
-        take_over(&cfg, &name, &client, Semantics::AtMostOnce, &effect).await;
+        take_over(&storage, &name, &client, Semantics::AtMostOnce, &effect).await;
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.call, call_id);
@@ -1581,19 +1600,19 @@ async fn at_most_once_call_is_unknown_after_takeover() {
     assert_eq!(second.calls(), 0, "the new owner called the tool");
     assert_eq!(first.calls(), 1);
     assert_eq!(effect.asked.load(Ordering::SeqCst), 0);
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolUnknown), 1);
     let unknown = j.iter().find(|e| e.kind() == Kind::ToolUnknown).unwrap();
     assert_eq!(unknown.reason.as_deref(), Some("owner_changed"));
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn queryable_call_not_done_is_retried_once_after_takeover() {
-    let (cfg, name, client) = setup("takeover-query").await;
+    let (storage, name, client) = setup("takeover-query").await;
     let effect = Arc::new(Effect::default());
     let (node, first, second, call_id) =
-        take_over(&cfg, &name, &client, Semantics::Queryable, &effect).await;
+        take_over(&storage, &name, &client, Semantics::Queryable, &effect).await;
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.call, call_id);
@@ -1604,33 +1623,33 @@ async fn queryable_call_not_done_is_retried_once_after_takeover() {
     // The dropped call, and the run the `tool_retry` ordered.
     assert_eq!((first.calls(), second.calls()), (1, 1));
     assert_eq!(effect.asked.load(Ordering::SeqCst), 1);
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolRetry), 1);
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
     assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 0);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn late_result_after_unknown_reaches_handle() {
-    let (cfg, name, client) = setup("takeover-late").await;
+    let (storage, name, client) = setup("takeover-late").await;
     let effect = Arc::new(Effect::default());
     let (node, _first, second, call_id) =
-        take_over(&cfg, &name, &client, Semantics::AtMostOnce, &effect).await;
-    await_journal_kind(&cfg, &name, "a1", Kind::ToolUnknown, 1).await;
+        take_over(&storage, &name, &client, Semantics::AtMostOnce, &effect).await;
+    await_journal_kind(&storage, &name, "a1", Kind::ToolUnknown, 1).await;
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].2.call, call_id);
     assert_eq!(outs[0].2.outcome, r#"Unknown("owner_changed")"#);
 
-    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("paid")).await;
+    send_tool_result(&storage, &name, "a1", &call_id, &serde_json::json!("paid")).await;
     let outs = client.outputs::<CallerOutput>(2, T).await;
     assert_eq!(outs.len(), 2);
     assert_eq!(outs[1].2.call, call_id);
     assert_eq!(outs[1].2.outcome, r#"late Ok(String("paid"))"#);
 
-    send_tool_result(&cfg, &name, "a1", &call_id, &serde_json::json!("again")).await;
-    let j = await_journal_kind(&cfg, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
+    send_tool_result(&storage, &name, "a1", &call_id, &serde_json::json!("again")).await;
+    let j = await_journal_kind(&storage, &name, "a1", Kind::DuplicateResultIgnored, 1).await;
     assert_eq!(count_kind(&j, Kind::LateResult), 1);
     let outs = client
         .outputs::<CallerOutput>(3, Duration::from_secs(5))
@@ -1638,12 +1657,12 @@ async fn late_result_after_unknown_reaches_handle() {
     assert_eq!(outs.len(), 2, "handle saw the second result");
     stop(node).await;
     assert_eq!(second.calls(), 0);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
 
 #[tokio::test]
 async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
-    let (cfg, name, client) = setup("takeover-stale-retry").await;
+    let (storage, name, client) = setup("takeover-stale-retry").await;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let effect = Arc::new(Effect {
         status_gate: Some(Arc::clone(&gate)),
@@ -1652,10 +1671,10 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     // The previous owner's order for retry 1, produced but not yet journaled
     // when it lost the partition.
     let stale_order = |call_id: String| {
-        let cfg = cfg.clone();
+        let storage = storage.clone();
         let name = name.clone();
         async move {
-            let producer = CommandProducer::new(&cfg, &name).unwrap();
+            let producer = storage.command_sink(&name).unwrap();
             producer
                 .send(
                     "a1",
@@ -1672,7 +1691,7 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
         }
     };
     let (node, first, second, call_id) = take_over_with(
-        &cfg,
+        &storage,
         &name,
         &client,
         Semantics::Queryable,
@@ -1699,7 +1718,7 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     // counts below (two `ToolRetry`, no duplicate) would differ. The test's
     // own fetch takes far longer than the node's remaining in-memory work,
     // so this is not seen in practice; the assertions are left exact.
-    await_journal_kind(&cfg, &name, "a1", Kind::ToolRetry, 1).await;
+    await_journal_kind(&storage, &name, "a1", Kind::ToolRetry, 1).await;
     gate.add_permits(64);
     let outs = client.outputs::<CallerOutput>(1, T).await;
     assert_eq!(outs.len(), 1, "the call was stranded");
@@ -1714,9 +1733,9 @@ async fn stale_tool_retry_from_the_previous_owner_does_not_strand_the_call() {
     assert_eq!((first.calls(), second.calls()), (1, 1));
     assert_eq!(effect.done.load(Ordering::SeqCst), 1);
     assert!(effect.asked.load(Ordering::SeqCst) >= 1);
-    let j = journal_for(&cfg, &name, "a1").await;
+    let j = journal_for(&storage, &name, "a1").await;
     assert_eq!(count_kind(&j, Kind::ToolRetry), 2);
     assert_eq!(count_kind(&j, Kind::ToolResult), 1);
     assert_eq!(count_kind(&j, Kind::DuplicateResultIgnored), 0);
-    assert_history_clean(&cfg, &name).await;
+    assert_history_clean(&storage, &name).await;
 }
