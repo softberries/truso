@@ -8,7 +8,7 @@
 //! state directory per node (`TRUSO_STORE` overrides it, so the nightly
 //! RocksDB run covers that store), and the library's batching default of at
 //! most 64 commands or 5 ms (`TRUSO_BATCH`, inherited by the nodes, overrides
-//! it). The group session timeout is 6 s.
+//! it). The liveness timeout (Kafka: group session timeout) is 6 s.
 //!
 //! A replacement node is a new process with a new node id. After an odd
 //! numbered kill it opens the killed node's state directory, so it exercises
@@ -53,8 +53,9 @@ const COMMANDS_PER_AGENT: usize = 3;
 const AGENTS: usize = 10_000;
 /// Kills, unless `TRUSO_CHAOS_KILLS` says otherwise.
 const KILLS: usize = 6;
-/// Group session timeout of the nodes: a killed node keeps its partitions
-/// until it expires. 6 s is the broker's default minimum.
+/// Liveness timeout (Kafka: group session timeout) of the nodes: a killed
+/// node keeps its partitions until it expires. 6 s is the broker's default
+/// minimum.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long, beyond the session timeout, a partition may take to answer a
 /// probe sent at a kill: the next whole second above twice the worst value
@@ -316,7 +317,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
             ("TRUSO_PARTITIONS", partitions.as_str()),
             ("TRUSO_COUNTER_NAME", name.as_str()),
             ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
-            ("TRUSO_SESSION_TIMEOUT_MS", session_ms.as_str()),
+            ("TRUSO_LIVENESS_TIMEOUT_MS", session_ms.as_str()),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", state_dir),
         ]

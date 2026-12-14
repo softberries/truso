@@ -62,9 +62,10 @@ impl Names {
             // Used only if the store is a disk store.
             ("TRUSO_STATE_DIR", state_dir),
             ("TRUSO_PARTITIONS", "8"),
-            // A killed node holds its partitions until its group session
-            // expires; 6 s is the broker's default minimum.
-            ("TRUSO_SESSION_TIMEOUT_MS", "6000"),
+            // A killed node holds its partitions until its liveness timeout
+            // (Kafka: group session) expires; 6 s is the broker's default
+            // minimum.
+            ("TRUSO_LIVENESS_TIMEOUT_MS", "6000"),
             ("TRUSO_COUNTER_NAME", &self.counter),
             ("TRUSO_ECHO_LLM_NAME", &self.echo),
         ]

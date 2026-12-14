@@ -3693,6 +3693,7 @@ dependencies = [
  "tokio",
  "tool-agent",
  "tracing-subscriber",
+ "truso-backends",
  "truso-core",
  "truso-effects",
  "truso-kafka",

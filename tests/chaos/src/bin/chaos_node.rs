@@ -2,11 +2,13 @@
 //! with a fake LLM and the runtime's fail points compiled in, and the tool
 //! agent with three HTTP tools if given a tool URL, until Ctrl-C.
 //!
-//! `TRUSO_STORAGE` chooses the storage backend: `kafka`, the default and
-//! only value (another value exits with a message), reached at
-//! `TRUSO_KAFKA_BOOTSTRAP`. Reads the partition count from `TRUSO_PARTITIONS`
-//! (required) and the agent type names from `TRUSO_COUNTER_NAME` and
-//! `TRUSO_ECHO_LLM_NAME` (default `counter` and `echo-llm`).
+//! `TRUSO_STORAGE` chooses the storage backend (`kafka`, the default, or
+//! `postgres`), configured from the backend's own variables, as
+//! `truso_backends::from_env` reads them (`TRUSO_KAFKA_BOOTSTRAP`;
+//! `TRUSO_POSTGRES_URL`, `TRUSO_POSTGRES_SCHEMA`). Reads the partition count
+//! from `TRUSO_PARTITIONS` (required) and the agent type names from
+//! `TRUSO_COUNTER_NAME` and `TRUSO_ECHO_LLM_NAME` (default `counter` and
+//! `echo-llm`).
 //! `TRUSO_FAILPOINT=<name>:<n>` aborts the process on the n-th hit of fail
 //! point `<name>`; `<name>:<n>:hold` blocks there instead until the file
 //! named by `TRUSO_FAILPOINT_RELEASE` exists.
@@ -17,12 +19,14 @@
 //! redb with a state directory, memory without. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
 //! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
 //!
-//! `TRUSO_SESSION_TIMEOUT_MS` sets, on Kafka, the consumer group session
-//! timeout. A node killed with SIGKILL stays a group member until its
-//! session expires (librdkafka's default is 45 s), and no other node gets
-//! its partitions before that; the chaos tests shorten it so that each
-//! restart is quick.
-//! librdkafka applies it to every client and warns that producers ignore it.
+//! `TRUSO_LIVENESS_TIMEOUT_MS` sets how long a node that stopped
+//! heartbeating keeps its partitions: on Kafka the consumer group session
+//! timeout (librdkafka's default is 45 s), on PostgreSQL the member liveness
+//! timeout (default 10 s). A node killed with SIGKILL holds its partitions
+//! until it expires; the chaos tests shorten it so that each restart is
+//! quick. On Kafka the node also heartbeats every sixth of it (at least
+//! every 100 ms); librdkafka applies both to every client and warns that
+//! producers ignore them.
 //!
 //! `TRUSO_TOOL_URL` (a base URL) also registers the HTTP tools `idem`
 //! (idempotent), `amo` (at most once) and `query` (queryable), which post to
@@ -31,9 +35,10 @@
 //! agent, allowed all three, under the name `TRUSO_TOOL_AGENT_NAME` (default
 //! `tool-agent`).
 //!
-//! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka, the producers' transaction
-//! timeout (librdkafka's default is 60 s): how long the broker lets a transaction stay
-//! open before it aborts it, which by itself fences a stalled writer.
+//! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
+//! transaction timeout (librdkafka's default is 60 s): how long the broker
+//! lets a transaction stay open before it aborts it, which by itself fences
+//! a stalled writer. On another backend the node refuses it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,13 +55,13 @@ use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 use truso_storage::Storage;
 
-/// The only accepted value of `TRUSO_STORAGE`, and its default.
-const KAFKA: &str = "kafka";
+/// The Kafka backend's name in `TRUSO_STORAGE`, and the default.
+const KAFKA: &str = truso_backends::BACKENDS[0];
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.
 #[derive(Parser)]
 struct Args {
-    /// Storage backend: `kafka` (the default and only value).
+    /// Storage backend: `kafka` (the default) or `postgres`.
     #[arg(long, env = "TRUSO_STORAGE", default_value = KAFKA)]
     storage: String,
     /// Partition count of both agent types' topics.
@@ -68,11 +73,13 @@ struct Args {
     /// Agent type name of the echo-LLM agent.
     #[arg(long, env = "TRUSO_ECHO_LLM_NAME", default_value = "echo-llm")]
     echo_llm_name: String,
-    /// Kafka: consumer group session timeout in milliseconds; librdkafka's
-    /// default if unset.
-    #[arg(long, env = "TRUSO_SESSION_TIMEOUT_MS")]
-    session_timeout_ms: Option<u32>,
-    /// Kafka: transaction timeout in milliseconds; librdkafka's default if unset.
+    /// Liveness timeout in milliseconds (Kafka: the group session timeout);
+    /// the backend's default if unset. Read by the backend's configuration
+    /// too.
+    #[arg(long, env = "TRUSO_LIVENESS_TIMEOUT_MS")]
+    liveness_timeout_ms: Option<u32>,
+    /// Kafka only: transaction timeout in milliseconds; librdkafka's default
+    /// if unset.
     #[arg(long, env = "TRUSO_TRANSACTION_TIMEOUT_MS")]
     transaction_timeout_ms: Option<u32>,
     /// Local state store: `memory`, `redb`, or `rocksdb` if built with that
@@ -112,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
     {
         anyhow::bail!("TRUSO_STATE_DIR is required for the {store:?} store");
     }
-    let storage = storage(&args)?;
+    let storage = storage(&args).await?;
     let batch = args.batch.unwrap_or_default();
     let mut builder = Node::builder()
         .storage(storage)
@@ -150,21 +157,29 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// The storage `TRUSO_STORAGE` selects, with the timeouts `args` set.
-fn storage(args: &Args) -> anyhow::Result<Arc<dyn Storage>> {
+///
+/// Kafka is built here rather than by `truso_backends`, which knows no
+/// heartbeat interval or transaction timeout: with the liveness timeout as
+/// the session timeout, heartbeats every sixth of it, as before the
+/// backends were pluggable.
+async fn storage(args: &Args) -> anyhow::Result<Arc<dyn Storage>> {
     if args.storage != KAFKA {
-        anyhow::bail!(
-            "unknown storage `{}` (TRUSO_STORAGE): expected `{KAFKA}`",
-            args.storage
-        );
+        if args.transaction_timeout_ms.is_some() {
+            anyhow::bail!(
+                "TRUSO_TRANSACTION_TIMEOUT_MS is for Kafka only, not `{}`",
+                args.storage
+            );
+        }
+        return Ok(truso_backends::by_name(&args.storage).await?);
     }
+    // Reads TRUSO_LIVENESS_TIMEOUT_MS as the session timeout.
     let mut kafka = KafkaConfig::from_env()?;
-    if let Some(ms) = args.session_timeout_ms {
+    if let Some(ms) = args.liveness_timeout_ms {
         // Heartbeats well inside the session, as librdkafka recommends (at most a third).
         let heartbeat = (ms / 6).max(100);
-        kafka.overrides.extend([
-            ("session.timeout.ms".to_owned(), ms.to_string()),
-            ("heartbeat.interval.ms".to_owned(), heartbeat.to_string()),
-        ]);
+        kafka
+            .overrides
+            .push(("heartbeat.interval.ms".to_owned(), heartbeat.to_string()));
     }
     if let Some(ms) = args.transaction_timeout_ms {
         kafka

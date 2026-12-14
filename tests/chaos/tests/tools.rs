@@ -169,9 +169,10 @@ impl Scenario {
             // Used only if the store is a disk store.
             ("TRUSO_STATE_DIR", state_dir.as_str()),
             ("TRUSO_PARTITIONS", partitions.as_str()),
-            // A killed or stopped node holds its partitions until its group
-            // session expires; 6 s is the broker's default minimum.
-            ("TRUSO_SESSION_TIMEOUT_MS", "6000"),
+            // A killed or stopped node holds its partitions until its
+            // liveness timeout (Kafka: group session) expires; 6 s is the
+            // broker's default minimum.
+            ("TRUSO_LIVENESS_TIMEOUT_MS", "6000"),
             ("TRUSO_COUNTER_NAME", self.counter.as_str()),
             ("TRUSO_ECHO_LLM_NAME", self.echo.as_str()),
             ("TRUSO_TOOL_AGENT_NAME", self.tools.as_str()),
@@ -515,7 +516,7 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
     s.wait_ready(&a).await;
     s.run(&client, "late-1", "amo", 1).await;
     wait_log(&s.cluster, &a, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
-    // Stopped, so its group session expires and B gets every partition.
+    // Stopped, so its liveness timeout expires and B gets every partition.
     s.cluster.pause(&a);
     let _b = s.spawn("b", &[]);
     outputs.wait_for(1, "the unknown outcome").await;

@@ -1,7 +1,10 @@
 //! Zombie fencing: a node stopped with SIGSTOP inside an open transaction,
-//! longer than its group session, loses its partitions to another node. When
-//! it resumes, it must not land a single record: its commit fails as fenced,
-//! it keeps running, and the committed history stays clean.
+//! longer than its liveness timeout, loses its partitions to another node.
+//! When it resumes, it must not land a single record: its commit fails as
+//! fenced, it keeps running, and the committed history stays clean. On
+//! PostgreSQL the stopped node must also not delay the new owner: its first
+//! commit of the held partition comes within the liveness timeout and the
+//! takeover bound of the stop.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,7 +17,7 @@ use common::{
 };
 use counter::Cmd;
 use counter_values::last_values;
-use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
+use truso_testkit::{Backend, CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
 mod counter_values;
@@ -40,6 +43,14 @@ const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
 /// fails waiting for node B, whose outputs stay invisible behind the open
 /// transaction.
 const HELD_TXN_TIMEOUT_MS: &str = "600000";
+/// Liveness timeout of the nodes: a stopped node keeps its partitions until
+/// it expires. 6 s is the Kafka broker's default minimum session timeout.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
+/// PostgreSQL: how long, beyond [`LIVENESS_TIMEOUT`] after node A is
+/// stopped, node B may take to commit on the partition A held: the cluster
+/// test's takeover bound (`TAKEOVER_BOUND` in `cluster.rs`, 5 s), which also
+/// covers B's start here.
+const TAKEOVER_BOUND: Duration = Duration::from_secs(5);
 /// How long the resumed node may take to report its fenced commit.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 /// How often a node's log is read while waiting for a line.
@@ -155,6 +166,23 @@ fn committed_before_hold(events: &[Event]) -> (usize, usize) {
         })
 }
 
+/// Notes, for each partition of `agent_type` that `log` shows committed and
+/// `first` does not hold yet, the time since `since`: an upper bound on when
+/// its first commit happened.
+fn note_first_commits(
+    log: &str,
+    agent_type: &str,
+    since: Instant,
+    first: &mut BTreeMap<i32, Duration>,
+) {
+    let now = since.elapsed();
+    for e in events(log, agent_type) {
+        if let Event::Committed { partition, .. } = e {
+            first.entry(partition).or_insert(now);
+        }
+    }
+}
+
 /// Sends `count` Adds, the i-th to `agent-<(offset + i) % AGENTS>` with
 /// amount `1 + (offset + i) % 7`, and records them in `model`.
 async fn send(
@@ -176,6 +204,8 @@ async fn paused_owner_is_fenced_after_takeover() {
     let started = Instant::now();
     let (storage, [counter, echo]) = setup(["zombie", "zombie-echo"], PARTITIONS).await;
     let partitions = PARTITIONS.to_string();
+    let liveness_ms = LIVENESS_TIMEOUT.as_millis().to_string();
+    let postgres = fixture().await.backend() == Backend::Postgres;
     let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     // Each node has a state directory of its own, used only if the store is
     // a disk store. The store is passed explicitly: with a state directory
@@ -188,9 +218,9 @@ async fn paused_owner_is_fenced_after_takeover() {
     let env = vec![
         ("TRUSO_STORE", store.as_str()),
         ("TRUSO_PARTITIONS", partitions.as_str()),
-        // A stopped node holds its partitions until its group session
-        // expires; 6 s is the broker's default minimum.
-        ("TRUSO_SESSION_TIMEOUT_MS", "6000"),
+        // A stopped node holds its partitions until its liveness timeout
+        // expires.
+        ("TRUSO_LIVENESS_TIMEOUT_MS", liveness_ms.as_str()),
         ("TRUSO_COUNTER_NAME", counter.as_str()),
         ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
     ];
@@ -205,9 +235,11 @@ async fn paused_owner_is_fenced_after_takeover() {
         ("TRUSO_STATE_DIR", state_a),
         ("TRUSO_FAILPOINT", hold_spec.as_str()),
         ("TRUSO_FAILPOINT_RELEASE", release_str.as_str()),
-        ("TRUSO_TRANSACTION_TIMEOUT_MS", HELD_TXN_TIMEOUT_MS),
         ("RUST_LOG", "info,truso_runtime=debug"),
     ]);
+    if !postgres {
+        a_env.push(("TRUSO_TRANSACTION_TIMEOUT_MS", HELD_TXN_TIMEOUT_MS));
+    }
     let a = cluster.spawn(&a_env);
     let client = CommandClient::new(Arc::clone(&storage), &counter);
     let mut model = BTreeMap::new();
@@ -216,6 +248,7 @@ async fn paused_owner_is_fenced_after_takeover() {
     // 2. Once A holds, stop it. Its commits before the hold become visible.
     let log = wait_log(&cluster, &a, T, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
     cluster.pause(&a);
+    let paused = Instant::now();
     let (committed_before, outputs_before) = committed_before_hold(&events(&log, &counter));
     // The fail point counts transaction attempts, not transactions: an
     // abortable error retried before the hold uses up a hit, so A may have
@@ -231,12 +264,28 @@ async fn paused_owner_is_fenced_after_takeover() {
         .wait_for(outputs_before, "node A before the hold")
         .await;
 
-    // 3. B takes over once A's session expires and commits every command,
-    //    the one A holds open included.
+    // 3. B takes over once A's liveness expires and commits every command,
+    //    the one A holds open included. On PostgreSQL, when B first commits
+    //    on each partition is noted (B logs its commits), as seen from here
+    //    by reading its log until every command is committed.
     let mut b_env = env.clone();
     b_env.push(("TRUSO_STATE_DIR", state_b));
-    let _b = cluster.spawn(&b_env);
+    if postgres {
+        b_env.push(("RUST_LOG", "info,truso_runtime=debug"));
+    }
+    let b = cluster.spawn(&b_env);
+    let mut first_commit = BTreeMap::new();
+    if postgres {
+        let deadline = Instant::now() + T;
+        while outputs.get() < FIRST && Instant::now() < deadline {
+            note_first_commits(&cluster.log(&b), &counter, paused, &mut first_commit);
+            tokio::time::sleep(LOG_POLL).await;
+        }
+    }
     outputs.wait_for(FIRST, "node B").await;
+    if postgres {
+        note_first_commits(&cluster.log(&b), &counter, paused, &mut first_commit);
+    }
 
     // 4. A resumes: its held commit must fail as fenced.
     std::fs::write(&release, b"").expect("create release file");
@@ -246,6 +295,24 @@ async fn paused_owner_is_fenced_after_takeover() {
     })
     .await;
     let held = held_partition(&events(&log, &counter)).unwrap();
+    if postgres {
+        // Review focus 1: A, stopped at the fail point, holds nothing that
+        // delays B's open or commits beyond the liveness timeout.
+        let bound = LIVENESS_TIMEOUT + TAKEOVER_BOUND;
+        let took = *first_commit
+            .get(&held)
+            .unwrap_or_else(|| panic!("node B never committed on partition {held}"));
+        assert!(
+            took <= bound,
+            "node B first committed on held partition {held} {:.2} s after A stopped, \
+             over the bound of {bound:?}",
+            took.as_secs_f64()
+        );
+        eprintln!(
+            "node B first committed on held partition {held} {:.2} s after A stopped",
+            took.as_secs_f64()
+        );
+    }
 
     // 5. The cluster still works, A included.
     send(&client, &mut model, FIRST, SECOND).await;
