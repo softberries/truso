@@ -270,7 +270,7 @@ async fn startup_fails_on_partition_mismatch() {
     assert!(
         matches!(
             &res,
-            Err(RuntimeError::Journal(StorageError::LayoutMismatch { setting, .. }))
+            Err(RuntimeError::Storage(StorageError::LayoutMismatch { setting, .. }))
                 if setting == "partitions"
         ),
         "{res:?}"

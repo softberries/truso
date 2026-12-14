@@ -24,8 +24,8 @@ pub const SEQ: &str = "truso-seq";
 /// ([`crate::DeadReason::as_str`]).
 pub const DEAD_REASON: &str = "truso-dead-reason";
 /// Header of a dead-lettered record carrying where it was read:
-/// `<source>:<partition>:<offset>`, where `source` is the backend's name for
-/// the agent type's commands (Kafka: the commands topic).
+/// `<source>:<partition>:<offset>`, where `source` is the agent type's
+/// [`crate::commands_store`].
 pub const DEAD_SOURCE: &str = "truso-dead-source";
 /// Header of a dead-lettered record written without its payload, because
 /// the record with it was too large: the original payload length in bytes,

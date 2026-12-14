@@ -5,10 +5,10 @@
 pub enum StorageError {
     /// Something the agent type's storage consists of exists with a setting
     /// other than the one [`crate::Storage::ensure`] would create it with.
-    #[error("{topic} has {setting}={found}, expected {expected}")]
+    #[error("{object} has {setting}={found}, expected {expected}")]
     LayoutMismatch {
         /// What has the setting: a topic, table or other storage object.
-        topic: String,
+        object: String,
         /// The setting: `partitions` or a backend configuration key.
         setting: String,
         /// The value it would be created with.

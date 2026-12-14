@@ -144,7 +144,7 @@ impl NodeBuilder {
     }
 
     /// Sets the clock for runtime-side timing; defaults to [`SystemClock`].
-    /// Agents never read it: `Ctx::now` is the command's broker timestamp.
+    /// Agents never read it: `Ctx::now` is the command's storage timestamp.
     pub fn clock(mut self, clock: impl Clock) -> Self {
         self.clock = Arc::new(clock);
         self

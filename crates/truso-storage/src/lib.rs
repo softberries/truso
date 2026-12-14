@@ -14,6 +14,17 @@ mod records;
 mod traits;
 
 pub use error::StorageError;
+
+/// The name of agent type `agent_type`'s commands store,
+/// `truso.<agent_type>.commands`, on every backend.
+///
+/// The journal records it as the [`truso_core::Cause`] topic of each step,
+/// and a dead letter names it in its [`headers::DEAD_SOURCE`] header, so
+/// journals and dead letters read the same whatever the backend. It is the
+/// Kafka backend's commands topic.
+pub fn commands_store(agent_type: &str) -> String {
+    format!("truso.{agent_type}.commands")
+}
 pub use partitioner::partition_for;
 pub use records::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
@@ -22,3 +33,17 @@ pub use traits::{
     BoxFuture, CommandSink, CommandSource, JournalRead, OutputSource, OwnerMap, Owners,
     PartitionWriter, Storage, StorageFactory,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_store_is_truso_dot_type_dot_commands() {
+        assert_eq!(commands_store("x"), "truso.x.commands");
+        assert_eq!(
+            commands_store("dispute-agent"),
+            "truso.dispute-agent.commands"
+        );
+    }
+}

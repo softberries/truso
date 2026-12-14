@@ -61,7 +61,7 @@ use truso_storage::StorageError;
 pub enum RuntimeError {
     /// A storage operation failed.
     #[error(transparent)]
-    Journal(#[from] StorageError),
+    Storage(#[from] StorageError),
     /// A journal record could not be folded into agent state.
     #[error("replay of {agent_type} partition {partition} failed: {source}")]
     Replay {
@@ -96,9 +96,9 @@ pub enum RuntimeError {
     },
     /// A partition's writer was fenced and the partition was neither revoked
     /// nor assigned again within the grace period (decision 029): no other
-    /// node took it over, for example because the broker aborted a
-    /// transaction on timeout. The node stops so that the group reassigns
-    /// its partitions.
+    /// node took it over, for example because storage aborted a unit of
+    /// work that was open too long. The node stops so that its partitions
+    /// are shared out again.
     #[error(
         "{agent_type} partition {partition} was fenced and not taken over within the grace period"
     )]

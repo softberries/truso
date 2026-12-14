@@ -444,7 +444,7 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     offsets: &[i64],
 ) -> Result<Vec<WriteOp>, RuntimeError> {
     if journal.len() != offsets.len() {
-        return Err(RuntimeError::Journal(StorageError::Fatal(format!(
+        return Err(RuntimeError::Storage(StorageError::Fatal(format!(
             "commit reported {} journal offsets for {} journal records",
             offsets.len(),
             journal.len()
@@ -798,7 +798,7 @@ mod tests {
         let cell = AgentCell::<Counter>::default();
         let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7]).unwrap_err();
         assert!(
-            matches!(err, RuntimeError::Journal(StorageError::Fatal(_))),
+            matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
             "{err:?}"
         );
     }

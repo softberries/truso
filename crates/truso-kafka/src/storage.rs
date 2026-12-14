@@ -346,7 +346,7 @@ struct KafkaOwners {
 
 impl OwnerMap for KafkaOwners {
     /// Publishes to the cluster topic, creating it
-    /// ([`crate::ensure_cluster_topic`]) on the first publish, for callers
+    /// ([`crate::topics::ensure_cluster_topic`]) on the first publish, for callers
     /// that publish without [`Storage::ensure`].
     fn publish<'a>(
         &'a self,

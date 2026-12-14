@@ -19,12 +19,12 @@ mod storage;
 mod topics;
 mod writer;
 
-pub use cluster::{CLUSTER_TOPIC, ClusterMap, ClusterPublisher};
+pub use cluster::CLUSTER_TOPIC;
 pub use config::KafkaConfig;
 pub use consumer::CommandConsumer;
 pub use outputs::OutputTail;
 pub use producer::CommandProducer;
 pub use reader::JournalReader;
 pub use storage::KafkaStorage;
-pub use topics::{TopicSet, ensure_cluster_topic, ensure_topics, partition_count};
+pub use topics::{TopicSet, ensure_topics, partition_count};
 pub use writer::TxnWriter;

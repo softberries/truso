@@ -15,7 +15,7 @@ use truso_core::{
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_storage::{
     CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
-    PartitionWriter, Storage, StorageError, headers, partition_for,
+    PartitionWriter, Storage, StorageError, commands_store, headers, partition_for,
 };
 
 use crate::RuntimeError;
@@ -178,7 +178,7 @@ impl<A: Agent> Runner<A> {
         source: &dyn CommandSource,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
-        let commands_source = commands_source(&self.config.name);
+        let store = commands_store(&self.config.name);
         tracing::info!(
             node_id = self.config.node_id,
             agent_type = self.config.name,
@@ -221,11 +221,11 @@ impl<A: Agent> Runner<A> {
                     }
                 }
                 Next::Batch(commands) => {
-                    self.process(&commands_source, commands).await?;
+                    self.process(&store, commands).await?;
                 }
                 Next::Dead(rec) => {
                     if self.owns(rec.partition, rec.offset) {
-                        self.dead_letter(&commands_source, rec).await?;
+                        self.dead_letter(&store, rec).await?;
                     }
                 }
             }
@@ -275,7 +275,7 @@ impl<A: Agent> Runner<A> {
                     }
                     held.push(p);
                 }
-                Err(RuntimeError::Journal(StorageError::Fenced)) => self.mark_fenced(p).await,
+                Err(RuntimeError::Storage(StorageError::Fenced)) => self.mark_fenced(p).await,
                 Err(e) => return Err(e),
             }
         }
@@ -367,16 +367,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// command whose step holds the record.
     async fn process(
         &mut self,
-        commands_topic: &str,
+        commands_store: &str,
         commands: Vec<CommandRecord>,
     ) -> Result<(), RuntimeError> {
-        if self.process_batch(commands_topic, &commands).await? == Outcome::Committed {
+        if self.process_batch(commands_store, &commands).await? == Outcome::Committed {
             return Ok(());
         }
         let commands = match <[CommandRecord; 1]>::try_from(commands) {
             Ok([rec]) => {
                 let dead = rec.into_dead(DeadReason::TooLarge);
-                return self.dead_letter(commands_topic, dead).await;
+                return self.dead_letter(commands_store, dead).await;
             }
             Err(commands) => commands,
         };
@@ -389,9 +389,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         );
         for rec in commands {
             let single = std::slice::from_ref(&rec);
-            if self.process_batch(commands_topic, single).await? == Outcome::TooLarge {
+            if self.process_batch(commands_store, single).await? == Outcome::TooLarge {
                 let dead = rec.into_dead(DeadReason::TooLarge);
-                self.dead_letter(commands_topic, dead).await?;
+                self.dead_letter(commands_store, dead).await?;
             }
         }
         Ok(())
@@ -414,7 +414,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// holds a record over the size limit; nothing changed then.
     async fn process_batch(
         &mut self,
-        commands_topic: &str,
+        commands_store: &str,
         commands: &[CommandRecord],
     ) -> Result<Outcome, RuntimeError> {
         let (Some(first), Some(last)) = (commands.first(), commands.last()) else {
@@ -437,7 +437,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 continue;
             }
             let agent_id = AgentId::from(rec.agent_id.as_str());
-            let input = incoming(commands_topic, rec);
+            let input = incoming(commands_store, rec);
             let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
             let clock = cfg.clock.as_ref();
             // Agent code runs here: `apply` and the state's `Clone` and
@@ -472,7 +472,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         let items = match <[Item; 1]>::try_from(items) {
             Ok([Item::Dead(dead)]) => {
-                self.dead_letter(commands_topic, dead).await?;
+                self.dead_letter(commands_store, dead).await?;
                 return Ok(Outcome::Committed);
             }
             Ok(one) => Vec::from(one),
@@ -481,9 +481,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
         failpoint::hit("before_txn_begin");
         // Read before the commit is issued, so it is no later than the
-        // broker's commit: the start window of a `Queryable` call ordered
+        // commit in storage: the start window of a `Queryable` call ordered
         // by this commit counts from here (decision 034). A new owner's
-        // open is only known to follow the broker's commit, so a reading
+        // open is only known to follow the commit in storage, so a reading
         // taken after the commit returned could open a window that a slow
         // commit has already outlasted.
         let ordered_at = cfg.clock.monotonic();
@@ -500,7 +500,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
         for item in &items {
             if let Item::Dead(rec) = item {
-                log_dead_lettered(cfg, commands_topic, rec);
+                log_dead_lettered(cfg, commands_store, rec);
             }
         }
         let journal: Vec<&Envelope> = items
@@ -534,7 +534,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// is not written.
     async fn dead_letter(
         &mut self,
-        commands_topic: &str,
+        commands_store: &str,
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
@@ -554,7 +554,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         match result {
             Ok(_) => {
-                log_dead_lettered(&self.config, commands_topic, &rec);
+                log_dead_lettered(&self.config, commands_store, &rec);
                 Ok(())
             }
             Err(StorageError::Fenced) => {
@@ -570,8 +570,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// and its running calls are cancelled, except `AtMostOnce` tool calls,
     /// which finish and send their outcome: the new owner deals with them.
     ///
-    /// A fence also follows a transaction the broker aborted on timeout,
-    /// with no other owner. If the partition is neither revoked nor assigned
+    /// A fence also follows a unit of work storage aborted because it was
+    /// open too long, with no other owner. If the partition is neither revoked nor assigned
     /// again within [`FENCE_GRACE`], [`Runner::check_fences`] stops the
     /// runner (decision 029). The partition was open, so no revocation of it
     /// has been seen: this is logged as an error.
@@ -580,8 +580,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             node_id = self.config.node_id,
             agent_type = self.config.name,
             partition = p,
-            "writer fenced (another node took the partition, or the broker aborted a \
-             transaction on timeout); this node no longer processes the partition, \
+            "writer fenced (another node took the partition, or storage aborted a \
+             unit of work open too long); this node no longer processes the partition, \
              and stops if it is not revoked or assigned again within {FENCE_GRACE:?}"
         );
         self.parts.remove(&p);
@@ -725,13 +725,13 @@ fn observe_step(cfg: &RunnerConfig, agent_id: &AgentId, took: Duration) {
 }
 
 /// Reports `rec` as dead-lettered by a committed transaction.
-fn log_dead_lettered(cfg: &RunnerConfig, commands_topic: &str, rec: &DeadRecord) {
+fn log_dead_lettered(cfg: &RunnerConfig, commands_store: &str, rec: &DeadRecord) {
     tracing::error!(
         node_id = cfg.node_id,
         agent_type = cfg.name,
         partition = rec.partition,
         reason = rec.reason.as_str(),
-        source = format!("{commands_topic}:{}:{}", rec.partition, rec.offset),
+        source = format!("{commands_store}:{}:{}", rec.partition, rec.offset),
         truncated = rec.truncated,
         "command cannot be processed; dead-lettered"
     );
@@ -873,14 +873,6 @@ async fn transaction<W: TxnWrite>(
     writer.commit(next_offset).await
 }
 
-/// The name of agent type `name`'s commands that the journal records as
-/// the [`Cause`] topic of each step: `truso.<name>.commands`, whatever the
-/// storage. Kept as the Kafka commands topic so that journals written before
-/// the storage traits and after them agree.
-fn commands_source(name: &str) -> String {
-    format!("truso.{name}.commands")
-}
-
 /// Decodes a command record into the input of `step`.
 ///
 /// `truso-kind = llm_result` and `llm_failed` become an LLM result or failure
@@ -890,7 +882,7 @@ fn commands_source(name: &str) -> String {
 /// (their payload is empty), whatever the codec header says. Any other kind
 /// than these and `command` becomes [`IncomingKind::Unknown`], which `step`
 /// journals as rejected.
-fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
+fn incoming(commands_store: &str, rec: &CommandRecord) -> Incoming {
     let text = || TEXT_CODEC.to_owned();
     let (kind, codec) = match rec.kind.as_str() {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec.clone()),
@@ -916,7 +908,7 @@ fn incoming(commands_topic: &str, rec: &CommandRecord) -> Incoming {
         command_id: rec.command_id.clone(),
         reason: rec.reason.clone(),
         cause: Cause {
-            topic: commands_topic.to_owned(),
+            topic: commands_store.to_owned(),
             partition: rec.partition,
             offset: rec.offset,
         },
@@ -1193,7 +1185,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, RuntimeError::Journal(StorageError::Fatal(m))
+            matches!(&err, RuntimeError::Storage(StorageError::Fatal(m))
                 if m.contains("aborted 5 times") && m.contains("busy")),
             "{err:?}"
         );
@@ -1249,7 +1241,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, RuntimeError::Journal(StorageError::Fatal(_))),
+            matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
             "{err:?}"
         );
         assert!(
@@ -1563,10 +1555,12 @@ mod tests {
     }
 
     #[test]
-    fn commands_source_is_the_kafka_commands_topic() {
+    fn commands_store_is_named_after_the_agent_type_on_every_backend() {
+        assert_eq!(commands_store("x"), "truso.x.commands");
+        // The Kafka commands topic is the commands store.
         assert_eq!(
-            commands_source("x"),
-            truso_kafka::TopicSet::new("x").commands
+            truso_kafka::TopicSet::new("x").commands,
+            commands_store("x")
         );
     }
 
@@ -1752,7 +1746,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queryable_call_is_not_started_when_its_commit_outlasts_the_start_window() {
         // The start window counts from before the commit is issued: a new
-        // owner's open is only known to come after the broker's commit, so
+        // owner's open is only known to come after the commit in storage, so
         // a reading taken once the commit has returned could start the call
         // after a new owner has already found it not done and run it again.
         let clock = TestClock::default();

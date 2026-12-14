@@ -276,12 +276,12 @@ pub async fn ensure_with_another_partition_count_is_an_error(make: StorageFactor
     storage.ensure(&name, 4).await.unwrap();
     match storage.ensure(&name, 8).await.unwrap_err() {
         StorageError::LayoutMismatch {
-            topic,
+            object,
             setting,
             expected,
             found,
         } => {
-            assert!(!topic.is_empty(), "mismatch names no storage object");
+            assert!(!object.is_empty(), "mismatch names no storage object");
             assert_eq!(setting, "partitions");
             assert_eq!((expected.as_str(), found.as_str()), ("8", "4"));
         }

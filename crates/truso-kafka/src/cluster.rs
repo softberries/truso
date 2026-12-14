@@ -29,13 +29,13 @@ const DELIVERY_TIMEOUT_MS: &str = "10000";
 const READER_NAME: &str = "cluster";
 
 /// Publishes partition owners to the cluster topic.
-pub struct ClusterPublisher {
+pub(crate) struct ClusterPublisher {
     producer: FutureProducer,
 }
 
 impl ClusterPublisher {
-    /// Creates the producer. The topic must exist: [`crate::ensure_cluster_topic`].
-    pub fn new(cfg: &KafkaConfig) -> Result<Self, StorageError> {
+    /// Creates the producer. The topic must exist: [`crate::topics::ensure_cluster_topic`].
+    pub(crate) fn new(cfg: &KafkaConfig) -> Result<Self, StorageError> {
         let mut c = cfg.client_config();
         c.set("enable.idempotence", "true")
             .set("message.timeout.ms", DELIVERY_TIMEOUT_MS);
@@ -65,7 +65,7 @@ impl ClusterPublisher {
 }
 
 /// Reads the cluster topic.
-pub struct ClusterMap;
+pub(crate) struct ClusterMap;
 
 impl ClusterMap {
     /// Reads the cluster topic to its end and returns the last owner

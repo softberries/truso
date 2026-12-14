@@ -177,12 +177,12 @@ async fn existing_topic_with_wrong_partition_count_is_rejected() {
     let err = ensure_topics(&cfg, &name, 8).await.unwrap_err();
     match err {
         StorageError::LayoutMismatch {
-            topic,
+            object,
             setting,
             expected,
             found,
         } => {
-            assert_eq!(topic, TopicSet::new(&name).commands);
+            assert_eq!(object, TopicSet::new(&name).commands);
             assert_eq!(setting, "partitions");
             assert_eq!((expected.as_str(), found.as_str()), ("8", "4"));
         }
@@ -212,12 +212,12 @@ async fn existing_journal_topic_with_compaction_is_rejected() {
     let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
     match err {
         StorageError::LayoutMismatch {
-            topic,
+            object,
             setting,
             expected,
             found,
         } => {
-            assert_eq!(topic, journal);
+            assert_eq!(object, journal);
             assert_eq!(setting, "cleanup.policy");
             assert_eq!((expected.as_str(), found.as_str()), ("delete", "compact"));
         }
@@ -239,8 +239,8 @@ async fn existing_journal_topic_with_finite_retention_is_rejected() {
     .await;
     let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
     assert!(
-        matches!(&err, StorageError::LayoutMismatch { topic, setting, expected, .. }
-            if *topic == journal && setting == "retention.ms" && expected == "-1"),
+        matches!(&err, StorageError::LayoutMismatch { object, setting, expected, .. }
+            if *object == journal && setting == "retention.ms" && expected == "-1"),
         "{err:?}"
     );
 }
@@ -280,12 +280,12 @@ async fn ensure_fails_on_a_misconfigured_cluster_topic() {
     let err = KafkaStorage::new(cfg).ensure(&name, 4).await.unwrap_err();
     match err {
         StorageError::LayoutMismatch {
-            topic,
+            object,
             setting,
             expected,
             found,
         } => {
-            assert_eq!(topic, CLUSTER_TOPIC);
+            assert_eq!(object, CLUSTER_TOPIC);
             assert_eq!(setting, "cleanup.policy");
             assert_eq!((expected.as_str(), found.as_str()), ("compact", "delete"));
         }

@@ -39,7 +39,7 @@ impl TopicSet {
     pub fn new(name: &str) -> Self {
         let t = |suffix: &str| format!("truso.{name}.{suffix}");
         TopicSet {
-            commands: t("commands"),
+            commands: truso_storage::commands_store(name),
             journal: t("journal"),
             snapshots: t("snapshots"),
             outputs: t("outputs"),
@@ -118,7 +118,7 @@ pub async fn ensure_topics(
 /// accepts it if it exists with the same partition count and `cleanup.policy`.
 ///
 /// Fails with [`StorageError::LayoutMismatch`] otherwise.
-pub async fn ensure_cluster_topic(cfg: &KafkaConfig) -> Result<(), StorageError> {
+pub(crate) async fn ensure_cluster_topic(cfg: &KafkaConfig) -> Result<(), StorageError> {
     ensure_specs(cfg, &[(CLUSTER_TOPIC, CLUSTER_CONFIG)], 1, None).await
 }
 
@@ -185,7 +185,7 @@ async fn ensure_specs(
         };
         if actual != partitions {
             return Err(StorageError::LayoutMismatch {
-                topic: topic.to_owned(),
+                object: topic.to_owned(),
                 setting: "partitions".to_owned(),
                 expected: partitions.to_string(),
                 found: actual.to_string(),
@@ -229,7 +229,7 @@ async fn ensure_specs(
                 .unwrap_or_default();
             if found != expected {
                 return Err(StorageError::LayoutMismatch {
-                    topic: topic.to_owned(),
+                    object: topic.to_owned(),
                     setting: key.to_owned(),
                     expected: expected.to_owned(),
                     found: found.to_owned(),
