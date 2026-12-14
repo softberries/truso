@@ -4168,6 +4168,7 @@ version = "0.0.0"
 dependencies = [
  "sqlx",
  "tokio",
+ "tracing",
  "truso-core",
  "truso-storage",
  "truso-testkit",

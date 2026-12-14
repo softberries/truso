@@ -27,7 +27,10 @@ const OUTPUT_HEADER_NAMES: usize = "truso-seq".len() + "truso-codec".len();
 pub(crate) struct PgPartitionWriter {
     db: Arc<Db>,
     /// Keeps the source's membership alive while the writer is.
-    _member: Arc<Membership>,
+    member: Arc<Membership>,
+    /// The membership's assignment of the partition this writer was
+    /// opened in ([`Membership::assignment`]).
+    assignment: Option<u64>,
     agent_type: String,
     partition: i32,
     epoch: i64,
@@ -68,7 +71,8 @@ impl PgPartitionWriter {
     ) -> PgPartitionWriter {
         PgPartitionWriter {
             db,
-            _member: member,
+            assignment: member.assignment(partition),
+            member,
             agent_type: agent_type.to_owned(),
             partition,
             epoch,
@@ -134,7 +138,9 @@ impl PgPartitionWriter {
             .await
             .map_err(commit_error)?;
         let Some(row) = row else {
-            self.fenced.store(true, Ordering::Release);
+            if !self.fenced.swap(true, Ordering::AcqRel) {
+                self.member.fenced(self.partition, self.assignment);
+            }
             return Err(StorageError::Fenced);
         };
         let base: i64 = row.try_get(0).map_err(sql)?;

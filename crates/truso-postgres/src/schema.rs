@@ -1,8 +1,10 @@
 //! The tables, and every SQL statement of the crate.
 //!
-//! Statements are constants with one placeholder, `{s}`, replaced by the
-//! configured schema name (validated by [`validate_schema`], then quoted).
-//! Every other value is a bound parameter.
+//! Statements are constants with placeholders: `{s}`, replaced by the
+//! configured schema name (validated by [`validate_schema`], then quoted),
+//! and `{commands}` and `{outputs}`, replaced by the constant channel names
+//! [`COMMANDS_CHANNEL`] and [`OUTPUTS_CHANNEL`]. Every other value is a
+//! bound parameter.
 
 use std::sync::Arc;
 
@@ -11,8 +13,8 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use truso_storage::StorageError;
 
-use crate::Db;
 use crate::error::sql;
+use crate::{COMMANDS_CHANNEL, Db, OUTPUTS_CHANNEL};
 
 /// Longest identifier PostgreSQL keeps whole (`NAMEDATALEN - 1`); a longer
 /// one is truncated, so it is refused.
@@ -97,13 +99,41 @@ CREATE TABLE IF NOT EXISTS {s}.members (
     agent_type text NOT NULL,
     member_id text NOT NULL,
     heartbeat_at timestamptz NOT NULL,
-    held integer[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (agent_type, member_id)
+);
+CREATE TABLE IF NOT EXISTS {s}.claims (
+    agent_type text NOT NULL,
+    partition integer NOT NULL,
+    member_id text,
+    PRIMARY KEY (agent_type, partition)
+);
+CREATE TABLE IF NOT EXISTS {s}.layout (
+    version integer NOT NULL
 );
 "#;
 
+/// The version of the layout [`CREATE`] makes, stored in `layout` when the
+/// schema is created and checked by every `ensure`. Raised whenever a
+/// table changes; there is no migration (nothing has been released).
+pub(crate) const LAYOUT_VERSION: i32 = 1;
+
+/// Stores the layout version of a schema just created. `$1` version.
+const INSERT_VERSION: &str =
+    "INSERT INTO {s}.layout (version) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM {s}.layout)";
+
+/// The stored layout version.
+const SELECT_VERSION: &str = "SELECT max(version) FROM {s}.layout";
+
+/// Sets, for the session, the `transaction_timeout` of `ensure`'s
+/// transaction (`$1` ms; it applies from the next transaction on, which is
+/// why it is set before `BEGIN`), and names the session `truso-ensure` in
+/// `pg_stat_activity`: the only Truso session that runs a transaction of
+/// more than one statement.
+const SESSION_TRANSACTION_TIMEOUT: &str = "SELECT set_config('transaction_timeout', $1, false), \
+     set_config('application_name', 'truso-ensure', false)";
+
 /// Every relation [`CREATE`] makes, by name within the schema.
-const RELATIONS: [&str; 10] = [
+const RELATIONS: [&str; 12] = [
     "agent_types",
     "partitions",
     "command_heads",
@@ -114,6 +144,8 @@ const RELATIONS: [&str; 10] = [
     "dead",
     "owners",
     "members",
+    "claims",
+    "layout",
 ];
 
 /// How many of the relations `$1` (qualified names) exist. `to_regclass`
@@ -124,9 +156,11 @@ const COUNT_EXISTING: &str =
 
 /// Bounds `ensure`'s transaction: the session is ended if it sits idle in
 /// the transaction for `$1` ms (a stopped client), and a lock wait fails
-/// after `$2` ms. Both only for this transaction (`is_local`).
+/// after `$2` ms; a statement is cancelled after `$3` ms, above the lock
+/// timeout, so that a lock wait ends by the lock timeout. All only for this
+/// transaction (`is_local`).
 const TIMEOUTS: &str = "SELECT set_config('idle_in_transaction_session_timeout', $1, true), \
-     set_config('lock_timeout', $2, true)";
+     set_config('lock_timeout', $2, true), set_config('statement_timeout', $3, true)";
 
 /// Serializes concurrent `ensure` calls on one schema until their
 /// transaction ends. `$1`: a key naming the schema.
@@ -148,6 +182,12 @@ const INSERT_PARTITIONS: &str = "INSERT INTO {s}.partitions \
 /// The senders' row of each partition, unless present. `$1` name, `$2` partitions.
 const INSERT_HEADS: &str = "INSERT INTO {s}.command_heads (agent_type, partition, next) \
      SELECT $1, p, 0 FROM generate_series(0, $2 - 1) AS p \
+     ON CONFLICT (agent_type, partition) DO NOTHING";
+
+/// The membership claim row of each partition, unless present. `$1` name,
+/// `$2` partitions.
+const INSERT_CLAIMS: &str = "INSERT INTO {s}.claims (agent_type, partition, member_id) \
+     SELECT $1, p, NULL FROM generate_series(0, $2 - 1) AS p \
      ON CONFLICT (agent_type, partition) DO NOTHING";
 
 /// Stores one command and notifies its senders' channel, in one statement.
@@ -176,7 +216,7 @@ WITH head AS (
     FROM head
     RETURNING "offset"
 )
-SELECT cmd."offset", pg_notify('truso_commands', $1 || ':' || $2::text) FROM cmd
+SELECT cmd."offset", pg_notify('{commands}', $1 || ':' || $2::text) FROM cmd
 "#;
 
 /// `$1` agent type, `$2` partition, `$3` first offset.
@@ -276,7 +316,7 @@ WITH p AS (
                    $19::integer[], $20::integer[])
         WITH ORDINALITY AS u(source_offset, key, payload, reason, truncated, hs, hc, ord)
 )
-SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('truso_outputs', $1) END FROM p
+SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('{outputs}', $1) END FROM p
 "#;
 
 /// The commands at or past each partition's cursor, at most `$4` per
@@ -295,42 +335,92 @@ const POLL_COMMANDS: &str = r#"SELECT m."offset", m.key, m.payload, m.header_nam
      ) AS m
      ORDER BY c.partition, m."offset""#;
 
-/// Inserts a member with a random id, holding nothing. `$1` agent type.
-const JOIN: &str = "INSERT INTO {s}.members (agent_type, member_id, heartbeat_at, held) \
-     VALUES ($1, gen_random_uuid()::text, now(), '{}') RETURNING member_id";
+/// Inserts a member with a random id. `$1` agent type.
+const JOIN: &str = "INSERT INTO {s}.members (agent_type, member_id, heartbeat_at) \
+     VALUES ($1, gen_random_uuid()::text, now()) RETURNING member_id";
 
-/// One heartbeat of member `$2` of agent type `$1`, holding partitions
-/// `$3`, with liveness timeout `$4` ms; in one statement.
+/// One heartbeat of member `$2` of agent type `$1`, in one statement: `$3`
+/// the partitions it keeps, `$4` the liveness timeout in ms, `$5` the
+/// partitions it wants to gain. All times are the database clock (`now()`,
+/// the statement's start); every sub-statement reads the snapshot taken
+/// at the statement's start.
 ///
-/// `me` upserts the member's row (re-creating it if it was deleted).
-/// `gone` deletes the rows of other members dead for the liveness timeout,
-/// skipping rows another statement has locked, so that it never waits. The
-/// final `SELECT` returns this member and every other member whose
-/// heartbeat is within the timeout, each with the partitions it holds, all
-/// on the database clock (`now()`, the statement's start).
+/// - `prev`: the member's row before this heartbeat.
+/// - `me`: upserts the row (re-creating it if it was deleted).
+/// - `gone`: deletes the rows of other members dead for the liveness
+///   timeout, skipping rows another statement has locked, so that it never
+///   waits on them. Their claims stay, and are free to take.
+/// - `released`: frees the claims of this member not in `$3`.
+/// - `claimed`: takes the claims in `$5` that are not this member's (no
+///   row is changed twice in the statement) and are free: unclaimed, or
+///   claimed by a member dead for the liveness timeout or without a row.
+///   The claim rows are locked with `SKIP LOCKED`, and a locked row is
+///   checked again in its newest version (READ COMMITTED): a claim another
+///   member took after this statement's snapshot is never taken over, and
+///   a row being claimed by another statement right now is skipped. Each
+///   claim row has one holder at a time.
+///
+/// Returns one row: `stale`, whether the member's row was missing or its
+/// last heartbeat older than the liveness timeout (the others may have
+/// taken its claims); the live members' ids, this one included; and the
+/// partitions this member holds a claim on afterwards (those of `$3` it
+/// held, and those just claimed).
 const HEARTBEAT: &str = r#"
-WITH me AS (
-    INSERT INTO {s}.members (agent_type, member_id, heartbeat_at, held)
-    VALUES ($1, $2, now(), $3::integer[])
+WITH prev AS (
+    SELECT heartbeat_at FROM {s}.members WHERE agent_type = $1 AND member_id = $2
+), me AS (
+    INSERT INTO {s}.members (agent_type, member_id, heartbeat_at)
+    VALUES ($1, $2, now())
     ON CONFLICT (agent_type, member_id)
-    DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at, held = EXCLUDED.held
-    RETURNING member_id, held
+    DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at
 ), gone AS (
     DELETE FROM {s}.members WHERE (agent_type, member_id) IN (
         SELECT agent_type, member_id FROM {s}.members
         WHERE agent_type = $1 AND member_id <> $2
           AND heartbeat_at < now() - $4::bigint * interval '1 millisecond'
         FOR UPDATE SKIP LOCKED)
+), released AS (
+    UPDATE {s}.claims SET member_id = NULL
+    WHERE agent_type = $1 AND member_id = $2 AND partition <> ALL($3::integer[])
+), claimed AS (
+    UPDATE {s}.claims SET member_id = $2
+    WHERE (agent_type, partition) IN (
+        SELECT c.agent_type, c.partition FROM {s}.claims AS c
+        WHERE c.agent_type = $1 AND c.partition = ANY($5::integer[])
+          AND c.member_id IS DISTINCT FROM $2
+          AND (c.member_id IS NULL
+               OR NOT EXISTS (
+                   SELECT 1 FROM {s}.members AS m
+                   WHERE m.agent_type = $1 AND m.member_id = c.member_id
+                     AND m.heartbeat_at >= now() - $4::bigint * interval '1 millisecond'))
+        FOR UPDATE OF c SKIP LOCKED)
+    RETURNING partition
 )
-SELECT member_id, held FROM me
-UNION ALL
-SELECT member_id, held FROM {s}.members
-WHERE agent_type = $1 AND member_id <> $2
-  AND heartbeat_at >= now() - $4::bigint * interval '1 millisecond'
+SELECT
+    NOT EXISTS (
+        SELECT 1 FROM prev
+        WHERE heartbeat_at >= now() - $4::bigint * interval '1 millisecond'
+    ) AS stale,
+    ARRAY(
+        SELECT $2::text
+        UNION
+        SELECT member_id FROM {s}.members
+        WHERE agent_type = $1 AND member_id <> $2
+          AND heartbeat_at >= now() - $4::bigint * interval '1 millisecond'
+    ) AS live,
+    ARRAY(
+        SELECT partition FROM {s}.claims
+        WHERE agent_type = $1 AND member_id = $2 AND partition = ANY($3::integer[])
+        UNION
+        SELECT partition FROM claimed
+    ) AS mine
 "#;
 
-/// Deletes one member's row. `$1` agent type, `$2` member id.
-const LEAVE: &str = "DELETE FROM {s}.members WHERE agent_type = $1 AND member_id = $2";
+/// Frees one member's claims and deletes its row, in one statement. `$1`
+/// agent type, `$2` member id.
+const LEAVE: &str = "WITH freed AS ( \
+         UPDATE {s}.claims SET member_id = NULL WHERE agent_type = $1 AND member_id = $2) \
+     DELETE FROM {s}.members WHERE agent_type = $1 AND member_id = $2";
 
 /// Checks that `schema` is an identifier this crate may put into SQL:
 /// `[a-z_][a-z0-9_]*`, at most 63 bytes.
@@ -354,9 +444,16 @@ pub(crate) fn validate_schema(schema: &str) -> Result<(), StorageError> {
 pub(crate) struct Stmt(Arc<str>);
 
 impl Stmt {
-    /// `template` with `{s}` replaced by the quoted, validated `schema`.
+    /// `template` with `{s}` replaced by the quoted, validated `schema`
+    /// and the channel placeholders by the channel names.
     fn new(template: &str, schema: &str) -> Stmt {
-        Stmt(template.replace("{s}", &format!("\"{schema}\"")).into())
+        Stmt(
+            template
+                .replace("{s}", &format!("\"{schema}\""))
+                .replace("{commands}", COMMANDS_CHANNEL)
+                .replace("{outputs}", OUTPUTS_CHANNEL)
+                .into(),
+        )
     }
 
     /// The statement, for `sqlx::query`.
@@ -374,6 +471,7 @@ pub(crate) struct Statements {
     pub(crate) select_partitions: Stmt,
     pub(crate) insert_partitions: Stmt,
     pub(crate) insert_heads: Stmt,
+    pub(crate) insert_claims: Stmt,
     pub(crate) send: Stmt,
     pub(crate) select_journal: Stmt,
     pub(crate) select_journal_next: Stmt,
@@ -390,6 +488,8 @@ pub(crate) struct Statements {
     pub(crate) join: Stmt,
     pub(crate) heartbeat: Stmt,
     pub(crate) leave: Stmt,
+    pub(crate) insert_version: Stmt,
+    pub(crate) select_version: Stmt,
 }
 
 impl Statements {
@@ -404,6 +504,7 @@ impl Statements {
             select_partitions: s(SELECT_PARTITIONS),
             insert_partitions: s(INSERT_PARTITIONS),
             insert_heads: s(INSERT_HEADS),
+            insert_claims: s(INSERT_CLAIMS),
             send: s(SEND),
             select_journal: s(SELECT_JOURNAL),
             select_journal_next: s(SELECT_JOURNAL_NEXT),
@@ -420,6 +521,8 @@ impl Statements {
             join: s(JOIN),
             heartbeat: s(HEARTBEAT),
             leave: s(LEAVE),
+            insert_version: s(INSERT_VERSION),
+            select_version: s(SELECT_VERSION),
         })
     }
 }
@@ -454,13 +557,25 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
         .fetch_one(&db.pool)
         .await
         .map_err(sql)?;
-    let created = usize::try_from(existing).is_ok_and(|n| n == RELATIONS.len());
+    let all_exist = |n: i64| usize::try_from(n).is_ok_and(|n| n == RELATIONS.len());
 
-    let mut tx = db.pool.begin().await.map_err(sql)?;
+    // A connection of its own, closed afterwards: its session's
+    // `transaction_timeout` is raised above the pool's for this
+    // transaction (it must outlast the lock timeout, so that a waiter
+    // outlasts a stalled holder), and the change must not reach the pool.
+    let mut conn = db.pool.acquire().await.map_err(sql)?;
+    conn.close_on_drop();
     let ms = |d: Duration| d.as_millis().to_string();
+    sqlx::query(SESSION_TRANSACTION_TIMEOUT)
+        .bind(ms(db.liveness_timeout.saturating_mul(3)))
+        .execute(&mut *conn)
+        .await
+        .map_err(sql)?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(sql)?;
     sqlx::query(TIMEOUTS)
         .bind(ms(db.liveness_timeout))
         .bind(ms(db.liveness_timeout.saturating_mul(2)))
+        .bind(ms(db.liveness_timeout.saturating_mul(3)))
         .execute(&mut *tx)
         .await
         .map_err(sql)?;
@@ -469,11 +584,35 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
         .execute(&mut *tx)
         .await
         .map_err(sql)?;
-    if !created {
-        sqlx::raw_sql(stmts.create.sql())
-            .execute(&mut *tx)
+    if !all_exist(existing) {
+        // Again, under the lock: another caller may have created it.
+        let existing: i64 = sqlx::query_scalar(COUNT_EXISTING)
+            .bind(&names)
+            .fetch_one(&mut *tx)
             .await
             .map_err(sql)?;
+        if existing == 0 {
+            sqlx::raw_sql(stmts.create.sql())
+                .execute(&mut *tx)
+                .await
+                .map_err(sql)?;
+            sqlx::query(stmts.insert_version.sql())
+                .bind(LAYOUT_VERSION)
+                .execute(&mut *tx)
+                .await
+                .map_err(sql)?;
+        } else if !all_exist(existing) {
+            // Some tables but not all: a layout from before versioning.
+            return Err(version_mismatch(&stmts.schema, "none"));
+        }
+    }
+    let version: Option<i32> = sqlx::query_scalar(stmts.select_version.sql())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(sql)?;
+    if version != Some(LAYOUT_VERSION) {
+        let found = version.map_or_else(|| "none".to_owned(), |v| v.to_string());
+        return Err(version_mismatch(&stmts.schema, &found));
     }
     sqlx::query(stmts.insert_agent_type.sql())
         .bind(agent_type)
@@ -495,7 +634,11 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
             found: found.to_string(),
         });
     }
-    for stmt in [&stmts.insert_partitions, &stmts.insert_heads] {
+    for stmt in [
+        &stmts.insert_partitions,
+        &stmts.insert_heads,
+        &stmts.insert_claims,
+    ] {
         sqlx::query(stmt.sql())
             .bind(agent_type)
             .bind(partitions)
@@ -504,6 +647,16 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
             .map_err(sql)?;
     }
     tx.commit().await.map_err(sql)
+}
+
+/// The layout of `schema` is not [`LAYOUT_VERSION`].
+fn version_mismatch(schema: &str, found: &str) -> StorageError {
+    StorageError::LayoutMismatch {
+        object: format!("schema {schema}"),
+        setting: "version".into(),
+        expected: LAYOUT_VERSION.to_string(),
+        found: found.to_owned(),
+    }
 }
 
 /// The partition count of `agent_type`; [`StorageError::Config`] if it has

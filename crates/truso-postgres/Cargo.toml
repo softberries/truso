@@ -16,8 +16,9 @@ sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "r
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
+tracing = "0.1.44"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util"] }
 truso-storage = { path = "../truso-storage", features = ["conformance"] }
 truso-testkit = { path = "../truso-testkit" }

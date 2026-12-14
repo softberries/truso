@@ -12,10 +12,13 @@
 //!   are rows of `commands`, `journal`, `outputs` and `dead`, keyed by
 //!   (agent type, partition, offset). [`truso_storage::Storage::ensure`]
 //!   creates the schema and tables in one transaction under an advisory
-//!   lock.
+//!   lock, and stores the layout version (`layout`); a schema of another
+//!   version is a [`StorageError::LayoutMismatch`]. There is no migration.
 //! - Every other statement that locks or modifies a row runs alone in
 //!   autocommit mode: no client-held transaction exists that a paused node
-//!   could keep open.
+//!   could keep open. Every connection sets `transaction_timeout` to the
+//!   liveness timeout, so a client stopped in the middle of a statement
+//!   (even between `Execute` and `Sync`) holds no lock past it.
 //! - A send is one statement: it increments the partition's counter row,
 //!   which it holds locked until it commits, inserts the command at the
 //!   returned offset with the database clock's time, and notifies
@@ -30,7 +33,9 @@
 //!   moved is [`StorageError::Fenced`] and writes nothing.
 //! - Membership is a row per command source, heartbeated by a background
 //!   task on the database clock; partitions are shared out round-robin over
-//!   the sorted live member ids. Membership is liveness only: two sources
+//!   the sorted live member ids, and a partition is gained by taking its
+//!   claim row (`claims`) in the heartbeat statement, only from no live
+//!   member. Membership is liveness only: two sources
 //!   that briefly both believe they hold a partition cannot both commit,
 //!   since only the writer of the latest epoch can.
 //! - Command sources poll the assigned partitions' commands from per-
@@ -118,8 +123,14 @@ impl PostgresStorage {
     /// Connects a pool of up to `cfg.max_connections` connections, opening
     /// one now to check the configuration.
     ///
-    /// Each connection sets `application_name=truso` and `statement_timeout`
-    /// to [`STATEMENT_TIMEOUT`]. A statement waits at most
+    /// Each connection sets `application_name=truso`, `statement_timeout`
+    /// to the lower of [`STATEMENT_TIMEOUT`] and `cfg.liveness_timeout`, and
+    /// `transaction_timeout` to `cfg.liveness_timeout`: the server ends a
+    /// session whose transaction, an implicit one of a single statement
+    /// included, lasts longer, so a client stopped mid-statement (even
+    /// between `Execute` and `Sync`) holds no row lock past the liveness
+    /// timeout. Requires PostgreSQL 17 or later ([`StorageError::Config`]
+    /// otherwise). A statement waits at most
     /// `cfg.liveness_timeout` for a connection. Fails with
     /// [`StorageError::Config`] if the schema name is invalid, the pool size
     /// or a duration is zero or the URL cannot be parsed, and with [`StorageError::Fatal`]
@@ -138,15 +149,19 @@ impl PostgresStorage {
             .url
             .parse()
             .map_err(|_| StorageError::Config("the database URL is not valid".into()))?;
-        let options = options
-            .application_name(APPLICATION_NAME)
-            .options([("statement_timeout", STATEMENT_TIMEOUT.as_millis())]);
+        let options = options.application_name(APPLICATION_NAME).options([
+            (
+                "statement_timeout",
+                STATEMENT_TIMEOUT.min(cfg.liveness_timeout).as_millis(),
+            ),
+            ("transaction_timeout", cfg.liveness_timeout.as_millis()),
+        ]);
         let pool = PgPoolOptions::new()
             .max_connections(cfg.max_connections)
             .acquire_timeout(cfg.liveness_timeout)
             .connect_with(options)
             .await
-            .map_err(sql)?;
+            .map_err(connect_error)?;
         Ok(PostgresStorage {
             db: Arc::new(Db {
                 pool,
@@ -159,6 +174,25 @@ impl PostgresStorage {
             }),
         })
     }
+}
+
+/// SQLSTATE `undefined_object`: at connect, a startup parameter the server
+/// does not know; of ours, only `transaction_timeout` (PostgreSQL 17+) can be.
+const UNDEFINED_OBJECT: &str = "42704";
+
+/// Maps an error of opening the pool: a server that does not know
+/// `transaction_timeout` is [`StorageError::Config`], naming the minimum
+/// version; everything else as [`sql`].
+fn connect_error(err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(db) = &err
+        && db.code().as_deref() == Some(UNDEFINED_OBJECT)
+    {
+        return StorageError::Config(format!(
+            "PostgreSQL 17 or later is required (transaction_timeout): {}",
+            db.message()
+        ));
+    }
+    sql(err)
 }
 
 impl Storage for PostgresStorage {

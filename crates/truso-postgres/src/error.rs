@@ -11,6 +11,9 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// SQLSTATE `invalid_schema_name`: the schema does not exist.
 const INVALID_SCHEMA_NAME: &str = "3F000";
 
+/// SQLSTATE `transaction_timeout`: the server ended the session.
+const TRANSACTION_TIMEOUT: &str = "25P04";
+
 /// Maps a client error by its kind and SQLSTATE, never by message text.
 ///
 /// A missing schema or table is [`StorageError::Config`]: nothing was set
@@ -39,23 +42,30 @@ pub(crate) fn sql(err: sqlx::Error) -> StorageError {
 /// An error the server reported for the statement means the statement, and
 /// with it the autocommit transaction, failed as a whole: nothing was
 /// written, and the unit of work can be aborted and retried
-/// ([`StorageError::Abortable`]). The exceptions are the SQLSTATE classes
-/// `08` (connection exception), `57P` (operator intervention: the session
-/// was terminated, possibly after a local commit) and `XX` (internal
-/// error): those, a lost connection, an I/O or protocol error and a pool
-/// timeout leave the outcome unknown and are [`StorageError::Fatal`].
+/// ([`StorageError::Abortable`]). The exceptions are SQLSTATE `25P04`
+/// (`transaction_timeout`: the session was ended) and the classes `08`
+/// (connection exception), `57P` (operator intervention: the session was
+/// terminated, possibly after a local commit) and `XX` (internal error):
+/// those, a lost connection, an I/O or protocol error and a pool timeout
+/// leave the outcome unknown and are [`StorageError::Fatal`].
 pub(crate) fn commit_error(err: sqlx::Error) -> StorageError {
     if let sqlx::Error::Database(db) = &err {
         let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
-        let unknown = code.is_empty()
-            || code.starts_with("08")
-            || code.starts_with("57P")
-            || code.starts_with("XX");
-        if !unknown {
+        if !outcome_unknown(&code) {
             return StorageError::Abortable(format!("database error {code}: {}", db.message()));
         }
     }
     sql(err)
+}
+
+/// Whether a commit that failed with SQLSTATE `code` may have committed or
+/// lost its session (see [`commit_error`]).
+fn outcome_unknown(code: &str) -> bool {
+    code.is_empty()
+        || code == TRANSACTION_TIMEOUT
+        || code.starts_with("08")
+        || code.starts_with("57P")
+        || code.starts_with("XX")
 }
 
 /// The error of a row whose stored value cannot be what this crate wrote.
@@ -89,5 +99,15 @@ mod tests {
             commit_error(sqlx::Error::PoolTimedOut),
             StorageError::Fatal(_)
         ));
+    }
+
+    #[test]
+    fn only_codes_of_a_failed_statement_are_abortable() {
+        for code in ["", "25P04", "08006", "57P01", "XX000"] {
+            assert!(outcome_unknown(code), "{code}");
+        }
+        for code in ["23505", "57014", "40001", "55P03"] {
+            assert!(!outcome_unknown(code), "{code}");
+        }
     }
 }

@@ -243,6 +243,9 @@ impl CommandSource for PgCommandSource {
                 if let Some(event) = self.take_event() {
                     return Ok(event);
                 }
+                if let Some(e) = self.member.take_error() {
+                    return Err(e);
+                }
                 if let Some(event) = self.take_buffered() {
                     return Ok(event);
                 }

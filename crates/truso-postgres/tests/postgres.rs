@@ -92,10 +92,12 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
         tables,
         [
             "agent_types",
+            "claims",
             "command_heads",
             "commands",
             "dead",
             "journal",
+            "layout",
             "members",
             "outputs",
             "owners",
@@ -116,6 +118,7 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
     };
     assert_eq!(count("partitions").await, 4);
     assert_eq!(count("command_heads").await, 4);
+    assert_eq!(count("claims").await, 4);
     let s = PostgresStorage::connect(PostgresConfig {
         schema: schema.clone(),
         ..p.config()
@@ -261,6 +264,48 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
         matches!(&res, Err(StorageError::Fatal(m)) if m.contains("55P03")),
         "{res:?}"
     );
+}
+
+/// A schema whose stored layout version is not this build's is a layout
+/// mismatch, and so is one with tables but no version (made before
+/// versioning); nothing is migrated.
+#[tokio::test]
+async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
+    let p = pg().await;
+    let schema = p.unique_name("version");
+    let s = PostgresStorage::connect(PostgresConfig {
+        schema: schema.clone(),
+        ..p.config()
+    })
+    .await
+    .unwrap();
+    s.ensure(&p.unique_name("t"), 1).await.unwrap();
+    let db = admin().await;
+    let expect = |res: Result<(), StorageError>, found: &str| match res {
+        Err(StorageError::LayoutMismatch {
+            object,
+            setting,
+            expected,
+            found: f,
+        }) => {
+            assert_eq!(object, format!("schema {schema}"));
+            assert_eq!(setting, "version");
+            assert_eq!((expected.as_str(), f.as_str()), ("1", found));
+        }
+        other => panic!("expected a version mismatch, got {other:?}"),
+    };
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".layout SET version = 99"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "99");
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE \"{schema}\".layout")))
+        .execute(&db)
+        .await
+        .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "none");
 }
 
 #[tokio::test]
@@ -863,7 +908,8 @@ where
 /// A writer that keeps committing, stopped at a random point 50 times,
 /// never delays the next owner: each open and commit of another instance
 /// finishes within 2 s, and no Truso connection is ever idle in a
-/// transaction (nothing holds a lock between statements).
+/// transaction (nothing holds a lock between statements; `ensure`'s
+/// session, `truso-ensure`, is the one exception and runs no commit).
 #[tokio::test]
 async fn stale_writer_cannot_block_a_new_owner() {
     let name = pg().await.unique_name("stale");
@@ -929,6 +975,15 @@ async fn stale_writer_cannot_block_a_new_owner() {
         assert!(started.elapsed() < Duration::from_secs(2), "round {round}");
     }
     stop.store(true, Ordering::Relaxed);
+    // Instance B committed one journal record per round; more means A's
+    // commits went through too, before it was stopped.
+    let journal: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM truso.journal WHERE agent_type = $1")
+            .bind(&name)
+            .fetch_one(&admin().await)
+            .await
+            .unwrap();
+    assert!(journal > 50, "instance A committed nothing: {journal} rows");
     let (samples, seen) = sampler.await.unwrap();
     assert!(samples > 50, "only {samples} samples");
     assert!(
@@ -1177,18 +1232,21 @@ async fn member_that_stops_heartbeating_loses_its_partitions_within_the_liveness
     let second = b.commands(&name).await.unwrap();
     let (kept, mut moved) = share(first.as_ref(), second.as_ref(), &all).await;
 
-    // The first member's row, found by what it holds, locked: its
+    // The first member's row, found by a claim it holds, locked: its
     // heartbeat statement waits.
-    let kept: Vec<i32> = kept.into_iter().collect();
+    let kept = *kept.iter().next().unwrap();
     let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
     sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
-    let locked =
-        sqlx::query("SELECT 1 FROM truso.members WHERE agent_type = $1 AND held = $2 FOR UPDATE")
-            .bind(&name)
-            .bind(&kept)
-            .execute(&mut holder)
-            .await
-            .unwrap();
+    let locked = sqlx::query(
+        "SELECT 1 FROM truso.members WHERE agent_type = $1 AND member_id = \
+         (SELECT member_id FROM truso.claims WHERE agent_type = $1 AND partition = $2) \
+         FOR UPDATE",
+    )
+    .bind(&name)
+    .bind(kept)
+    .execute(&mut holder)
+    .await
+    .unwrap();
     assert_eq!(locked.rows_affected(), 1);
     let stopped = Instant::now();
 
@@ -1350,4 +1408,526 @@ async fn delivery_survives_a_dropped_listener_connection() {
         Ok(Ok(ConsumerEvent::Command(c))) => assert_eq!(c.payload, b"3"),
         other => panic!("a command stored without notification was not polled: {other:?}"),
     }
+}
+
+/// A raw PostgreSQL protocol client, for what no driver lets a test do:
+/// stop between `Execute` and `Sync`.
+mod raw {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// A message: type byte, length (itself included), body.
+    fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![kind];
+        m.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// Reads one backend message: its type byte and body.
+    async fn read(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let kind = stream.read_u8().await.unwrap();
+        let len = usize::try_from(stream.read_i32().await.unwrap()).unwrap();
+        let mut body = vec![0; len - 4];
+        stream.read_exact(&mut body).await.unwrap();
+        (kind, body)
+    }
+
+    /// Connects as `user` (trusted, no password) to database `postgres`,
+    /// with the startup parameters `params`, and waits for `ReadyForQuery`.
+    pub async fn connect(port: u16, user: &str, params: &[(&str, &str)]) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut body = 196_608_i32.to_be_bytes().to_vec(); // protocol 3.0
+        for (k, v) in [("user", user), ("database", "postgres")]
+            .iter()
+            .chain(params)
+        {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut startup = i32::try_from(body.len() + 4)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        startup.extend_from_slice(&body);
+        stream.write_all(&startup).await.unwrap();
+        loop {
+            match read(&mut stream).await {
+                (b'Z', _) => return stream,
+                (b'E', body) => panic!("startup failed: {}", String::from_utf8_lossy(&body)),
+                (b'R', body) => assert_eq!(&body[..4], &[0, 0, 0, 0], "not trusted"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends `Parse`, `Bind` (text parameters) and `Execute` of `sql`, and
+    /// no `Sync`: the server runs the statement and then waits for `Sync`
+    /// inside the statement's implicit transaction.
+    pub async fn execute_without_sync(stream: &mut TcpStream, sql: &str, params: &[&str]) {
+        let mut parse = vec![0];
+        parse.extend_from_slice(sql.as_bytes());
+        parse.extend_from_slice(&[0, 0, 0]);
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+        for p in params {
+            bind.extend_from_slice(&i32::try_from(p.len()).unwrap().to_be_bytes());
+            bind.extend_from_slice(p.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        let mut out = message(b'P', &parse);
+        out.extend(message(b'B', &bind));
+        out.extend(message(b'E', &[0, 0, 0, 0, 0]));
+        // `Flush`, so the server answers up to `CommandComplete` now.
+        out.extend(message(b'H', &[]));
+        stream.write_all(&out).await.unwrap();
+        loop {
+            match read(stream).await {
+                (b'C', _) => return,
+                (b'E', body) => panic!("execute failed: {}", String::from_utf8_lossy(&body)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The SQLSTATE of the next `ErrorResponse`, or `None` if the server
+    /// closed the connection first.
+    pub async fn next_error_code(stream: &mut TcpStream) -> Option<String> {
+        loop {
+            let kind = stream.read_u8().await.ok()?;
+            let len = usize::try_from(stream.read_i32().await.ok()?).ok()?;
+            let mut body = vec![0; len - 4];
+            stream.read_exact(&mut body).await.ok()?;
+            if kind == b'E' {
+                return body
+                    .split(|b| *b == 0)
+                    .find(|f| f.first() == Some(&b'C'))
+                    .map(|f| String::from_utf8_lossy(&f[1..]).into_owned());
+            }
+        }
+    }
+}
+
+/// A role allowed to log in without a password (`trust` for it alone in
+/// `pg_hba.conf`), for the raw client. Once per test binary.
+async fn trusted_raw_role() -> &'static str {
+    static DONE: OnceCell<()> = OnceCell::const_new();
+    const ROLE: &str = "truso_raw";
+    DONE.get_or_init(|| async {
+        let db = admin().await;
+        sqlx::raw_sql(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'truso_raw') THEN \
+                 CREATE ROLE truso_raw LOGIN SUPERUSER; \
+               END IF; END $$",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        // Prepend the trust lines (the first matching line wins), written
+        // through a large object: the export reads it in a later statement.
+        let lo: sqlx::postgres::types::Oid = sqlx::query_scalar(
+            "SELECT lo_from_bytea(0, convert_to( \
+               E'host all truso_raw 0.0.0.0/0 trust\\nhost all truso_raw ::/0 trust\\n' \
+               || pg_read_file(current_setting('hba_file')), 'UTF8'))",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        sqlx::query("SELECT lo_export($1, current_setting('hba_file')), lo_unlink($1)")
+            .bind(lo)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_reload_conf()")
+            .execute(&db)
+            .await
+            .unwrap();
+    })
+    .await;
+    ROLE
+}
+
+/// The server's port on this host.
+async fn pg_port() -> u16 {
+    let url = pg().await.url();
+    let after = url.rsplit_once(':').unwrap().1;
+    after.split('/').next().unwrap().parse().unwrap()
+}
+
+/// A session that ran an `UPDATE` of a writer row and stopped before
+/// `Sync` holds the row lock; with `transaction_timeout` (set on every
+/// pooled connection to the liveness timeout) the server ends it, and a
+/// new owner's `open_partition` completes within the liveness timeout.
+#[tokio::test]
+async fn a_session_stalled_before_sync_cannot_hold_the_partition_past_the_liveness_timeout() {
+    const LIVENESS: Duration = Duration::from_secs(2);
+    let role = trusted_raw_role().await;
+    let port = pg_port().await;
+    let name = pg().await.unique_name("stalled");
+    let s = PostgresStorage::connect(PostgresConfig {
+        liveness_timeout: LIVENESS,
+        ..pg().await.config()
+    })
+    .await
+    .unwrap();
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    let stall = "UPDATE truso.partitions SET epoch = epoch WHERE agent_type = $1 AND partition = 0";
+
+    // Without a transaction timeout the lock is held as long as the
+    // session lives: another session's update of the row waits.
+    let mut stalled = raw::connect(port, role, &[]).await;
+    raw::execute_without_sync(&mut stalled, stall, &[&name]).await;
+    let db = admin().await;
+    let waiter = sqlx::query(
+        "UPDATE truso.partitions SET epoch = epoch WHERE agent_type = $1 AND partition = 0",
+    )
+    .bind(&name)
+    .execute(&db);
+    assert!(
+        timeout(LIVENESS * 2, waiter).await.is_err(),
+        "the row was not held by the session stalled before Sync"
+    );
+    drop(stalled);
+
+    // With transaction_timeout = liveness, the server ends the session.
+    let ms = LIVENESS.as_millis().to_string();
+    let mut stalled = raw::connect(port, role, &[("transaction_timeout", &ms)]).await;
+    raw::execute_without_sync(&mut stalled, stall, &[&name]).await;
+    let started = Instant::now();
+    // The new owner opens later than the stalled statement began, as it
+    // does after a takeover: its own transaction timeout runs out after
+    // the stalled session's.
+    tokio::time::sleep(LIVENESS / 2).await;
+    let w = timeout(LIVENESS * 3, source.open_partition(0))
+        .await
+        .expect("open_partition still blocked")
+        .expect("open_partition");
+    let took = started.elapsed();
+    assert!(
+        took <= LIVENESS + Duration::from_secs(1),
+        "open took {took:?}, liveness {LIVENESS:?}"
+    );
+    let code = timeout(WAIT, raw::next_error_code(&mut stalled))
+        .await
+        .unwrap();
+    assert_eq!(
+        code.as_deref(),
+        Some("25P04"),
+        "the stalled session's error"
+    );
+    w.begin().unwrap();
+    w.commit(0).await.unwrap();
+}
+
+/// The `heartbeat_at` of the members of `name`, as text.
+async fn heartbeats(db: &PgPool, name: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT heartbeat_at::text FROM truso.members WHERE agent_type = $1 ORDER BY member_id",
+    )
+    .bind(name)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// `next` does not heartbeat: 50 calls in a row, well within one heartbeat
+/// interval, leave `heartbeat_at` as it was.
+#[tokio::test]
+async fn next_calls_do_not_heartbeat() {
+    let name = pg().await.unique_name("beats");
+    let s = PostgresStorage::connect(PostgresConfig {
+        heartbeat_interval: Duration::from_secs(60),
+        ..pg().await.config()
+    })
+    .await
+    .unwrap();
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &BTreeSet::from([0])).await;
+    let _w = source.open_partition(0).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    for i in 0..50 {
+        sink.send("a", format!("{i}").as_bytes(), &[])
+            .await
+            .unwrap();
+    }
+    // The heartbeat that published the assignment has run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let db = admin().await;
+    let before = heartbeats(&db, &name).await;
+    for _ in 0..50 {
+        let e = timeout(WAIT, source.next()).await.unwrap().unwrap();
+        assert!(matches!(e, ConsumerEvent::Command(_)), "{e:?}");
+    }
+    assert_eq!(heartbeats(&db, &name).await, before, "next heartbeated");
+}
+
+/// One source of a pair, driven as the runner drives it: a writer opened
+/// on `Assigned`, after a random delay of up to 300 ms (a slow runner),
+/// and committed at once; dropped on `Revoked`.
+struct Driven {
+    source: Box<dyn CommandSource>,
+    writers: std::collections::BTreeMap<i32, Box<dyn truso_storage::PartitionWriter>>,
+    rng: u64,
+    /// How many opened writers were fenced at their first commit.
+    fenced: usize,
+}
+
+impl Driven {
+    /// Commits a unit on every writer; a fenced writer is dropped. Returns
+    /// whether every writer committed.
+    async fn commit_all(&mut self) -> bool {
+        let mut fenced = Vec::new();
+        for (p, w) in &self.writers {
+            w.begin().unwrap();
+            match w.commit(1).await {
+                Ok(_) => {}
+                Err(StorageError::Fenced) => fenced.push(*p),
+                Err(e) => panic!("partition {p}: {e:?}"),
+            }
+        }
+        for p in &fenced {
+            self.writers.remove(p);
+        }
+        fenced.is_empty()
+    }
+
+    /// Handles events for `d`.
+    async fn drive(&mut self, d: Duration) {
+        let until = Instant::now() + d;
+        while let Ok(e) = tokio::time::timeout_at(until.into(), self.source.next()).await {
+            match e.unwrap() {
+                ConsumerEvent::Assigned(ps) => {
+                    self.rng = self
+                        .rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    tokio::time::sleep(Duration::from_millis((self.rng >> 33) % 300)).await;
+                    for p in ps {
+                        let w = self.source.open_partition(p).await.unwrap();
+                        w.begin().unwrap();
+                        match w.commit(0).await {
+                            Ok(_) => {
+                                self.writers.insert(p, w);
+                            }
+                            Err(StorageError::Fenced) => self.fenced += 1,
+                            Err(e) => panic!("commit: {e:?}"),
+                        }
+                    }
+                }
+                ConsumerEvent::Revoked(ps) => {
+                    for p in ps {
+                        self.writers.remove(&p);
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+}
+
+/// Two sources started together, each opening a writer on `Assigned`, 50
+/// times: in the end every partition has exactly one holder, and its writer
+/// commits (is not fenced).
+#[tokio::test]
+async fn sources_started_together_end_with_one_committing_holder_per_partition() {
+    const PARTITIONS: i32 = 4;
+    let cfg = fast(Duration::from_secs(2)).await;
+    let (a, b) = (
+        PostgresStorage::connect(cfg.clone()).await.unwrap(),
+        PostgresStorage::connect(cfg).await.unwrap(),
+    );
+    let all: BTreeSet<i32> = (0..PARTITIONS).collect();
+    let mut fenced = 0;
+    for round in 0..50_u64 {
+        let name = pg().await.unique_name("together");
+        a.ensure(&name, PARTITIONS).await.unwrap();
+        let seed = u64::try_from(now_ms()).unwrap() + round;
+        // Started together, the second up to 300 ms after the first.
+        let (sa, sb) = tokio::join!(a.commands(&name), async {
+            tokio::time::sleep(Duration::from_millis(seed % 300)).await;
+            b.commands(&name).await
+        });
+        let mut x = Driven {
+            source: sa.unwrap(),
+            writers: Default::default(),
+            rng: seed,
+            fenced: 0,
+        };
+        let mut y = Driven {
+            source: sb.unwrap(),
+            writers: Default::default(),
+            rng: seed.wrapping_mul(31),
+            fenced: 0,
+        };
+        let deadline = Instant::now() + WAIT;
+        loop {
+            tokio::join!(
+                x.drive(Duration::from_millis(300)),
+                y.drive(Duration::from_millis(300))
+            );
+            let (hx, hy): (BTreeSet<i32>, BTreeSet<i32>) = (
+                x.writers.keys().copied().collect(),
+                y.writers.keys().copied().collect(),
+            );
+            let settled = !hx.is_empty()
+                && !hy.is_empty()
+                && hx.is_disjoint(&hy)
+                && hx.union(&hy).copied().collect::<BTreeSet<_>>() == all;
+            // Settled, and every writer commits: done. A writer fenced
+            // here was taken over meanwhile; its source is told so by an
+            // event still to come, and driving goes on, as a runner's does.
+            if settled && x.commit_all().await && y.commit_all().await {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: not settled: {hx:?} {hy:?}"
+            );
+        }
+        fenced += x.fenced + y.fenced;
+    }
+    // The case under test happened: a writer opened late was fenced.
+    assert!(fenced > 0, "no writer was ever fenced");
+    eprintln!("writers fenced at their first commit: {fenced}");
+}
+
+/// When heartbeats fail for the liveness timeout (the member's row held by
+/// another session), `next` yields `Revoked` of every partition, then the
+/// last heartbeat error.
+#[tokio::test]
+async fn failing_heartbeats_revoke_everything_and_next_returns_the_error() {
+    const LIVENESS: Duration = Duration::from_secs(1);
+    let name = pg().await.unique_name("failing");
+    let s = PostgresStorage::connect(fast(LIVENESS).await)
+        .await
+        .unwrap();
+    s.ensure(&name, 2).await.unwrap();
+    let all: BTreeSet<i32> = (0..2).collect();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &all).await;
+
+    let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("SELECT 1 FROM truso.members WHERE agent_type = $1 FOR UPDATE")
+        .bind(&name)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let e = timeout(WAIT, source.next()).await.unwrap().unwrap();
+    assert_eq!(e, ConsumerEvent::Revoked(vec![0, 1]));
+    let err = timeout(WAIT, source.next()).await.unwrap();
+    assert!(
+        matches!(&err, Err(StorageError::Fatal(m)) if m.contains("57014") || m.contains("25P04")),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < LIVENESS * 4,
+        "took {:?}",
+        started.elapsed()
+    );
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+}
+
+/// A send waits for the partition's counter row: it does not complete
+/// while another session holds the row, completes once it is released,
+/// and the source yields the commands in offset order.
+#[tokio::test]
+async fn send_waits_for_the_counter_row_and_offsets_stay_in_order() {
+    let name = pg().await.unique_name("order");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    assert_eq!(sink.send("a", b"0", &[]).await.unwrap(), (0, 0));
+
+    let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM truso.command_heads WHERE agent_type = $1 AND partition = 0 FOR UPDATE",
+    )
+    .bind(&name)
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    let mut send = Box::pin(sink.send("a", b"1", &[]));
+    assert!(
+        timeout(Duration::from_millis(500), &mut send)
+            .await
+            .is_err(),
+        "the send completed while the counter row was held"
+    );
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let sent = timeout(WAIT, send)
+        .await
+        .expect("send still blocked")
+        .unwrap();
+    assert_eq!(sent, (0, 1));
+    assert_eq!(sink.send("a", b"2", &[]).await.unwrap(), (0, 2));
+
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &BTreeSet::from([0])).await;
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        match timeout(WAIT, source.next()).await.unwrap().unwrap() {
+            ConsumerEvent::Command(c) => got.push((c.offset, c.payload)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        got,
+        [(0, b"0".to_vec()), (1, b"1".to_vec()), (2, b"2".to_vec())]
+    );
+}
+
+/// A partition whose claim a live member holds is not gained by another
+/// member until the holder has released it: a member that heartbeats
+/// rarely keeps its partitions until it gives them up, and the two never
+/// hold one partition at the same time.
+#[tokio::test]
+async fn a_live_members_claim_is_not_taken_over() {
+    let name = pg().await.unique_name("claims");
+    let slow = PostgresStorage::connect(PostgresConfig {
+        heartbeat_interval: Duration::from_secs(3),
+        ..fast(Duration::from_secs(10)).await
+    })
+    .await
+    .unwrap();
+    let quick = PostgresStorage::connect(fast(Duration::from_secs(10)).await)
+        .await
+        .unwrap();
+    slow.ensure(&name, 4).await.unwrap();
+    let all: BTreeSet<i32> = (0..4).collect();
+    let a = slow.commands(&name).await.unwrap();
+    wait_owned(a.as_ref(), &mut BTreeSet::new(), &all).await;
+    let b = quick.commands(&name).await.unwrap();
+    let mut owned = (all.clone(), BTreeSet::new());
+    timeout(WAIT, async {
+        while owned.1.is_empty() || owned.0.union(&owned.1).count() != all.len() {
+            tokio::select! {
+                // The holder's events first: its release is queued before
+                // the other can claim.
+                biased;
+                e = a.next() => apply(&mut owned.0, e.unwrap()),
+                e = b.next() => apply(&mut owned.1, e.unwrap()),
+            }
+            assert!(
+                owned.0.is_disjoint(&owned.1),
+                "both hold a partition: {owned:?}"
+            );
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not shared: {owned:?}"));
 }
