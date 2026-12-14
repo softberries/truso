@@ -1,19 +1,25 @@
 //! Integration tests of the PostgreSQL backend against a real server:
-//! schema creation, the send statement, readers, the owner map and the
-//! outputs source. The backend-independent contract is tested by the
-//! conformance suite once the command source exists.
+//! schema creation, the send statement, readers, the owner map, the
+//! outputs source, and what only this backend can break: the
+//! single-statement commit and fencing, membership on the database clock,
+//! and command delivery through notifications and polling. The
+//! backend-independent contract is tested by the conformance suite
+//! (`tests/conformance.rs`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sqlx::postgres::{PgConnection, PgListener, PgPool};
 use sqlx::{AssertSqlSafe, Connection};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
-use truso_core::{Envelope, Kind};
+use truso_core::{Envelope, Kind, OutputRecord};
 use truso_postgres::{COMMANDS_CHANNEL, OUTPUTS_CHANNEL, PostgresConfig, PostgresStorage};
 use truso_storage::{
-    DeadReason, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
+    CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner, Storage,
+    StorageError, headers, partition_for,
 };
 use truso_testkit::PostgresFixture;
 
@@ -701,15 +707,6 @@ async fn reader_reads_rows_a_writer_stored() {
 }
 
 #[tokio::test]
-async fn commands_is_not_implemented_yet() {
-    let s = storage().await;
-    assert!(matches!(
-        s.commands("any").await.map(|_| ()),
-        Err(StorageError::Config(_))
-    ));
-}
-
-#[tokio::test]
 async fn debug_and_errors_hide_the_password() {
     const MARKER: &str = "Marker-Pa55word-7f3a";
     // Port 1: nothing listens, so the connection is refused.
@@ -739,4 +736,618 @@ async fn debug_and_errors_hide_the_password() {
     };
     assert!(matches!(err, StorageError::Config(_)), "{err:?}");
     assert!(!format!("{err} {err:?}").contains(MARKER));
+}
+
+/// Journal record number `seq`, of `size` payload bytes.
+fn env(seq: u64, size: usize) -> Envelope {
+    Envelope {
+        schema_version: 1,
+        agent_id: "agent".into(),
+        seq,
+        kind: Kind::Event as i32,
+        payload: vec![b'x'; size],
+        payload_codec: "json".into(),
+        ..Default::default()
+    }
+}
+
+/// Output number `seq`.
+fn out(seq: u64) -> OutputRecord {
+    OutputRecord {
+        seq,
+        payload: format!("out-{seq}").into_bytes(),
+        codec: "json".into(),
+    }
+}
+
+/// Applies an assignment change to `owned`; panics on anything else.
+fn apply(owned: &mut BTreeSet<i32>, event: ConsumerEvent) {
+    match event {
+        ConsumerEvent::Assigned(p) => owned.extend(p),
+        ConsumerEvent::Revoked(p) => {
+            for p in p {
+                owned.remove(&p);
+            }
+        }
+        other => panic!("expected an assignment change, got {other:?}"),
+    }
+}
+
+/// Polls `source` until it holds exactly `want`.
+async fn wait_owned(source: &dyn CommandSource, owned: &mut BTreeSet<i32>, want: &BTreeSet<i32>) {
+    timeout(WAIT, async {
+        while owned != want {
+            apply(owned, source.next().await.unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("holds {owned:?}, not {want:?}"));
+}
+
+/// Polls `a`, holding every partition, and `b`, which just joined, until
+/// each holds some and together they hold `all`, each partition once.
+async fn share(
+    a: &dyn CommandSource,
+    b: &dyn CommandSource,
+    all: &BTreeSet<i32>,
+) -> (BTreeSet<i32>, BTreeSet<i32>) {
+    let mut owned = (all.clone(), BTreeSet::new());
+    timeout(WAIT, async {
+        while owned.0.is_empty()
+            || owned.1.is_empty()
+            || !owned.0.is_disjoint(&owned.1)
+            || owned.0.union(&owned.1).cloned().collect::<BTreeSet<_>>() != *all
+        {
+            tokio::select! {
+                e = a.next() => apply(&mut owned.0, e.unwrap()),
+                e = b.next() => apply(&mut owned.1, e.unwrap()),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not shared: {owned:?}"));
+    owned
+}
+
+/// The writer row of a partition: epoch, journal, output and dead
+/// counters, committed position.
+async fn writer_row(db: &PgPool, name: &str, partition: i32) -> (i64, i64, i64, i64, Option<i64>) {
+    sqlx::query_as(
+        "SELECT epoch, journal_next, output_next, dead_next, committed FROM truso.partitions \
+         WHERE agent_type = $1 AND partition = $2",
+    )
+    .bind(name)
+    .bind(partition)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Rows of the journal, outputs and dead letters of an agent type.
+async fn record_counts(db: &PgPool, name: &str) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM truso.journal WHERE agent_type = $1), \
+                (SELECT count(*) FROM truso.outputs WHERE agent_type = $1), \
+                (SELECT count(*) FROM truso.dead WHERE agent_type = $1)",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Member rows of an agent type.
+async fn member_count(db: &PgPool, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM truso.members WHERE agent_type = $1")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// Waits until `cond` holds, polling every 20 ms; panics after `limit`.
+async fn eventually<F, Fut>(limit: Duration, what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    timeout(limit, async {
+        while !cond().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not within {limit:?}: {what}"));
+}
+
+/// A writer that keeps committing, stopped at a random point 50 times,
+/// never delays the next owner: each open and commit of another instance
+/// finishes within 2 s, and no Truso connection is ever idle in a
+/// transaction (nothing holds a lock between statements).
+#[tokio::test]
+async fn stale_writer_cannot_block_a_new_owner() {
+    let name = pg().await.unique_name("stale");
+    let (a, b) = (storage().await, storage().await);
+    a.ensure(&name, 1).await.unwrap();
+    let source_a = a.commands(&name).await.unwrap();
+    let source_b = b.commands(&name).await.unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let stop = Arc::clone(&stop);
+        let db = admin().await;
+        tokio::spawn(async move {
+            let (mut samples, mut seen) = (0u64, Vec::new());
+            while !stop.load(Ordering::Relaxed) {
+                let idle: Vec<(i32, String)> = sqlx::query_as(
+                    "SELECT pid, state FROM pg_stat_activity \
+                     WHERE application_name = 'truso' AND state LIKE 'idle in transaction%'",
+                )
+                .fetch_all(&db)
+                .await
+                .unwrap();
+                seen.extend(idle);
+                samples += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            (samples, seen)
+        })
+    };
+
+    // A small linear congruential generator: no dependency for randomness.
+    let mut rng = u64::try_from(now_ms()).unwrap();
+    let mut seq = 0;
+    for round in 0..50 {
+        let w = source_a.open_partition(0).await.unwrap();
+        let committing = tokio::spawn(async move {
+            let mut seq = 0;
+            loop {
+                seq += 1;
+                w.begin().unwrap();
+                w.append_journal(&env(seq, 64 * 1024)).unwrap();
+                w.append_output("agent", &out(seq)).unwrap();
+                let _ = w.commit(0).await;
+            }
+        });
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        tokio::time::sleep(Duration::from_millis((rng >> 33) % 40)).await;
+        committing.abort();
+        let _ = committing.await;
+
+        let started = Instant::now();
+        let w = timeout(Duration::from_secs(2), source_b.open_partition(0))
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: open took over 2 s"))
+            .unwrap();
+        seq += 1;
+        w.begin().unwrap();
+        w.append_journal(&env(seq, 16)).unwrap();
+        timeout(Duration::from_secs(2), w.commit(0))
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: commit took over 2 s"))
+            .unwrap_or_else(|e| panic!("round {round}: commit: {e:?}"));
+        assert!(started.elapsed() < Duration::from_secs(2), "round {round}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (samples, seen) = sampler.await.unwrap();
+    assert!(samples > 50, "only {samples} samples");
+    assert!(
+        seen.is_empty(),
+        "{} samples idle in transaction, first: {:?}",
+        seen.len(),
+        &seen[..seen.len().min(5)]
+    );
+}
+
+/// The commit of a fenced writer changes no row: no record is inserted and
+/// the writer row's counters, position and epoch stay as they were.
+#[tokio::test]
+async fn commit_of_a_fenced_writer_changes_no_row() {
+    let name = pg().await.unique_name("fenced");
+    let (a, b) = (storage().await, storage().await);
+    a.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let old = a
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+    old.begin().unwrap();
+    old.append_journal(&env(1, 16)).unwrap();
+    old.append_output("agent", &out(1)).unwrap();
+    old.append_dead(&DeadRecord {
+        partition: 0,
+        offset: 3,
+        key: None,
+        payload: b"p".to_vec(),
+        headers: vec![("h".into(), b"v".to_vec())],
+        reason: DeadReason::NoKey,
+        truncated: None,
+    })
+    .unwrap();
+    let _new = b
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+
+    let before = (
+        writer_row(&db, &name, 0).await,
+        record_counts(&db, &name).await,
+    );
+    let res = old.commit(4).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+    let after = (
+        writer_row(&db, &name, 0).await,
+        record_counts(&db, &name).await,
+    );
+    assert_eq!(after, before);
+    assert_eq!(after.1, (0, 0, 0));
+    assert_eq!(after.0.4, None);
+}
+
+/// A commit the server refuses (a journal offset already taken) is
+/// `Abortable`, changes nothing, and the writer commits once the cause is
+/// gone.
+#[tokio::test]
+async fn commit_rejected_by_the_server_is_abortable_and_changes_nothing() {
+    let name = pg().await.unique_name("rejected");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let w = s
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+    let insert = |offset: i64| {
+        sqlx::query(
+            r#"INSERT INTO truso.journal (agent_type, partition, "offset", agent_id, envelope)
+               VALUES ($1, 0, $2, 'squatter', '')"#,
+        )
+        .bind(name.clone())
+        .bind(offset)
+    };
+    insert(0).execute(&db).await.unwrap();
+    let before = writer_row(&db, &name, 0).await;
+
+    w.begin().unwrap();
+    w.append_journal(&env(1, 16)).unwrap();
+    w.append_output("agent", &out(1)).unwrap();
+    let res = w.commit(1).await;
+    assert!(
+        matches!(&res, Err(StorageError::Abortable(m)) if m.contains("23505")),
+        "{res:?}"
+    );
+    assert_eq!(writer_row(&db, &name, 0).await, before);
+    assert_eq!(record_counts(&db, &name).await, (1, 0, 0));
+    w.abort().await.unwrap();
+
+    sqlx::query("DELETE FROM truso.journal WHERE agent_type = $1")
+        .bind(&name)
+        .execute(&db)
+        .await
+        .unwrap();
+    w.begin().unwrap();
+    w.append_journal(&env(1, 16)).unwrap();
+    assert_eq!(w.commit(1).await.unwrap().journal_offsets, [0]);
+}
+
+/// A commit whose connection is terminated while the statement runs is
+/// `Fatal` (whether it committed is unknown), not `Abortable`.
+#[tokio::test]
+async fn commit_with_a_lost_connection_is_fatal_not_abortable() {
+    let name = pg().await.unique_name("lost");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let w = s
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+
+    // Hold the writer row so that the commit statement waits on it.
+    let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("SELECT 1 FROM truso.partitions WHERE agent_type = $1 FOR UPDATE")
+        .bind(&name)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+    let committing = tokio::spawn(async move {
+        w.begin().unwrap();
+        w.append_journal(&env(1, 16)).unwrap();
+        w.commit(1).await
+    });
+    let pid: i32 = timeout(WAIT, async {
+        loop {
+            let pid = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder_pid)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the commit never waited on the held row");
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(terminated);
+    let res = timeout(WAIT, committing).await.unwrap().unwrap();
+    assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    assert_eq!(record_counts(&db, &name).await, (0, 0, 0));
+}
+
+/// A commit with outputs notifies `truso_outputs` with the agent type; one
+/// without outputs does not.
+#[tokio::test]
+async fn commit_with_outputs_notifies_the_outputs_channel() {
+    let name = pg().await.unique_name("outnotify");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let w = s
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+    let mut listener = PgListener::connect(pg().await.url()).await.unwrap();
+    listener.listen(OUTPUTS_CHANNEL).await.unwrap();
+    // Other tests commit concurrently: only this agent type's count.
+    let mut mine = async |within: Duration| {
+        timeout(within, async {
+            loop {
+                if listener.recv().await.unwrap().payload() == name {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    };
+
+    w.begin().unwrap();
+    w.append_journal(&env(1, 16)).unwrap();
+    w.commit(0).await.unwrap();
+    assert!(
+        !mine(Duration::from_secs(1)).await,
+        "notified without outputs"
+    );
+
+    w.begin().unwrap();
+    w.append_output("agent", &out(1)).unwrap();
+    w.commit(0).await.unwrap();
+    assert!(mine(WAIT).await, "no notification on truso_outputs");
+}
+
+/// The fixture's configuration with short timings for membership tests.
+async fn fast(liveness: Duration) -> PostgresConfig {
+    PostgresConfig {
+        liveness_timeout: liveness,
+        heartbeat_interval: Duration::from_millis(100),
+        ..pg().await.config()
+    }
+}
+
+/// A member whose heartbeat stops (its row held by another session) loses
+/// its partitions to the other member within the liveness timeout.
+#[tokio::test]
+async fn member_that_stops_heartbeating_loses_its_partitions_within_the_liveness_timeout() {
+    const LIVENESS: Duration = Duration::from_secs(2);
+    let name = pg().await.unique_name("heartbeat");
+    let (a, b) = (
+        PostgresStorage::connect(fast(LIVENESS).await)
+            .await
+            .unwrap(),
+        PostgresStorage::connect(fast(LIVENESS).await)
+            .await
+            .unwrap(),
+    );
+    a.ensure(&name, 4).await.unwrap();
+    let all: BTreeSet<i32> = (0..4).collect();
+    let first = a.commands(&name).await.unwrap();
+    wait_owned(first.as_ref(), &mut BTreeSet::new(), &all).await;
+    let second = b.commands(&name).await.unwrap();
+    let (kept, mut moved) = share(first.as_ref(), second.as_ref(), &all).await;
+
+    // The first member's row, found by what it holds, locked: its
+    // heartbeat statement waits.
+    let kept: Vec<i32> = kept.into_iter().collect();
+    let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    let locked =
+        sqlx::query("SELECT 1 FROM truso.members WHERE agent_type = $1 AND held = $2 FOR UPDATE")
+            .bind(&name)
+            .bind(&kept)
+            .execute(&mut holder)
+            .await
+            .unwrap();
+    assert_eq!(locked.rows_affected(), 1);
+    let stopped = Instant::now();
+
+    wait_owned(second.as_ref(), &mut moved, &all).await;
+    let took = stopped.elapsed();
+    assert!(
+        took <= LIVENESS + Duration::from_secs(1),
+        "took {took:?}, liveness timeout {LIVENESS:?}"
+    );
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+}
+
+/// A source whose `next` is not called for the maximum poll gap leaves:
+/// its row is deleted and another source is assigned every partition well
+/// before the liveness timeout; at its next call it is told its partitions
+/// were revoked, and it joins again.
+#[tokio::test]
+async fn source_that_is_not_polled_for_max_poll_gap_leaves() {
+    let name = pg().await.unique_name("pollgap");
+    let cfg = PostgresConfig {
+        max_poll_gap: Duration::from_secs(1),
+        ..fast(Duration::from_secs(10)).await
+    };
+    let a = PostgresStorage::connect(cfg.clone()).await.unwrap();
+    a.ensure(&name, 2).await.unwrap();
+    let all: BTreeSet<i32> = (0..2).collect();
+    let idle = a.commands(&name).await.unwrap();
+    wait_owned(idle.as_ref(), &mut BTreeSet::new(), &all).await;
+
+    let db = admin().await;
+    eventually(Duration::from_secs(3), "the idle member left", || async {
+        member_count(&db, &name).await == 0
+    })
+    .await;
+    let b = PostgresStorage::connect(cfg).await.unwrap();
+    let other = b.commands(&name).await.unwrap();
+    let started = Instant::now();
+    wait_owned(other.as_ref(), &mut BTreeSet::new(), &all).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+
+    let event = timeout(WAIT, idle.next()).await.unwrap().unwrap();
+    assert_eq!(event, ConsumerEvent::Revoked(vec![0, 1]));
+    eventually(
+        Duration::from_secs(3),
+        "the idle member joined again",
+        || async { member_count(&db, &name).await == 2 },
+    )
+    .await;
+}
+
+/// The member row is deleted once the source and every writer opened from
+/// it are dropped, not before.
+#[tokio::test]
+async fn dropping_the_source_and_its_writers_deletes_the_member_row() {
+    let name = pg().await.unique_name("drop");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let source = s.commands(&name).await.unwrap();
+    let w = source.open_partition(0).await.unwrap();
+    assert_eq!(member_count(&db, &name).await, 1);
+    drop(source);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        member_count(&db, &name).await,
+        1,
+        "left while a writer lives"
+    );
+    drop(w);
+    eventually(
+        Duration::from_secs(3),
+        "the member row is deleted",
+        || async { member_count(&db, &name).await == 0 },
+    )
+    .await;
+}
+
+/// Commands keep arriving after the listener connection is terminated: the
+/// listener reconnects (with a 60 s poll interval, only a notification can
+/// deliver within seconds), and a command stored without any notification
+/// arrives by polling.
+#[tokio::test]
+async fn delivery_survives_a_dropped_listener_connection() {
+    let name = pg().await.unique_name("listener");
+    let slow = PostgresConfig {
+        poll_interval: Duration::from_secs(60),
+        ..pg().await.config()
+    };
+    let s = PostgresStorage::connect(slow).await.unwrap();
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &[0].into()).await;
+    let w = source.open_partition(0).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    // `next` waits (nothing to read) before the send, so only a wake-up
+    // delivers within 10 s.
+    let delivered = async |payload: &'static [u8]| {
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sink.send("a", payload, &[]).await.unwrap().1
+        };
+        let (got, sent) = tokio::join!(timeout(Duration::from_secs(10), source.next()), send);
+        match got {
+            Ok(Ok(ConsumerEvent::Command(c))) => assert_eq!(c.offset, sent),
+            other => panic!("expected a command within 10 s, got {other:?}"),
+        }
+        sent
+    };
+    delivered(b"1").await;
+
+    let killed: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE application_name = 'truso' AND query LIKE 'LISTEN \"truso_commands\"%'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(killed.contains(&true), "no listener terminated");
+    // Let the listener notice and reconnect.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second = delivered(b"2").await;
+    w.begin().unwrap();
+    w.commit(second + 1).await.unwrap();
+    drop((w, source));
+
+    // Stored without a notification: found by polling (default interval),
+    // by a source that is now the only member.
+    eventually(Duration::from_secs(3), "the first member left", || async {
+        member_count(&db, &name).await == 0
+    })
+    .await;
+    let polling = PostgresStorage::connect(pg().await.config()).await.unwrap();
+    let source = polling.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &[0].into()).await;
+    let _w = source.open_partition(0).await.unwrap();
+    let insert = sqlx::query(
+        r#"WITH head AS (
+               UPDATE truso.command_heads SET next = next + 1
+               WHERE agent_type = $1 AND partition = 0 RETURNING next - 1 AS o)
+           INSERT INTO truso.commands (agent_type, partition, "offset", key, payload,
+               header_names, header_values, timestamp_ms)
+           SELECT $1, 0, o, 'a', '3', '{}', '{}', 0 FROM head"#,
+    )
+    .bind(&name);
+    let insert = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        insert.execute(&db).await.unwrap();
+    };
+    let (got, ()) = tokio::join!(timeout(Duration::from_secs(10), source.next()), insert);
+    match got {
+        Ok(Ok(ConsumerEvent::Command(c))) => assert_eq!(c.payload, b"3"),
+        other => panic!("a command stored without notification was not polled: {other:?}"),
+    }
 }

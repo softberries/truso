@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use truso_storage::StorageError;
 
-use crate::{LIVENESS_TIMEOUT, MAX_RECORD_BYTES};
+use crate::{HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_POLL_GAP, MAX_RECORD_BYTES, POLL_INTERVAL};
 
 /// Environment variable holding the database URL.
 const URL_ENV: &str = "TRUSO_POSTGRES_URL";
@@ -35,9 +35,22 @@ pub struct PostgresConfig {
     /// Largest record (key, payload and headers together) stored. Default
     /// [`MAX_RECORD_BYTES`].
     pub max_record_bytes: usize,
-    /// How long a member stays alive without a heartbeat, and how long a
-    /// statement waits for a pooled connection. Default [`LIVENESS_TIMEOUT`].
+    /// How long a member stays alive without a heartbeat, on the database
+    /// clock, and how long a statement waits for a pooled connection.
+    /// Default [`LIVENESS_TIMEOUT`]; must be positive, and should be several
+    /// times [`PostgresConfig::heartbeat_interval`].
     pub liveness_timeout: Duration,
+    /// How often a command source's member heartbeats. Default
+    /// [`HEARTBEAT_INTERVAL`]; must be positive.
+    pub heartbeat_interval: Duration,
+    /// A command source whose `next` has not been called for this long
+    /// leaves (its member row is deleted, its partitions are revoked) until
+    /// `next` is called again. Default [`MAX_POLL_GAP`]; must be positive.
+    pub max_poll_gap: Duration,
+    /// How long a waiting command or output source sleeps between polls
+    /// when no notification wakes it earlier. Default [`POLL_INTERVAL`];
+    /// must be positive.
+    pub poll_interval: Duration,
 }
 
 impl PostgresConfig {
@@ -49,12 +62,16 @@ impl PostgresConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_record_bytes: MAX_RECORD_BYTES,
             liveness_timeout: LIVENESS_TIMEOUT,
+            heartbeat_interval: HEARTBEAT_INTERVAL,
+            max_poll_gap: MAX_POLL_GAP,
+            poll_interval: POLL_INTERVAL,
         }
     }
 
     /// Reads `TRUSO_POSTGRES_URL` (required), `TRUSO_POSTGRES_SCHEMA`
     /// (default `truso`) and `TRUSO_LIVENESS_TIMEOUT_MS` (default
-    /// [`LIVENESS_TIMEOUT`]); every other setting is at its default.
+    /// [`LIVENESS_TIMEOUT`], must be positive); every other setting is at
+    /// its default.
     pub fn from_env() -> Result<Self, StorageError> {
         let url = match std::env::var(URL_ENV) {
             Ok(v) if !v.trim().is_empty() => v,
@@ -70,7 +87,25 @@ impl PostgresConfig {
             })?;
             cfg.liveness_timeout = Duration::from_millis(ms);
         }
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Checks the durations: each must be positive. A zero liveness timeout
+    /// would disable the pool's acquire timeout and declare every member
+    /// dead at once.
+    pub(crate) fn validate(&self) -> Result<(), StorageError> {
+        for (name, value) in [
+            ("liveness_timeout", self.liveness_timeout),
+            ("heartbeat_interval", self.heartbeat_interval),
+            ("max_poll_gap", self.max_poll_gap),
+            ("poll_interval", self.poll_interval),
+        ] {
+            if value.is_zero() {
+                return Err(StorageError::Config(format!("{name} must be positive")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -82,6 +117,9 @@ impl fmt::Debug for PostgresConfig {
             .field("max_connections", &self.max_connections)
             .field("max_record_bytes", &self.max_record_bytes)
             .field("liveness_timeout", &self.liveness_timeout)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("max_poll_gap", &self.max_poll_gap)
+            .field("poll_interval", &self.poll_interval)
             .finish()
     }
 }
@@ -97,6 +135,39 @@ mod tests {
         assert_eq!(cfg.max_connections, 16);
         assert_eq!(cfg.max_record_bytes, 16 * 1024 * 1024);
         assert_eq!(cfg.liveness_timeout, Duration::from_secs(10));
+        assert_eq!(cfg.heartbeat_interval, Duration::from_secs(1));
+        assert_eq!(cfg.max_poll_gap, Duration::from_secs(300));
+        assert_eq!(cfg.poll_interval, Duration::from_millis(250));
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_durations_are_config_errors() {
+        let base = PostgresConfig::new("postgres://h/db");
+        let zero = Duration::ZERO;
+        for cfg in [
+            PostgresConfig {
+                liveness_timeout: zero,
+                ..base.clone()
+            },
+            PostgresConfig {
+                heartbeat_interval: zero,
+                ..base.clone()
+            },
+            PostgresConfig {
+                max_poll_gap: zero,
+                ..base.clone()
+            },
+            PostgresConfig {
+                poll_interval: zero,
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                matches!(cfg.validate(), Err(StorageError::Config(_))),
+                "{cfg:?}"
+            );
+        }
     }
 
     #[test]

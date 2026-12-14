@@ -22,18 +22,31 @@
 //!   [`COMMANDS_CHANNEL`]. Offsets of one partition are therefore stored in
 //!   increasing order. Commands are never deleted.
 //! - Readers are plain `SELECT`s and see only committed rows.
-//!
-//! The command source and partition writer are not implemented yet:
-//! [`truso_storage::Storage::commands`] fails with
-//! [`StorageError::Config`].
+//! - Opening a partition is one statement that increments the epoch of its
+//!   writer row and returns the committed command position. A commit is
+//!   one statement that updates the writer row only if the epoch is still
+//!   the writer's, and inserts the unit's journal, output and dead records
+//!   at offsets taken from that row only if it did: a writer whose epoch
+//!   moved is [`StorageError::Fenced`] and writes nothing.
+//! - Membership is a row per command source, heartbeated by a background
+//!   task on the database clock; partitions are shared out round-robin over
+//!   the sorted live member ids. Membership is liveness only: two sources
+//!   that briefly both believe they hold a partition cannot both commit,
+//!   since only the writer of the latest epoch can.
+//! - Command sources poll the assigned partitions' commands from per-
+//!   partition cursors and are woken early by [`COMMANDS_CHANNEL`].
 
 mod config;
 mod error;
+mod listen;
+mod members;
 mod outputs;
 mod owners;
 mod reader;
 mod schema;
 mod sink;
+mod source;
+mod writer;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,12 +66,19 @@ use crate::owners::PgOwners;
 use crate::reader::PgReader;
 use crate::schema::{Statements, ensure, partition_count};
 use crate::sink::PgCommandSink;
+use crate::source::PgCommandSource;
 
+/// How often a command source's member heartbeats (default of
+/// [`PostgresConfig::heartbeat_interval`]).
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a member stays alive without a heartbeat (default of
 /// [`PostgresConfig::liveness_timeout`]).
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a command source may go without a call of `next` before it
+/// leaves (default of [`PostgresConfig::max_poll_gap`]).
+pub const MAX_POLL_GAP: Duration = Duration::from_secs(5 * 60);
 /// How often a waiting reader polls for new rows when no notification
-/// wakes it earlier.
+/// wakes it earlier (default of [`PostgresConfig::poll_interval`]).
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Most rows a poll reads per partition.
 pub const POLL_BATCH: usize = 500;
@@ -81,6 +101,12 @@ pub(crate) struct Db {
     pub(crate) max_record_bytes: usize,
     /// [`PostgresConfig::liveness_timeout`].
     pub(crate) liveness_timeout: Duration,
+    /// [`PostgresConfig::heartbeat_interval`].
+    pub(crate) heartbeat_interval: Duration,
+    /// [`PostgresConfig::max_poll_gap`].
+    pub(crate) max_poll_gap: Duration,
+    /// [`PostgresConfig::poll_interval`].
+    pub(crate) poll_interval: Duration,
 }
 
 /// Storage on a PostgreSQL database, in one schema.
@@ -96,11 +122,12 @@ impl PostgresStorage {
     /// to [`STATEMENT_TIMEOUT`]. A statement waits at most
     /// `cfg.liveness_timeout` for a connection. Fails with
     /// [`StorageError::Config`] if the schema name is invalid, the pool size
-    /// is zero or the URL cannot be parsed, and with [`StorageError::Fatal`]
+    /// or a duration is zero or the URL cannot be parsed, and with [`StorageError::Fatal`]
     /// if no connection can be opened within `cfg.liveness_timeout`. No
     /// error names the URL.
     pub async fn connect(cfg: PostgresConfig) -> Result<PostgresStorage, StorageError> {
         let stmts = Statements::new(&cfg.schema)?;
+        cfg.validate()?;
         if cfg.max_connections == 0 {
             return Err(StorageError::Config(
                 "max_connections must be positive".into(),
@@ -126,6 +153,9 @@ impl PostgresStorage {
                 stmts,
                 max_record_bytes: cfg.max_record_bytes,
                 liveness_timeout: cfg.liveness_timeout,
+                heartbeat_interval: cfg.heartbeat_interval,
+                max_poll_gap: cfg.max_poll_gap,
+                poll_interval: cfg.poll_interval,
             }),
         })
     }
@@ -147,12 +177,26 @@ impl Storage for PostgresStorage {
         Box::pin(partition_count(&self.db.pool, &self.db.stmts, agent_type))
     }
 
-    /// Not implemented yet: fails with [`StorageError::Config`].
+    /// Joins as a new member (a row of `members` with a random id, kept
+    /// alive by a heartbeat every [`PostgresConfig::heartbeat_interval`])
+    /// and opens a listener connection of its own. Fails with
+    /// [`StorageError::Config`] if the agent type is not set up.
+    ///
+    /// The member is dropped by the other members when its heartbeat is
+    /// older than [`PostgresConfig::liveness_timeout`] on the database
+    /// clock. It leaves, and its partitions are revoked, when
+    /// [`CommandSource::next`] has not been called for
+    /// [`PostgresConfig::max_poll_gap`]; it joins again at the next call.
+    /// The row is deleted once the source and its writers are dropped.
     fn commands<'a>(
         &'a self,
-        _agent_type: &'a str,
+        agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
-        Box::pin(async { Err(StorageError::Config("not implemented".into())) })
+        Box::pin(async move {
+            let partitions = partition_count(&self.db.pool, &self.db.stmts, agent_type).await?;
+            let source = PgCommandSource::new(Arc::clone(&self.db), agent_type, partitions).await?;
+            Ok(Box::new(source) as Box<dyn CommandSource>)
+        })
     }
 
     /// Reads nothing until the first send; a send to an agent type not set

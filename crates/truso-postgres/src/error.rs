@@ -33,6 +33,31 @@ pub(crate) fn sql(err: sqlx::Error) -> StorageError {
     StorageError::Fatal(err.to_string())
 }
 
+/// Maps an error of a statement that writes a unit of work
+/// ([`truso_storage::PartitionWriter::commit`]).
+///
+/// An error the server reported for the statement means the statement, and
+/// with it the autocommit transaction, failed as a whole: nothing was
+/// written, and the unit of work can be aborted and retried
+/// ([`StorageError::Abortable`]). The exceptions are the SQLSTATE classes
+/// `08` (connection exception), `57P` (operator intervention: the session
+/// was terminated, possibly after a local commit) and `XX` (internal
+/// error): those, a lost connection, an I/O or protocol error and a pool
+/// timeout leave the outcome unknown and are [`StorageError::Fatal`].
+pub(crate) fn commit_error(err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(db) = &err {
+        let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+        let unknown = code.is_empty()
+            || code.starts_with("08")
+            || code.starts_with("57P")
+            || code.starts_with("XX");
+        if !unknown {
+            return StorageError::Abortable(format!("database error {code}: {}", db.message()));
+        }
+    }
+    sql(err)
+}
+
 /// The error of a row whose stored value cannot be what this crate wrote.
 pub(crate) fn corrupt(what: impl std::fmt::Display) -> StorageError {
     StorageError::Fatal(format!("unexpected stored value: {what}"))
@@ -52,6 +77,16 @@ mod tests {
         ));
         assert!(matches!(
             sql(sqlx::Error::PoolClosed),
+            StorageError::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn a_commit_that_lost_its_connection_is_fatal() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(matches!(commit_error(reset.into()), StorageError::Fatal(_)));
+        assert!(matches!(
+            commit_error(sqlx::Error::PoolTimedOut),
             StorageError::Fatal(_)
         ));
     }

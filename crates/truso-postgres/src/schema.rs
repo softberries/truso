@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS {s}.members (
     agent_type text NOT NULL,
     member_id text NOT NULL,
     heartbeat_at timestamptz NOT NULL,
+    held integer[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (agent_type, member_id)
 );
 "#;
@@ -223,6 +224,114 @@ const UPSERT_OWNER: &str = "INSERT INTO {s}.owners (agent_type, partition, node_
 const SELECT_OWNERS: &str =
     "SELECT agent_type, partition, node_id, address, since_ms FROM {s}.owners";
 
+/// Fences every earlier writer of one partition. `$1` agent type, `$2`
+/// partition. Returns the new epoch and the committed command position, or
+/// no row if the partition is not set up.
+const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
+     WHERE agent_type = $1 AND partition = $2 RETURNING epoch, committed";
+
+/// Commits one unit of work, in one statement.
+///
+/// `$1` agent type, `$2` partition, `$3` the writer's epoch, `$4`/`$5`/`$6`
+/// the number of journal, output and dead records, `$7` the command
+/// position. Journal: `$8` agent ids, `$9` envelopes. Outputs: `$10` agent
+/// ids, `$11` seqs, `$12` codecs, `$13` payloads. Dead: `$14` source
+/// offsets, `$15` keys, `$16` payloads, `$17` reasons, `$18` truncated
+/// lengths, `$19`/`$20` the first index (0-based) and count of each
+/// record's headers in `$21` names and `$22` values.
+///
+/// `p` updates the writer row only if its epoch is still `$3`; it holds the
+/// row lock until the statement commits, so offsets are taken in commit
+/// order. Every insert reads `p`'s `RETURNING` (the base offsets) and
+/// inserts nothing if `p` returned no row. The final `SELECT` returns the
+/// journal base offset, one row, or none if the writer was fenced; it also
+/// notifies the outputs channel when outputs were written (`CASE` evaluates
+/// `pg_notify` only then; an unreferenced `WITH` query would not run).
+const COMMIT: &str = r#"
+WITH p AS (
+    UPDATE {s}.partitions
+       SET journal_next = journal_next + $4::bigint,
+           output_next = output_next + $5::bigint,
+           dead_next = dead_next + $6::bigint,
+           committed = $7::bigint
+     WHERE agent_type = $1 AND partition = $2 AND epoch = $3::bigint
+    RETURNING journal_next - $4::bigint AS jb, output_next - $5::bigint AS ob,
+              dead_next - $6::bigint AS db
+), j AS (
+    INSERT INTO {s}.journal (agent_type, partition, "offset", agent_id, envelope)
+    SELECT $1, $2, p.jb + u.ord - 1, u.agent_id, u.envelope
+    FROM p, unnest($8::text[], $9::bytea[]) WITH ORDINALITY AS u(agent_id, envelope, ord)
+), o AS (
+    INSERT INTO {s}.outputs (agent_type, partition, "offset", agent_id, seq, codec, payload)
+    SELECT $1, $2, p.ob + u.ord - 1, u.agent_id, u.seq, u.codec, u.payload
+    FROM p, unnest($10::text[], $11::bigint[], $12::text[], $13::bytea[])
+        WITH ORDINALITY AS u(agent_id, seq, codec, payload, ord)
+), d AS (
+    INSERT INTO {s}.dead (agent_type, partition, dead_offset, source_offset, key, payload,
+                          header_names, header_values, reason, truncated)
+    SELECT $1, $2, p.db + u.ord - 1, u.source_offset, u.key, u.payload,
+           ($21::text[])[u.hs + 1 : u.hs + u.hc], ($22::bytea[])[u.hs + 1 : u.hs + u.hc],
+           u.reason, u.truncated
+    FROM p, unnest($14::bigint[], $15::bytea[], $16::bytea[], $17::text[], $18::bigint[],
+                   $19::integer[], $20::integer[])
+        WITH ORDINALITY AS u(source_offset, key, payload, reason, truncated, hs, hc, ord)
+)
+SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('truso_outputs', $1) END FROM p
+"#;
+
+/// The commands at or past each partition's cursor, at most `$4` per
+/// partition. `$1` agent type, `$2` partitions, `$3` their cursors; a NULL
+/// cursor starts at the partition's stored committed position (0 if none).
+/// Columns as `SELECT_COMMANDS`, then the partition.
+const POLL_COMMANDS: &str = r#"SELECT m."offset", m.key, m.payload, m.header_names,
+            m.header_values, m.timestamp_ms, c.partition
+     FROM unnest($2::integer[], $3::bigint[]) AS c(partition, next)
+     JOIN {s}.partitions AS w ON w.agent_type = $1 AND w.partition = c.partition
+     CROSS JOIN LATERAL (
+         SELECT * FROM {s}.commands
+         WHERE agent_type = $1 AND partition = c.partition
+           AND "offset" >= COALESCE(c.next, w.committed, 0)
+         ORDER BY "offset" LIMIT $4
+     ) AS m
+     ORDER BY c.partition, m."offset""#;
+
+/// Inserts a member with a random id, holding nothing. `$1` agent type.
+const JOIN: &str = "INSERT INTO {s}.members (agent_type, member_id, heartbeat_at, held) \
+     VALUES ($1, gen_random_uuid()::text, now(), '{}') RETURNING member_id";
+
+/// One heartbeat of member `$2` of agent type `$1`, holding partitions
+/// `$3`, with liveness timeout `$4` ms; in one statement.
+///
+/// `me` upserts the member's row (re-creating it if it was deleted).
+/// `gone` deletes the rows of other members dead for the liveness timeout,
+/// skipping rows another statement has locked, so that it never waits. The
+/// final `SELECT` returns this member and every other member whose
+/// heartbeat is within the timeout, each with the partitions it holds, all
+/// on the database clock (`now()`, the statement's start).
+const HEARTBEAT: &str = r#"
+WITH me AS (
+    INSERT INTO {s}.members (agent_type, member_id, heartbeat_at, held)
+    VALUES ($1, $2, now(), $3::integer[])
+    ON CONFLICT (agent_type, member_id)
+    DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at, held = EXCLUDED.held
+    RETURNING member_id, held
+), gone AS (
+    DELETE FROM {s}.members WHERE (agent_type, member_id) IN (
+        SELECT agent_type, member_id FROM {s}.members
+        WHERE agent_type = $1 AND member_id <> $2
+          AND heartbeat_at < now() - $4::bigint * interval '1 millisecond'
+        FOR UPDATE SKIP LOCKED)
+)
+SELECT member_id, held FROM me
+UNION ALL
+SELECT member_id, held FROM {s}.members
+WHERE agent_type = $1 AND member_id <> $2
+  AND heartbeat_at >= now() - $4::bigint * interval '1 millisecond'
+"#;
+
+/// Deletes one member's row. `$1` agent type, `$2` member id.
+const LEAVE: &str = "DELETE FROM {s}.members WHERE agent_type = $1 AND member_id = $2";
+
 /// Checks that `schema` is an identifier this crate may put into SQL:
 /// `[a-z_][a-z0-9_]*`, at most 63 bytes.
 pub(crate) fn validate_schema(schema: &str) -> Result<(), StorageError> {
@@ -275,6 +384,12 @@ pub(crate) struct Statements {
     pub(crate) select_committed: Stmt,
     pub(crate) upsert_owner: Stmt,
     pub(crate) select_owners: Stmt,
+    pub(crate) open: Stmt,
+    pub(crate) commit: Stmt,
+    pub(crate) poll_commands: Stmt,
+    pub(crate) join: Stmt,
+    pub(crate) heartbeat: Stmt,
+    pub(crate) leave: Stmt,
 }
 
 impl Statements {
@@ -299,6 +414,12 @@ impl Statements {
             select_committed: s(SELECT_COMMITTED),
             upsert_owner: s(UPSERT_OWNER),
             select_owners: s(SELECT_OWNERS),
+            open: s(OPEN),
+            commit: s(COMMIT),
+            poll_commands: s(POLL_COMMANDS),
+            join: s(JOIN),
+            heartbeat: s(HEARTBEAT),
+            leave: s(LEAVE),
         })
     }
 }

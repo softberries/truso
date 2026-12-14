@@ -19,4 +19,5 @@ truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+truso-storage = { path = "../truso-storage", features = ["conformance"] }
 truso-testkit = { path = "../truso-testkit" }
