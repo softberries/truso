@@ -18,7 +18,7 @@ use anyhow::Context;
 use clap::Parser;
 use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the tool agent with its three HTTP tools until Ctrl-C.

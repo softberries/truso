@@ -652,7 +652,7 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "truso-core",
- "truso-journal",
+ "truso-kafka",
  "truso-runtime",
  "truso-testkit",
 ]
@@ -826,7 +826,7 @@ dependencies = [
  "tracing-subscriber",
  "truso-core",
  "truso-effects",
- "truso-journal",
+ "truso-kafka",
  "truso-runtime",
  "truso-testkit",
 ]
@@ -3629,7 +3629,7 @@ dependencies = [
  "tracing-subscriber",
  "truso-core",
  "truso-effects",
- "truso-journal",
+ "truso-kafka",
  "truso-runtime",
  "truso-testkit",
 ]
@@ -3755,7 +3755,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "truso-journal",
+ "truso-kafka",
  "truso-state",
 ]
 
@@ -3770,8 +3770,9 @@ dependencies = [
  "time",
  "tokio",
  "truso-core",
- "truso-journal",
+ "truso-kafka",
  "truso-runtime",
+ "truso-storage",
  "truso-testkit",
 ]
 
@@ -3802,7 +3803,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "truso-journal"
+name = "truso-kafka"
 version = "0.0.0"
 dependencies = [
  "rdkafka",
@@ -3811,6 +3812,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "truso-core",
+ "truso-storage",
  "truso-testkit",
 ]
 
@@ -3832,8 +3834,9 @@ dependencies = [
  "tracing-subscriber",
  "truso-core",
  "truso-effects",
- "truso-journal",
+ "truso-kafka",
  "truso-state",
+ "truso-storage",
  "truso-testkit",
 ]
 
@@ -3848,6 +3851,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "truso-storage"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "truso-core",
+]
+
+[[package]]
 name = "truso-testkit"
 version = "0.0.0"
 dependencies = [
@@ -3859,8 +3871,9 @@ dependencies = [
  "tokio",
  "truso-core",
  "truso-effects",
- "truso-journal",
+ "truso-kafka",
  "truso-runtime",
+ "truso-storage",
 ]
 
 [[package]]

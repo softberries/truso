@@ -3,8 +3,7 @@
 use std::fmt;
 
 use rdkafka::ClientConfig;
-
-use crate::JournalError;
+use truso_storage::StorageError;
 
 /// Environment variable holding the Kafka bootstrap servers.
 const BOOTSTRAP_ENV: &str = "TRUSO_KAFKA_BOOTSTRAP";
@@ -26,13 +25,13 @@ pub struct KafkaConfig {
 
 impl KafkaConfig {
     /// Reads the bootstrap servers from `TRUSO_KAFKA_BOOTSTRAP`, with no overrides.
-    pub fn from_env() -> Result<Self, JournalError> {
+    pub fn from_env() -> Result<Self, StorageError> {
         match std::env::var(BOOTSTRAP_ENV) {
             Ok(v) if !v.trim().is_empty() => Ok(KafkaConfig {
                 bootstrap_servers: v,
                 overrides: Vec::new(),
             }),
-            _ => Err(JournalError::Config(format!("{BOOTSTRAP_ENV} is not set"))),
+            _ => Err(StorageError::Config(format!("{BOOTSTRAP_ENV} is not set"))),
         }
     }
 

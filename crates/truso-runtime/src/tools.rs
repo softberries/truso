@@ -74,7 +74,8 @@ use truso_core::{AgentId, CallId, Codec, JsonCodec, TEXT_CODEC};
 use truso_effects::{
     RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus, truncate_reason,
 };
-use truso_journal::{KafkaConfig, headers};
+use truso_kafka::KafkaConfig;
+use truso_storage::headers;
 
 use crate::clock::Clock;
 use crate::dispatch::{InFlightGuard, OutcomeSink};
@@ -574,7 +575,7 @@ mod tests {
     use tokio::sync::{Notify, Semaphore, mpsc};
     use truso_core::{EffectRequest, ToolRequest};
     use truso_effects::{AllowList, Semantics, ToolError, ToolRegistry, ToolStatus};
-    use truso_journal::{JournalError, headers};
+    use truso_storage::{StorageError, headers};
 
     use super::*;
     use crate::clock::TokioClock;
@@ -863,7 +864,7 @@ mod tests {
             agent_id: &str,
             payload: &[u8],
             headers: &[(&str, &str)],
-        ) -> Result<(), JournalError> {
+        ) -> Result<(), StorageError> {
             let headers: BTreeMap<String, String> = headers
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -890,7 +891,7 @@ mod tests {
             if ok {
                 Ok(())
             } else {
-                Err(JournalError::Fatal("broker down".into()))
+                Err(StorageError::Fatal("broker down".into()))
             }
         }
     }

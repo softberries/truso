@@ -41,9 +41,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
-use truso_journal::{
-    CommandRecord, DeadRecord, JournalError, JournalReader, KafkaConfig, OutputMessage,
-};
+use truso_kafka::{JournalReader, KafkaConfig};
+use truso_storage::{CommandRecord, DeadRecord, OutputMessage, StorageError};
 
 use crate::tool_server::Invocation;
 
@@ -273,7 +272,7 @@ impl JournalChecker {
         cfg: &KafkaConfig,
         name: &str,
         partitions: i32,
-    ) -> Result<CheckReport, JournalError> {
+    ) -> Result<CheckReport, StorageError> {
         let mut history = History::default();
         // Offsets first: every command below them is already in the journal,
         // because the journal records and the offset commit in one transaction.
@@ -734,7 +733,7 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
 mod tests {
     use super::*;
     use truso_core::{Cause, MAX_TOOL_RETRIES, ToolRequest};
-    use truso_journal::DeadReason;
+    use truso_storage::DeadReason;
 
     const COMMANDS: &str = "truso.t.commands";
 

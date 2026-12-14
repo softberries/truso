@@ -12,7 +12,7 @@ use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
 use testcontainers_modules::testcontainers::core::logs::LogFrame;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
-use truso_journal::{CommandProducer, KafkaConfig, OutputTail};
+use truso_kafka::{CommandProducer, KafkaConfig, OutputTail};
 
 /// Environment variable selecting the broker: `kafka` (default) or `redpanda`.
 const BROKER_ENV: &str = "TRUSO_TEST_BROKER";

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest, PendingCall};
-use truso_journal::{JournalReader, KafkaConfig};
+use truso_kafka::{JournalReader, KafkaConfig};
 
 use crate::RuntimeError;
 use crate::store::{BlockingStore, Restored};

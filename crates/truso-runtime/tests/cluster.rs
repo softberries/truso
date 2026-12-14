@@ -21,9 +21,10 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Kind, LlmRequest};
 use truso_effects::{LlmError, LlmProvider, LlmResponse};
-use truso_journal::{ClusterMap, JournalReader, KafkaConfig, ensure_topics, headers};
+use truso_kafka::{ClusterMap, JournalReader, KafkaConfig, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{MemoryStore, StateError, StateStore};
+use truso_storage::headers;
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();

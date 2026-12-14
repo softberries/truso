@@ -15,7 +15,7 @@ use clap::Parser;
 use echo_llm::EchoLlm;
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
 /// Runs the echo-LLM agent with a fake LLM until Ctrl-C.

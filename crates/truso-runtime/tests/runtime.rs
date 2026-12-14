@@ -19,11 +19,9 @@ use truso_core::{
 use truso_effects::{
     FakeLlm, LlmError, LlmProvider, LlmResponse, Semantics, Tool, ToolCall, ToolError,
 };
-use truso_journal::{
-    CommandProducer, DeadReason, DeadRecord, JournalError, JournalReader, KafkaConfig, TopicSet,
-    ensure_topics, headers, partition_for,
-};
+use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, TopicSet, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_storage::{DeadReason, DeadRecord, StorageError, headers, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, KafkaFixture};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
@@ -254,7 +252,7 @@ async fn startup_fails_on_partition_mismatch() {
     assert!(
         matches!(
             &res,
-            Err(RuntimeError::Journal(JournalError::TopicMismatch { setting, .. }))
+            Err(RuntimeError::Journal(StorageError::LayoutMismatch { setting, .. }))
                 if setting == "partitions"
         ),
         "{res:?}"

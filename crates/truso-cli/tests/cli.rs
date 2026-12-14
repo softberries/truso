@@ -8,8 +8,9 @@ use counter::Counter;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_journal::{CommandProducer, JournalReader, KafkaConfig, ensure_topics, partition_for};
+use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, ensure_topics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_storage::partition_for;
 use truso_testkit::KafkaFixture;
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();

@@ -20,7 +20,7 @@ use common::{
 use tokio::sync::Mutex;
 use tool_agent::{Cmd, Event, Outcome};
 use truso_core::{Envelope, Kind, ToolRequest};
-use truso_journal::{JournalReader, KafkaConfig, ensure_topics};
+use truso_kafka::{JournalReader, KafkaConfig, ensure_topics};
 use truso_testkit::{
     Behaviour, CommandClient, Invocation, JournalChecker, NodeHandle, ProcessCluster, ToolServer,
 };

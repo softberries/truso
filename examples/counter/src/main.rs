@@ -15,7 +15,7 @@ use anyhow::Context;
 use clap::Parser;
 use counter::Counter;
 use tracing_subscriber::EnvFilter;
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter agent until Ctrl-C.

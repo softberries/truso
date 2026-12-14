@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_core::{Envelope, Kind};
-use truso_journal::{
-    ClusterMap, CommandProducer, DeadRecord, JournalReader, KafkaConfig, OutputMessage, OutputTail,
-    Owner, headers, partition_count, partition_for,
+use truso_kafka::{
+    ClusterMap, CommandProducer, JournalReader, KafkaConfig, OutputTail, partition_count,
 };
+use truso_storage::{DeadRecord, OutputMessage, Owner, headers, partition_for};
 
 /// Poke at a locally running Truso node: send commands, follow outputs, print journals.
 #[derive(Parser)]
@@ -497,7 +497,7 @@ mod tests {
             key: Some(b"acct-1".to_vec()),
             payload: b"{}".to_vec(),
             headers: Vec::new(),
-            reason: truso_journal::DeadReason::Misplaced,
+            reason: truso_storage::DeadReason::Misplaced,
             truncated: None,
         };
         assert_eq!(
@@ -511,7 +511,7 @@ mod tests {
             dead_line(&rec)
         );
         rec.key = None;
-        rec.reason = truso_journal::DeadReason::NoKey;
+        rec.reason = truso_storage::DeadReason::NoKey;
         assert_eq!(
             dead_line(&rec),
             "partition=2 offset=7 reason=no_key key=none payload=2 bytes"

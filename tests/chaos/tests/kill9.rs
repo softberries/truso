@@ -18,7 +18,7 @@ use counter::Cmd;
 use counter_values::last_values;
 use rng::Rng;
 use tokio::sync::Mutex;
-use truso_journal::{KafkaConfig, ensure_topics};
+use truso_kafka::{KafkaConfig, ensure_topics};
 use truso_testkit::{CommandClient, JournalChecker, ProcessCluster};
 
 mod common;

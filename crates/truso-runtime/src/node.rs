@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_core::Agent;
 use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 use truso_state::{StateError, StateStore, StoreKind};
 
 use crate::RuntimeError;

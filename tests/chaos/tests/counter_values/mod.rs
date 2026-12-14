@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use counter::Output;
-use truso_journal::OutputMessage;
+use truso_storage::OutputMessage;
 
 /// Each counter agent's last value (the output with the highest seq).
 pub fn last_values(outs: &[OutputMessage]) -> BTreeMap<String, i64> {

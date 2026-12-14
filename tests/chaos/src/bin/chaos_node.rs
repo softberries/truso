@@ -43,7 +43,7 @@ use echo_llm::EchoLlm;
 use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 
 /// Runs the counter and echo-LLM agents until Ctrl-C.

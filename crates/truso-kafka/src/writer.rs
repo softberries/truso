@@ -8,16 +8,16 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use truso_core::{Envelope, OutputRecord};
-
-use crate::JournalError;
-use crate::config::KafkaConfig;
-use crate::consumer::GroupMetadata;
-use crate::dead::DeadRecord;
-use crate::error::{blocking, kafka};
-use crate::headers::{
+use truso_storage::headers::{
     CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
     DEAD_TRUNCATED as HEADER_DEAD_TRUNCATED, SEQ as HEADER_SEQ,
 };
+use truso_storage::{CommitInfo, DeadRecord, StorageError};
+
+use crate::config::KafkaConfig;
+use crate::consumer::GroupMetadata;
+use crate::dead::dead_source;
+use crate::error::{blocking, kafka};
 use crate::topics::TopicSet;
 
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
@@ -28,19 +28,11 @@ const TXN_TIMEOUT: Duration = Duration::from_secs(60);
 /// serves delivery reports, so nothing has to poll it.
 type TxnProducer = FutureProducer;
 
-/// What a committed transaction wrote.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CommitInfo {
-    /// The journal offset of each [`TxnWriter::append_journal`] call of the
-    /// transaction, in call order.
-    pub journal_offsets: Vec<i64>,
-}
-
-/// Maps an error of `producer`, reporting [`JournalError::Fenced`] whenever the
+/// Maps an error of `producer`, reporting [`StorageError::Fenced`] whenever the
 /// client holds a fatal fencing error. After fencing, librdkafka refuses produce
 /// calls with the generic code `Fatal`; the cause is only in the client's fatal
 /// error, so it is checked by code here.
-fn txn_error(producer: &TxnProducer, err: KafkaError) -> JournalError {
+fn txn_error(producer: &TxnProducer, err: KafkaError) -> StorageError {
     let fenced = producer.client().fatal_error().is_some_and(|(code, _)| {
         matches!(
             code,
@@ -50,7 +42,7 @@ fn txn_error(producer: &TxnProducer, err: KafkaError) -> JournalError {
         )
     });
     if fenced {
-        JournalError::Fenced
+        StorageError::Fenced
     } else {
         kafka(err)
     }
@@ -78,7 +70,7 @@ struct Pending {
 
 impl TxnWriter {
     /// Creates the producer and calls `init_transactions`, fencing older writers.
-    pub async fn new(cfg: &KafkaConfig, name: &str, partition: i32) -> Result<Self, JournalError> {
+    pub async fn new(cfg: &KafkaConfig, name: &str, partition: i32) -> Result<Self, StorageError> {
         let mut c = cfg.client_config();
         c.set("transactional.id", format!("truso.{name}.{partition}"))
             .set("enable.idempotence", "true")
@@ -113,7 +105,7 @@ impl TxnWriter {
     }
 
     /// Begins a transaction.
-    pub fn begin(&self) -> Result<(), JournalError> {
+    pub fn begin(&self) -> Result<(), StorageError> {
         self.deliveries().clear();
         self.producer
             .begin_transaction()
@@ -123,9 +115,9 @@ impl TxnWriter {
     /// Adds a journal record to the open transaction, keyed by its agent id,
     /// on this writer's partition.
     ///
-    /// Fails with [`JournalError::RecordTooLarge`] if the record is over the
+    /// Fails with [`StorageError::RecordTooLarge`] if the record is over the
     /// client's `message.max.bytes`; the transaction must then be aborted.
-    pub fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
+    pub fn append_journal(&self, env: &Envelope) -> Result<(), StorageError> {
         let payload = env.encode_to_vec();
         let record = FutureRecord::to(&self.topics.journal)
             .partition(self.partition)
@@ -144,7 +136,7 @@ impl TxnWriter {
 
     /// Adds an output record to the open transaction, keyed by `agent_id`, on
     /// this writer's partition, with headers `truso-seq` and `truso-codec`.
-    pub fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError> {
+    pub fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError> {
         let seq = out.seq.to_string();
         let headers = OwnedHeaders::new()
             .insert(Header {
@@ -173,20 +165,20 @@ impl TxnWriter {
 
     /// Adds a dead-lettered commands record to the open transaction: to the
     /// same partition of `truso.<name>.dead`, with its key, payload and
-    /// headers as received plus [`crate::headers::DEAD_REASON`],
-    /// [`crate::headers::DEAD_SOURCE`] and, if the record is truncated,
-    /// [`crate::headers::DEAD_TRUNCATED`].
+    /// headers as received plus [`truso_storage::headers::DEAD_REASON`],
+    /// [`truso_storage::headers::DEAD_SOURCE`] and, if the record is
+    /// truncated, [`truso_storage::headers::DEAD_TRUNCATED`].
     ///
-    /// Fails with [`JournalError::Config`] if the record is not from this
+    /// Fails with [`StorageError::Config`] if the record is not from this
     /// writer's commands partition.
-    pub fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError> {
+    pub fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
         if rec.partition != self.partition {
-            return Err(JournalError::Config(format!(
+            return Err(StorageError::Config(format!(
                 "dead record of commands partition {} given to the writer of partition {}",
                 rec.partition, self.partition
             )));
         }
-        let source = rec.source(&self.topics.commands);
+        let source = dead_source(rec, &self.topics.commands);
         let truncated = rec.truncated.map(|n| n.to_string());
         let mut headers = rec
             .headers
@@ -234,16 +226,16 @@ impl TxnWriter {
     /// partition to the transaction, then commits it, and returns the offsets
     /// its journal records were written at.
     ///
-    /// Fails with [`JournalError::RecordTooLarge`] if the broker refused a
+    /// Fails with [`StorageError::RecordTooLarge`] if the broker refused a
     /// record of the transaction as too large for its topic; the transaction
-    /// must then be aborted. Fails with [`JournalError::Fatal`] if the
+    /// must then be aborted. Fails with [`StorageError::Fatal`] if the
     /// transaction committed but a journal record's delivery report is
     /// missing or failed, which the commit should have made impossible.
     pub async fn commit(
         &self,
         next_command_offset: i64,
         group: &GroupMetadata,
-    ) -> Result<CommitInfo, JournalError> {
+    ) -> Result<CommitInfo, StorageError> {
         let mut offsets = TopicPartitionList::new();
         offsets
             .add_partition_offset(
@@ -286,12 +278,12 @@ impl TxnWriter {
             let offset = match report {
                 Ok(Ok(d)) => d.offset,
                 Ok(Err((e, _))) => {
-                    return Err(JournalError::Fatal(format!(
+                    return Err(StorageError::Fatal(format!(
                         "committed journal record reported as not delivered: {e}"
                     )));
                 }
                 Err(_) => {
-                    return Err(JournalError::Fatal(
+                    return Err(StorageError::Fatal(
                         "committed journal record has no delivery report".into(),
                     ));
                 }
@@ -302,7 +294,7 @@ impl TxnWriter {
     }
 
     /// Aborts the open transaction; none of its records become visible.
-    pub async fn abort(&self) -> Result<(), JournalError> {
+    pub async fn abort(&self) -> Result<(), StorageError> {
         self.deliveries().clear();
         let p = Arc::clone(&self.producer);
         blocking(move || {

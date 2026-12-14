@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{Agent, AgentCell, AgentId, CallId, Envelope, PendingCall, apply_journal};
-use truso_journal::JournalError;
 use truso_state::{StateError, StateStore, WriteOp};
+use truso_storage::StorageError;
 
 use crate::RuntimeError;
 
@@ -444,7 +444,7 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     offsets: &[i64],
 ) -> Result<Vec<WriteOp>, RuntimeError> {
     if journal.len() != offsets.len() {
-        return Err(RuntimeError::Journal(JournalError::Fatal(format!(
+        return Err(RuntimeError::Journal(StorageError::Fatal(format!(
             "commit reported {} journal offsets for {} journal records",
             offsets.len(),
             journal.len()
@@ -798,7 +798,7 @@ mod tests {
         let cell = AgentCell::<Counter>::default();
         let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7]).unwrap_err();
         assert!(
-            matches!(err, RuntimeError::Journal(JournalError::Fatal(_))),
+            matches!(err, RuntimeError::Journal(StorageError::Fatal(_))),
             "{err:?}"
         );
     }

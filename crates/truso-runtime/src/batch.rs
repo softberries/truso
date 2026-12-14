@@ -22,7 +22,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use truso_journal::{CommandConsumer, CommandRecord, ConsumerEvent, DeadRecord, JournalError};
+use truso_kafka::CommandConsumer;
+use truso_storage::{CommandRecord, ConsumerEvent, DeadRecord, StorageError};
 
 use crate::clock::Clock;
 
@@ -73,7 +74,7 @@ impl FromStr for BatchOptions {
 pub(crate) trait EventSource {
     /// The next event; must be cancel safe, as [`next`] drops it when a
     /// batch's wait runs out or the node stops.
-    fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, JournalError>> + Send;
+    fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, StorageError>> + Send;
 
     /// A rebalance event already queued, without waiting; `None` if there
     /// is none. Taking it does not reorder commands: rebalance events are
@@ -83,7 +84,7 @@ pub(crate) trait EventSource {
 }
 
 impl EventSource for &CommandConsumer {
-    fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, JournalError>> + Send {
+    fn next(&mut self) -> impl Future<Output = Result<ConsumerEvent, StorageError>> + Send {
         CommandConsumer::next(self)
     }
 
@@ -235,7 +236,7 @@ pub(crate) async fn next(
     clock: &dyn Clock,
     wake: Option<Duration>,
     stop: &mut watch::Receiver<bool>,
-) -> Option<Result<Next, JournalError>> {
+) -> Option<Result<Next, StorageError>> {
     loop {
         if *stop.borrow() || stop.has_changed().is_err() {
             return None;
@@ -295,7 +296,7 @@ pub(crate) async fn next(
 
 #[cfg(test)]
 mod tests {
-    use truso_journal::DeadReason;
+    use truso_storage::DeadReason;
 
     use super::*;
     use crate::clock::TestClock;
@@ -320,7 +321,7 @@ mod tests {
     }
 
     impl EventSource for Script {
-        async fn next(&mut self) -> Result<ConsumerEvent, JournalError> {
+        async fn next(&mut self) -> Result<ConsumerEvent, StorageError> {
             loop {
                 match self.steps.pop_front() {
                     Some(Step::Event(event)) => return Ok(event),
@@ -651,8 +652,8 @@ mod tests {
     async fn source_error_is_returned() {
         struct Failing;
         impl EventSource for Failing {
-            async fn next(&mut self) -> Result<ConsumerEvent, JournalError> {
-                Err(JournalError::Fatal("gone".into()))
+            async fn next(&mut self) -> Result<ConsumerEvent, StorageError> {
+                Err(StorageError::Fatal("gone".into()))
             }
 
             fn try_rebalance(&mut self) -> Option<ConsumerEvent> {
@@ -671,7 +672,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap_err();
-        assert!(matches!(err, JournalError::Fatal(m) if m == "gone"));
+        assert!(matches!(err, StorageError::Fatal(m) if m == "gone"));
     }
 
     #[test]

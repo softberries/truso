@@ -11,70 +11,12 @@ use rdkafka::consumer::{
 };
 use rdkafka::message::{BorrowedMessage, Headers};
 use tokio::sync::{Mutex, mpsc};
+use truso_storage::{CommandRecord, ConsumerEvent, DeadReason, DeadRecord, StorageError, headers};
 
-use crate::JournalError;
 use crate::config::KafkaConfig;
-use crate::dead::{DeadReason, DeadRecord, raw_headers};
+use crate::dead::{dead_from_message, raw_headers};
 use crate::error::kafka;
-use crate::headers;
 use crate::topics::TopicSet;
-
-/// One record of the commands topic.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandRecord {
-    /// Target agent (the record key).
-    pub agent_id: String,
-    /// Raw payload.
-    pub payload: Vec<u8>,
-    /// `truso-kind` header, default `command`.
-    pub kind: String,
-    /// `truso-codec` header, default `json`.
-    pub codec: String,
-    /// `truso-call-id` header, if present.
-    pub call_id: Option<String>,
-    /// `truso-command-id` header, if present.
-    pub command_id: Option<String>,
-    /// `truso-reason` header, if present.
-    pub reason: Option<String>,
-    /// Partition of the commands topic.
-    pub partition: i32,
-    /// Offset in that partition.
-    pub offset: i64,
-    /// Broker-assigned (log append) timestamp in milliseconds, `-1` if absent.
-    pub timestamp_ms: i64,
-    /// Every header of the record as received, in order; a header with no
-    /// value has an empty one.
-    pub headers: Vec<(String, Vec<u8>)>,
-}
-
-impl CommandRecord {
-    /// The record as received (key, payload and headers), to dead-letter for `reason`.
-    pub fn into_dead(self, reason: DeadReason) -> DeadRecord {
-        DeadRecord {
-            partition: self.partition,
-            offset: self.offset,
-            key: Some(self.agent_id.into_bytes()),
-            payload: self.payload,
-            headers: self.headers,
-            reason,
-            truncated: None,
-        }
-    }
-}
-
-/// What [`CommandConsumer::next`] yields.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConsumerEvent {
-    /// A command to process.
-    Command(CommandRecord),
-    /// A record that cannot be decoded as a command (no key, or a key or
-    /// `truso-*` header that is not UTF-8); it is to be dead-lettered.
-    Dead(DeadRecord),
-    /// Commands partitions newly assigned to this consumer.
-    Assigned(Vec<i32>),
-    /// Commands partitions being taken away from this consumer.
-    Revoked(Vec<i32>),
-}
 
 /// The consumer group's metadata, passed to [`crate::TxnWriter::commit`] so the
 /// command offset commits inside the transaction.
@@ -134,7 +76,7 @@ pub struct CommandConsumer {
 
 impl CommandConsumer {
     /// Creates the consumer and subscribes to `truso.<name>.commands`.
-    pub fn new(cfg: &KafkaConfig, name: &str) -> Result<Self, JournalError> {
+    pub fn new(cfg: &KafkaConfig, name: &str) -> Result<Self, StorageError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut c = cfg.client_config();
         c.set("group.id", format!("truso.{name}"))
@@ -157,7 +99,7 @@ impl CommandConsumer {
     /// Waits for the next rebalance notification or command. Rebalance
     /// notifications are delivered before commands. Must be called regularly:
     /// polling also keeps the group membership alive.
-    pub async fn next(&self) -> Result<ConsumerEvent, JournalError> {
+    pub async fn next(&self) -> Result<ConsumerEvent, StorageError> {
         let mut events = self.events.lock().await;
         tokio::select! {
             biased;
@@ -177,18 +119,18 @@ impl CommandConsumer {
     }
 
     /// The group metadata to pass to [`crate::TxnWriter::commit`].
-    pub fn group_metadata(&self) -> Result<GroupMetadata, JournalError> {
+    pub fn group_metadata(&self) -> Result<GroupMetadata, StorageError> {
         self.consumer
             .group_metadata()
             .map(|g| GroupMetadata(Arc::new(g)))
-            .ok_or_else(|| JournalError::Fatal("consumer has no group metadata".into()))
+            .ok_or_else(|| StorageError::Fatal("consumer has no group metadata".into()))
     }
 }
 
 /// Decodes a commands-topic record, or returns it as a [`DeadRecord`] if it
 /// has no key, or its key or a `truso-*` header it reads is not UTF-8.
 pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, DeadRecord> {
-    let dead = |reason| DeadRecord::from_message(m, reason);
+    let dead = |reason| dead_from_message(m, reason);
     let key = m.key().ok_or_else(|| dead(DeadReason::NoKey))?;
     let agent_id = String::from_utf8(key.to_vec()).map_err(|_| dead(DeadReason::BadKey))?;
     let header = |name: &str| header_value(m, name).map_err(|_| dead(DeadReason::BadHeader));
@@ -208,9 +150,9 @@ pub(crate) fn command_record(m: &BorrowedMessage<'_>) -> Result<CommandRecord, D
 }
 
 /// The record key as UTF-8 (the agent id).
-pub(crate) fn record_key(m: &BorrowedMessage<'_>) -> Result<String, JournalError> {
+pub(crate) fn record_key(m: &BorrowedMessage<'_>) -> Result<String, StorageError> {
     let key = m.key().ok_or_else(|| {
-        JournalError::Fatal(format!(
+        StorageError::Fatal(format!(
             "{} {}/{}: record has no key",
             m.topic(),
             m.partition(),
@@ -218,7 +160,7 @@ pub(crate) fn record_key(m: &BorrowedMessage<'_>) -> Result<String, JournalError
         ))
     })?;
     String::from_utf8(key.to_vec()).map_err(|_| {
-        JournalError::Fatal(format!(
+        StorageError::Fatal(format!(
             "{} {}/{}: key is not UTF-8",
             m.topic(),
             m.partition(),
@@ -231,7 +173,7 @@ pub(crate) fn record_key(m: &BorrowedMessage<'_>) -> Result<String, JournalError
 pub(crate) fn header_value(
     m: &BorrowedMessage<'_>,
     name: &str,
-) -> Result<Option<String>, JournalError> {
+) -> Result<Option<String>, StorageError> {
     let Some(headers) = m.headers() else {
         return Ok(None);
     };
@@ -244,7 +186,7 @@ pub(crate) fn header_value(
         return Ok(None);
     };
     String::from_utf8(value.to_vec()).map(Some).map_err(|_| {
-        JournalError::Fatal(format!(
+        StorageError::Fatal(format!(
             "{} {}/{}: header {name} is not UTF-8",
             m.topic(),
             m.partition(),

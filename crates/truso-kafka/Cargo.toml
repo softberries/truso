@@ -1,9 +1,9 @@
 [package]
-name = "truso-journal"
+name = "truso-kafka"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
-description = "Kafka journal for Truso: topics, transactions, fencing, replay"
+description = "Kafka storage backend for Truso: topics, transactions, fencing, replay"
 publish = false
 
 [lints]
@@ -16,6 +16,7 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }

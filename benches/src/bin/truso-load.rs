@@ -26,7 +26,7 @@ use clap::Parser;
 use counter::Cmd;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use truso_journal::{CommandProducer, KafkaConfig, OutputTail, partition_count};
+use truso_kafka::{CommandProducer, KafkaConfig, OutputTail, partition_count};
 
 /// Most sends awaiting their delivery report at once.
 const IN_FLIGHT: usize = 1_000;

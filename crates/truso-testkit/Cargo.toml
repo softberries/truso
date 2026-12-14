@@ -23,8 +23,9 @@ serde_json = "1.0.157"
 testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka"] }
 tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
-truso-journal = { version = "0.0.0", path = "../truso-journal" }
+truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
 truso-runtime = { version = "0.0.0", path = "../truso-runtime", default-features = false }
+truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "macros", "rt", "rt-multi-thread"] }

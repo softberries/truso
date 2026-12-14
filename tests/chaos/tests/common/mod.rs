@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
-use truso_journal::{JournalReader, KafkaConfig, OutputMessage, OutputTail};
+use truso_kafka::{JournalReader, KafkaConfig, OutputTail};
+use truso_storage::OutputMessage;
 use truso_testkit::{KafkaFixture, ProcessCluster};
 
 /// Upper bound on any wait for a node or the broker.

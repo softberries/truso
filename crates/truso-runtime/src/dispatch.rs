@@ -35,7 +35,8 @@ use truso_effects::{
     AllowList, LlmError, LlmProvider, LlmResponse, Semantics, ToolCall, ToolRegistry,
     truncate_reason,
 };
-use truso_journal::{CommandProducer, JournalError, KafkaConfig, headers};
+use truso_kafka::{CommandProducer, KafkaConfig};
+use truso_storage::{StorageError, headers};
 
 use crate::RuntimeError;
 use crate::clock::Clock;
@@ -391,7 +392,7 @@ pub(crate) trait OutcomeSink: Send + Sync {
         agent_id: &str,
         payload: &[u8],
         headers: &[(&str, &str)],
-    ) -> impl Future<Output = Result<(), JournalError>> + Send;
+    ) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
 
 impl OutcomeSink for CommandProducer {
@@ -401,7 +402,7 @@ impl OutcomeSink for CommandProducer {
         agent_id: &str,
         payload: &[u8],
         headers: &[(&str, &str)],
-    ) -> Result<(), JournalError> {
+    ) -> Result<(), StorageError> {
         self.send_to_partition(partition, agent_id, payload, headers)
             .await
             .map(|_| ())
@@ -636,7 +637,7 @@ mod tests {
             agent_id: &str,
             payload: &[u8],
             headers: &[(&str, &str)],
-        ) -> Result<(), JournalError> {
+        ) -> Result<(), StorageError> {
             let headers = headers
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

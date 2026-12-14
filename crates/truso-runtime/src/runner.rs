@@ -13,10 +13,11 @@ use truso_core::{
     IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
-use truso_journal::{
-    ClusterPublisher, CommandConsumer, CommandRecord, CommitInfo, DeadReason, DeadRecord,
-    JournalError, KafkaConfig, Owner, TxnWriter, ensure_cluster_topic, ensure_topics, headers,
-    partition_for,
+use truso_kafka::{
+    ClusterPublisher, CommandConsumer, KafkaConfig, TxnWriter, ensure_cluster_topic, ensure_topics,
+};
+use truso_storage::{
+    CommandRecord, CommitInfo, DeadReason, DeadRecord, Owner, StorageError, headers, partition_for,
 };
 
 use crate::RuntimeError;
@@ -73,16 +74,16 @@ pub(crate) trait TxnWrite: Send + Sync {
     type Consumer: Sync;
 
     /// Begins a transaction.
-    fn begin(&self) -> Result<(), JournalError>;
+    fn begin(&self) -> Result<(), StorageError>;
 
     /// Adds a journal record to the open transaction.
-    fn append_journal(&self, env: &Envelope) -> Result<(), JournalError>;
+    fn append_journal(&self, env: &Envelope) -> Result<(), StorageError>;
 
     /// Adds an output record of `agent_id` to the open transaction.
-    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError>;
+    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError>;
 
     /// Adds a dead-lettered commands record to the open transaction.
-    fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError>;
+    fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
 
     /// Adds the command offset `next_offset` to the open transaction, with
     /// the consumer group's metadata read from `consumer`, and commits it.
@@ -91,28 +92,28 @@ pub(crate) trait TxnWrite: Send + Sync {
         &self,
         next_offset: i64,
         consumer: &Self::Consumer,
-    ) -> impl Future<Output = Result<CommitInfo, JournalError>> + Send;
+    ) -> impl Future<Output = Result<CommitInfo, StorageError>> + Send;
 
     /// Aborts the open transaction.
-    fn abort(&self) -> impl Future<Output = Result<(), JournalError>> + Send;
+    fn abort(&self) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
 
 impl TxnWrite for TxnWriter {
     type Consumer = CommandConsumer;
 
-    fn begin(&self) -> Result<(), JournalError> {
+    fn begin(&self) -> Result<(), StorageError> {
         TxnWriter::begin(self)
     }
 
-    fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
+    fn append_journal(&self, env: &Envelope) -> Result<(), StorageError> {
         TxnWriter::append_journal(self, env)
     }
 
-    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), JournalError> {
+    fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError> {
         TxnWriter::append_output(self, agent_id, out)
     }
 
-    fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError> {
+    fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
         TxnWriter::append_dead(self, rec)
     }
 
@@ -120,11 +121,11 @@ impl TxnWrite for TxnWriter {
         &self,
         next_offset: i64,
         consumer: &CommandConsumer,
-    ) -> Result<CommitInfo, JournalError> {
+    ) -> Result<CommitInfo, StorageError> {
         TxnWriter::commit(self, next_offset, &consumer.group_metadata()?).await
     }
 
-    async fn abort(&self) -> Result<(), JournalError> {
+    async fn abort(&self) -> Result<(), StorageError> {
         TxnWriter::abort(self).await
     }
 }
@@ -254,7 +255,7 @@ impl<A: Agent> Runner<A> {
                     }
                     held.push(p);
                 }
-                Err(RuntimeError::Journal(JournalError::Fenced)) => self.mark_fenced(p).await,
+                Err(RuntimeError::Journal(StorageError::Fenced)) => self.mark_fenced(p).await,
                 Err(e) => return Err(e),
             }
         }
@@ -474,11 +475,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let ordered_at = cfg.clock.monotonic();
         let info = match commit(cfg, &part.writer, consumer, p, &items, next_offset).await {
             Ok(info) => info,
-            Err(JournalError::Fenced) => {
+            Err(StorageError::Fenced) => {
                 self.mark_fenced(p).await;
                 return Ok(Outcome::Committed);
             }
-            Err(JournalError::RecordTooLarge) => return Ok(Outcome::TooLarge),
+            Err(StorageError::RecordTooLarge) => return Ok(Outcome::TooLarge),
             Err(e) => return Err(e.into()),
         };
         failpoint::hit("after_commit_before_apply");
@@ -540,7 +541,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             next_offset,
         )
         .await;
-        if matches!(result, Err(JournalError::RecordTooLarge)) {
+        if matches!(result, Err(StorageError::RecordTooLarge)) {
             // Too large even as a dead record (`commit` aborted it): write it
             // without its payload. If that is still too large, the node stops.
             rec = rec.without_payload();
@@ -559,7 +560,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 log_dead_lettered(&self.config, commands_topic, &rec);
                 Ok(())
             }
-            Err(JournalError::Fenced) => {
+            Err(StorageError::Fenced) => {
                 self.mark_fenced(p).await;
                 Ok(())
             }
@@ -767,7 +768,7 @@ enum Outcome {
 /// aborted and retried with the same records, up to [`MAX_TXN_ATTEMPTS`]
 /// attempts: they were computed from the live state, which an abort leaves
 /// unchanged, so computing them again gives the same records. On
-/// [`JournalError::RecordTooLarge`] it is aborted and the error returned.
+/// [`StorageError::RecordTooLarge`] it is aborted and the error returned.
 /// Returns the offsets of the committed attempt's journal records.
 async fn commit<W: TxnWrite>(
     cfg: &RunnerConfig,
@@ -776,7 +777,7 @@ async fn commit<W: TxnWrite>(
     partition: i32,
     items: &[Item],
     next_offset: i64,
-) -> Result<CommitInfo, JournalError> {
+) -> Result<CommitInfo, StorageError> {
     let started = cfg.clock.monotonic();
     let result = commit_attempts(cfg, writer, consumer, partition, items, next_offset).await;
     metrics::histogram!("truso_commit_seconds")
@@ -793,7 +794,7 @@ async fn commit_attempts<W: TxnWrite>(
     partition: i32,
     items: &[Item],
     next_offset: i64,
-) -> Result<CommitInfo, JournalError> {
+) -> Result<CommitInfo, StorageError> {
     let count = |dead: bool| {
         items
             .iter()
@@ -810,10 +811,10 @@ async fn commit_attempts<W: TxnWrite>(
     let mut attempt = 1;
     loop {
         match transaction(writer, consumer, items, next_offset).await {
-            Err(JournalError::Abortable(reason)) => {
+            Err(StorageError::Abortable(reason)) => {
                 writer.abort().await?;
                 if attempt == MAX_TXN_ATTEMPTS {
-                    return Err(JournalError::Fatal(format!(
+                    return Err(StorageError::Fatal(format!(
                         "transaction aborted {attempt} times, last: {reason}"
                     )));
                 }
@@ -830,9 +831,9 @@ async fn commit_attempts<W: TxnWrite>(
                 tokio::time::sleep(RETRY_BACKOFF * attempt).await;
                 attempt += 1;
             }
-            Err(JournalError::RecordTooLarge) => {
+            Err(StorageError::RecordTooLarge) => {
                 writer.abort().await?;
-                return Err(JournalError::RecordTooLarge);
+                return Err(StorageError::RecordTooLarge);
             }
             Ok(info) => {
                 tracing::debug!(
@@ -859,7 +860,7 @@ async fn transaction<W: TxnWrite>(
     consumer: &W::Consumer,
     items: &[Item],
     next_offset: i64,
-) -> Result<CommitInfo, JournalError> {
+) -> Result<CommitInfo, StorageError> {
     writer.begin()?;
     for item in items {
         match item {
@@ -939,8 +940,8 @@ mod tests {
     use std::sync::Mutex;
 
     use counter::Counter;
-    use truso_journal::ConsumerEvent;
     use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
+    use truso_storage::ConsumerEvent;
 
     use crate::clock::{SystemClock, TestClock};
     use crate::store::{BlockingStore, PartitionStore};
@@ -972,7 +973,7 @@ mod tests {
     #[derive(Default)]
     struct FakeWriter {
         log: Arc<Mutex<WriterLog>>,
-        commits: Mutex<VecDeque<Result<(), JournalError>>>,
+        commits: Mutex<VecDeque<Result<(), StorageError>>>,
         max_payload: Option<usize>,
         /// A clock every commit moves forward, by this much, before it
         /// returns: a commit that takes this long.
@@ -980,7 +981,7 @@ mod tests {
     }
 
     impl FakeWriter {
-        fn new(commits: impl IntoIterator<Item = Result<(), JournalError>>) -> Self {
+        fn new(commits: impl IntoIterator<Item = Result<(), StorageError>>) -> Self {
             FakeWriter {
                 log: Arc::default(),
                 commits: Mutex::new(commits.into_iter().collect()),
@@ -989,10 +990,10 @@ mod tests {
             }
         }
 
-        /// Fails with [`JournalError::RecordTooLarge`] if `payload` is over the limit.
-        fn check_size(&self, payload: &[u8]) -> Result<(), JournalError> {
+        /// Fails with [`StorageError::RecordTooLarge`] if `payload` is over the limit.
+        fn check_size(&self, payload: &[u8]) -> Result<(), StorageError> {
             match self.max_payload {
-                Some(max) if payload.len() > max => Err(JournalError::RecordTooLarge),
+                Some(max) if payload.len() > max => Err(StorageError::RecordTooLarge),
                 _ => Ok(()),
             }
         }
@@ -1001,7 +1002,7 @@ mod tests {
     impl TxnWrite for FakeWriter {
         type Consumer = ();
 
-        fn begin(&self) -> Result<(), JournalError> {
+        fn begin(&self) -> Result<(), StorageError> {
             let mut log = self.log.lock().unwrap();
             log.begun += 1;
             log.txn_journal = 0;
@@ -1009,7 +1010,7 @@ mod tests {
             Ok(())
         }
 
-        fn append_journal(&self, env: &Envelope) -> Result<(), JournalError> {
+        fn append_journal(&self, env: &Envelope) -> Result<(), StorageError> {
             self.check_size(&env.payload)?;
             let mut log = self.log.lock().unwrap();
             log.appended += 1;
@@ -1017,12 +1018,12 @@ mod tests {
             Ok(())
         }
 
-        fn append_output(&self, _agent_id: &str, _out: &OutputRecord) -> Result<(), JournalError> {
+        fn append_output(&self, _agent_id: &str, _out: &OutputRecord) -> Result<(), StorageError> {
             self.log.lock().unwrap().appended += 1;
             Ok(())
         }
 
-        fn append_dead(&self, rec: &DeadRecord) -> Result<(), JournalError> {
+        fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
             self.check_size(&rec.payload)?;
             let mut log = self.log.lock().unwrap();
             log.appended += 1;
@@ -1036,7 +1037,7 @@ mod tests {
             &self,
             next_offset: i64,
             _consumer: &(),
-        ) -> Result<CommitInfo, JournalError> {
+        ) -> Result<CommitInfo, StorageError> {
             if let Some((clock, took)) = &self.commit_takes {
                 clock.advance(*took);
             }
@@ -1051,7 +1052,7 @@ mod tests {
             Ok(CommitInfo { journal_offsets })
         }
 
-        async fn abort(&self) -> Result<(), JournalError> {
+        async fn abort(&self) -> Result<(), StorageError> {
             self.log.lock().unwrap().aborted += 1;
             Ok(())
         }
@@ -1141,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn fenced_commit_marks_partition_and_skips_its_commands() {
-        let writer = FakeWriter::new([Err(JournalError::Fenced)]);
+        let writer = FakeWriter::new([Err(StorageError::Fenced)]);
         let log = Arc::clone(&writer.log);
         let (mut runner, p) = fake_runner(writer).await;
 
@@ -1167,7 +1168,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn abortable_error_is_retried_then_stops_after_five() {
-        let abortable = || Err(JournalError::Abortable("busy".into()));
+        let abortable = || Err(StorageError::Abortable("busy".into()));
         let writer = FakeWriter::new(
             [abortable(), abortable(), Ok(())]
                 .into_iter()
@@ -1195,7 +1196,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, RuntimeError::Journal(JournalError::Fatal(m))
+            matches!(&err, RuntimeError::Journal(StorageError::Fatal(m))
                 if m.contains("aborted 5 times") && m.contains("busy")),
             "{err:?}"
         );
@@ -1230,7 +1231,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn aborted_batch_leaves_no_trace_and_is_reprocessed() {
-        let abortable = || Err(JournalError::Abortable("busy".into()));
+        let abortable = || Err(StorageError::Abortable("busy".into()));
         // Five aborts stop the runner; then one abort and a commit.
         let writer = FakeWriter::new((0..6).map(|_| abortable()));
         let log = Arc::clone(&writer.log);
@@ -1251,7 +1252,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, RuntimeError::Journal(JournalError::Fatal(_))),
+            matches!(err, RuntimeError::Journal(StorageError::Fatal(_))),
             "{err:?}"
         );
         assert!(
@@ -1410,7 +1411,7 @@ mod tests {
     /// A counter runner on a [`TestClock`] whose partition `p` was just
     /// fenced by a commit; returns it with `p` and the clock.
     async fn fenced_runner() -> (Runner<Counter, FakeWriter>, i32, TestClock) {
-        let (mut runner, p) = fake_runner(FakeWriter::new([Err(JournalError::Fenced)])).await;
+        let (mut runner, p) = fake_runner(FakeWriter::new([Err(StorageError::Fenced)])).await;
         let clock = TestClock::default();
         runner.config.clock = Arc::new(clock.clone());
         runner
@@ -1453,7 +1454,7 @@ mod tests {
     struct Queued(VecDeque<ConsumerEvent>);
 
     impl EventSource for Queued {
-        async fn next(&mut self) -> Result<ConsumerEvent, JournalError> {
+        async fn next(&mut self) -> Result<ConsumerEvent, StorageError> {
             std::future::pending().await
         }
 

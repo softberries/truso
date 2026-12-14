@@ -13,10 +13,12 @@ use rdkafka::{Offset, TopicPartitionList};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
-use truso_journal::{
-    CommandConsumer, CommandProducer, CommandRecord, ConsumerEvent, DeadReason, DeadRecord,
-    JournalError, JournalReader, KafkaConfig, OutputTail, TopicSet, TxnWriter, ensure_topics,
-    headers, partition_count, partition_for,
+use truso_kafka::{
+    CommandConsumer, CommandProducer, JournalReader, KafkaConfig, OutputTail, TopicSet, TxnWriter,
+    ensure_topics, partition_count,
+};
+use truso_storage::{
+    CommandRecord, ConsumerEvent, DeadReason, DeadRecord, StorageError, headers, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -94,10 +96,7 @@ fn high_watermark(cfg: &KafkaConfig, topic: &str, partition: i32) -> i64 {
 }
 
 /// Group metadata from a consumer of the agent type's group, as the runtime would hold.
-async fn group_of(
-    cfg: &KafkaConfig,
-    name: &str,
-) -> (CommandConsumer, truso_journal::GroupMetadata) {
+async fn group_of(cfg: &KafkaConfig, name: &str) -> (CommandConsumer, truso_kafka::GroupMetadata) {
     let consumer = CommandConsumer::new(cfg, name).unwrap();
     wait_assigned(&consumer).await;
     let group = consumer.group_metadata().unwrap();
@@ -183,7 +182,7 @@ async fn existing_topic_with_wrong_partition_count_is_rejected() {
     ensure_topics(&cfg, &name, 4).await.unwrap();
     let err = ensure_topics(&cfg, &name, 8).await.unwrap_err();
     match err {
-        JournalError::TopicMismatch {
+        StorageError::LayoutMismatch {
             topic,
             setting,
             expected,
@@ -218,7 +217,7 @@ async fn existing_journal_topic_with_compaction_is_rejected() {
     create_topic(&cfg, &journal, 4, &[("cleanup.policy", "compact")]).await;
     let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
     match err {
-        JournalError::TopicMismatch {
+        StorageError::LayoutMismatch {
             topic,
             setting,
             expected,
@@ -246,7 +245,7 @@ async fn existing_journal_topic_with_finite_retention_is_rejected() {
     .await;
     let err = ensure_topics(&cfg, &name, 4).await.unwrap_err();
     assert!(
-        matches!(&err, JournalError::TopicMismatch { topic, setting, expected, .. }
+        matches!(&err, StorageError::LayoutMismatch { topic, setting, expected, .. }
             if *topic == journal && setting == "retention.ms" && expected == "-1"),
         "{err:?}"
     );
@@ -354,7 +353,7 @@ async fn replay_of_a_truncated_journal_is_an_error() {
         .await
         .expect("replay of a truncated journal must end, not hang");
     assert!(
-        matches!(result, Err(JournalError::Fatal(_))),
+        matches!(result, Err(StorageError::Fatal(_))),
         "replay from offset 0 below the log start must fail, got {result:?}"
     );
 }
@@ -401,7 +400,7 @@ async fn second_writer_fences_the_first() {
     settle().await;
     let _b = TxnWriter::new(&cfg, &name, 0).await.unwrap();
     let res = a.commit(1, &group).await;
-    assert!(matches!(res, Err(JournalError::Fenced)), "{res:?}");
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
     assert!(
         JournalReader::read_partition(&cfg, &name, 0, 0)
             .await
@@ -432,26 +431,26 @@ async fn fenced_writer_reports_fenced_on_every_operation() {
     settle().await;
     let _b = TxnWriter::new(&cfg, &name, 0).await.unwrap();
     let res = a.commit(1, &group).await;
-    assert!(matches!(res, Err(JournalError::Fenced)), "commit: {res:?}");
+    assert!(matches!(res, Err(StorageError::Fenced)), "commit: {res:?}");
 
     // The client now holds a fatal fencing error: every later call must say Fenced.
     let res = a.append_journal(&env(2));
     assert!(
-        matches!(res, Err(JournalError::Fenced)),
+        matches!(res, Err(StorageError::Fenced)),
         "append_journal: {res:?}"
     );
     let res = a.append_output("agent-1", &out);
     assert!(
-        matches!(res, Err(JournalError::Fenced)),
+        matches!(res, Err(StorageError::Fenced)),
         "append_output: {res:?}"
     );
     let res = a.begin();
-    assert!(matches!(res, Err(JournalError::Fenced)), "begin: {res:?}");
+    assert!(matches!(res, Err(StorageError::Fenced)), "begin: {res:?}");
     let res = a.abort().await;
-    assert!(matches!(res, Err(JournalError::Fenced)), "abort: {res:?}");
+    assert!(matches!(res, Err(StorageError::Fenced)), "abort: {res:?}");
     let res = a.commit(1, &group).await;
     assert!(
-        matches!(res, Err(JournalError::Fenced)),
+        matches!(res, Err(StorageError::Fenced)),
         "commit again: {res:?}"
     );
 }
@@ -661,7 +660,7 @@ async fn send_to_partition_ignores_the_key_hash() {
             other,
             "acct-1",
             b"{}",
-            &[(truso_journal::headers::KIND, "x")],
+            &[(truso_storage::headers::KIND, "x")],
         )
         .await
         .unwrap();
@@ -822,7 +821,7 @@ async fn dead_record_commits_with_the_offset_and_reads_back() {
     };
     assert!(matches!(
         w.append_dead(&other),
-        Err(JournalError::Config(_))
+        Err(StorageError::Config(_))
     ));
 }
 
@@ -840,7 +839,7 @@ async fn record_over_the_client_limit_is_too_large_at_append() {
     w.begin().unwrap();
     w.append_journal(&env(1)).unwrap();
     let res = w.append_journal(&big);
-    assert!(matches!(res, Err(JournalError::RecordTooLarge)), "{res:?}");
+    assert!(matches!(res, Err(StorageError::RecordTooLarge)), "{res:?}");
     w.abort().await.unwrap();
     // The writer stays usable.
     w.begin().unwrap();
@@ -876,7 +875,7 @@ async fn record_over_the_topic_limit_is_too_large_at_commit() {
     w.begin().unwrap();
     w.append_journal(&big).unwrap();
     let res = w.commit(0, &group).await;
-    assert!(matches!(res, Err(JournalError::RecordTooLarge)), "{res:?}");
+    assert!(matches!(res, Err(StorageError::RecordTooLarge)), "{res:?}");
     w.abort().await.unwrap();
     // The writer stays usable. Observed: after the broker refused a record,
     // the next transaction's offset commit fails once as abortable
@@ -887,7 +886,7 @@ async fn record_over_the_topic_limit_is_too_large_at_commit() {
         w.append_journal(&env(1)).unwrap();
         match w.commit(0, &group).await {
             Ok(_) => break,
-            Err(JournalError::Abortable(_)) if attempt < 5 => {
+            Err(StorageError::Abortable(_)) if attempt < 5 => {
                 w.abort().await.unwrap();
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;

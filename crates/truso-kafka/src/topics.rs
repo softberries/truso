@@ -6,8 +6,8 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, Top
 use rdkafka::client::DefaultClientContext;
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::types::RDKafkaRespErr;
+use truso_storage::StorageError;
 
-use crate::JournalError;
 use crate::cluster::CLUSTER_TOPIC;
 use crate::config::KafkaConfig;
 use crate::error::{blocking, kafka};
@@ -96,16 +96,16 @@ const VERIFIED_JOURNAL_KEYS: &[&str] = &["retention.ms", "retention.bytes"];
 /// Creates the agent type's six topics with `partitions` partitions each, or
 /// accepts those that exist if they are set up as they would be created.
 ///
-/// Fails with [`JournalError::TopicMismatch`] if any topic has a different
+/// Fails with [`StorageError::LayoutMismatch`] if any topic has a different
 /// partition count, or if a topic that already existed has a different
 /// `cleanup.policy`, or (the journal topic) `retention.ms` or `retention.bytes`.
 pub async fn ensure_topics(
     cfg: &KafkaConfig,
     name: &str,
     partitions: i32,
-) -> Result<TopicSet, JournalError> {
+) -> Result<TopicSet, StorageError> {
     if partitions < 1 {
-        return Err(JournalError::Config(format!(
+        return Err(StorageError::Config(format!(
             "partition count must be positive, got {partitions}"
         )));
     }
@@ -117,8 +117,8 @@ pub async fn ensure_topics(
 /// Creates the cluster topic `truso.cluster` (compacted, one partition), or
 /// accepts it if it exists with the same partition count and `cleanup.policy`.
 ///
-/// Fails with [`JournalError::TopicMismatch`] otherwise.
-pub async fn ensure_cluster_topic(cfg: &KafkaConfig) -> Result<(), JournalError> {
+/// Fails with [`StorageError::LayoutMismatch`] otherwise.
+pub async fn ensure_cluster_topic(cfg: &KafkaConfig) -> Result<(), StorageError> {
     ensure_specs(cfg, &[(CLUSTER_TOPIC, CLUSTER_CONFIG)], 1, None).await
 }
 
@@ -129,7 +129,7 @@ async fn ensure_specs(
     specs: &[TopicSpec<'_>],
     partitions: i32,
     journal: Option<&str>,
-) -> Result<(), JournalError> {
+) -> Result<(), StorageError> {
     let admin: AdminClient<DefaultClientContext> = cfg.client_config().create().map_err(kafka)?;
 
     let brokers = {
@@ -163,7 +163,7 @@ async fn ensure_specs(
             Ok(_) => {}
             Err((topic, RDKafkaErrorCode::TopicAlreadyExists)) => existing.push(topic),
             Err((topic, code)) => {
-                return Err(JournalError::Fatal(format!("create topic {topic}: {code}")));
+                return Err(StorageError::Fatal(format!("create topic {topic}: {code}")));
             }
         }
     }
@@ -177,14 +177,14 @@ async fn ensure_specs(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 None => {
-                    return Err(JournalError::Fatal(format!(
+                    return Err(StorageError::Fatal(format!(
                         "topic {topic} not visible after creation"
                     )));
                 }
             }
         };
         if actual != partitions {
-            return Err(JournalError::TopicMismatch {
+            return Err(StorageError::LayoutMismatch {
                 topic: topic.to_owned(),
                 setting: "partitions".to_owned(),
                 expected: partitions.to_string(),
@@ -211,7 +211,7 @@ async fn ensure_specs(
         .map_err(kafka)?;
     for (&&(topic, configs), result) in existing.iter().zip(described) {
         let resource = result
-            .map_err(|code| JournalError::Fatal(format!("describe topic {topic}: {code}")))?;
+            .map_err(|code| StorageError::Fatal(format!("describe topic {topic}: {code}")))?;
         let keys = if journal == Some(topic) {
             [VERIFIED_KEYS, VERIFIED_JOURNAL_KEYS].concat()
         } else {
@@ -222,13 +222,13 @@ async fn ensure_specs(
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| *v)
-                .ok_or_else(|| JournalError::Fatal(format!("no {key} for topic {topic}")))?;
+                .ok_or_else(|| StorageError::Fatal(format!("no {key} for topic {topic}")))?;
             let found = resource
                 .get(key)
                 .and_then(|e| e.value.as_deref())
                 .unwrap_or_default();
             if found != expected {
-                return Err(JournalError::TopicMismatch {
+                return Err(StorageError::LayoutMismatch {
                     topic: topic.to_owned(),
                     setting: key.to_owned(),
                     expected: expected.to_owned(),
@@ -241,19 +241,19 @@ async fn ensure_specs(
 }
 
 /// Partition count of an existing agent type's topics (read from its
-/// commands topic). Fails with [`JournalError::Config`] if the topic does not exist.
-pub async fn partition_count(cfg: &KafkaConfig, name: &str) -> Result<i32, JournalError> {
+/// commands topic). Fails with [`StorageError::Config`] if the topic does not exist.
+pub async fn partition_count(cfg: &KafkaConfig, name: &str) -> Result<i32, StorageError> {
     let topic = TopicSet::new(name).commands;
     topic_partitions(cfg, &topic)
         .await?
-        .ok_or_else(|| JournalError::Config(format!("topic {topic} does not exist")))
+        .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))
 }
 
 /// Partition count of `topic`, or `None` if the cluster does not know it.
 pub(crate) async fn topic_partitions(
     cfg: &KafkaConfig,
     topic: &str,
-) -> Result<Option<i32>, JournalError> {
+) -> Result<Option<i32>, StorageError> {
     let (cfg, topic) = (cfg.clone(), topic.to_owned());
     blocking(move || {
         let mut c = cfg.client_config();
@@ -269,12 +269,12 @@ pub(crate) async fn topic_partitions(
         match t.error() {
             None => {
                 let n = i32::try_from(t.partitions().len()).map_err(|_| {
-                    JournalError::Fatal(format!("topic {topic}: too many partitions"))
+                    StorageError::Fatal(format!("topic {topic}: too many partitions"))
                 })?;
                 Ok(Some(n))
             }
             Some(RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART) => Ok(None),
-            Some(e) => Err(JournalError::Fatal(format!(
+            Some(e) => Err(StorageError::Fatal(format!(
                 "metadata for {topic}: {}",
                 RDKafkaErrorCode::from(e)
             ))),

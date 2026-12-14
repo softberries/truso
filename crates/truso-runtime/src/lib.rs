@@ -50,14 +50,14 @@ pub use node::{AgentOptions, Node, NodeBuilder};
 pub use truso_state::{StateError, StateStore, StoreKind};
 
 use truso_core::ReplayError;
-use truso_journal::JournalError;
+use truso_storage::StorageError;
 
 /// Failure of a node.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     /// A Kafka operation failed.
     #[error(transparent)]
-    Journal(#[from] JournalError),
+    Journal(#[from] StorageError),
     /// A journal record could not be folded into agent state.
     #[error("replay of {agent_type} partition {partition} failed: {source}")]
     Replay {

@@ -12,7 +12,7 @@ use common::{
 };
 use counter::Cmd;
 use counter_values::last_values;
-use truso_journal::ensure_topics;
+use truso_kafka::ensure_topics;
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;

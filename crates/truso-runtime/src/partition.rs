@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
-use truso_journal::{KafkaConfig, TxnWriter};
+use truso_kafka::{KafkaConfig, TxnWriter};
 
 use crate::RuntimeError;
 use crate::clock::Clock;

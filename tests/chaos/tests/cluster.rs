@@ -36,7 +36,8 @@ use counter_values::last_values;
 use rng::Rng;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use truso_journal::{KafkaConfig, OutputTail, ensure_topics, partition_for};
+use truso_kafka::{KafkaConfig, OutputTail, ensure_topics};
+use truso_storage::partition_for;
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;

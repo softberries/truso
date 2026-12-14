@@ -11,9 +11,8 @@ use std::time::Duration;
 
 use rdkafka::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use serde::{Deserialize, Serialize};
+use truso_storage::{Owner, StorageError};
 
-use crate::JournalError;
 use crate::config::KafkaConfig;
 use crate::error::kafka;
 use crate::reader::read_to_end;
@@ -29,17 +28,6 @@ const DELIVERY_TIMEOUT_MS: &str = "10000";
 /// Name that `ClusterMap::load` gives its consumer group (`truso.<name>.replay`).
 const READER_NAME: &str = "cluster";
 
-/// The node that owns a partition, as it announced itself.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Owner {
-    /// Id of the node.
-    pub node_id: String,
-    /// Address the node advertises for requests to its agents; may be empty.
-    pub address: String,
-    /// When the node opened the partition, in Unix milliseconds on its clock.
-    pub since_ms: i64,
-}
-
 /// Publishes partition owners to the cluster topic.
 pub struct ClusterPublisher {
     producer: FutureProducer,
@@ -47,7 +35,7 @@ pub struct ClusterPublisher {
 
 impl ClusterPublisher {
     /// Creates the producer. The topic must exist: [`crate::ensure_cluster_topic`].
-    pub fn new(cfg: &KafkaConfig) -> Result<Self, JournalError> {
+    pub fn new(cfg: &KafkaConfig) -> Result<Self, StorageError> {
         let mut c = cfg.client_config();
         c.set("enable.idempotence", "true")
             .set("message.timeout.ms", DELIVERY_TIMEOUT_MS);
@@ -63,10 +51,10 @@ impl ClusterPublisher {
         name: &str,
         partition: i32,
         owner: &Owner,
-    ) -> Result<(), JournalError> {
+    ) -> Result<(), StorageError> {
         let key = format!("{name}:{partition}");
         let value = serde_json::to_vec(owner)
-            .map_err(|e| JournalError::Fatal(format!("encode owner: {e}")))?;
+            .map_err(|e| StorageError::Fatal(format!("encode owner: {e}")))?;
         let record = FutureRecord::to(CLUSTER_TOPIC).key(&key).payload(&value);
         self.producer
             .send(record, QUEUE_TIMEOUT)
@@ -86,7 +74,7 @@ impl ClusterMap {
     /// and an empty value (a tombstone) removes the entry.
     ///
     /// Entries are hints: see the module documentation.
-    pub async fn load(cfg: &KafkaConfig) -> Result<HashMap<(String, i32), Owner>, JournalError> {
+    pub async fn load(cfg: &KafkaConfig) -> Result<HashMap<(String, i32), Owner>, StorageError> {
         if topic_partitions(cfg, CLUSTER_TOPIC).await?.is_none() {
             return Ok(HashMap::new());
         }

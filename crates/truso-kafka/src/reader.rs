@@ -10,13 +10,13 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::BorrowedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use truso_core::Envelope;
+use truso_storage::{CommandRecord, DeadRecord, OutputMessage, StorageError};
 
-use crate::JournalError;
 use crate::config::KafkaConfig;
-use crate::consumer::{CommandRecord, command_record};
-use crate::dead::{DeadRecord, dead_record};
+use crate::consumer::command_record;
+use crate::dead::dead_record;
 use crate::error::{blocking, kafka};
-use crate::outputs::{OutputMessage, output_message};
+use crate::outputs::output_message;
 use crate::topics::{TopicSet, topic_partitions};
 
 /// Timeout of the committed-offsets request.
@@ -39,11 +39,11 @@ impl JournalReader {
         name: &str,
         partition: i32,
         from_offset: i64,
-    ) -> Result<Vec<(i64, Envelope)>, JournalError> {
+    ) -> Result<Vec<(i64, Envelope)>, StorageError> {
         let topic = TopicSet::new(name).journal;
         read_to_end(cfg, name, &topic, partition, from_offset, |m| {
             let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
-                JournalError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
+                StorageError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
             })?;
             Ok((m.offset(), env))
         })
@@ -60,7 +60,7 @@ impl JournalReader {
         cfg: &KafkaConfig,
         name: &str,
         partition: i32,
-    ) -> Result<(i64, i64), JournalError> {
+    ) -> Result<(i64, i64), StorageError> {
         let topic = TopicSet::new(name).journal;
         let mut c = cfg.client_config();
         c.set("group.id", format!("truso.{name}.replay"))
@@ -76,14 +76,14 @@ impl JournalReader {
     }
 
     /// Reads every record of one commands partition, from the start to its
-    /// end. A record the consumer yields as [`crate::ConsumerEvent::Dead`]
+    /// end. A record the consumer yields as [`truso_storage::ConsumerEvent::Dead`]
     /// (no key, or a key or `truso-*` header that is not UTF-8) is an `Err`
     /// with its reason.
     pub async fn read_commands(
         cfg: &KafkaConfig,
         name: &str,
         partition: i32,
-    ) -> Result<Vec<Result<CommandRecord, DeadRecord>>, JournalError> {
+    ) -> Result<Vec<Result<CommandRecord, DeadRecord>>, StorageError> {
         let topic = TopicSet::new(name).commands;
         read_to_end(cfg, name, &topic, partition, 0, |m| Ok(command_record(m))).await
     }
@@ -92,14 +92,14 @@ impl JournalReader {
     /// `truso.<name>.dead`, partition by partition, each in offset order.
     ///
     /// `partition` and `offset` of each record are its position in the
-    /// commands topic, from its [`crate::headers::DEAD_SOURCE`] header; its
+    /// commands topic, from its [`truso_storage::headers::DEAD_SOURCE`] header; its
     /// headers include the two `truso-dead-*` headers. Fails with
-    /// [`JournalError::Config`] if the topic does not exist.
-    pub async fn read_dead(cfg: &KafkaConfig, name: &str) -> Result<Vec<DeadRecord>, JournalError> {
+    /// [`StorageError::Config`] if the topic does not exist.
+    pub async fn read_dead(cfg: &KafkaConfig, name: &str) -> Result<Vec<DeadRecord>, StorageError> {
         let topic = TopicSet::new(name).dead;
         let partitions = topic_partitions(cfg, &topic)
             .await?
-            .ok_or_else(|| JournalError::Config(format!("topic {topic} does not exist")))?;
+            .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))?;
         let mut records = Vec::new();
         for p in 0..partitions {
             records.extend(read_to_end(cfg, name, &topic, p, 0, dead_record).await?);
@@ -112,7 +112,7 @@ impl JournalReader {
         cfg: &KafkaConfig,
         name: &str,
         partition: i32,
-    ) -> Result<Vec<OutputMessage>, JournalError> {
+    ) -> Result<Vec<OutputMessage>, StorageError> {
         let topic = TopicSet::new(name).outputs;
         read_to_end(cfg, name, &topic, partition, 0, output_message).await
     }
@@ -127,7 +127,7 @@ impl JournalReader {
         cfg: &KafkaConfig,
         name: &str,
         partitions: i32,
-    ) -> Result<Vec<Option<i64>>, JournalError> {
+    ) -> Result<Vec<Option<i64>>, StorageError> {
         let topic = TopicSet::new(name).commands;
         let mut c = cfg.client_config();
         c.set("group.id", format!("truso.{name}"))
@@ -147,7 +147,7 @@ impl JournalReader {
         (0..partitions)
             .map(|p| {
                 let elem = committed.find_partition(&topic, p).ok_or_else(|| {
-                    JournalError::Fatal(format!("no committed offset entry for {topic} {p}"))
+                    StorageError::Fatal(format!("no committed offset entry for {topic} {p}"))
                 })?;
                 elem.error().map_err(kafka)?;
                 Ok(match elem.offset() {
@@ -169,8 +169,8 @@ pub(crate) async fn read_to_end<T>(
     topic: &str,
     partition: i32,
     from_offset: i64,
-    decode: impl Fn(&BorrowedMessage<'_>) -> Result<T, JournalError>,
-) -> Result<Vec<T>, JournalError> {
+    decode: impl Fn(&BorrowedMessage<'_>) -> Result<T, StorageError>,
+) -> Result<Vec<T>, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.

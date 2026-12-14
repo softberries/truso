@@ -7,7 +7,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use truso_journal::KafkaConfig;
+use truso_kafka::KafkaConfig;
 
 /// Counter making each [`ProcessCluster`]'s log directory unique within the process.
 static NEXT_CLUSTER: AtomicU64 = AtomicU64::new(0);

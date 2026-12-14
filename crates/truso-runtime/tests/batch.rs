@@ -17,11 +17,9 @@ use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_core::{Agent, Ctx, Decision, Input};
-use truso_journal::{
-    CommandProducer, DeadReason, DeadRecord, JournalReader, KafkaConfig, ensure_topics,
-    partition_for,
-};
+use truso_kafka::{CommandProducer, JournalReader, KafkaConfig, ensure_topics};
 use truso_runtime::{AgentOptions, BatchOptions, Node, RuntimeError};
+use truso_storage::{DeadReason, DeadRecord, partition_for};
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, KafkaFixture, ManualClock};
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
