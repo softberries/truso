@@ -1,5 +1,5 @@
-//! Graceful stop: a node process stopped with SIGINT (Ctrl-C) leaves before
-//! it exits, so that the node still running takes all of its partitions
+//! Graceful stop: a node process stopped with SIGINT (Ctrl-C) or SIGTERM
+//! (a supervisor's or container runtime's stop) leaves before it exits, so that the node still running takes all of its partitions
 //! without waiting for the liveness timeout. On PostgreSQL the stopped
 //! node's member rows are gone by the time its process has exited.
 
@@ -105,8 +105,40 @@ async fn wait_owned(
     }
 }
 
+/// How a node is asked to stop.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// SIGINT, as Ctrl-C sends.
+    Interrupt,
+    /// SIGTERM, as a supervisor or container runtime sends.
+    Terminate,
+}
+
+impl Stop {
+    /// Sends the signal to `node`.
+    fn send(self, cluster: &ProcessCluster, node: &NodeHandle) {
+        match self {
+            Stop::Interrupt => cluster.interrupt(node),
+            Stop::Terminate => cluster.terminate(node),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn gracefully_stopped_node_leaves_and_hands_over_at_once() {
+    stopped_node_leaves_and_hands_over_at_once(Stop::Interrupt).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_stopped_by_sigterm_leaves_and_hands_over_at_once() {
+    stopped_node_leaves_and_hands_over_at_once(Stop::Terminate).await;
+}
+
+/// Two nodes share the partitions; node A is stopped with `stop` and must
+/// exit with success, gone from the membership by then (PostgreSQL: no
+/// member row of its left), and node B must hold every partition within
+/// [`TAKEOVER_BOUND`] of A's exit. B is then stopped the same way.
+async fn stopped_node_leaves_and_hands_over_at_once(stop: Stop) {
     let f = fixture().await;
     let storage = f.storage();
     let [counter, echo] = ["graceful-counter", "graceful-echo"].map(|p| f.unique_name(p));
@@ -141,9 +173,12 @@ async fn gracefully_stopped_node_leaves_and_hands_over_at_once() {
         .await;
     }
 
-    cluster.interrupt(&a);
+    stop.send(&cluster, &a);
     let status = cluster.wait_exit(a, EXIT_WAIT);
-    assert!(status.success(), "node A did not stop cleanly: {status}");
+    assert!(
+        status.success(),
+        "{stop:?}: node A did not stop cleanly: {status}"
+    );
     if let Some(pg) = f.postgres() {
         for name in [&counter, &echo] {
             let rows = pg.psql(MEMBERS, &[("agent_type", name)]);
@@ -169,7 +204,10 @@ async fn gracefully_stopped_node_leaves_and_hands_over_at_once() {
         );
     }
 
-    cluster.interrupt(&b);
+    stop.send(&cluster, &b);
     let status = cluster.wait_exit(b, EXIT_WAIT);
-    assert!(status.success(), "node B did not stop cleanly: {status}");
+    assert!(
+        status.success(),
+        "{stop:?}: node B did not stop cleanly: {status}"
+    );
 }

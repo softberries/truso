@@ -1,4 +1,4 @@
-//! Runs the echo-LLM agent on a Truso node, with a fake LLM, until Ctrl-C.
+//! Runs the echo-LLM agent on a Truso node, with a fake LLM, until Ctrl-C or SIGTERM.
 //!
 //! Reads the storage from `TRUSO_STORAGE` (`kafka`, the default, reached
 //! through `TRUSO_KAFKA_BOOTSTRAP`; or `postgres`, through
@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use truso_effects::FakeLlm;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
-/// Runs the echo-LLM agent with a fake LLM until Ctrl-C.
+/// Runs the echo-LLM agent with a fake LLM until Ctrl-C or SIGTERM.
 #[derive(Parser)]
 struct Args {
     /// Partition count of the agent type's topics.
@@ -65,14 +65,8 @@ async fn main() -> anyhow::Result<()> {
         builder = builder.state_dir(dir);
     }
     let node = builder.build()?;
-    node.run(ctrl_c()).await.context("node failed")?;
+    node.run(truso_runtime::stop_signal())
+        .await
+        .context("node failed")?;
     Ok(())
-}
-
-/// Resolves on Ctrl-C. If the signal handler cannot be installed, reports it
-/// and resolves at once, so the node stops instead of running unstoppable.
-async fn ctrl_c() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        eprintln!("cannot listen for Ctrl-C: {e}");
-    }
 }

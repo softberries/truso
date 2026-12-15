@@ -206,6 +206,41 @@ async fn outputs_filters_by_agent_and_times_out() {
     node.stop().await;
 }
 
+/// `outputs` without `--timeout` follows until it is asked to stop: on
+/// SIGTERM, as on Ctrl-C, it stops and exits with success. The signal is
+/// sent once it has printed an output, so its handlers are installed.
+#[tokio::test]
+async fn outputs_stops_with_success_on_sigterm() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (f, name, node) = counter_node("cli-sigterm").await;
+    add_and_wait(f, &name, "acct-1").await;
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_truso"));
+    cmd.args(["outputs", &name]);
+    for var in STORAGE_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.envs(f.node_env())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().expect("spawn truso");
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = timeout(T, lines.next_line()).await.expect("no output line");
+    assert!(first.unwrap().is_some(), "outputs ended before an output");
+    let pid = child.id().expect("pid of a running child").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = timeout(T, child.wait())
+        .await
+        .expect("truso did not stop on SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+    node.stop().await;
+}
+
 #[tokio::test]
 async fn send_with_command_id_sets_the_header() {
     let f = fixture().await;

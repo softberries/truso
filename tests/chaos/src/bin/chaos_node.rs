@@ -1,6 +1,6 @@
 //! A Truso node for the chaos tests: runs the counter and echo-LLM agents,
 //! with a fake LLM and the runtime's fail points compiled in, and the tool
-//! agent with three HTTP tools if given a tool URL, until Ctrl-C.
+//! agent with three HTTP tools if given a tool URL, until Ctrl-C or SIGTERM.
 //!
 //! `TRUSO_STORAGE` chooses the storage backend (`kafka`, the default, or
 //! `postgres`), configured from the backend's own variables, as
@@ -58,7 +58,7 @@ use truso_storage::Storage;
 /// The Kafka backend's name in `TRUSO_STORAGE`, and the default.
 const KAFKA: &str = truso_backends::BACKENDS[0];
 
-/// Runs the counter and echo-LLM agents until Ctrl-C.
+/// Runs the counter and echo-LLM agents until Ctrl-C or SIGTERM.
 #[derive(Parser)]
 struct Args {
     /// Storage backend: `kafka` (the default) or `postgres`.
@@ -152,7 +152,9 @@ async fn main() -> anyhow::Result<()> {
         builder = builder.state_dir(dir);
     }
     let node = builder.build()?;
-    node.run(ctrl_c()).await.context("node failed")?;
+    node.run(truso_runtime::stop_signal())
+        .await
+        .context("node failed")?;
     Ok(())
 }
 
@@ -187,12 +189,4 @@ async fn storage(args: &Args) -> anyhow::Result<Arc<dyn Storage>> {
             .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
     }
     Ok(Arc::new(KafkaStorage::new(kafka)))
-}
-
-/// Resolves on Ctrl-C. If the signal handler cannot be installed, reports it
-/// and resolves at once, so the node stops instead of running unstoppable.
-async fn ctrl_c() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        eprintln!("cannot listen for Ctrl-C: {e}");
-    }
 }

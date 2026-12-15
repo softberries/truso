@@ -27,7 +27,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # `float_roundtrip`: floats in stored agent state decode to the exact value encoded.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "signal"] }
 tracing = "0.1.44"
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-effects = { version = "0.0.0", path = "../truso-effects" }

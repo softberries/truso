@@ -45,12 +45,14 @@ mod node;
 mod partition;
 mod recovery;
 mod runner;
+mod signal;
 mod store;
 mod tools;
 
 pub use batch::BatchOptions;
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
+pub use signal::stop_signal;
 pub use truso_state::{StateError, StateStore, StoreKind};
 
 use truso_core::ReplayError;

@@ -274,8 +274,26 @@ async fn outputs(
     tokio::select! {
         r = follow => r,
         () = deadline => Ok(()),
-        r = tokio::signal::ctrl_c() => r.context("cannot listen for Ctrl-C"),
+        r = stop_requested() => r,
     }
+}
+
+/// Resolves when the process is asked to stop: on Ctrl-C (SIGINT) and, on
+/// Unix, on SIGTERM. Fails if a handler cannot be installed.
+async fn stop_requested() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).context("cannot listen for SIGTERM")?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r.context("cannot listen for Ctrl-C"),
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .context("cannot listen for Ctrl-C")
 }
 
 async fn journal(

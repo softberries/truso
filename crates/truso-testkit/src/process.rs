@@ -151,6 +151,17 @@ impl ProcessCluster {
         self.signal(node, "INT");
     }
 
+    /// Asks the node to stop gracefully with SIGTERM (as a supervisor or
+    /// container runtime does); see [`ProcessCluster::wait_exit`] to wait
+    /// for it.
+    ///
+    /// # Panics
+    ///
+    /// If the signal cannot be sent.
+    pub fn terminate(&self, node: &NodeHandle) {
+        self.signal(node, "TERM");
+    }
+
     /// Whether the node is still running (stopped counts as running).
     ///
     /// # Panics

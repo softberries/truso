@@ -43,7 +43,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 counter = { version = "0.0.0", path = "../../examples/counter" }
 echo-llm = { version = "0.0.0", path = "../../examples/echo-llm" }
 tool-agent = { version = "0.0.0", path = "../../examples/tool-agent" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-backends = { version = "0.0.0", path = "../../crates/truso-backends" }
 truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
