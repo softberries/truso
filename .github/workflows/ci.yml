@@ -105,9 +105,23 @@ jobs:
           workspaces: tests/chaos
       # TRUSO_TEST_KAFKA_TAG is set only for Kafka entries: an empty value
       # would name no image.
-      - run: |
+      # TMPDIR places the node logs (truso-testkit's ProcessCluster puts them
+      # in std::env::temp_dir()/truso-cluster-*) where the upload below
+      # finds them. `runner` is not available in a job-level env.
+      - env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
           if [ -n "${{ matrix.kafka_tag }}" ]; then export TRUSO_TEST_KAFKA_TAG="${{ matrix.kafka_tag }}"; fi
           cargo test --manifest-path tests/chaos/Cargo.toml
+      # A failing test keeps its cluster's directory. Only the node logs are
+      # uploaded: the state directories beside them can be large.
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-node-logs-${{ strategy.job-index }}-${{ matrix.storage }}-${{ matrix.store }}
+          path: ${{ runner.temp }}/truso-cluster-*/node-*.log
+          if-no-files-found: warn
+          retention-days: 14
 
   coverage:
     runs-on: ubuntu-latest
