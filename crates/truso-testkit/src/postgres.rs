@@ -242,17 +242,18 @@ impl Paused<'_> {
     ///
     /// # Panics
     ///
-    /// If `docker unpause` cannot run or fails.
+    /// If `docker unpause` cannot run or fails; the guard then tries again
+    /// when it is dropped, as the panic unwinds.
     pub fn resume(mut self) {
-        self.resumed = true;
         if let Err(e) = self.fixture.docker("unpause") {
             panic!("{e}");
         }
+        self.resumed = true;
     }
 }
 
 impl Drop for Paused<'_> {
-    /// Resumes the server unless [`Paused::resume`] did. A failure is
+    /// Resumes the server unless [`Paused::resume`] succeeded. A failure is
     /// written to standard error, not raised: this runs while a failed
     /// test unwinds.
     fn drop(&mut self) {
@@ -281,17 +282,18 @@ impl Refused<'_> {
     ///
     /// # Panics
     ///
-    /// If `docker exec psql` cannot run or fails.
+    /// If `docker exec psql` cannot run or fails; the guard then tries
+    /// again when it is dropped, as the panic unwinds.
     pub fn restore(mut self) {
-        self.restored = true;
         if let Err(e) = self.fixture.admin(ALLOW_CONNECTIONS) {
             panic!("{e}");
         }
+        self.restored = true;
     }
 }
 
 impl Drop for Refused<'_> {
-    /// Restores the database unless [`Refused::restore`] did. A failure is
+    /// Restores the database unless [`Refused::restore`] succeeded. A failure is
     /// written to standard error, not raised: this runs while a failed
     /// test unwinds.
     fn drop(&mut self) {
