@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use truso_storage::StorageError;
+use truso_storage::{StorageError, check_agent_id, check_header_names};
 
 use crate::config::KafkaConfig;
 use crate::error::kafka;
@@ -75,7 +75,9 @@ impl CommandProducer {
         self.produce(Some(partition), key, payload, headers).await
     }
 
-    /// Sends one record, to `partition` if given, else to the partitioner's choice.
+    /// Sends one record, to `partition` if given, else to the partitioner's
+    /// choice. Fails with [`StorageError::Config`], sending nothing, if
+    /// `agent_id` holds U+0000 ([`truso_storage::check_agent_id`]).
     async fn send_record(
         &self,
         partition: Option<i32>,
@@ -83,12 +85,16 @@ impl CommandProducer {
         payload: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(i32, i64), StorageError> {
+        check_agent_id(agent_id)?;
         let headers: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
         self.produce(partition, Some(agent_id.as_bytes()), payload, &headers)
             .await
     }
 
     /// Sends one record with raw key and header values.
+    ///
+    /// Fails with [`StorageError::Config`], sending nothing, if a header
+    /// name holds U+0000 ([`truso_storage::check_header_names`]).
     ///
     /// Fails with [`StorageError::RecordTooLarge`], sending nothing, if its
     /// key, payload, header names and header values together are over the
@@ -103,6 +109,7 @@ impl CommandProducer {
         payload: &[u8],
         headers: &[(&str, &[u8])],
     ) -> Result<(i32, i64), StorageError> {
+        check_header_names(headers.iter().map(|(k, _)| *k))?;
         if record_size(key, payload, headers) > self.max_record_bytes {
             return Err(StorageError::RecordTooLarge);
         }

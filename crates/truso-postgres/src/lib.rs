@@ -69,7 +69,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use truso_storage::{
     BoxFuture, CommandSink, CommandSource, JournalRead, OutputSource, OwnerMap, Storage,
-    StorageError,
+    StorageError, check_agent_type,
 };
 
 pub use config::PostgresConfig;
@@ -280,7 +280,10 @@ impl Storage for PostgresStorage {
         agent_type: &'a str,
         partitions: i32,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(ensure(&self.db, agent_type, partitions))
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            ensure(&self.db, agent_type, partitions).await
+        })
     }
 
     fn partition_count<'a>(

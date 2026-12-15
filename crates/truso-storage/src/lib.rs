@@ -9,11 +9,13 @@
 pub mod conformance;
 mod error;
 pub mod headers;
+mod names;
 mod partitioner;
 mod records;
 mod traits;
 
 pub use error::StorageError;
+pub use names::{check_agent_id, check_agent_type, check_header_names};
 
 /// The name of agent type `agent_type`'s commands store,
 /// `truso.<agent_type>.commands`, on every backend.

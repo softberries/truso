@@ -78,7 +78,7 @@ macro_rules! conformance_tests {
             consumed_commands_are_still_readable,
             timestamp_is_stable_across_redelivery,
             hostile_names_round_trip,
-            agent_id_with_nul_is_delivered_or_dead_lettered_and_its_partition_goes_on,
+            nul_in_an_agent_id_header_name_or_agent_type_is_refused,
             send_to_an_unknown_agent_type_reaches_no_known_agent_type,
             long_partitions_read_back_whole_and_in_order,
             reads_end_promptly_when_empty_or_after_an_aborted_tail,
@@ -1689,14 +1689,15 @@ pub async fn hostile_names_round_trip(make: StorageFactory, name: String) {
     assert_eq!(dead[0].headers[..want_headers.len()], want_headers[..]);
 }
 
-/// A send keyed by an agent id holding U+0000 succeeds. The command is
-/// then either delivered as sent, and a journal record and an output of
-/// that agent commit, or yielded as dead with [`DeadReason::BadKey`] and
-/// its key as sent, and dead-letters. Either way the unit of work commits,
-/// `read_commands` agrees with the delivery, and the next command of the
-/// partition is delivered and committed after it: one such send cannot
-/// stop the partition.
-pub async fn agent_id_with_nul_is_delivered_or_dead_lettered_and_its_partition_goes_on(
+/// U+0000 (NUL) is refused on every backend: a send keyed by an agent id
+/// holding it ([`CommandSink::send`] and
+/// [`CommandSink::send_to_partition`]), and a send with a header name
+/// holding it (also [`CommandSink::send_raw`]), fail with
+/// [`StorageError::Config`] and store nothing; [`Storage::ensure`] of an
+/// agent type holding it fails with [`StorageError::Config`]. The next
+/// valid command of the partition is delivered and committed after the
+/// refusals: they cannot stop the partition.
+pub async fn nul_in_an_agent_id_header_name_or_agent_type_is_refused(
     make: StorageFactory,
     name: String,
 ) {
@@ -1705,53 +1706,42 @@ pub async fn agent_id_with_nul_is_delivered_or_dead_lettered_and_its_partition_g
     let source = joined(storage.as_ref(), &name, 1).await;
     let w = source.open_partition(0).await.unwrap();
     let sink = storage.command_sink(&name).unwrap();
-    let (_, nul_at) = sink
-        .send(NUL_ID, b"nul", &[])
-        .await
-        .expect("send keyed by an id holding NUL");
-    let (_, next_at) = sink.send(AGENT, b"next", &[]).await.unwrap();
-
-    w.begin().unwrap();
-    let delivered = match next_event(source.as_ref()).await {
-        ConsumerEvent::Command(c) => {
-            assert_eq!((c.offset, c.agent_id.as_str()), (nul_at, NUL_ID));
-            let mut journal = env(1);
-            journal.agent_id = NUL_ID.into();
-            w.append_journal(&journal).unwrap();
-            w.append_output(NUL_ID, &out(1, "json")).unwrap();
-            true
-        }
-        ConsumerEvent::Dead(d) => {
-            assert_eq!(d.reason, DeadReason::BadKey);
-            assert_eq!(d.offset, nul_at);
-            assert_eq!(d.key.as_deref(), Some(NUL_ID.as_bytes()));
-            w.append_dead(&d).unwrap();
-            false
-        }
-        other => panic!("expected the command keyed by an id holding NUL, got {other:?}"),
+    let refused = |what: &str, res: Result<(i32, i64), StorageError>| {
+        assert!(
+            matches!(res, Err(StorageError::Config(_))),
+            "{what}: expected a Config error, got {res:?}"
+        );
     };
-    w.commit(nul_at + 1)
-        .await
-        .expect("commit of the unit holding the NUL id");
+    refused("send", sink.send(NUL_ID, b"nul", &[]).await);
+    refused(
+        "send_to_partition",
+        sink.send_to_partition(0, NUL_ID, b"nul", &[]).await,
+    );
+    refused(
+        "send with a NUL header name",
+        sink.send(AGENT, b"nul", &[("x-\0-name", "v")]).await,
+    );
+    refused(
+        "send_raw with a NUL header name",
+        sink.send_raw(0, Some(AGENT.as_bytes()), b"nul", &[("x-\0", b"v")])
+            .await,
+    );
+    let nul_type = format!("{name}\0type");
+    let res = storage.ensure(&nul_type, 1).await;
+    assert!(
+        matches!(res, Err(StorageError::Config(_))),
+        "ensure of an agent type holding NUL: {res:?}"
+    );
 
+    let (_, next_at) = sink.send(AGENT, b"next", &[]).await.unwrap();
     let next = next_command(source.as_ref()).await;
     assert_eq!((next.offset, next.agent_id.as_str()), (next_at, AGENT));
-    commit_journal(w.as_ref(), [2], next_at + 1).await;
+    commit_journal(w.as_ref(), [1], next_at + 1).await;
 
     let reader = make().await.reader();
     let read = reader.read_commands(&name, 0).await.unwrap();
-    assert_eq!(read.len(), 2);
-    assert_eq!(read[0].is_ok(), delivered, "read_commands: {:?}", read[0]);
-    let dead = reader.read_dead(&name).await.unwrap();
-    assert_eq!(dead.len(), usize::from(!delivered));
-    let journal = reader.read_partition(&name, 0, 0).await.unwrap();
-    let ids: Vec<&str> = journal.iter().map(|(_, e)| e.agent_id.as_str()).collect();
-    let want: &[&str] = if delivered {
-        &[NUL_ID, AGENT]
-    } else {
-        &[AGENT]
-    };
-    assert_eq!(ids, want);
+    assert_eq!(read.len(), 1, "a refused send stored something: {read:?}");
+    assert!(reader.read_dead(&name).await.unwrap().is_empty());
     assert_eq!(
         reader.committed_offsets(&name, 1).await.unwrap(),
         [Some(next_at + 1)]

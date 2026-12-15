@@ -737,7 +737,9 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
     assert_history_clean(&storage, &name).await;
 }
 
-/// A command keyed by an agent id holding U+0000 does not stop the node:
+/// A command keyed by an id holding U+0000 does not stop the node. A send
+/// refuses such an agent id on every backend, so the record is stored with
+/// `send_raw` (as one stored before the refusal, or by a tool, would be):
 /// it is processed (Kafka) or dead-lettered as `bad_key` (PostgreSQL, whose
 /// `text` columns cannot hold the id), and the next command of its
 /// partition is processed after it.
@@ -752,7 +754,15 @@ async fn agent_id_with_nul_does_not_stop_the_node() {
         .map(|i| format!("a{i}"))
         .find(|id| partition_for(id, PARTITIONS) == p)
         .unwrap();
-    let (_, nul_at) = send_cmd(&producer, NUL_ID, &add(5)).await;
+    assert!(matches!(
+        producer.send(NUL_ID, b"{}", &[]).await,
+        Err(StorageError::Config(_))
+    ));
+    let payload = serde_json::to_vec(&add(5)).unwrap();
+    let (_, nul_at) = producer
+        .send_raw(p, Some(NUL_ID.as_bytes()), &payload, &[])
+        .await
+        .unwrap();
     let (_, good) = send_cmd(&producer, &good_id, &add(1)).await;
     assert!(good > nul_at);
 

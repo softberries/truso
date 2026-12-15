@@ -62,7 +62,7 @@ use truso_core::{Envelope, OutputRecord};
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
     JournalRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter, Storage,
-    StorageError,
+    StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
@@ -107,13 +107,15 @@ impl Storage for KafkaStorage {
     /// Creates or verifies the agent type's topics ([`crate::ensure_topics`])
     /// and the cluster topic [`crate::CLUSTER_TOPIC`], so a node
     /// fails at startup if the owner map cannot be created or is
-    /// misconfigured.
+    /// misconfigured. An agent type name holding U+0000 is refused with
+    /// [`StorageError::Config`] first ([`truso_storage::check_agent_type`]).
     fn ensure<'a>(
         &'a self,
         agent_type: &'a str,
         partitions: i32,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
+            check_agent_type(agent_type)?;
             ensure_topics(&self.cfg, agent_type, partitions).await?;
             ensure_cluster_topic(&self.cfg).await
         })

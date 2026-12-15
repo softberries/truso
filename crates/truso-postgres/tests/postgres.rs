@@ -447,16 +447,23 @@ async fn send_to_an_unknown_agent_type_is_a_config_error() {
     assert_eq!(stored, 0);
 }
 
-/// `text` cannot hold U+0000: a header name or agent type holding it is
-/// refused as [`StorageError::Config`] (no retry can store it), and
-/// nothing is stored. A key holding it is stored (`bytea`) and read back as
-/// dead (the conformance suite).
+/// `text` cannot hold U+0000: an agent id, header name or agent type
+/// holding it is refused as [`StorageError::Config`] (the rule every
+/// backend applies, `truso_storage::check_*`; on PostgreSQL the agent type
+/// in `partition_count` and a sink's send as SQLSTATE `22021`), and nothing
+/// is stored. A raw key holding it (`send_raw`, not an agent id) is stored
+/// (`bytea`) and read back as dead with reason `bad_key`: the defence for
+/// such rows already stored.
 #[tokio::test]
-async fn nul_in_a_header_name_or_agent_type_is_a_config_error() {
+async fn nul_in_an_agent_id_header_name_or_agent_type_is_a_config_error() {
     let s = storage().await;
     let name = pg().await.unique_name("nul_names");
     s.ensure(&name, 1).await.unwrap();
     let sink = s.command_sink(&name).unwrap();
+    let res = sink.send("nul\0id", b"x", &[]).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let res = sink.send_to_partition(0, "nul\0id", b"x", &[]).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
     let res = sink.send("a", b"x", &[("x-\0-name", "v")]).await;
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
     let res = sink.send_raw(0, Some(b"a"), b"x", &[("x-\0", b"v")]).await;
@@ -476,6 +483,14 @@ async fn nul_in_a_header_name_or_agent_type_is_a_config_error() {
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
     // The same sink still sends.
     assert_eq!(sink.send("a", b"x", &[]).await.unwrap(), (0, 0));
+
+    // A raw key holding NUL is stored, and read back as dead.
+    let (_, at) = sink.send_raw(0, Some(b"nul\0id"), b"x", &[]).await.unwrap();
+    let read = s.reader().read_commands(&name, 0).await.unwrap();
+    assert_eq!(read.len(), 2);
+    let dead = read[1].as_ref().unwrap_err();
+    assert_eq!((dead.reason, dead.offset), (DeadReason::BadKey, at));
+    assert_eq!(dead.key.as_deref(), Some(&b"nul\0id"[..]));
 }
 
 /// An agent type name holding a quote, a semicolon, `%`, `_`, a colon and
