@@ -1,6 +1,6 @@
 //! `truso-load`: a load generator for a counter agent type.
 //!
-//! `truso-load <name> --agents N --commands M --rate R [--bootstrap host:port]`
+//! `truso-load <name> --agents N --commands M --rate R`
 //! sends `M` `Add { amount: 1 }` commands to the counter agent type `<name>`,
 //! spread round-robin over agents `load-0..N`, at `R` commands per second
 //! (`0`: as fast as the producer accepts them), and follows the outputs
@@ -14,8 +14,13 @@
 //!   concurrently, so the k-th output need not be the k-th command's; with
 //!   every amount 1 it marks the moment k of the agent's commands are done.
 //!
-//! The agent type's topics must exist (start the node first), and its
-//! outputs topic must be empty: use a fresh `<name>` for every run.
+//! The storage is chosen as a node's is (`truso_backends::from_env`):
+//! `TRUSO_STORAGE` (`kafka`, the default, reached through
+//! `TRUSO_KAFKA_BOOTSTRAP`; or `postgres`, through `TRUSO_POSTGRES_URL` and
+//! `TRUSO_POSTGRES_SCHEMA`).
+//!
+//! The agent type must be set up (start the node first), and it must have
+//! no outputs yet: use a fresh `<name>` for every run.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,9 +31,9 @@ use clap::Parser;
 use counter::Cmd;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use truso_kafka::{CommandProducer, KafkaConfig, OutputTail, partition_count};
+use truso_storage::CommandSink;
 
-/// Most sends awaiting their delivery report at once.
+/// Most sends awaiting their acknowledgement at once.
 const IN_FLIGHT: usize = 1_000;
 /// Longest wait for the next output before giving up.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -37,7 +42,7 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Parser)]
 #[command(name = "truso-load")]
 struct Args {
-    /// Agent type name: topics `truso.<name>.*`.
+    /// Agent type name.
     name: String,
     /// Number of agents the commands are spread over.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -48,23 +53,20 @@ struct Args {
     /// Commands per second; 0 sends as fast as possible.
     #[arg(long)]
     rate: u64,
-    /// Kafka bootstrap servers, `host:port[,host:port...]`.
-    #[arg(long, env = "TRUSO_KAFKA_BOOTSTRAP", value_name = "HOST:PORT")]
-    bootstrap: String,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let cfg = KafkaConfig {
-        bootstrap_servers: args.bootstrap.clone(),
-        overrides: Vec::new(),
-    };
-    partition_count(&cfg, &args.name)
+    let storage = truso_backends::from_env()
+        .await
+        .context("cannot open the storage")?;
+    storage
+        .partition_count(&args.name)
         .await
         .with_context(|| format!("agent type {} (start the node first)", args.name))?;
-    let mut tail = OutputTail::new(&cfg, &args.name).await?;
-    let producer = Arc::new(CommandProducer::new(&cfg, &args.name)?);
+    let mut tail = storage.outputs(&args.name).await?;
+    let sink = storage.command_sink(&args.name)?;
 
     // Send times of each agent's commands, in send order.
     let sent_at: SendTimes = Arc::default();
@@ -74,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
         args.agents,
         args.rate,
         started,
-        producer,
+        sink,
         Arc::clone(&sent_at),
     ));
 
@@ -142,7 +144,7 @@ async fn send_all(
     agents: u64,
     rate: u64,
     started: Instant,
-    producer: Arc<CommandProducer>,
+    sink: Arc<dyn CommandSink>,
     sent_at: SendTimes,
 ) -> anyhow::Result<()> {
     let payload: Arc<[u8]> = serde_json::to_vec(&Cmd::Add { amount: 1 })?.into();
@@ -161,9 +163,9 @@ async fn send_all(
             .entry(agent.clone())
             .or_default()
             .push(Instant::now());
-        let (producer, payload) = (Arc::clone(&producer), Arc::clone(&payload));
+        let (sink, payload) = (Arc::clone(&sink), Arc::clone(&payload));
         sends.spawn(async move {
-            let sent = producer.send(&agent, &payload, &[]).await;
+            let sent = sink.send(&agent, &payload, &[]).await;
             drop(slot);
             sent
         });

@@ -4112,8 +4112,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "truso-kafka",
+ "truso-backends",
  "truso-state",
+ "truso-storage",
 ]
 
 [[package]]
