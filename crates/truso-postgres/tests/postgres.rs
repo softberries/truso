@@ -449,9 +449,8 @@ async fn send_to_an_unknown_agent_type_is_a_config_error() {
 
 /// `text` cannot hold U+0000: an agent id, header name or agent type
 /// holding it is refused as [`StorageError::Config`] (the rule every
-/// backend applies, `truso_storage::check_*`; on PostgreSQL the agent type
-/// in `partition_count` and a sink's send as SQLSTATE `22021`), and nothing
-/// is stored. A raw key holding it (`send_raw`, not an agent id) is stored
+/// backend applies, `truso_storage::check_*`, before any statement), and
+/// nothing is stored. A raw key holding it (`send_raw`, not an agent id) is stored
 /// (`bytea`) and read back as dead with reason `bad_key`: the defence for
 /// such rows already stored.
 #[tokio::test]
@@ -475,11 +474,7 @@ async fn nul_in_an_agent_id_header_name_or_agent_type_is_a_config_error() {
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
     let res = s.partition_count(&nul_type).await;
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
-    let res = s
-        .command_sink(&nul_type)
-        .unwrap()
-        .send("a", b"x", &[])
-        .await;
+    let res = s.command_sink(&nul_type).map(|_| ());
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
     // The same sink still sends.
     assert_eq!(sink.send("a", b"x", &[]).await.unwrap(), (0, 0));

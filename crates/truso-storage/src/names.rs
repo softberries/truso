@@ -5,8 +5,8 @@
 //! commands, every backend refuses U+0000 in them with
 //! [`StorageError::Config`]: a [`crate::CommandSink`] in an agent id
 //! ([`crate::CommandSink::send`], [`crate::CommandSink::send_to_partition`])
-//! and in a header name (every send), and [`crate::Storage::ensure`] in an
-//! agent type name. Keys of [`crate::CommandSink::send_raw`] are bytes, not
+//! and in a header name (every send), and every [`crate::Storage`] method
+//! that takes an agent type name and returns a `Result` in that name. Keys of [`crate::CommandSink::send_raw`] are bytes, not
 //! agent ids, and are not checked: a record whose key holds U+0000 may be
 //! stored, and how it is delivered is the backend's.
 
@@ -39,8 +39,11 @@ pub fn check_header_names<'a>(
         .try_for_each(|name| no_nul("header name", name))
 }
 
-/// Checks an agent type name given to [`crate::Storage::ensure`]: fails
-/// with [`StorageError::Config`] if it holds U+0000.
+/// Checks an agent type name given to a [`crate::Storage`] method
+/// ([`crate::Storage::ensure`], [`crate::Storage::partition_count`],
+/// [`crate::Storage::commands`], [`crate::Storage::command_sink`],
+/// [`crate::Storage::outputs`]): fails with [`StorageError::Config`] if it
+/// holds U+0000.
 pub fn check_agent_type(agent_type: &str) -> Result<(), StorageError> {
     no_nul("agent type name", agent_type)
 }

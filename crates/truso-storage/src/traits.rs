@@ -26,6 +26,16 @@
 //!   remove them, and [`JournalRead::read_commands`] returns every command
 //!   ever sent to the partition. On Kafka, only those still within the
 //!   commands topic's retention (the broker's, 7 days by default).
+//! - *U+0000 (NUL)* is refused in names on every backend, because
+//!   PostgreSQL's `text` cannot hold it. An agent type name holding it is
+//!   refused by every [`Storage`] method that takes one and returns a
+//!   `Result` ([`crate::check_agent_type`]); an agent id holding it by
+//!   [`CommandSink::send`] and [`CommandSink::send_to_partition`]
+//!   ([`crate::check_agent_id`]); a header name holding it by every send,
+//!   [`CommandSink::send_raw`] included ([`crate::check_header_names`]).
+//!   Each refusal is [`StorageError::Config`], made before anything is
+//!   stored or any connection is used. Keys of [`CommandSink::send_raw`]
+//!   are bytes and are not checked.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -59,7 +69,9 @@ pub trait Storage: Send + Sync + 'static {
     ///
     /// Fails with [`StorageError::LayoutMismatch`] if what exists differs from
     /// what would be created (for example in its partition count), and with
-    /// [`StorageError::Config`] if `partitions` is not positive.
+    /// [`StorageError::Config`] if `partitions` is not positive or if
+    /// `agent_type` holds U+0000 ([`crate::check_agent_type`], checked
+    /// before anything is created).
     fn ensure<'a>(
         &'a self,
         agent_type: &'a str,
@@ -67,7 +79,8 @@ pub trait Storage: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 
     /// The partition count of an agent type [`Storage::ensure`] has set up.
-    /// Fails with [`StorageError::Config`] if it has not been set up.
+    /// Fails with [`StorageError::Config`] if it has not been set up, or if
+    /// `agent_type` holds U+0000 ([`crate::check_agent_type`]).
     fn partition_count<'a>(
         &'a self,
         agent_type: &'a str,
@@ -88,12 +101,17 @@ pub trait Storage: Send + Sync + 'static {
     /// position are delivered again after a reassignment or restart, so
     /// delivery is at least once; a commit makes the effect of a command
     /// exactly once. [`CommandSource`] states when the position is read.
+    ///
+    /// Fails with [`StorageError::Config`] if `agent_type` holds U+0000
+    /// ([`crate::check_agent_type`]), before joining.
     fn commands<'a>(
         &'a self,
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>>;
 
-    /// A sender of the agent type's commands.
+    /// A sender of the agent type's commands. Fails with
+    /// [`StorageError::Config`] if `agent_type` holds U+0000
+    /// ([`crate::check_agent_type`]).
     fn command_sink(&self, agent_type: &str) -> Result<Arc<dyn CommandSink>, StorageError>;
 
     /// A reader of committed records, of any agent type.
@@ -106,7 +124,8 @@ pub trait Storage: Send + Sync + 'static {
     /// the first. Joins nothing and records no position: every source
     /// returned starts from the first output again.
     ///
-    /// Fails with [`StorageError::Config`] if the agent type has not been set up.
+    /// Fails with [`StorageError::Config`] if the agent type has not been
+    /// set up, or if `agent_type` holds U+0000 ([`crate::check_agent_type`]).
     fn outputs<'a>(
         &'a self,
         agent_type: &'a str,
@@ -271,6 +290,11 @@ pub trait CommandSink: Send + Sync {
     /// partition [`crate::partition_for`] of the key, and returns that
     /// partition and the command's offset. Commands sent one after another
     /// to the same partition keep their order.
+    ///
+    /// Fails with [`StorageError::Config`], and stores nothing, if
+    /// `agent_id` ([`crate::check_agent_id`]) or a header name
+    /// ([`crate::check_header_names`]) holds U+0000. Header values are not
+    /// checked.
     fn send<'a>(
         &'a self,
         agent_id: &'a str,
@@ -281,6 +305,10 @@ pub trait CommandSink: Send + Sync {
     /// Like [`CommandSink::send`], but to `partition` whatever the key maps
     /// to. For records that must land where an agent's journal already is,
     /// such as an LLM result sent to the partition of its intent.
+    ///
+    /// Refuses U+0000 as [`CommandSink::send`] does: in `agent_id` or a
+    /// header name it fails with [`StorageError::Config`] and stores
+    /// nothing.
     fn send_to_partition<'a>(
         &'a self,
         partition: i32,
@@ -293,6 +321,12 @@ pub trait CommandSink: Send + Sync {
     /// `None`, and header values as raw bytes. For tools and tests that need
     /// records the runtime cannot decode as commands, such as a record with
     /// no key or with a key that is not UTF-8.
+    ///
+    /// Fails with [`StorageError::Config`], and stores nothing, if a header
+    /// name holds U+0000 ([`crate::check_header_names`]). The key is not
+    /// checked: a key holding U+0000 may be stored, and how such a record
+    /// is delivered is the backend's (PostgreSQL dead-letters it as
+    /// [`crate::DeadReason::BadKey`]).
     fn send_raw<'a>(
         &'a self,
         partition: i32,

@@ -290,7 +290,10 @@ impl Storage for PostgresStorage {
         &'a self,
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<i32, StorageError>> {
-        Box::pin(partition_count(&self.db.pool, &self.db.stmts, agent_type))
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            partition_count(&self.db.pool, &self.db.stmts, agent_type).await
+        })
     }
 
     /// Joins as a new member (a row of `members` with a random id, kept
@@ -314,6 +317,7 @@ impl Storage for PostgresStorage {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
         Box::pin(async move {
+            check_agent_type(agent_type)?;
             let partitions = partition_count(&self.db.pool, &self.db.stmts, agent_type).await?;
             let source = PgCommandSource::new(Arc::clone(&self.db), agent_type, partitions).await?;
             Ok(Box::new(source) as Box<dyn CommandSource>)
@@ -323,6 +327,7 @@ impl Storage for PostgresStorage {
     /// Reads nothing until the first send; a send to an agent type not set
     /// up fails with [`StorageError::Config`].
     fn command_sink(&self, agent_type: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
+        check_agent_type(agent_type)?;
         Ok(Arc::new(PgCommandSink::new(
             Arc::clone(&self.db),
             agent_type,
@@ -346,6 +351,7 @@ impl Storage for PostgresStorage {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
         Box::pin(async move {
+            check_agent_type(agent_type)?;
             let partitions = partition_count(&self.db.pool, &self.db.stmts, agent_type).await?;
             let source = PgOutputSource::new(Arc::clone(&self.db), agent_type, partitions).await?;
             Ok(Box::new(source) as Box<dyn OutputSource>)

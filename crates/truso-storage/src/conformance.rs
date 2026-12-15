@@ -1693,8 +1693,10 @@ pub async fn hostile_names_round_trip(make: StorageFactory, name: String) {
 /// holding it ([`CommandSink::send`] and
 /// [`CommandSink::send_to_partition`]), and a send with a header name
 /// holding it (also [`CommandSink::send_raw`]), fail with
-/// [`StorageError::Config`] and store nothing; [`Storage::ensure`] of an
-/// agent type holding it fails with [`StorageError::Config`]. The next
+/// [`StorageError::Config`] and store nothing; [`Storage::ensure`],
+/// [`Storage::partition_count`], [`Storage::commands`],
+/// [`Storage::command_sink`] and [`Storage::outputs`] of an agent type
+/// holding it fail with [`StorageError::Config`]. The next
 /// valid command of the partition is delivered and committed after the
 /// refusals: they cannot stop the partition.
 pub async fn nul_in_an_agent_id_header_name_or_agent_type_is_refused(
@@ -1727,11 +1729,20 @@ pub async fn nul_in_an_agent_id_header_name_or_agent_type_is_refused(
             .await,
     );
     let nul_type = format!("{name}\0type");
-    let res = storage.ensure(&nul_type, 1).await;
-    assert!(
-        matches!(res, Err(StorageError::Config(_))),
-        "ensure of an agent type holding NUL: {res:?}"
+    let type_refused = |what: &str, res: Result<(), StorageError>| {
+        assert!(
+            matches!(res, Err(StorageError::Config(_))),
+            "{what} of an agent type holding NUL: expected a Config error, got {res:?}"
+        );
+    };
+    type_refused("ensure", storage.ensure(&nul_type, 1).await);
+    type_refused(
+        "partition_count",
+        storage.partition_count(&nul_type).await.map(|_| ()),
     );
+    type_refused("commands", storage.commands(&nul_type).await.map(|_| ()));
+    type_refused("command_sink", storage.command_sink(&nul_type).map(|_| ()));
+    type_refused("outputs", storage.outputs(&nul_type).await.map(|_| ()));
 
     let (_, next_at) = sink.send(AGENT, b"next", &[]).await.unwrap();
     let next = next_command(source.as_ref()).await;

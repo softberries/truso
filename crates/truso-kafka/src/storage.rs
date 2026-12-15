@@ -125,7 +125,10 @@ impl Storage for KafkaStorage {
         &'a self,
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<i32, StorageError>> {
-        Box::pin(partition_count(&self.cfg, agent_type))
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            partition_count(&self.cfg, agent_type).await
+        })
     }
 
     fn commands<'a>(
@@ -133,6 +136,7 @@ impl Storage for KafkaStorage {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
         Box::pin(async move {
+            check_agent_type(agent_type)?;
             let consumer = CommandConsumer::new(&self.cfg, agent_type)?;
             Ok(Box::new(KafkaCommandSource {
                 cfg: self.cfg.clone(),
@@ -143,6 +147,7 @@ impl Storage for KafkaStorage {
     }
 
     fn command_sink(&self, agent_type: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
+        check_agent_type(agent_type)?;
         Ok(Arc::new(CommandProducer::new(&self.cfg, agent_type)?))
     }
 
@@ -161,6 +166,7 @@ impl Storage for KafkaStorage {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
         Box::pin(async move {
+            check_agent_type(agent_type)?;
             let tail = OutputTail::new(&self.cfg, agent_type).await?;
             Ok(Box::new(tail) as Box<dyn OutputSource>)
         })
