@@ -17,10 +17,12 @@ use common::{
 };
 use counter::Cmd;
 use counter_values::last_values;
+use takeover::takeover_bound;
 use truso_testkit::{Backend, CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
 mod counter_values;
+mod takeover;
 
 const AGENTS: usize = 20;
 const PARTITIONS: i32 = 4;
@@ -46,11 +48,6 @@ const HELD_TXN_TIMEOUT_MS: &str = "600000";
 /// Liveness timeout of the nodes: a stopped node keeps its partitions until
 /// it expires. 6 s is the Kafka broker's default minimum session timeout.
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
-/// PostgreSQL: how long, beyond [`LIVENESS_TIMEOUT`] after node A is
-/// stopped, node B may take to commit on the partition A held: the cluster
-/// test's takeover bound (`TAKEOVER_BOUND` in `cluster.rs`, 5 s), which also
-/// covers B's start here.
-const TAKEOVER_BOUND: Duration = Duration::from_secs(5);
 /// How long the resumed node may take to report its fenced commit.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
 /// How often a node's log is read while waiting for a line.
@@ -298,7 +295,10 @@ async fn paused_owner_is_fenced_after_takeover() {
     if postgres {
         // Review focus 1: A, stopped at the fail point, holds nothing that
         // delays B's open or commits beyond the liveness timeout.
-        let bound = LIVENESS_TIMEOUT + TAKEOVER_BOUND;
+        // Beyond the liveness timeout, node B may take the cluster test's
+        // takeover bound (5 s, or TRUSO_TAKEOVER_BOUND_MS) to commit on the
+        // partition A held; it also covers B's start here.
+        let bound = LIVENESS_TIMEOUT + takeover_bound();
         let took = *first_commit
             .get(&held)
             .unwrap_or_else(|| panic!("node B never committed on partition {held}"));

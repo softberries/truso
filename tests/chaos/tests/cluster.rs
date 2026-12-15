@@ -34,6 +34,7 @@ use common::{
 use counter::{Cmd, Output};
 use counter_values::last_values;
 use rng::Rng;
+use takeover::takeover_bound;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use truso_storage::{Storage, partition_for};
@@ -42,6 +43,7 @@ use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 mod common;
 mod counter_values;
 mod rng;
+mod takeover;
 
 /// Partitions of both agent types' topics.
 const PARTITIONS: i32 = 24;
@@ -57,12 +59,6 @@ const KILLS: usize = 6;
 /// node keeps its partitions until it expires. 6 s is the broker's default
 /// minimum.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(6);
-/// How long, beyond the session timeout, a partition may take to answer a
-/// probe sent at a kill: the next whole second above twice the worst value
-/// measured (2.16 s over four full runs on one machine, see
-/// `docs/notes/m1.md`). `TRUSO_TAKEOVER_BOUND_MS` replaces it, for machines
-/// it was not measured on.
-const TAKEOVER_BOUND: Duration = Duration::from_secs(5);
 /// Store used unless `TRUSO_STORE` names another (decision 027).
 const DEFAULT_STORE: &str = "redb";
 /// The stream lasts this long per kill, so that each kill, the takeover after
@@ -256,9 +252,9 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let started = Instant::now();
     let agents = env_usize("TRUSO_CHAOS_AGENTS", AGENTS);
     let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
-    let takeover_bound = std::env::var("TRUSO_TAKEOVER_BOUND_MS").map_or(TAKEOVER_BOUND, |_| {
-        Duration::from_millis(env_usize("TRUSO_TAKEOVER_BOUND_MS", 0) as u64)
-    });
+    // How long, beyond the session timeout, a partition may take to answer a
+    // probe sent at a kill.
+    let takeover_bound = takeover_bound();
     let total = agents * COMMANDS_PER_AGENT;
     let store = store(DEFAULT_STORE);
     let mut rng = Rng::new("three_nodes_ten_thousand_agents_survive_kills");
