@@ -1262,6 +1262,83 @@ async fn commit_stalled_on_a_lock_fails_as_a_statement_not_a_lost_session() {
     assert_eq!(w.commit(1).await.unwrap().journal_offsets, [0]);
 }
 
+/// Every pooled connection commits with `synchronous_commit = on`
+/// whatever the role's or database's default: a commit acknowledged to the
+/// runner is durable on the server (not lost in a server crash). Seen from
+/// inside the backend's own sessions by a trigger on its sends, for a role
+/// whose default is `off`.
+#[tokio::test]
+async fn statements_commit_synchronously_whatever_the_role_default() {
+    let pg = pg().await;
+    let role = pg.unique_name("async_role");
+    let name = pg.unique_name("sync_commit");
+    let seen = format!("{name}_seen");
+    let db = admin().await;
+    // The schema and tables exist before the trigger is put on them.
+    storage().await.ensure(&name, 1).await.unwrap();
+    // The trigger runs in the session of the statement that fires it: it
+    // records that session's `synchronous_commit`, for this agent type's
+    // sends only (other tests share the table).
+    for stmt in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'sc' SUPERUSER"),
+        format!("ALTER ROLE {role} SET synchronous_commit = off"),
+        format!("CREATE TABLE public.{seen} (setting text NOT NULL)"),
+        format!(
+            "CREATE FUNCTION public.{seen}_fn() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN INSERT INTO public.{seen} VALUES (current_setting('synchronous_commit')); \
+             RETURN NEW; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER {seen}_tr AFTER INSERT ON truso.commands FOR EACH ROW \
+             WHEN (NEW.agent_type = '{name}') EXECUTE FUNCTION public.{seen}_fn()"
+        ),
+    ] {
+        sqlx::raw_sql(AssertSqlSafe(stmt))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let url = format!(
+        "postgres://{role}:sc@127.0.0.1:{}/postgres",
+        url_port(pg.url())
+    );
+    // The role's own sessions default to `off`.
+    let mut plain = PgConnection::connect(&url).await.unwrap();
+    let setting: String = sqlx::query_scalar("SELECT current_setting('synchronous_commit')")
+        .fetch_one(&mut plain)
+        .await
+        .unwrap();
+    assert_eq!(setting, "off");
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        ..PostgresConfig::new(url)
+    })
+    .await
+    .unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    for i in 0..4 {
+        sink.send("a", format!("{i}").as_bytes(), &[])
+            .await
+            .unwrap();
+    }
+    let settings: Vec<String> =
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT setting FROM public.{seen}")))
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(settings, ["on"; 4]);
+    for stmt in [
+        format!("DROP TRIGGER {seen}_tr ON truso.commands"),
+        format!("DROP FUNCTION public.{seen}_fn()"),
+        format!("DROP TABLE public.{seen}"),
+    ] {
+        sqlx::raw_sql(AssertSqlSafe(stmt))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+}
+
 /// Statements run at READ COMMITTED whatever the role's or database's
 /// default isolation. A send that waits on its partition's counter row
 /// while another transaction updates that row and commits goes on with the

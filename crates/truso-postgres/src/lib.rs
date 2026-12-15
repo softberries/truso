@@ -15,7 +15,8 @@
 //!   lock, and stores the layout version (`layout`); a schema of another
 //!   version is a [`StorageError::LayoutMismatch`]. There is no migration.
 //! - Every other statement that locks or modifies a row runs alone in
-//!   autocommit mode, at READ COMMITTED (pinned per connection): no
+//!   autocommit mode, at READ COMMITTED, with `synchronous_commit = on`
+//!   (both pinned per connection, so a commit that returned is durable): no
 //!   client-held transaction exists that a paused node could keep open.
 //!   Every connection sets `transaction_timeout` to the liveness timeout,
 //!   so a client stopped in the middle of a statement (even between
@@ -141,8 +142,9 @@ impl PostgresStorage {
     /// one now to check the configuration.
     ///
     /// Each connection sets `application_name=truso`,
-    /// `default_transaction_isolation` to `read committed` (whatever the
-    /// database's or role's default), `statement_timeout` to the lower of
+    /// `default_transaction_isolation` to `read committed` and
+    /// `synchronous_commit` to `on` (whatever the database's or role's
+    /// default), `statement_timeout` to the lower of
     /// [`STATEMENT_TIMEOUT`] and nine tenths of `cfg.liveness_timeout`, and
     /// `transaction_timeout` to `cfg.liveness_timeout`: the server ends a
     /// session whose transaction, an implicit one of a single statement
@@ -232,6 +234,11 @@ fn pool_options(
         // after a lock wait; a database or role default of REPEATABLE READ
         // or SERIALIZABLE would fail concurrent statements with 40001.
         ("default_transaction_isolation", "read committed".to_owned()),
+        // A commit acknowledged to the runner must survive a server crash:
+        // its effects are handed off once it returns. A database or role
+        // default of `off` (or `local`) would acknowledge before the WAL
+        // is flushed.
+        ("synchronous_commit", "on".to_owned()),
     ]);
     let pool_options = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
