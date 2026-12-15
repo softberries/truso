@@ -5,7 +5,7 @@
 //! type appears in its public API. The record types and the error it uses
 //! are those of `truso-storage`.
 //!
-//! How PostgreSQL meets the contracts (so far):
+//! How PostgreSQL meets the contracts:
 //!
 //! - An agent type is a row of `agent_types` and, per partition, a writer
 //!   row (`partitions`) and a counter row (`command_heads`); its records
@@ -37,8 +37,13 @@
 //! - Membership is a row per command source, heartbeated by a background
 //!   task on the database clock; partitions are shared out round-robin over
 //!   the sorted live member ids, and a partition is gained by taking its
-//!   claim row (`claims`) in the heartbeat statement, only from no live
-//!   member. Membership is liveness only: two sources
+//!   claim row (`claims`) in the heartbeat statement, from no member that
+//!   looks alive in that statement's snapshot. A live member can look dead
+//!   there (its row missing or older than the liveness timeout in the
+//!   snapshot while it heartbeats concurrently, or re-creates its row after
+//!   a leave), so a claim can be taken from a live member. That heals by
+//!   itself: the member loses the partition at its next heartbeat, whose
+//!   claims no longer include it. Membership is liveness only: two sources
 //!   that briefly both believe they hold a partition cannot both commit,
 //!   since only the writer of the latest epoch can.
 //! - Command sources poll the assigned partitions' commands from per-

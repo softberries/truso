@@ -16,10 +16,15 @@
 //!   it has returned `Ok`. Readers never see a record that is not committed,
 //!   nor one whose unit of work was aborted or fenced. A committed record is
 //!   visible to every reader, of any storage instance, no later than its
-//!   commit returns; it may be visible slightly earlier.
+//!   commit returns; it may be visible slightly earlier. Kafka does not
+//!   fully meet this: its transaction markers are written after the commit
+//!   is acknowledged, so a reader can miss a record for a moment after
+//!   `commit` returned (see `truso-kafka`'s storage module and
+//!   `docs/open-questions.md`).
 //! - Commands are retained: consuming them (a commit past them) does not
 //!   remove them, and [`JournalRead::read_commands`] returns every command
-//!   ever sent to the partition.
+//!   ever sent to the partition. On Kafka, only those still within the
+//!   commands topic's retention (the broker's, 7 days by default).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -229,7 +234,8 @@ pub trait PartitionWriter: Send + Sync {
     ///
     /// The position stored is `next_offset` as given, also when it is lower
     /// than the previous one. What the commit wrote is visible to readers no
-    /// later than it returns `Ok`.
+    /// later than it returns `Ok` (on Kafka, possibly a moment later; see the
+    /// module documentation).
     ///
     /// Returns the offset of each journal record of the unit of work, in
     /// append order. Fails with [`StorageError::Fenced`] if a newer writer of
@@ -297,6 +303,11 @@ pub trait CommandSink: Send + Sync {
 
 /// Reads an agent type's records up to their current end, then stops. Every
 /// read returns committed records only, each partition in offset order.
+///
+/// Kafka's reader stops at the end of what is decided: on a partition
+/// another writer keeps committing to, [`JournalRead::read_partition`] may
+/// not end, and [`JournalRead::offsets`] may for a moment not include a
+/// record whose commit returned (`docs/open-questions.md`).
 pub trait JournalRead: Send + Sync {
     /// Reads the journal records of one partition from `from_offset` to the end.
     ///
@@ -322,7 +333,8 @@ pub trait JournalRead: Send + Sync {
     ) -> BoxFuture<'a, Result<(i64, i64), StorageError>>;
 
     /// Every record of one commands partition, from the first: every command
-    /// ever sent to it, consumed or not. A record [`CommandSource::next`]
+    /// ever sent to it, consumed or not (on Kafka, every one still within the
+    /// topic's retention). A record [`CommandSource::next`]
     /// would yield as [`ConsumerEvent::Dead`] is an `Err` with its reason.
     fn read_commands<'a>(
         &'a self,

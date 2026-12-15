@@ -15,7 +15,9 @@
 //! target of `ids[p mod n]`. A partition held and no longer the target is
 //! revoked at once, and its claim freed by the next heartbeat. A partition
 //! in the target and not held is wanted: the next heartbeat claims it if no
-//! live member holds its claim. Taking a claim is atomic in that statement,
+//! member that looks alive in that statement's snapshot holds its claim (a
+//! live member can look dead there; see `HEARTBEAT` in [`crate::schema`]).
+//! Taking a claim is atomic in that statement,
 //! so two members never both gain a partition from one free claim. The
 //! member holds exactly the partitions whose claims the heartbeat returned:
 //! one it believed held and no longer has a claim on is revoked.

@@ -7,7 +7,6 @@
 //! bound parameter.
 
 use std::sync::Arc;
-
 use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, PgPool, Row};
@@ -380,10 +379,17 @@ const JOIN: &str = "INSERT INTO {s}.members (agent_type, member_id, heartbeat_at
 ///   row is changed twice in the statement) and are free: unclaimed, or
 ///   claimed by a member dead for the liveness timeout or without a row.
 ///   The claim rows are locked with `SKIP LOCKED`, and a locked row is
-///   checked again in its newest version (READ COMMITTED): a claim another
-///   member took after this statement's snapshot is never taken over, and
-///   a row being claimed by another statement right now is skipped. Each
-///   claim row has one holder at a time.
+///   checked again in its newest version (READ COMMITTED): the holder
+///   compared is the current one, and a row being claimed by another
+///   statement right now is skipped. Each claim row has one holder at a
+///   time. The holder's
+///   liveness, however, is read from the `members` rows of this
+///   statement's snapshot, which are not locked or checked again: a
+///   member whose heartbeat commits concurrently, or that re-creates its
+///   row after a leave, can look dead here, and its claim can be taken
+///   while it is alive. It loses the partition at its next heartbeat (the
+///   claim is no longer among `mine`), and the writer row's epoch keeps
+///   the two from both committing meanwhile.
 ///
 /// Returns one row: `stale`, whether the member's row was missing or its
 /// last heartbeat older than the liveness timeout (the others may have
