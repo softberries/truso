@@ -79,7 +79,7 @@ macro_rules! conformance_tests {
             timestamp_is_stable_across_redelivery,
             hostile_names_round_trip,
             agent_id_with_nul_is_delivered_or_dead_lettered_and_its_partition_goes_on,
-            send_to_an_unknown_agent_type_is_a_config_error,
+            send_to_an_unknown_agent_type_reaches_no_known_agent_type,
             long_partitions_read_back_whole_and_in_order,
             reads_end_promptly_when_empty_or_after_an_aborted_tail,
         );
@@ -1758,10 +1758,15 @@ pub async fn agent_id_with_nul_is_delivered_or_dead_lettered_and_its_partition_g
     );
 }
 
-/// A command sink of, or a send to, an agent type never set up may fail
-/// with [`StorageError::Config`]; whatever it does, nothing is delivered to
-/// an agent type that is set up.
-pub async fn send_to_an_unknown_agent_type_is_a_config_error(make: StorageFactory, name: String) {
+/// A command sink of, or a send to, an agent type never set up may
+/// succeed or fail (PostgreSQL fails with [`StorageError::Config`]; Kafka
+/// may create the topic); whatever it does, nothing is delivered to, or
+/// stored for, an agent type that is set up. The outcome of the send is
+/// not asserted.
+pub async fn send_to_an_unknown_agent_type_reaches_no_known_agent_type(
+    make: StorageFactory,
+    name: String,
+) {
     let storage = make().await;
     let source = joined(storage.as_ref(), &name, 1).await;
     let _w = source.open_partition(0).await.unwrap();

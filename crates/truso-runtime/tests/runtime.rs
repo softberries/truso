@@ -22,7 +22,8 @@ use truso_effects::{
 use truso_kafka::TopicSet;
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_storage::{
-    CommandSink, DeadReason, DeadRecord, Storage, StorageError, headers, partition_for,
+    CommandSink, DeadReason, DeadRecord, Storage, StorageError, commands_store, headers,
+    partition_for,
 };
 use truso_testkit::{Backend, CommandClient, JournalChecker, StorageFixture, skip_unless};
 
@@ -719,16 +720,57 @@ async fn keyless_record_is_dead_lettered_and_node_continues() {
     assert_eq!(dead[0].reason, DeadReason::NoKey);
     assert_eq!((dead[0].partition, dead[0].offset), (p, keyless));
     assert_eq!(dead[0].key, None);
-    // The dead-source header's value is the backend's own spelling of the
-    // record's place; on Kafka, `<commands topic>:<partition>:<offset>`.
-    if fixture().await.backend() == Backend::Kafka {
-        let source = format!("{}:{p}:{keyless}", TopicSet::new(&name).commands);
-        assert_eq!(
-            header(&dead[0], headers::DEAD_SOURCE),
-            Some(source.as_str())
-        );
-    }
+    // `<commands store>:<partition>:<offset>`, the store named
+    // `truso.<name>.commands` on every backend.
+    let source = format!("{}:{p}:{keyless}", commands_store(&name));
+    assert_eq!(
+        header(&dead[0], headers::DEAD_SOURCE),
+        Some(source.as_str())
+    );
     assert_eq!(header(&dead[0], headers::DEAD_REASON), Some("no_key"));
+    let committed = storage
+        .reader()
+        .committed_offsets(&name, PARTITIONS)
+        .await
+        .unwrap();
+    assert_eq!(committed[p as usize], Some(good + 1));
+    assert_history_clean(&storage, &name).await;
+}
+
+/// A command keyed by an agent id holding U+0000 does not stop the node:
+/// it is processed (Kafka) or dead-lettered as `bad_key` (PostgreSQL, whose
+/// `text` columns cannot hold the id), and the next command of its
+/// partition is processed after it.
+#[tokio::test]
+async fn agent_id_with_nul_does_not_stop_the_node() {
+    const NUL_ID: &str = "nul\0id";
+    let (storage, name, client) = setup("dead-nul").await;
+    let node = start(node_storage(), &name);
+    let producer = storage.command_sink(&name).unwrap();
+    let p = partition_for(NUL_ID, PARTITIONS);
+    let good_id = (0..)
+        .map(|i| format!("a{i}"))
+        .find(|id| partition_for(id, PARTITIONS) == p)
+        .unwrap();
+    let (_, nul_at) = send_cmd(&producer, NUL_ID, &add(5)).await;
+    let (_, good) = send_cmd(&producer, &good_id, &add(1)).await;
+    assert!(good > nul_at);
+
+    let dead_lettered = fixture().await.backend() == Backend::Postgres;
+    let outs = client
+        .outputs::<Output>(if dead_lettered { 1 } else { 2 }, T)
+        .await;
+    assert_eq!(last_value(&outs, &good_id), 1, "the node did not continue");
+    if dead_lettered {
+        let dead = await_dead(&storage, &name, 1).await;
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].reason, DeadReason::BadKey);
+        assert_eq!((dead[0].partition, dead[0].offset), (p, nul_at));
+        assert_eq!(dead[0].key.as_deref(), Some(NUL_ID.as_bytes()));
+    } else {
+        assert_eq!(last_value(&outs, NUL_ID), 5);
+    }
+    stop(node).await;
     let committed = storage
         .reader()
         .committed_offsets(&name, PARTITIONS)
