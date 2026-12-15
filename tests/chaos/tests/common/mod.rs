@@ -3,7 +3,7 @@
 //! disk state store was used and trusted.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{OnceCell, watch};
@@ -44,7 +44,21 @@ pub async fn setup<const N: usize>(
 /// publishes how many it has read.
 pub struct OutputCount {
     count: watch::Receiver<usize>,
+    /// The error that stopped the reader, once it stopped.
+    reader_error: Arc<Mutex<Option<String>>>,
     task: JoinHandle<()>,
+}
+
+/// One bounded wait of [`OutputCount::wait_step`].
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The count reached the target.
+    Reached,
+    /// Not yet, within one [`EXIT_CHECK`].
+    Pending,
+    /// The reader stopped, with its error if it recorded one; the count
+    /// will never grow again.
+    ReaderStopped(String),
 }
 
 impl OutputCount {
@@ -52,13 +66,40 @@ impl OutputCount {
     pub async fn follow(storage: &dyn Storage, name: &str) -> OutputCount {
         let mut source = storage.outputs(name).await.unwrap();
         let (tx, count) = watch::channel(0);
+        let reader_error = Arc::new(Mutex::new(None));
+        let error = Arc::clone(&reader_error);
         let task = tokio::spawn(async move {
             loop {
-                source.next().await.expect("read output");
-                tx.send_modify(|n| *n += 1);
+                match source.next().await {
+                    Ok(_) => tx.send_modify(|n| *n += 1),
+                    Err(e) => {
+                        // Recorded before `tx` drops, which wakes the waiter.
+                        *error.lock().unwrap() = Some(e.to_string());
+                        return;
+                    }
+                }
             }
         });
-        OutputCount { count, task }
+        OutputCount {
+            count,
+            reader_error,
+            task,
+        }
+    }
+
+    /// Waits up to [`EXIT_CHECK`] for at least `n` outputs.
+    async fn wait_step(&mut self, n: usize) -> Step {
+        match tokio::time::timeout(EXIT_CHECK, self.count.wait_for(|c| *c >= n)).await {
+            Ok(Ok(_)) => Step::Reached,
+            Ok(Err(_)) => Step::ReaderStopped(
+                self.reader_error
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "no error recorded (the reader task ended)".to_owned()),
+            ),
+            Err(_) => Step::Pending,
+        }
     }
 
     /// How many committed outputs have been read so far.
@@ -72,7 +113,8 @@ impl OutputCount {
     /// # Panics
     ///
     /// As soon as one of `nodes` has exited, with its exit status and the
-    /// end of its log; or if the outputs are not committed within `T`.
+    /// end of its log; as soon as the output reader has stopped, with its
+    /// error; or if the outputs are not committed within `T`.
     pub async fn wait_for(
         &mut self,
         n: usize,
@@ -82,11 +124,14 @@ impl OutputCount {
     ) {
         let deadline = tokio::time::Instant::now() + T;
         loop {
-            let reached = tokio::time::timeout(EXIT_CHECK, self.count.wait_for(|c| *c >= n))
-                .await
-                .is_ok_and(|r| r.is_ok());
-            if reached {
-                return;
+            match self.wait_step(n).await {
+                Step::Reached => return,
+                Step::ReaderStopped(error) => panic!(
+                    "{what}: the output reader stopped while {n} outputs were awaited \
+                     (have {}): {error}",
+                    self.get()
+                ),
+                Step::Pending => {}
             }
             for node in nodes {
                 let Some(status) = cluster.exit_status(node) else {
@@ -204,4 +249,48 @@ pub fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         rest.split(' ').next()?
     };
     Some(value.trim_matches('"'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An `OutputCount` fed by `tx` instead of a reader of storage.
+    fn counter(tx: watch::Sender<usize>, error: Option<&str>) -> OutputCount {
+        let count = tx.subscribe();
+        let reader_error = Arc::new(Mutex::new(error.map(str::to_owned)));
+        let task = tokio::spawn(async move {
+            drop(tx);
+        });
+        OutputCount {
+            count,
+            reader_error,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_reader_is_reported_at_once_with_its_error() {
+        let (tx, _) = watch::channel(0);
+        let mut outputs = counter(tx, Some("AllBrokersDown"));
+        (&mut outputs.task).await.unwrap();
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            outputs.wait_step(1).await,
+            Step::ReaderStopped("AllBrokersDown".to_owned())
+        );
+        assert!(
+            started.elapsed() < EXIT_CHECK,
+            "the wait did not end at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_reader_is_pending_then_reached() {
+        let (tx, _) = watch::channel(0);
+        let mut outputs = counter(tx.clone(), None);
+        assert_eq!(outputs.wait_step(1).await, Step::Pending);
+        tx.send_replace(1);
+        assert_eq!(outputs.wait_step(1).await, Step::Reached);
+    }
 }
