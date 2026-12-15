@@ -113,9 +113,10 @@ jobs:
         run: |
           if [ -n "${{ matrix.kafka_tag }}" ]; then export TRUSO_TEST_KAFKA_TAG="${{ matrix.kafka_tag }}"; fi
           cargo test --manifest-path tests/chaos/Cargo.toml
-      # A failing test keeps its cluster's directory. Only the node logs are
+      # A failing test keeps its cluster's directory, and a job cancelled by
+      # timeout-minutes leaves the running test's. Only the node logs are
       # uploaded: the state directories beside them can be large.
-      - if: failure()
+      - if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-node-logs-${{ strategy.job-index }}-${{ matrix.storage }}-${{ matrix.store }}
