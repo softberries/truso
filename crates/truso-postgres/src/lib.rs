@@ -316,6 +316,7 @@ mod tests {
     fn unreachable() -> PostgresConfig {
         PostgresConfig {
             liveness_timeout: Duration::from_millis(500),
+            heartbeat_interval: Duration::from_millis(100),
             ..PostgresConfig::new("postgres://u:hunter2@127.0.0.1:1/db")
         }
     }

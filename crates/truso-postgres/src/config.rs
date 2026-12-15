@@ -37,11 +37,14 @@ pub struct PostgresConfig {
     pub max_record_bytes: usize,
     /// How long a member stays alive without a heartbeat, on the database
     /// clock, and how long a statement waits for a pooled connection.
-    /// Default [`LIVENESS_TIMEOUT`]; must be positive, and should be several
-    /// times [`PostgresConfig::heartbeat_interval`].
+    /// Default [`LIVENESS_TIMEOUT`]; must be positive and above
+    /// [`PostgresConfig::heartbeat_interval`], and should be several times
+    /// it.
     pub liveness_timeout: Duration,
     /// How often a command source's member heartbeats. Default
-    /// [`HEARTBEAT_INTERVAL`]; must be positive.
+    /// [`HEARTBEAT_INTERVAL`] ([`PostgresConfig::from_env`]: at most a
+    /// third of the liveness timeout); must be positive and below
+    /// [`PostgresConfig::liveness_timeout`].
     pub heartbeat_interval: Duration,
     /// A command source whose `next` has not been called for this long
     /// leaves (its member row is deleted, its partitions are revoked) until
@@ -70,8 +73,9 @@ impl PostgresConfig {
 
     /// Reads `TRUSO_POSTGRES_URL` (required), `TRUSO_POSTGRES_SCHEMA`
     /// (default `truso`) and `TRUSO_LIVENESS_TIMEOUT_MS` (default
-    /// [`LIVENESS_TIMEOUT`], must be positive); every other setting is at
-    /// its default.
+    /// [`LIVENESS_TIMEOUT`], must be positive), and sets the heartbeat
+    /// interval to the lower of [`HEARTBEAT_INTERVAL`] and a third of the
+    /// liveness timeout; every other setting is at its default.
     pub fn from_env() -> Result<Self, StorageError> {
         Self::from_vars(|key| std::env::var(key).ok())
     }
@@ -93,13 +97,17 @@ impl PostgresConfig {
             })?;
             cfg.liveness_timeout = Duration::from_millis(ms);
         }
+        cfg.heartbeat_interval = HEARTBEAT_INTERVAL.min(cfg.liveness_timeout / 3);
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Checks the durations: each must be positive. A zero liveness timeout
-    /// would disable the pool's acquire timeout and declare every member
-    /// dead at once.
+    /// Checks the durations: each must be positive, and the heartbeat
+    /// interval below the liveness timeout. A zero liveness timeout would
+    /// disable the pool's acquire timeout and declare every member dead at
+    /// once; a heartbeat interval at or above it would let every member
+    /// look dead to the others between two of its heartbeats, so that
+    /// claims change hands back and forth.
     pub(crate) fn validate(&self) -> Result<(), StorageError> {
         for (name, value) in [
             ("liveness_timeout", self.liveness_timeout),
@@ -110,6 +118,12 @@ impl PostgresConfig {
             if value.is_zero() {
                 return Err(StorageError::Config(format!("{name} must be positive")));
             }
+        }
+        if self.heartbeat_interval >= self.liveness_timeout {
+            return Err(StorageError::Config(format!(
+                "heartbeat_interval ({:?}) must be below liveness_timeout ({:?})",
+                self.heartbeat_interval, self.liveness_timeout
+            )));
         }
         Ok(())
     }
@@ -211,6 +225,42 @@ mod tests {
             match r {
                 Err(StorageError::Config(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
                 other => panic!("{value}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn from_vars_heartbeats_at_most_every_third_of_the_liveness_timeout() {
+        for (ms, heartbeat) in [
+            ("10000", Duration::from_secs(1)),
+            ("3000", Duration::from_secs(1)),
+            ("1000", Duration::from_nanos(333_333_333)),
+            ("500", Duration::from_nanos(166_666_666)),
+        ] {
+            let cfg = PostgresConfig::from_vars(vars(&[
+                ("TRUSO_POSTGRES_URL", "postgres://h/db"),
+                ("TRUSO_LIVENESS_TIMEOUT_MS", ms),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.heartbeat_interval, heartbeat, "{ms}");
+            assert!(cfg.validate().is_ok(), "{ms}");
+        }
+    }
+
+    #[test]
+    fn heartbeat_not_below_the_liveness_timeout_is_a_config_error() {
+        let base = PostgresConfig::new("postgres://u:hunter2@h/db");
+        for heartbeat in [Duration::from_secs(10), Duration::from_secs(11)] {
+            let cfg = PostgresConfig {
+                heartbeat_interval: heartbeat,
+                ..base.clone()
+            };
+            match cfg.validate() {
+                Err(StorageError::Config(msg)) => {
+                    assert!(msg.contains("heartbeat_interval"), "{msg}");
+                    assert!(!msg.contains("hunter2"), "{msg}");
+                }
+                other => panic!("{heartbeat:?}: {other:?}"),
             }
         }
     }

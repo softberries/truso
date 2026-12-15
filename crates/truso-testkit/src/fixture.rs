@@ -157,7 +157,8 @@ impl StorageFixture {
     /// `timeout`, so its partitions move sooner than by default; a new
     /// instance on every call, as [`StorageFixture::storage`]. Kafka: the
     /// consumer group's `session.timeout.ms` (the broker's minimum is 6 s).
-    /// PostgreSQL: [`PostgresConfig::liveness_timeout`].
+    /// PostgreSQL: [`PostgresConfig::liveness_timeout`], with the heartbeat
+    /// interval at most a third of it, as [`PostgresConfig::from_env`] sets it.
     ///
     /// # Panics
     ///
@@ -173,6 +174,8 @@ impl StorageFixture {
             Inner::Postgres(p) => {
                 let mut cfg = p.config();
                 cfg.liveness_timeout = timeout;
+                // As `PostgresConfig::from_env` derives it.
+                cfg.heartbeat_interval = cfg.heartbeat_interval.min(timeout / 3);
                 postgres_storage(cfg)
             }
         }

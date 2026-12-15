@@ -261,6 +261,7 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
     let cfg = PostgresConfig {
         schema: schema.clone(),
         liveness_timeout: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_millis(300),
         ..config().await
     };
     let s = PostgresStorage::connect(cfg).await.unwrap();
@@ -880,6 +881,7 @@ async fn debug_and_errors_hide_the_password() {
     // Port 1: nothing listens, so the connection is refused.
     let cfg = PostgresConfig {
         liveness_timeout: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_millis(300),
         ..PostgresConfig::new(format!("postgres://truso:{MARKER}@127.0.0.1:1/truso"))
     };
     let err = match PostgresStorage::connect(cfg.clone()).await {
@@ -1765,6 +1767,8 @@ async fn next_calls_do_not_heartbeat() {
     let name = pg().await.unique_name("beats");
     let s = PostgresStorage::connect(PostgresConfig {
         heartbeat_interval: Duration::from_secs(60),
+        // Above the heartbeat interval, as `validate` requires.
+        liveness_timeout: Duration::from_secs(120),
         ..config().await
     })
     .await
