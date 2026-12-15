@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use counter::{Cmd, Counter, Output};
@@ -278,40 +278,126 @@ async fn startup_fails_on_partition_mismatch() {
     );
 }
 
-#[tokio::test]
+/// Holds every `handle` of [`Gated`] until it is opened. Only
+/// `graceful_shutdown_leaves_no_open_transaction` runs `Gated`.
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+    /// Notified at each `handle` that reaches the gate.
+    entered: Notify,
+}
+
+static GATE: Gate = Gate {
+    open: Mutex::new(false),
+    opened: Condvar::new(),
+    entered: Notify::const_new(),
+};
+
+impl Gate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// [`Counter`] whose `handle` blocks its thread at [`GATE`] until the gate
+/// is opened (or [`T`] has passed).
+struct Gated;
+
+impl Agent for Gated {
+    const TYPE: &'static str = "gated";
+    type State = <Counter as Agent>::State;
+    type Command = Cmd;
+    type Event = <Counter as Agent>::Event;
+
+    fn handle(state: &Self::State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Self::Event> {
+        GATE.entered.notify_one();
+        let open = GATE.open.lock().unwrap();
+        drop(
+            GATE.opened
+                .wait_timeout_while(open, T, |open| !*open)
+                .unwrap(),
+        );
+        Counter::handle(state, input, ctx)
+    }
+
+    fn apply(state: &mut Self::State, event: &Self::Event) {
+        Counter::apply(state, event);
+    }
+}
+
+/// A stop requested while `handle` runs takes effect after the batch in
+/// hand: that batch is committed whole, the commands not yet handed out are
+/// left uncommitted, and no transaction is left open. The runner checks the
+/// stop only between batches, and a batch begins and commits its transaction
+/// within one `commit` call, so the stop cannot land inside a transaction.
+///
+/// Multi-threaded: `Gated::handle` blocks its worker thread, and the node's
+/// own task must run meanwhile to pass the stop on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graceful_shutdown_leaves_no_open_transaction() {
     const PER_AGENT: i64 = 40;
     let agents = ["g1", "g2", "g3"];
+    let total = agents.len() * PER_AGENT as usize;
     let (storage, name, client) = setup("shutdown").await;
-    let node = start(node_storage(), &name);
-    let sender = {
-        let client = CommandClient::new(Arc::clone(&storage), &name);
-        tokio::spawn(async move {
-            for _ in 0..PER_AGENT {
-                for a in agents {
-                    client.send_json(a, &add(1)).await;
-                }
-            }
-        })
-    };
-    // Stop while commands are still arriving.
-    assert_eq!(client.outputs::<Output>(5, T).await.len(), 5);
-    stop(node).await;
-    sender.await.unwrap();
+    for _ in 0..PER_AGENT {
+        for a in agents {
+            client.send_json(a, &add(1)).await;
+        }
+    }
+    let node = Node::builder()
+        .storage(node_storage())
+        .register::<Gated>(AgentOptions::new(PARTITIONS).name(name.as_str()))
+        .build()
+        .unwrap();
+    let (stop_tx, stopped) = oneshot::channel::<()>();
+    let (asked_tx, asked) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+        let _ = asked_tx.send(());
+    }));
+
+    // The first batch is in `handle`: ask for the stop, then let it go on.
+    timeout(T, GATE.entered.notified())
+        .await
+        .expect("handle was never called");
+    stop_tx.send(()).unwrap();
+    // `Node::run` passes the stop to its runners right after the shutdown
+    // future returns, in the same poll; the runner sees it once it has
+    // committed the batch in hand, which takes storage round trips.
+    asked.await.unwrap();
+    GATE.open();
+    timeout(T, handle)
+        .await
+        .expect("node did not stop")
+        .unwrap()
+        .unwrap();
 
     // read_committed reads stop at the first open transaction; reaching the end proves there is none.
     let journal = read_all_journal(&storage, &name, PARTITIONS).await;
-    assert!(count_kind(&journal, Kind::InputReceived) < agents.len() * PER_AGENT as usize);
+    let committed = count_kind(&journal, Kind::InputReceived);
+    // The batch in hand (at most 64 commands, the default batch size) and nothing after it.
+    assert!(
+        (1..total).contains(&committed),
+        "{committed} of {total} commands committed"
+    );
+    let outs = read_all_outputs(&storage, &name, PARTITIONS).await;
+    assert_eq!(outs.len(), committed);
 
-    let node = start(node_storage(), &name);
-    let total = agents.len() * PER_AGENT as usize;
+    let node = start_agent::<Gated>(node_storage(), &name);
     let outs = client.outputs::<Output>(total, T).await;
     assert_eq!(outs.len(), total);
-    // A command processed twice would push its agent's value past PER_AGENT.
+    stop(node).await;
+    // Read to the end: a command processed twice would add an input record
+    // and an output, and push its agent's value past PER_AGENT.
+    let outs = read_all_outputs(&storage, &name, PARTITIONS).await;
+    assert_eq!(outs.len(), total);
     for a in agents {
         assert_eq!(last_value(&outs, a), PER_AGENT);
     }
-    stop(node).await;
+    let journal = read_all_journal(&storage, &name, PARTITIONS).await;
+    assert_eq!(count_kind(&journal, Kind::InputReceived), total);
+    assert_history_clean(&storage, &name).await;
 }
 
 // ---- LLM effects -----------------------------------------------------------

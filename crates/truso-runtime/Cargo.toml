@@ -39,7 +39,8 @@ counter = { path = "../../examples/counter" }
 echo-llm = { path = "../../examples/echo-llm" }
 metrics-util = { version = "0.21.0", features = ["debugging"] }
 proptest = "1.12.0"
-tokio = { version = "1.54.1", features = ["rt", "macros", "time", "test-util"] }
+# `rt-multi-thread`: a test whose agent blocks its thread in `handle`.
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
 # Unit and integration tests run the node on `KafkaStorage`.
 truso-kafka = { path = "../truso-kafka" }
