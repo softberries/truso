@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -285,12 +285,23 @@ struct Gate {
     opened: Condvar,
     /// Notified at each `handle` that reaches the gate.
     entered: Notify,
+    /// Set by a `handle` that stopped waiting because [`GATE_WAIT`] passed with the
+    /// gate still closed; later calls then do not wait, so the node can
+    /// stop and the test fail on the flag. A panic in `handle` would not
+    /// fail the test: the runner catches it and dead-letters the command.
+    timed_out: AtomicBool,
 }
+
+/// Longest wait of a `handle` at [`GATE`]: well within the test's wait of
+/// [`T`] for the node to stop, so a gate that never opens fails the test on
+/// [`Gate::timed_out`] rather than on that wait.
+const GATE_WAIT: Duration = Duration::from_secs(30);
 
 static GATE: Gate = Gate {
     open: Mutex::new(false),
     opened: Condvar::new(),
     entered: Notify::const_new(),
+    timed_out: AtomicBool::new(false),
 };
 
 impl Gate {
@@ -301,7 +312,8 @@ impl Gate {
 }
 
 /// [`Counter`] whose `handle` blocks its thread at [`GATE`] until the gate
-/// is opened (or [`T`] has passed).
+/// is opened, or until [`GATE_WAIT`] has passed, which it records in
+/// [`Gate::timed_out`] for the test to fail on.
 struct Gated;
 
 impl Agent for Gated {
@@ -313,11 +325,15 @@ impl Agent for Gated {
     fn handle(state: &Self::State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Self::Event> {
         GATE.entered.notify_one();
         let open = GATE.open.lock().unwrap();
-        drop(
-            GATE.opened
-                .wait_timeout_while(open, T, |open| !*open)
-                .unwrap(),
-        );
+        let (_open, waited) = GATE
+            .opened
+            .wait_timeout_while(open, GATE_WAIT, |open| {
+                !*open && !GATE.timed_out.load(Ordering::SeqCst)
+            })
+            .unwrap();
+        if waited.timed_out() {
+            GATE.timed_out.store(true, Ordering::SeqCst);
+        }
         Counter::handle(state, input, ctx)
     }
 
@@ -372,6 +388,10 @@ async fn graceful_shutdown_leaves_no_open_transaction() {
         .expect("node did not stop")
         .unwrap()
         .unwrap();
+    assert!(
+        !GATE.timed_out.load(Ordering::SeqCst),
+        "handle went on without the gate"
+    );
 
     // read_committed reads stop at the first open transaction; reaching the end proves there is none.
     let journal = read_all_journal(&storage, &name, PARTITIONS).await;
