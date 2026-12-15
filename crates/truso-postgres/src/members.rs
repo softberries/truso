@@ -163,20 +163,31 @@ impl Shared {
     /// Frees the member's claims and deletes its row. On an error the
     /// claims are free to take and the row is deleted once the liveness
     /// timeout has passed.
+    ///
+    /// Bounded on the client's clock by the liveness timeout, as a
+    /// heartbeat is: with the database down or black-holed, a graceful
+    /// stop waits no longer than that for the leave. Running out is a
+    /// failed leave; whether the server ran it is unknown, and the row
+    /// ages out if it did not.
     async fn leave(&self) {
-        if let Err(e) = sqlx::query(self.db.stmts.leave.sql())
+        let statement = sqlx::query(self.db.stmts.leave.sql())
             .bind(&self.agent_type)
             .bind(&self.member_id)
-            .execute(&self.db.pool)
-            .await
-        {
-            tracing::warn!(
-                agent_type = self.agent_type,
-                member_id = self.member_id,
-                error = %sql(e),
-                "leaving the membership failed; its row ages out"
-            );
-        }
+            .execute(&self.db.pool);
+        let error = match tokio::time::timeout(self.db.liveness_timeout, statement).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => sql(e),
+            Err(_) => StorageError::Fatal(format!(
+                "leave got no answer within the liveness timeout ({:?})",
+                self.db.liveness_timeout
+            )),
+        };
+        tracing::warn!(
+            agent_type = self.agent_type,
+            member_id = self.member_id,
+            error = %error,
+            "leaving the membership failed; its row ages out"
+        );
     }
 
     /// One heartbeat, keeping `keep` and claiming what it can of `want`.
@@ -263,7 +274,10 @@ impl Membership {
     /// bound (the liveness timeout) may still reach the server after the
     /// `LEAVE` and re-create the row; that row then ages out after the
     /// liveness timeout, as after a failed leave. A failed leave is logged
-    /// and the row then ages out. Later calls return at once.
+    /// and the row then ages out. Bounded: the heartbeat in flight and the
+    /// `LEAVE` are each bounded by the liveness timeout on the client's
+    /// clock, so this returns within about twice the liveness timeout even
+    /// with the database down. Later calls return at once.
     pub(crate) async fn close(&self) {
         self.shared.state().stopped = true;
         self.shared.poke.notify_one();

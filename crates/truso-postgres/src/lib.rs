@@ -301,7 +301,9 @@ impl Storage for PostgresStorage {
     /// [`CommandSource::next`] has not been called for
     /// [`PostgresConfig::max_poll_gap`]; it joins again at the next call.
     /// [`CommandSource::close`] deletes the row and frees its claims, and
-    /// returns once that is done; without it, the row is deleted after the
+    /// returns once that is done, or once it has failed: it waits at most
+    /// about twice the liveness timeout, also with the database down (the
+    /// row then ages out). Without it, the row is deleted after the
     /// source and its writers are dropped, by a task that is not waited
     /// for (if the process exits first, the row ages out).
     fn commands<'a>(

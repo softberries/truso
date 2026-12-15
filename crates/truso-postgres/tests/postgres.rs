@@ -2364,6 +2364,43 @@ async fn heartbeat_without_an_answer_fails_after_the_liveness_timeout() {
     );
 }
 
+/// A graceful stop with the database black-holed (statements get no
+/// answer) is bounded: `close` waits for a heartbeat in flight (bounded by
+/// the liveness timeout) and then for the `LEAVE`, which is bounded by the
+/// liveness timeout too, so it returns after about two liveness timeouts.
+/// The bound checked, ten liveness timeouts, leaves a wide margin; an
+/// unbounded `LEAVE` waits until the operating system gives the connection
+/// up, which on an open connection that answers nothing does not happen
+/// within it.
+#[tokio::test]
+async fn close_with_the_database_black_holed_returns_within_a_bound() {
+    const LIVENESS: Duration = Duration::from_secs(1);
+    let pg = pg().await;
+    let proxy = BlackHoleProxy::start(url_port(pg.url())).await;
+    let url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable",
+        proxy.port
+    );
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        liveness_timeout: LIVENESS,
+        heartbeat_interval: Duration::from_millis(100),
+        ..PostgresConfig::new(url)
+    })
+    .await
+    .unwrap();
+    let name = pg.unique_name("black_hole_close");
+    s.ensure(&name, 2).await.unwrap();
+    let all: BTreeSet<i32> = (0..2).collect();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &all).await;
+
+    proxy.swallow_statements();
+    timeout(LIVENESS * 10, source.close())
+        .await
+        .expect("close did not return: the leave waits for an answer that never comes");
+}
+
 /// A TCP proxy in front of the test server that, once
 /// [`BlackHoleProxy::swallow_statements`] is called, stops forwarding a
 /// connection's client messages at the first one that runs a statement
