@@ -20,6 +20,6 @@ pub use clock::ManualClock;
 pub use fixture::{Backend, StorageFixture, skip_unless};
 pub use harness::AgentHarness;
 pub use kafka::KafkaFixture;
-pub use postgres::PostgresFixture;
+pub use postgres::{Paused, PostgresFixture, Refused};
 pub use process::{NodeHandle, ProcessCluster};
 pub use tool_server::{Behaviour, Invocation, ToolServer};

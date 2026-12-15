@@ -136,10 +136,169 @@ impl PostgresFixture {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
+    /// Freezes the server's processes (`docker pause`): its connections
+    /// stay open, but nothing it is sent is answered until the returned
+    /// guard resumes it ([`Paused::resume`]) or is dropped, so that a test
+    /// that fails meanwhile does not leave the server frozen. Every client
+    /// of the server is affected, so a test that pauses it needs a fixture
+    /// of its own, in a test binary of its own.
+    ///
+    /// # Panics
+    ///
+    /// If `docker pause` cannot run or fails.
+    pub fn pause(&self) -> Paused<'_> {
+        if let Err(e) = self.docker("pause") {
+            panic!("{e}");
+        }
+        Paused {
+            fixture: self,
+            resumed: false,
+        }
+    }
+
+    /// Takes the database away as a server shutdown does, without
+    /// stopping the container (a restarted container gets another host
+    /// port): database `postgres`, the one the tests use, stops accepting
+    /// connections (`ALLOW_CONNECTIONS false`), and every other session on
+    /// it is ended (`pg_terminate_backend`, SQLSTATE `57P01` to its client).
+    /// A new connection is refused until the returned guard restores it
+    /// ([`Refused::restore`]) or is dropped. Every client of the server is
+    /// affected, so a test that does this needs a fixture of its own, in a
+    /// test binary of its own.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec psql` cannot run or fails.
+    pub fn refuse_connections(&self) -> Refused<'_> {
+        if let Err(e) = self.admin(
+            "ALTER DATABASE postgres ALLOW_CONNECTIONS false; \
+             SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+             WHERE datname = 'postgres' AND pid <> pg_backend_pid();",
+        ) {
+            panic!("{e}");
+        }
+        Refused {
+            fixture: self,
+            restored: false,
+        }
+    }
+
+    /// Runs `sql` with `psql` inside the container, connected to database
+    /// `template1` (which stays open while `postgres` refuses
+    /// connections); the error says what failed.
+    fn admin(&self, sql: &str) -> Result<(), String> {
+        let out = Command::new("docker")
+            .args(["exec", self.container.id(), "psql", "-U", "postgres"])
+            .args(["-d", "template1", "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("run docker exec psql: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "psql failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }
+
+    /// Runs `docker <command> <container>`; the error says what failed.
+    fn docker(&self, command: &str) -> Result<(), String> {
+        let container = self.container.id();
+        let out = Command::new("docker")
+            .args([command, container])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("run docker {command}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "docker {command} {container} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    }
+
     /// A name no other call on this fixture returns, for an agent type or a
     /// schema: `<prefix>_<run>_<n>`.
     pub fn unique_name(&self, prefix: &str) -> String {
         let n = NEXT_NAME.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{:x}_{n}", self.run_id)
+    }
+}
+
+/// A server frozen by [`PostgresFixture::pause`]; resumed by
+/// [`Paused::resume`] or, failing that, when dropped.
+#[must_use = "dropping the guard resumes the server at once"]
+pub struct Paused<'a> {
+    fixture: &'a PostgresFixture,
+    resumed: bool,
+}
+
+impl Paused<'_> {
+    /// Resumes the server (`docker unpause`).
+    ///
+    /// # Panics
+    ///
+    /// If `docker unpause` cannot run or fails.
+    pub fn resume(mut self) {
+        self.resumed = true;
+        if let Err(e) = self.fixture.docker("unpause") {
+            panic!("{e}");
+        }
+    }
+}
+
+impl Drop for Paused<'_> {
+    /// Resumes the server unless [`Paused::resume`] did. A failure is
+    /// written to standard error, not raised: this runs while a failed
+    /// test unwinds.
+    fn drop(&mut self) {
+        if !self.resumed
+            && let Err(e) = self.fixture.docker("unpause")
+        {
+            let _ = writeln!(std::io::stderr().lock(), "{e}");
+        }
+    }
+}
+
+/// A database refusing connections ([`PostgresFixture::refuse_connections`]);
+/// accepting them again after [`Refused::restore`] or, failing that, when
+/// dropped.
+#[must_use = "dropping the guard restores the database at once"]
+pub struct Refused<'a> {
+    fixture: &'a PostgresFixture,
+    restored: bool,
+}
+
+/// Lets database `postgres` accept connections again.
+const ALLOW_CONNECTIONS: &str = "ALTER DATABASE postgres ALLOW_CONNECTIONS true";
+
+impl Refused<'_> {
+    /// Lets the database accept connections again.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec psql` cannot run or fails.
+    pub fn restore(mut self) {
+        self.restored = true;
+        if let Err(e) = self.fixture.admin(ALLOW_CONNECTIONS) {
+            panic!("{e}");
+        }
+    }
+}
+
+impl Drop for Refused<'_> {
+    /// Restores the database unless [`Refused::restore`] did. A failure is
+    /// written to standard error, not raised: this runs while a failed
+    /// test unwinds.
+    fn drop(&mut self) {
+        if !self.restored
+            && let Err(e) = self.fixture.admin(ALLOW_CONNECTIONS)
+        {
+            let _ = writeln!(std::io::stderr().lock(), "{e}");
+        }
     }
 }
