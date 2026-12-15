@@ -257,9 +257,13 @@ impl Membership {
 
     /// Ends the membership now and waits until the background task has
     /// left (the `LEAVE` statement: claims freed, row deleted) and
-    /// stopped. A heartbeat running meanwhile finishes first, so it cannot
-    /// re-create the row afterwards. A failed leave is logged and the row
-    /// then ages out. Later calls return at once.
+    /// stopped. A heartbeat the task is running finishes first, so the
+    /// task's own heartbeats cannot re-create the row after its `LEAVE`.
+    /// One exception: a heartbeat the task gave up on at its client-side
+    /// bound (the liveness timeout) may still reach the server after the
+    /// `LEAVE` and re-create the row; that row then ages out after the
+    /// liveness timeout, as after a failed leave. A failed leave is logged
+    /// and the row then ages out. Later calls return at once.
     pub(crate) async fn close(&self) {
         self.shared.state().stopped = true;
         self.shared.poke.notify_one();

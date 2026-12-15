@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use truso_storage::StorageError;
 
-use crate::{HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_POLL_GAP, MAX_RECORD_BYTES, POLL_INTERVAL};
+use crate::{
+    HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, MAX_POLL_GAP, MAX_RECORD_BYTES, MIN_LIVENESS_TIMEOUT,
+    POLL_INTERVAL,
+};
 
 /// Environment variable holding the database URL.
 const URL_ENV: &str = "TRUSO_POSTGRES_URL";
@@ -37,7 +40,8 @@ pub struct PostgresConfig {
     pub max_record_bytes: usize,
     /// How long a member stays alive without a heartbeat, on the database
     /// clock, and how long a statement waits for a pooled connection.
-    /// Default [`LIVENESS_TIMEOUT`]; must be positive and above
+    /// Default [`LIVENESS_TIMEOUT`]; must be at least
+    /// [`MIN_LIVENESS_TIMEOUT`] and above
     /// [`PostgresConfig::heartbeat_interval`], and should be several times
     /// it.
     pub liveness_timeout: Duration,
@@ -102,8 +106,9 @@ impl PostgresConfig {
         Ok(cfg)
     }
 
-    /// Checks the durations: each must be positive, and the heartbeat
-    /// interval below the liveness timeout. A zero liveness timeout would
+    /// Checks the durations: each must be positive, the liveness timeout at
+    /// least [`MIN_LIVENESS_TIMEOUT`], and the heartbeat interval below the
+    /// liveness timeout. A zero liveness timeout would
     /// disable the pool's acquire timeout and declare every member dead at
     /// once; a heartbeat interval at or above it would let every member
     /// look dead to the others between two of its heartbeats, so that
@@ -118,6 +123,12 @@ impl PostgresConfig {
             if value.is_zero() {
                 return Err(StorageError::Config(format!("{name} must be positive")));
             }
+        }
+        if self.liveness_timeout < MIN_LIVENESS_TIMEOUT {
+            return Err(StorageError::Config(format!(
+                "liveness_timeout ({:?}) must be at least {MIN_LIVENESS_TIMEOUT:?}",
+                self.liveness_timeout
+            )));
         }
         if self.heartbeat_interval >= self.liveness_timeout {
             return Err(StorageError::Config(format!(
@@ -188,6 +199,33 @@ mod tests {
                 "{cfg:?}"
             );
         }
+    }
+
+    /// A liveness timeout below [`MIN_LIVENESS_TIMEOUT`] is refused: the
+    /// statement timeout, nine tenths of it, would round down to 0 ms
+    /// (which disables it) at 1 ms. The floor itself is accepted.
+    #[test]
+    fn liveness_timeout_below_the_floor_is_a_config_error() {
+        let base = PostgresConfig {
+            heartbeat_interval: Duration::from_millis(10),
+            ..PostgresConfig::new("postgres://h/db")
+        };
+        for ms in [1, 11, 99] {
+            let cfg = PostgresConfig {
+                liveness_timeout: Duration::from_millis(ms),
+                heartbeat_interval: Duration::from_millis(ms) / 3,
+                ..base.clone()
+            };
+            assert!(
+                matches!(cfg.validate(), Err(StorageError::Config(_))),
+                "{ms} ms"
+            );
+        }
+        let cfg = PostgresConfig {
+            liveness_timeout: MIN_LIVENESS_TIMEOUT,
+            ..base
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     /// A lookup of the given variables only.

@@ -97,6 +97,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const POLL_BATCH: usize = 500;
 /// Largest record stored by default ([`PostgresConfig::max_record_bytes`]): 16 MiB.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Shortest [`PostgresConfig::liveness_timeout`] accepted: 100 ms. The
+/// statement timeout is nine tenths of the liveness timeout in whole
+/// milliseconds, and PostgreSQL takes a `statement_timeout` of 0 as no
+/// timeout; at this floor it is 90 ms.
+pub const MIN_LIVENESS_TIMEOUT: Duration = Duration::from_millis(100);
 /// Upper bound of the `statement_timeout` of every pooled connection. The
 /// value in effect is the lower of this and nine tenths of
 /// [`PostgresConfig::liveness_timeout`]: 9 s with the default liveness
@@ -361,6 +366,7 @@ mod tests {
             (Duration::from_secs(10), Duration::from_secs(9)),
             (Duration::from_secs(1), Duration::from_millis(900)),
             (Duration::from_secs(60), STATEMENT_TIMEOUT),
+            (MIN_LIVENESS_TIMEOUT, Duration::from_millis(90)),
         ] {
             assert_eq!(statement_timeout(liveness), statement, "{liveness:?}");
         }

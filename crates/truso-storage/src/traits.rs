@@ -19,8 +19,9 @@
 //!   commit returns; it may be visible slightly earlier. Kafka does not
 //!   fully meet this: its transaction markers are written after the commit
 //!   is acknowledged, so a reader can miss a record for a moment after
-//!   `commit` returned (see `truso-kafka`'s storage module and
-//!   `docs/open-questions.md`).
+//!   `commit` returned (see `truso-kafka`'s storage module). This is an
+//!   accepted Kafka exception, not a bug: Kafka's `commit` does not wait
+//!   for the markers.
 //! - Commands are retained: consuming them (a commit past them) does not
 //!   remove them, and [`JournalRead::read_commands`] returns every command
 //!   ever sent to the partition. On Kafka, only those still within the
@@ -307,7 +308,9 @@ pub trait CommandSink: Send + Sync {
 /// Kafka's reader stops at the end of what is decided: on a partition
 /// another writer keeps committing to, [`JournalRead::read_partition`] may
 /// not end, and [`JournalRead::offsets`] may for a moment not include a
-/// record whose commit returned (`docs/open-questions.md`).
+/// record whose commit returned. Both follow from the transaction markers
+/// being written after the commit is acknowledged (see the module
+/// documentation), an accepted Kafka exception.
 pub trait JournalRead: Send + Sync {
     /// Reads the journal records of one partition from `from_offset` to the end.
     ///

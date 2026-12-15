@@ -1219,14 +1219,13 @@ async fn commit_rejected_by_the_server_is_abortable_and_changes_nothing() {
     assert_eq!(w.commit(1).await.unwrap().journal_offsets, [0]);
 }
 
-/// A commit whose connection is terminated while the statement runs is
-/// `Fatal` (whether it committed is unknown), not `Abortable`.
 /// A commit that waits on a row lock for longer than the statement timeout
 /// (nine tenths of the liveness timeout) is cancelled as a statement
 /// (SQLSTATE `57014`, [`StorageError::Abortable`]) before the transaction
 /// timeout (the liveness timeout) could end its session (`25P04`, an
 /// unknown outcome, [`StorageError::Fatal`]). Repeated: with the two
-/// timeouts equal, which of them fires first is a race.
+/// timeouts equal, which of them fires first is a race. The SQLSTATE shows
+/// which timeout fired, so how long the commit took is not asserted.
 #[tokio::test]
 async fn commit_stalled_on_a_lock_fails_as_a_statement_not_a_lost_session() {
     const LIVENESS: Duration = Duration::from_secs(1);
@@ -1247,13 +1246,11 @@ async fn commit_stalled_on_a_lock_fails_as_a_statement_not_a_lost_session() {
     for attempt in 0..5 {
         w.begin().unwrap();
         w.append_journal(&env(1, 16)).unwrap();
-        let started = Instant::now();
         let res = w.commit(1).await;
         assert!(
             matches!(&res, Err(StorageError::Abortable(m)) if m.contains("57014")),
             "attempt {attempt}: {res:?}"
         );
-        assert!(started.elapsed() < LIVENESS, "took {:?}", started.elapsed());
         w.abort().await.unwrap();
     }
     sqlx::raw_sql("ROLLBACK")
@@ -1331,6 +1328,8 @@ async fn statements_run_at_read_committed_whatever_the_role_default() {
     assert!(matches!(res, Ok((0, 1))), "{res:?}");
 }
 
+/// A commit whose connection is terminated while the statement runs is
+/// `Fatal` (whether it committed is unknown), not `Abortable`.
 #[tokio::test]
 async fn commit_with_a_lost_connection_is_fatal_not_abortable() {
     let name = pg().await.unique_name("lost");
@@ -2625,7 +2624,8 @@ async fn wrong_password_error_hides_the_password_and_the_url() {
 /// [`WAIT`]) and returns exactly the records below some end, at or past the
 /// end `offsets()` reported before it, in offset order, none twice and none
 /// skipped. PostgreSQL only: on Kafka such a read does not end while the
-/// commits go on (`docs/open-questions.md`).
+/// commits go on (an accepted Kafka exception: see `JournalRead` in
+/// `truso-storage`).
 #[tokio::test]
 async fn read_while_committing_returns_exactly_a_prefix() {
     const RECORDS: u64 = 1_201;
