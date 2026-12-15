@@ -4,7 +4,12 @@
 //! fenced, it keeps running, and the committed history stays clean. On
 //! PostgreSQL the stopped node must also not delay the new owner: its first
 //! commit of the held partition comes within the liveness timeout and the
-//! takeover bound of the stop.
+//! takeover bound of the stop. On PostgreSQL the open unit of work is only
+//! in the node's memory (nothing reaches the database before the commit
+//! statement), so the stopped node holds no lock there: that assertion is
+//! about takeover timing. A session stopped inside a statement while it
+//! holds the partition's row lock is tested in `truso-postgres`
+//! (`a_session_stalled_before_sync_cannot_hold_the_partition_past_the_liveness_timeout`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
