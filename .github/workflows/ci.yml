@@ -36,21 +36,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kafka_tag: ["4.2.2", "4.4.0"]
+        # Kafka runs on each Kafka version; PostgreSQL on version 17 (the
+        # minimum, TRUSO_TEST_POSTGRES_TAG). Both are started by the tests
+        # themselves (truso-testkit, testcontainers), not as job services.
+        include:
+          - { storage: kafka, kafka_tag: "4.2.2" }
+          - { storage: kafka, kafka_tag: "4.4.0" }
+          - { storage: postgres }
     env:
       # The storage backend the tests run on (truso-testkit's StorageFixture).
-      # Named here so that another backend is one more matrix value.
-      TRUSO_TEST_STORAGE: kafka
-      TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+      TRUSO_TEST_STORAGE: ${{ matrix.storage }}
+      TRUSO_TEST_POSTGRES_TAG: "17"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Includes truso-kafka's tests/conformance.rs (the storage contract on
-      # Kafka) and tests/kafka.rs (Kafka's own behaviour).
-      - run: cargo test --workspace
-      # The fail point unit tests compile only with the feature.
-      - run: cargo test -p truso-runtime --features failpoints --lib
+      # Kafka: includes truso-kafka's tests/conformance.rs (the storage
+      # contract on Kafka) and tests/kafka.rs (Kafka's own behaviour);
+      # truso-postgres's own tests run in the PostgreSQL entry only.
+      - if: matrix.storage == 'kafka'
+        env:
+          TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+        run: cargo test --workspace --exclude truso-postgres
+      # PostgreSQL: every other crate's tests on PostgreSQL, and
+      # truso-postgres's tests/conformance.rs and tests/postgres.rs;
+      # truso-kafka's tests need Kafka and are left out.
+      - if: matrix.storage == 'postgres'
+        run: cargo test --workspace --exclude truso-kafka
+      # The fail point unit tests compile only with the feature. They use no
+      # storage, so they run once per Kafka version only.
+      - if: matrix.storage == 'kafka'
+        run: cargo test -p truso-runtime --features failpoints --lib
 
   # Kill -9 recovery tests. A separate workspace, so the runtime's fail points
   # never reach the main workspace's binaries. The three-node test
@@ -64,18 +80,22 @@ jobs:
       fail-fast: false
       matrix:
         # The disk store runs on Kafka 4.4.0 only; RocksDB runs nightly.
+        # PostgreSQL entries have no Kafka version.
         include:
-          - { kafka_tag: "4.2.2", store: memory }
-          - { kafka_tag: "4.4.0", store: memory }
-          - { kafka_tag: "4.4.0", store: redb }
+          - { storage: kafka, kafka_tag: "4.2.2", store: memory }
+          - { storage: kafka, kafka_tag: "4.4.0", store: memory }
+          - { storage: kafka, kafka_tag: "4.4.0", store: redb }
+          - { storage: postgres, store: memory }
+          - { storage: postgres, store: redb }
     env:
-      TRUSO_TEST_STORAGE: kafka
-      TRUSO_TEST_KAFKA_TAG: ${{ matrix.kafka_tag }}
+      TRUSO_TEST_STORAGE: ${{ matrix.storage }}
+      TRUSO_TEST_POSTGRES_TAG: "17"
       TRUSO_STORE: ${{ matrix.store }}
       TRUSO_CHAOS_AGENTS: "1000"
       TRUSO_CHAOS_KILLS: "2"
       # The 5 s takeover bound was measured on one laptop only; GitHub
-      # runners have not been measured, so the bound is looser here.
+      # runners have not been measured, so the bound is looser here
+      # (cluster.rs and, on PostgreSQL, zombie.rs).
       TRUSO_TAKEOVER_BOUND_MS: "10000"
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +103,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tests/chaos
-      - run: cargo test --manifest-path tests/chaos/Cargo.toml
+      # TRUSO_TEST_KAFKA_TAG is set only for Kafka entries: an empty value
+      # would name no image.
+      - run: |
+          if [ -n "${{ matrix.kafka_tag }}" ]; then export TRUSO_TEST_KAFKA_TAG="${{ matrix.kafka_tag }}"; fi
+          cargo test --manifest-path tests/chaos/Cargo.toml
 
   coverage:
     runs-on: ubuntu-latest
