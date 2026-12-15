@@ -11,14 +11,20 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// SQLSTATE `invalid_schema_name`: the schema does not exist.
 const INVALID_SCHEMA_NAME: &str = "3F000";
 
+/// SQLSTATE `character_not_in_repertoire`: a bound `text` value the
+/// server cannot store; from Rust strings, only one holding U+0000.
+const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
+
 /// SQLSTATE `transaction_timeout`: the server ended the session.
 const TRANSACTION_TIMEOUT: &str = "25P04";
 
 /// Maps a client error by its kind and SQLSTATE, never by message text.
 ///
 /// A missing schema or table is [`StorageError::Config`]: nothing was set
-/// up by [`truso_storage::Storage::ensure`]. A failed connection, a pool
-/// timeout and every other error is [`StorageError::Fatal`]. Nothing maps
+/// up by [`truso_storage::Storage::ensure`]. So is a `text` value holding
+/// U+0000 (an agent type or header name, say), which PostgreSQL cannot
+/// store and no retry changes. A failed connection, a pool timeout and
+/// every other error is [`StorageError::Fatal`]. Nothing maps
 /// to [`StorageError::Fenced`] here: fencing is decided by the rows a
 /// statement updated, not by an error.
 pub(crate) fn sql(err: sqlx::Error) -> StorageError {
@@ -26,6 +32,12 @@ pub(crate) fn sql(err: sqlx::Error) -> StorageError {
         let code = db.code();
         if matches!(code.as_deref(), Some(UNDEFINED_TABLE | INVALID_SCHEMA_NAME)) {
             return StorageError::Config(format!("storage is not set up: {}", db.message()));
+        }
+        if code.as_deref() == Some(CHARACTER_NOT_IN_REPERTOIRE) {
+            return StorageError::Config(format!(
+                "a name holds a character PostgreSQL text cannot store (U+0000): {}",
+                db.message()
+            ));
         }
         return StorageError::Fatal(format!(
             "database error {}: {}",

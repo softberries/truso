@@ -75,7 +75,8 @@ pub enum ConsumerEvent {
 pub enum DeadReason {
     /// The record has no key, so it names no agent.
     NoKey,
-    /// The record key is not UTF-8.
+    /// The record key is not UTF-8, or, on a backend that cannot store
+    /// U+0000 in an agent id (PostgreSQL), holds U+0000.
     BadKey,
     /// A `truso-*` header the runtime reads is not UTF-8.
     BadHeader,

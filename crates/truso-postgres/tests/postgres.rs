@@ -446,6 +446,113 @@ async fn send_to_an_unknown_agent_type_is_a_config_error() {
     assert_eq!(stored, 0);
 }
 
+/// `text` cannot hold U+0000: a header name or agent type holding it is
+/// refused as [`StorageError::Config`] (no retry can store it), and
+/// nothing is stored. A key holding it is stored (`bytea`) and read back as
+/// dead (the conformance suite).
+#[tokio::test]
+async fn nul_in_a_header_name_or_agent_type_is_a_config_error() {
+    let s = storage().await;
+    let name = pg().await.unique_name("nul_names");
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    let res = sink.send("a", b"x", &[("x-\0-name", "v")]).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let res = sink.send_raw(0, Some(b"a"), b"x", &[("x-\0", b"v")]).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    assert!(s.reader().read_commands(&name, 0).await.unwrap().is_empty());
+
+    let nul_type = format!("{name}\0type");
+    let res = s.ensure(&nul_type, 1).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let res = s.partition_count(&nul_type).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let res = s
+        .command_sink(&nul_type)
+        .unwrap()
+        .send("a", b"x", &[])
+        .await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    // The same sink still sends.
+    assert_eq!(sink.send("a", b"x", &[]).await.unwrap(), (0, 0));
+}
+
+/// An agent type name holding a quote, a semicolon, `%`, `_`, a colon and
+/// non-ASCII characters is only ever bound, never formatted into SQL: set
+/// up, sent to, delivered (the notification payload's colon included),
+/// committed to and read back under that exact name, and no other.
+#[tokio::test]
+async fn hostile_agent_type_name_round_trips() {
+    let s = storage().await;
+    let plain = pg().await.unique_name("hostile_type");
+    let name = format!("{plain}: it's \"q\"; DROP TABLE t; -- 100% _% zażółć");
+    s.ensure(&name, 2).await.unwrap();
+    s.ensure(&name, 2).await.unwrap();
+    assert_eq!(s.partition_count(&name).await.unwrap(), 2);
+    // Its prefix is another, unknown agent type: `%` and `_` match nothing.
+    let res = s.partition_count(&plain).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+
+    let source = s.commands(&name).await.unwrap();
+    let mut owned = BTreeSet::new();
+    let all: BTreeSet<i32> = (0..2).collect();
+    wait_owned(source.as_ref(), &mut owned, &all).await;
+    let p = partition_for("acct", 2);
+    let w = source.open_partition(p).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    let (partition, offset) = sink.send("acct", b"cmd", &[]).await.unwrap();
+    assert_eq!(partition, p);
+    let cmd = match timeout(WAIT, source.next()).await.unwrap().unwrap() {
+        ConsumerEvent::Command(c) => c,
+        other => panic!("expected the command, got {other:?}"),
+    };
+    assert_eq!(
+        (cmd.partition, cmd.offset, cmd.agent_id.as_str()),
+        (p, offset, "acct")
+    );
+
+    let mut journal = env(1, 8);
+    journal.agent_id = "acct".into();
+    w.begin().unwrap();
+    w.append_journal(&journal).unwrap();
+    w.append_output("acct", &out(1)).unwrap();
+    w.append_dead(&cmd.clone().into_dead(DeadReason::Misplaced))
+        .unwrap();
+    w.commit(offset + 1).await.unwrap();
+
+    let reader = storage().await.reader();
+    assert_eq!(
+        reader.read_partition(&name, p, 0).await.unwrap()[0].1,
+        journal
+    );
+    assert_eq!(reader.read_outputs(&name, p).await.unwrap().len(), 1);
+    let dead = reader.read_dead(&name).await.unwrap();
+    assert_eq!(dead.len(), 1);
+    let source_header = dead[0]
+        .headers
+        .iter()
+        .find(|(k, _)| k == headers::DEAD_SOURCE)
+        .map(|(_, v)| String::from_utf8(v.clone()).unwrap());
+    assert_eq!(
+        source_header,
+        Some(format!("truso.{name}.commands:{p}:{offset}"))
+    );
+    assert_eq!(reader.read_commands(&name, p).await.unwrap().len(), 1);
+    let mut committed = vec![None, None];
+    committed[usize::try_from(p).unwrap()] = Some(offset + 1);
+    assert_eq!(reader.committed_offsets(&name, 2).await.unwrap(), committed);
+
+    let owner = Owner {
+        node_id: "n".into(),
+        address: "a".into(),
+        since_ms: 1,
+    };
+    s.owners().publish(&name, p, &owner).await.unwrap();
+    let owners = s.owners().load().await.unwrap();
+    assert_eq!(owners.get(&(name.clone(), p)), Some(&owner));
+    assert!(!owners.keys().any(|(t, _)| t == &plain));
+}
+
 #[tokio::test]
 async fn oversized_send_stores_nothing() {
     const LIMIT: usize = 1000;

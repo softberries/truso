@@ -288,7 +288,10 @@ fn headers_from_row(
 
 /// A row of `SELECT_COMMANDS` as a command, or, if the runtime cannot decode
 /// it (no key, or a key or `truso-*` header that is not UTF-8), as a dead
-/// record with the reason. As the Kafka backend decodes a record.
+/// record with the reason. As the Kafka backend decodes a record, except
+/// that a key holding U+0000 is dead too ([`DeadReason::BadKey`]): the
+/// journal's and outputs' `agent_id` columns are `text`, which cannot
+/// store it, so its step could never commit.
 pub(crate) fn command_from_row(
     partition: i32,
     row: &PgRow,
@@ -311,6 +314,17 @@ pub(crate) fn command_from_row(
         return Ok(Err(dead(None, payload, headers, DeadReason::NoKey)));
     };
     let agent_id = match String::from_utf8(key) {
+        // PostgreSQL `text` cannot hold U+0000: an agent id holding it
+        // could never be journaled, so it is dead-lettered here instead of
+        // failing every commit of its partition.
+        Ok(id) if id.contains('\0') => {
+            return Ok(Err(dead(
+                Some(id.into_bytes()),
+                payload,
+                headers,
+                DeadReason::BadKey,
+            )));
+        }
         Ok(id) => id,
         Err(e) => {
             return Ok(Err(dead(
