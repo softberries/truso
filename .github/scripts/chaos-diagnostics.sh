@@ -7,41 +7,53 @@
 #
 # Best effort: a failing command leaves its error in its output file and the
 # script goes on; it always exits 0, so it never hides the test's own result.
+# Disk usage, the cluster directory sizes and the container events are
+# printed to the job log first, before any file is written: on a full disk
+# the files below may not be written at all (a failed redirect skips its
+# command, and the script goes on).
 #
 # What survives to this step: the brokers and databases the tests start
 # (truso-testkit, testcontainers) are removed with `docker rm -f` about a
 # second after their test process exits, so their containers are usually
 # gone by now; the container events below still record how each one ended
-# (`die` with its exit code, `oom`), as far as the daemon's event buffer
-# reaches. A Compose service (the Redpanda broker) stays until the job's
-# `docker compose down`, which runs after this step.
+# (`die` with its exit code, `oom`), but only while they are in the
+# daemon's in-memory event buffer, which is bounded. A Compose service (the
+# Redpanda broker) stays until the job's `docker compose down`, which runs
+# after this step.
 set -u
 
 parent=$1
 out=$2
-mkdir -p "$out"
 
-df -h > "$out/df.txt" 2>&1
+disk=$(df -h 2>&1)
 
-{
+clusters=$(
   found=0
   for dir in "$parent"/truso-cluster-*; do
     [ -d "$dir" ] || continue
     found=1
-    du -sh "$dir" "$dir"/*
+    du -sh "$dir" "$dir"/* 2>&1
   done
   [ "$found" = 1 ] || echo "no truso-cluster-* directory in $parent"
-} > "$out/du.txt" 2>&1
-
-docker ps -a --no-trunc > "$out/docker-ps.txt" 2>&1
+)
 
 # The job's timeout is at most 90 minutes. Lifecycle events only: `exec_*`
 # events carry whole scripts.
-docker events --since 2h --until "$(date +%s)" --filter type=container \
+events=$(docker events --since 2h --until "$(date +%s)" --filter type=container \
   --filter event=create --filter event=start --filter event=kill \
   --filter event=oom --filter event=die --filter event=stop --filter event=destroy \
   --format '{{.TimeNano}} {{.Action}} {{.Actor.ID}} image={{index .Actor.Attributes "image"}} exitCode={{index .Actor.Attributes "exitCode"}}' \
-  > "$out/docker-events.txt" 2>&1
+  2>&1)
+
+printf '== df -h\n%s\n\n== du -sh of the cluster directories\n%s\n\n== container events\n%s\n' \
+  "$disk" "$clusters" "$events"
+
+mkdir -p "$out"
+printf '%s\n' "$disk" > "$out/df.txt"
+printf '%s\n' "$clusters" > "$out/du.txt"
+printf '%s\n' "$events" > "$out/docker-events.txt"
+
+docker ps -a --no-trunc > "$out/docker-ps.txt" 2>&1
 
 for id in $(docker ps -aq 2> /dev/null); do
   docker inspect --format \

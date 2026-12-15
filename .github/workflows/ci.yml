@@ -116,7 +116,9 @@ jobs:
       # Disk usage, cluster directory sizes, and container states, events and
       # logs, for the upload below (.github/scripts/chaos-diagnostics.sh says
       # which containers are still there by then).
+      # Bounded, so a hung Docker daemon cannot hold back the upload.
       - if: failure() || cancelled()
+        timeout-minutes: 5
         run: .github/scripts/chaos-diagnostics.sh "$RUNNER_TEMP" "$RUNNER_TEMP/chaos-diagnostics"
       # A failing test keeps its cluster's directory, and a job cancelled by
       # timeout-minutes leaves the running test's. Only the node logs and the
