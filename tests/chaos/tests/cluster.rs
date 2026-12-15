@@ -442,7 +442,10 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
 
     // Every command and probe is answered once, and the history is clean.
     let expected = total + kills * PARTITIONS as usize;
-    outputs.wait_for(expected, "all commands and probes").await;
+    let handles: Vec<&NodeHandle> = live.iter().map(|n| &n.handle).collect();
+    outputs
+        .wait_for(expected, "all commands and probes", &mut cluster, &handles)
+        .await;
     wait_settled(&cluster, &live, &name).await;
     assert_all_running(&mut cluster, &live, rng.seed);
     let outs = all_outputs(storage.as_ref(), &name, PARTITIONS).await;

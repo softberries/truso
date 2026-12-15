@@ -168,8 +168,19 @@ impl ProcessCluster {
     ///
     /// If the process cannot be checked.
     pub fn is_running(&mut self, node: &NodeHandle) -> bool {
+        self.exit_status(node).is_none()
+    }
+
+    /// How the node ended, if it has exited; `None` while it runs (stopped
+    /// counts as running). Unlike [`ProcessCluster::wait_exit`], this does
+    /// not wait and leaves the node in the cluster.
+    ///
+    /// # Panics
+    ///
+    /// If the process cannot be checked.
+    pub fn exit_status(&mut self, node: &NodeHandle) -> Option<ExitStatus> {
         let child = self.nodes.get_mut(&node.id).expect("node of this cluster");
-        child.try_wait().expect("check node status").is_none()
+        child.try_wait().expect("check node status")
     }
 
     /// The node's output so far: the contents of its log file.
@@ -348,6 +359,28 @@ mod tests {
             std::thread::sleep(EXIT_POLL);
         }
         assert!(c.log(&node).contains("TRUSO_TEST_MARKER="));
+        remove(c);
+    }
+
+    #[test]
+    fn exit_status_is_none_while_running_then_how_the_node_ended() {
+        let mut c = script_cluster();
+        let sleeper = c.spawn(&[("MODE", "sleep")]);
+        assert_eq!(c.exit_status(&sleeper), None);
+        let node = c.spawn(&[("CODE", "3")]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = c.exit_status(&node) {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "node did not exit");
+            std::thread::sleep(EXIT_POLL);
+        };
+        assert_eq!(status.code(), Some(3));
+        // Asking again gives the same answer; the node stays in the cluster.
+        assert_eq!(c.exit_status(&node).and_then(|s| s.code()), Some(3));
+        assert!(!c.is_running(&node));
+        c.kill9(sleeper);
         remove(c);
     }
 

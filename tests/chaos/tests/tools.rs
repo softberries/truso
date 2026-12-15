@@ -518,8 +518,10 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
     wait_log(&s.cluster, &a, HOLD_LINE, |log| log.contains(HOLD_LINE)).await;
     // Stopped, so its liveness timeout expires and B gets every partition.
     s.cluster.pause(&a);
-    let _b = s.spawn("b", &[]);
-    outputs.wait_for(1, "the unknown outcome").await;
+    let b = s.spawn("b", &[]);
+    outputs
+        .wait_for(1, "the unknown outcome", &mut s.cluster, &[&b])
+        .await;
     assert!(
         s.server.invocations().is_empty(),
         "the tool ran before A resumed"
@@ -527,7 +529,9 @@ async fn paused_owner_runs_an_at_most_once_tool_late() {
 
     s.release();
     s.cluster.resume(&a);
-    outputs.wait_for(2, "the late result").await;
+    outputs
+        .wait_for(2, "the late result", &mut s.cluster, &[&b])
+        .await;
     assert_eq!(s.server.invocations().len(), 1, "invocations");
     assert_eq!(
         s.outcomes("late-1").await,
@@ -627,11 +631,15 @@ async fn sigstop_during_a_hanging_at_most_once_call() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     s.cluster.pause(&a);
-    let _b = s.spawn("b", &timeout);
-    outputs.wait_for(1, "the unknown outcome").await;
+    let b = s.spawn("b", &timeout);
+    outputs
+        .wait_for(1, "the unknown outcome", &mut s.cluster, &[&b])
+        .await;
 
     s.cluster.resume(&a);
-    outputs.wait_for(2, "the late result").await;
+    outputs
+        .wait_for(2, "the late result", &mut s.cluster, &[&b])
+        .await;
     assert_eq!(s.server.invocations().len(), 1, "invocations");
     assert_eq!(
         s.outcomes("hang-1").await,

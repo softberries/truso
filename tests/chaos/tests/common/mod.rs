@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
 use truso_storage::{OutputMessage, Storage};
-use truso_testkit::{ProcessCluster, StorageFixture};
+use truso_testkit::{NodeHandle, ProcessCluster, StorageFixture};
 
 /// Upper bound on any wait for a node or the broker.
 pub const T: Duration = Duration::from_secs(180);
@@ -66,21 +66,58 @@ impl OutputCount {
         *self.count.borrow()
     }
 
-    /// Waits until at least `n` outputs are committed.
+    /// Waits until at least `n` outputs are committed while `nodes` of
+    /// `cluster`, which the test expects to keep running, do the work.
     ///
     /// # Panics
     ///
-    /// If that does not happen within `T`.
-    pub async fn wait_for(&mut self, n: usize, what: &str) {
-        let reached = tokio::time::timeout(T, self.count.wait_for(|c| *c >= n))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        assert!(
-            reached,
-            "{what}: {n} outputs not committed within {T:?} (have {})",
-            self.get()
-        );
+    /// As soon as one of `nodes` has exited, with its exit status and the
+    /// end of its log; or if the outputs are not committed within `T`.
+    pub async fn wait_for(
+        &mut self,
+        n: usize,
+        what: &str,
+        cluster: &mut ProcessCluster,
+        nodes: &[&NodeHandle],
+    ) {
+        let deadline = tokio::time::Instant::now() + T;
+        loop {
+            let reached = tokio::time::timeout(EXIT_CHECK, self.count.wait_for(|c| *c >= n))
+                .await
+                .is_ok_and(|r| r.is_ok());
+            if reached {
+                return;
+            }
+            for node in nodes {
+                let Some(status) = cluster.exit_status(node) else {
+                    continue;
+                };
+                panic!(
+                    "{what}: node {} exited ({status}) while {n} outputs were awaited \
+                     (have {}); end of its log:\n{}",
+                    node.id(),
+                    self.get(),
+                    tail(&cluster.log(node), LOG_TAIL)
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what}: {n} outputs not committed within {T:?} (have {})",
+                self.get()
+            );
+        }
     }
+}
+
+/// How often [`OutputCount::wait_for`] checks that the nodes still run.
+const EXIT_CHECK: Duration = Duration::from_millis(200);
+/// Lines of a node's log shown when it exited unexpectedly.
+const LOG_TAIL: usize = 40;
+
+/// The last `lines` lines of `text`.
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 impl Drop for OutputCount {

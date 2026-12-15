@@ -180,7 +180,9 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     while outputs.get() < KILL_UNTIL {
         let before = outputs.get();
         let node = cluster.spawn(&names.env(&state));
-        outputs.wait_for(before + 1, "restarted node").await;
+        outputs
+            .wait_for(before + 1, "restarted node", &mut cluster, &[&node])
+            .await;
         tokio::time::sleep(Duration::from_millis(rng.range(200, 1500))).await;
         cluster.kill9(node);
         kills_at.push(outputs.get());
@@ -197,12 +199,19 @@ async fn kill9_at_random_points_loses_and_duplicates_nothing() {
     );
 
     // A final node finishes the work, then proves it is live with one more command.
-    let _node = cluster.spawn(&names.env(&state));
-    outputs.wait_for(COMMANDS, "final node").await;
+    let node = cluster.spawn(&names.env(&state));
+    outputs
+        .wait_for(COMMANDS, "final node", &mut cluster, &[&node])
+        .await;
     let client = CommandClient::new(Arc::clone(&storage), &names.counter);
     add(&client, &mut model, "agent-0", 1).await;
     outputs
-        .wait_for(COMMANDS + 1, "final node, probe command")
+        .wait_for(
+            COMMANDS + 1,
+            "final node, probe command",
+            &mut cluster,
+            &[&node],
+        )
         .await;
 
     assert_counter_history(storage.as_ref(), &names.counter, &model, COMMANDS + 1).await;
@@ -293,10 +302,12 @@ async fn kill_at_every_fail_point() {
                 assert_eq!(logged, transactions, "{spec}: one output per transaction");
             }
 
-            let _node = cluster.spawn(&names.env(&state));
-            outputs.wait_for(sent, &spec).await;
+            let node = cluster.spawn(&names.env(&state));
+            outputs.wait_for(sent, &spec, &mut cluster, &[&node]).await;
             add(&client, &mut model, "fp-agent-0", 1).await;
-            outputs.wait_for(sent + 1, &spec).await;
+            outputs
+                .wait_for(sent + 1, &spec, &mut cluster, &[&node])
+                .await;
             assert_counter_history(storage.as_ref(), &names.counter, &model, sent + 1).await;
             assert_store_used(&names.store, &state, &names.counter);
             assert_store_trusted(&names.store, &cluster);
@@ -337,15 +348,21 @@ async fn kill9_with_llm_calls_in_flight() {
         for _ in 0..ASKS / KILLS {
             ask(&mut rng, &mut asked).await;
         }
-        outputs.wait_for(before + 1, "restarted node").await;
+        outputs
+            .wait_for(before + 1, "restarted node", &mut cluster, &[&node])
+            .await;
         tokio::time::sleep(Duration::from_millis(rng.range(0, 300))).await;
         cluster.kill9(node);
     }
 
-    let _node = cluster.spawn(&names.env(&state));
-    outputs.wait_for(ASKS, "final node").await;
+    let node = cluster.spawn(&names.env(&state));
+    outputs
+        .wait_for(ASKS, "final node", &mut cluster, &[&node])
+        .await;
     ask(&mut rng, &mut asked).await;
-    outputs.wait_for(ASKS + 1, "final node, probe ask").await;
+    outputs
+        .wait_for(ASKS + 1, "final node, probe ask", &mut cluster, &[&node])
+        .await;
 
     let outs = all_outputs(storage.as_ref(), &names.echo, PARTITIONS).await;
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();

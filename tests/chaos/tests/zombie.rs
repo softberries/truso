@@ -263,7 +263,12 @@ async fn paused_owner_is_fenced_after_takeover() {
     // The outputs of those transactions, whatever their batch sizes, are
     // visible before B starts.
     outputs
-        .wait_for(outputs_before, "node A before the hold")
+        .wait_for(
+            outputs_before,
+            "node A before the hold",
+            &mut cluster,
+            &[&a],
+        )
         .await;
 
     // 3. B takes over once A's liveness expires and commits every command,
@@ -284,7 +289,7 @@ async fn paused_owner_is_fenced_after_takeover() {
             tokio::time::sleep(LOG_POLL).await;
         }
     }
-    outputs.wait_for(FIRST, "node B").await;
+    outputs.wait_for(FIRST, "node B", &mut cluster, &[&b]).await;
     if postgres {
         note_first_commits(&cluster.log(&b), &counter, paused, &mut first_commit);
     }
@@ -321,7 +326,10 @@ async fn paused_owner_is_fenced_after_takeover() {
 
     // 5. The cluster still works, A included.
     send(&client, &mut model, FIRST, SECOND).await;
-    outputs.wait_for(FIRST + SECOND, "after the resume").await;
+    // A, fenced, keeps running too: step 6 checks it.
+    outputs
+        .wait_for(FIRST + SECOND, "after the resume", &mut cluster, &[&a, &b])
+        .await;
 
     // 6. A is alive, landed nothing after the takeover, and the history is clean.
     assert!(cluster.is_running(&a), "node A exited after being fenced");
