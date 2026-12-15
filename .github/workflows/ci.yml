@@ -113,14 +113,22 @@ jobs:
         run: |
           if [ -n "${{ matrix.kafka_tag }}" ]; then export TRUSO_TEST_KAFKA_TAG="${{ matrix.kafka_tag }}"; fi
           cargo test --manifest-path tests/chaos/Cargo.toml
+      # Disk usage, cluster directory sizes, and container states, events and
+      # logs, for the upload below (.github/scripts/chaos-diagnostics.sh says
+      # which containers are still there by then).
+      - if: failure() || cancelled()
+        run: .github/scripts/chaos-diagnostics.sh "$RUNNER_TEMP" "$RUNNER_TEMP/chaos-diagnostics"
       # A failing test keeps its cluster's directory, and a job cancelled by
-      # timeout-minutes leaves the running test's. Only the node logs are
-      # uploaded: the state directories beside them can be large.
+      # timeout-minutes leaves the running test's. Only the node logs and the
+      # diagnostics are uploaded: the state directories beside them can be
+      # large.
       - if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: chaos-node-logs-${{ strategy.job-index }}-${{ matrix.storage }}-${{ matrix.store }}
-          path: ${{ runner.temp }}/truso-cluster-*/node-*.log
+          path: |
+            ${{ runner.temp }}/truso-cluster-*/node-*.log
+            ${{ runner.temp }}/chaos-diagnostics/
           if-no-files-found: warn
           retention-days: 14
 
