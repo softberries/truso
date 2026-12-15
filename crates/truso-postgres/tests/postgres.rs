@@ -1221,6 +1221,116 @@ async fn commit_rejected_by_the_server_is_abortable_and_changes_nothing() {
 
 /// A commit whose connection is terminated while the statement runs is
 /// `Fatal` (whether it committed is unknown), not `Abortable`.
+/// A commit that waits on a row lock for longer than the statement timeout
+/// (nine tenths of the liveness timeout) is cancelled as a statement
+/// (SQLSTATE `57014`, [`StorageError::Abortable`]) before the transaction
+/// timeout (the liveness timeout) could end its session (`25P04`, an
+/// unknown outcome, [`StorageError::Fatal`]). Repeated: with the two
+/// timeouts equal, which of them fires first is a race.
+#[tokio::test]
+async fn commit_stalled_on_a_lock_fails_as_a_statement_not_a_lost_session() {
+    const LIVENESS: Duration = Duration::from_secs(1);
+    let name = pg().await.unique_name("stalled_commit");
+    let s = PostgresStorage::connect(fast(LIVENESS).await)
+        .await
+        .unwrap();
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    let w = source.open_partition(0).await.unwrap();
+    let mut holder = PgConnection::connect(pg().await.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("SELECT 1 FROM truso.partitions WHERE agent_type = $1 FOR UPDATE")
+        .bind(&name)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    for attempt in 0..5 {
+        w.begin().unwrap();
+        w.append_journal(&env(1, 16)).unwrap();
+        let started = Instant::now();
+        let res = w.commit(1).await;
+        assert!(
+            matches!(&res, Err(StorageError::Abortable(m)) if m.contains("57014")),
+            "attempt {attempt}: {res:?}"
+        );
+        assert!(started.elapsed() < LIVENESS, "took {:?}", started.elapsed());
+        w.abort().await.unwrap();
+    }
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    w.begin().unwrap();
+    w.append_journal(&env(1, 16)).unwrap();
+    assert_eq!(w.commit(1).await.unwrap().journal_offsets, [0]);
+}
+
+/// Statements run at READ COMMITTED whatever the role's or database's
+/// default isolation. A send that waits on its partition's counter row
+/// while another transaction updates that row and commits goes on with the
+/// new version; under the role's default here, REPEATABLE READ, it would
+/// fail with SQLSTATE `40001` (the row changed after its snapshot).
+#[tokio::test]
+async fn statements_run_at_read_committed_whatever_the_role_default() {
+    let pg = pg().await;
+    let role = pg.unique_name("rr_role");
+    let db = admin().await;
+    for stmt in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'rr' SUPERUSER"),
+        format!("ALTER ROLE {role} SET default_transaction_isolation = 'repeatable read'"),
+    ] {
+        sqlx::raw_sql(AssertSqlSafe(stmt))
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let url = format!(
+        "postgres://{role}:rr@127.0.0.1:{}/postgres",
+        url_port(pg.url())
+    );
+    // The role's own sessions default to REPEATABLE READ.
+    let mut plain = PgConnection::connect(&url).await.unwrap();
+    let isolation: String = sqlx::query_scalar("SELECT current_setting('transaction_isolation')")
+        .fetch_one(&mut plain)
+        .await
+        .unwrap();
+    assert_eq!(isolation, "repeatable read");
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        ..PostgresConfig::new(url)
+    })
+    .await
+    .unwrap();
+    let name = pg.unique_name("rr");
+    s.ensure(&name, 1).await.unwrap();
+    let sink = s.command_sink(&name).unwrap();
+    assert_eq!(
+        sink.send_to_partition(0, "a", b"0", &[]).await.unwrap(),
+        (0, 0)
+    );
+
+    let mut holder = PgConnection::connect(pg.url()).await.unwrap();
+    sqlx::raw_sql("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("UPDATE truso.command_heads SET next = next WHERE agent_type = $1")
+        .bind(&name)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let send = tokio::spawn({
+        let sink = Arc::clone(&sink);
+        async move { sink.send_to_partition(0, "a", b"1", &[]).await }
+    });
+    // Let the send take its snapshot and wait for the row lock.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !send.is_finished(),
+        "the send did not wait for the row lock"
+    );
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    let res = timeout(WAIT, send).await.unwrap().unwrap();
+    assert!(matches!(res, Ok((0, 1))), "{res:?}");
+}
+
 #[tokio::test]
 async fn commit_with_a_lost_connection_is_fatal_not_abortable() {
     let name = pg().await.unique_name("lost");
@@ -2126,6 +2236,130 @@ async fn a_live_members_claim_is_not_taken_over() {
     })
     .await
     .unwrap_or_else(|_| panic!("not shared: {owned:?}"));
+}
+
+/// A heartbeat whose statement gets no answer (a black-holed network:
+/// nothing is refused, nothing arrives, the server never sees the
+/// statement, so its own timeouts do not apply) fails on the client's
+/// clock after the liveness timeout: the member revokes its partitions
+/// instead of believing it holds them until the operating system gives the
+/// connection up.
+#[tokio::test]
+async fn heartbeat_without_an_answer_fails_after_the_liveness_timeout() {
+    const LIVENESS: Duration = Duration::from_secs(1);
+    let pg = pg().await;
+    let proxy = BlackHoleProxy::start(url_port(pg.url())).await;
+    let url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres?sslmode=disable",
+        proxy.port
+    );
+    let s = PostgresStorage::connect(PostgresConfig {
+        max_connections: POOL_CONNECTIONS,
+        liveness_timeout: LIVENESS,
+        heartbeat_interval: Duration::from_millis(100),
+        ..PostgresConfig::new(url)
+    })
+    .await
+    .unwrap();
+    let name = pg.unique_name("black_hole");
+    s.ensure(&name, 2).await.unwrap();
+    let all: BTreeSet<i32> = (0..2).collect();
+    let source = s.commands(&name).await.unwrap();
+    wait_owned(source.as_ref(), &mut BTreeSet::new(), &all).await;
+
+    proxy.swallow_statements();
+    let started = Instant::now();
+    // Not `next`: its poll statement would get no answer either.
+    let revoked = timeout(WAIT, async {
+        loop {
+            if let Some(event) = source.try_rebalance() {
+                return event;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no revocation: the heartbeat waits for an answer that never comes");
+    assert_eq!(revoked, ConsumerEvent::Revoked(vec![0, 1]));
+    assert!(
+        started.elapsed() < LIVENESS * 4,
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A TCP proxy in front of the test server that, once
+/// [`BlackHoleProxy::swallow_statements`] is called, stops forwarding a
+/// connection's client messages at the first one that runs a statement
+/// (`Parse`, `Bind`, `Execute` or `Query`), and everything after it; the
+/// connection stays open. A ping (`Sync` alone) still passes. Needs
+/// `sslmode=disable`: an encrypted stream cannot be read.
+struct BlackHoleProxy {
+    port: u16,
+    swallow: Arc<AtomicBool>,
+}
+
+impl BlackHoleProxy {
+    /// Listens on a free local port, forwarding to the server at `upstream_port`.
+    async fn start(upstream_port: u16) -> BlackHoleProxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let swallow = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&swallow);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port))
+                    .await
+                    .unwrap();
+                let (mut client_rd, mut client_wr) = client.into_split();
+                let (mut server_rd, mut server_wr) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut server_rd, &mut client_wr).await;
+                });
+                let swallow = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let _ = relay_until_swallowed(&mut client_rd, &mut server_wr, &swallow).await;
+                    // Hold the connection open, answering nothing.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        BlackHoleProxy { port, swallow }
+    }
+
+    /// From now on, every connection's next statement and all after it
+    /// get no answer.
+    fn swallow_statements(&self) {
+        self.swallow.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Copies client messages to the server, the untyped startup message first,
+/// until `swallow` is set and a message that runs a statement arrives.
+async fn relay_until_swallowed(
+    client: &mut tokio::net::tcp::OwnedReadHalf,
+    server: &mut tokio::net::tcp::OwnedWriteHalf,
+    swallow: &AtomicBool,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut len = [0u8; 4];
+    client.read_exact(&mut len).await?;
+    let mut body = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+    client.read_exact(&mut body).await?;
+    server.write_all(&len).await?;
+    server.write_all(&body).await?;
+    loop {
+        let mut head = [0u8; 5];
+        client.read_exact(&mut head).await?;
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        client.read_exact(&mut body).await?;
+        if swallow.load(Ordering::SeqCst) && matches!(head[0], b'P' | b'B' | b'E' | b'Q') {
+            return Ok(());
+        }
+        server.write_all(&head).await?;
+        server.write_all(&body).await?;
+    }
 }
 
 /// A TCP proxy in front of the test server that reads the server's side of

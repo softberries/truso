@@ -15,10 +15,13 @@
 //!   lock, and stores the layout version (`layout`); a schema of another
 //!   version is a [`StorageError::LayoutMismatch`]. There is no migration.
 //! - Every other statement that locks or modifies a row runs alone in
-//!   autocommit mode: no client-held transaction exists that a paused node
-//!   could keep open. Every connection sets `transaction_timeout` to the
-//!   liveness timeout, so a client stopped in the middle of a statement
-//!   (even between `Execute` and `Sync`) holds no lock past it.
+//!   autocommit mode, at READ COMMITTED (pinned per connection): no
+//!   client-held transaction exists that a paused node could keep open.
+//!   Every connection sets `transaction_timeout` to the liveness timeout,
+//!   so a client stopped in the middle of a statement (even between
+//!   `Execute` and `Sync`) holds no lock past it, and `statement_timeout`
+//!   below it, so a statement that runs long fails before its session is
+//!   ended.
 //! - A send is one statement: it increments the partition's counter row,
 //!   which it holds locked until it commits, inserts the command at the
 //!   returned offset with the database clock's time, and notifies
@@ -89,7 +92,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const POLL_BATCH: usize = 500;
 /// Largest record stored by default ([`PostgresConfig::max_record_bytes`]): 16 MiB.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
-/// `statement_timeout` of every connection.
+/// Upper bound of the `statement_timeout` of every pooled connection. The
+/// value in effect is the lower of this and nine tenths of
+/// [`PostgresConfig::liveness_timeout`]: 9 s with the default liveness
+/// timeout of 10 s, so this bound applies only to liveness timeouts above
+/// 33.3 s.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Channel notified by each send, with payload `<agent_type>:<partition>`.
 pub const COMMANDS_CHANNEL: &str = "truso_commands";
@@ -123,14 +130,18 @@ impl PostgresStorage {
     /// Connects a pool of up to `cfg.max_connections` connections, opening
     /// one now to check the configuration.
     ///
-    /// Each connection sets `application_name=truso`, `statement_timeout`
-    /// to the lower of [`STATEMENT_TIMEOUT`] and `cfg.liveness_timeout`, and
+    /// Each connection sets `application_name=truso`,
+    /// `default_transaction_isolation` to `read committed` (whatever the
+    /// database's or role's default), `statement_timeout` to the lower of
+    /// [`STATEMENT_TIMEOUT`] and nine tenths of `cfg.liveness_timeout`, and
     /// `transaction_timeout` to `cfg.liveness_timeout`: the server ends a
     /// session whose transaction, an implicit one of a single statement
     /// included, lasts longer, so a client stopped mid-statement (even
     /// between `Execute` and `Sync`) holds no row lock past the liveness
-    /// timeout. Requires PostgreSQL 17 or later ([`StorageError::Config`]
-    /// otherwise). A statement waits at most
+    /// timeout. A statement that merely runs long is cancelled first, by
+    /// the statement timeout, so that it fails as a statement rather than
+    /// ending the session. Requires PostgreSQL 17 or later
+    /// ([`StorageError::Config`] otherwise). A statement waits at most
     /// `cfg.liveness_timeout` for a connection. Fails with
     /// [`StorageError::Config`] if the schema name is invalid, the pool size
     /// or a duration is zero or the URL cannot be parsed, and with [`StorageError::Fatal`]
@@ -199,14 +210,32 @@ fn pool_options(
     let options = options.application_name(APPLICATION_NAME).options([
         (
             "statement_timeout",
-            STATEMENT_TIMEOUT.min(cfg.liveness_timeout).as_millis(),
+            statement_timeout(cfg.liveness_timeout)
+                .as_millis()
+                .to_string(),
         ),
-        ("transaction_timeout", cfg.liveness_timeout.as_millis()),
+        (
+            "transaction_timeout",
+            cfg.liveness_timeout.as_millis().to_string(),
+        ),
+        // Fencing and claiming rely on READ COMMITTED's re-check of a row
+        // after a lock wait; a database or role default of REPEATABLE READ
+        // or SERIALIZABLE would fail concurrent statements with 40001.
+        ("default_transaction_isolation", "read committed".to_owned()),
     ]);
     let pool_options = PgPoolOptions::new()
         .max_connections(cfg.max_connections)
         .acquire_timeout(cfg.liveness_timeout);
     Ok((pool_options, options, stmts))
+}
+
+/// The `statement_timeout` of every pooled connection: the lower of
+/// [`STATEMENT_TIMEOUT`] and nine tenths of `liveness_timeout`, so that a
+/// statement that runs too long is cancelled (SQLSTATE `57014`, a failed
+/// statement) before `transaction_timeout` (the liveness timeout) would end
+/// its session (`25P04`, an unknown outcome).
+fn statement_timeout(liveness_timeout: Duration) -> Duration {
+    STATEMENT_TIMEOUT.min(liveness_timeout * 9 / 10)
 }
 
 /// SQLSTATE `undefined_object`: at connect, a startup parameter the server
@@ -318,6 +347,17 @@ mod tests {
             liveness_timeout: Duration::from_millis(500),
             heartbeat_interval: Duration::from_millis(100),
             ..PostgresConfig::new("postgres://u:hunter2@127.0.0.1:1/db")
+        }
+    }
+
+    #[test]
+    fn statement_timeout_is_below_the_liveness_timeout() {
+        for (liveness, statement) in [
+            (Duration::from_secs(10), Duration::from_secs(9)),
+            (Duration::from_secs(1), Duration::from_millis(900)),
+            (Duration::from_secs(60), STATEMENT_TIMEOUT),
+        ] {
+            assert_eq!(statement_timeout(liveness), statement, "{liveness:?}");
         }
     }
 

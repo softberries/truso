@@ -178,16 +178,32 @@ impl Shared {
     }
 
     /// One heartbeat, keeping `keep` and claiming what it can of `want`.
+    ///
+    /// Bounded on the client's clock by the liveness timeout too: on a
+    /// connection that stopped answering (a black-holed network) the
+    /// server's timeouts never fire, and the heartbeat would otherwise wait
+    /// until the operating system gives the connection up. A heartbeat that
+    /// runs out is a failed one ([`StorageError::Fatal`]); whether the
+    /// server ran it is unknown, which a failed heartbeat allows (the
+    /// member revokes everything once heartbeats have failed for the
+    /// liveness timeout).
     async fn heartbeat(&self, keep: &[i32], want: &[i32]) -> Result<Beat, StorageError> {
         let ms = i64::try_from(self.db.liveness_timeout.as_millis()).unwrap_or(i64::MAX);
-        let row = sqlx::query(self.db.stmts.heartbeat.sql())
+        let statement = sqlx::query(self.db.stmts.heartbeat.sql())
             .bind(&self.agent_type)
             .bind(&self.member_id)
             .bind(keep)
             .bind(ms)
             .bind(want)
-            .fetch_one(&self.db.pool)
+            .fetch_one(&self.db.pool);
+        let row = tokio::time::timeout(self.db.liveness_timeout, statement)
             .await
+            .map_err(|_| {
+                StorageError::Fatal(format!(
+                    "heartbeat got no answer within the liveness timeout ({:?})",
+                    self.db.liveness_timeout
+                ))
+            })?
             .map_err(sql)?;
         let mine: Vec<i32> = row.try_get(2).map_err(sql)?;
         Ok(Beat {
