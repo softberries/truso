@@ -81,17 +81,38 @@ impl Drop for Listener {
 /// Signals `wake` on every matching notification and after every
 /// reconnection (`try_recv` returns `None` once it has reconnected a lost
 /// connection). After an error (reconnection failed), waits `retry` before
-/// trying again.
+/// trying again. The first error after a working connection is logged as a
+/// warning, the ones after it at debug level, so an outage does not log
+/// every `retry`; the error text names neither the URL nor the password
+/// ([`crate::error`]).
 async fn listen(mut listener: PgListener, filter: Filter, wake: Arc<Notify>, retry: Duration) {
+    let mut failing = false;
     loop {
         match listener.try_recv().await {
             Ok(Some(n)) => {
+                failing = false;
                 if filter.matches(n.payload()) {
                     wake.notify_one();
                 }
             }
-            Ok(None) => wake.notify_one(),
-            Err(_) => tokio::time::sleep(retry).await,
+            Ok(None) => {
+                failing = false;
+                wake.notify_one();
+            }
+            Err(e) => {
+                let error = sql(e);
+                if failing {
+                    tracing::debug!(%error, "listener still cannot reconnect");
+                } else {
+                    tracing::warn!(
+                        %error,
+                        "listener lost its connection and cannot reconnect; \
+                         sources fall back to polling until it does"
+                    );
+                }
+                failing = true;
+                tokio::time::sleep(retry).await;
+            }
         }
     }
 }
