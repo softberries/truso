@@ -269,6 +269,13 @@ impl CommandSource for PgCommandSource {
         self.take_event()
     }
 
+    /// Runs the `LEAVE` statement and returns once it is done: the member
+    /// row is deleted and its claims are free, so the other members take
+    /// the partitions at their next heartbeat ([`Membership::close`]).
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.member.close())
+    }
+
     /// One statement bumps the partition's epoch and returns its committed
     /// position; delivery of the partition then restarts there
     /// ([`PgCommandSource`]). [`StorageError::Config`] if the partition is

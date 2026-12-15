@@ -170,6 +170,20 @@ pub trait CommandSource: Send + Sync {
         &self,
         partition: i32,
     ) -> BoxFuture<'_, Result<Box<dyn PartitionWriter>, StorageError>>;
+
+    /// Leaves the membership and returns once it has left, so that the
+    /// partitions are shared out among the other nodes without waiting for
+    /// the liveness bound. For a graceful stop: drop every writer opened
+    /// from this source first, and call nothing on the source afterwards
+    /// but `drop`. Does not fail: a backend that cannot leave reports it
+    /// itself, and the node is then dropped by the liveness rule.
+    ///
+    /// The default does nothing; the membership then ends when the source
+    /// and its writers are dropped, as above, without waiting. Kafka keeps
+    /// the default (its consumer leaves the group when it is dropped).
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// The only writer of one partition of an agent type, until a newer one is

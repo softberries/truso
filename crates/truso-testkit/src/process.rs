@@ -141,6 +141,16 @@ impl ProcessCluster {
         self.signal(node, "CONT");
     }
 
+    /// Asks the node to stop gracefully with SIGINT (as Ctrl-C does); see
+    /// [`ProcessCluster::wait_exit`] to wait for it.
+    ///
+    /// # Panics
+    ///
+    /// If the signal cannot be sent.
+    pub fn interrupt(&self, node: &NodeHandle) {
+        self.signal(node, "INT");
+    }
+
     /// Whether the node is still running (stopped counts as running).
     ///
     /// # Panics

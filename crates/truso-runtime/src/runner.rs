@@ -148,7 +148,9 @@ impl<A: Agent> Runner<A> {
     ///
     /// Every partition's writer is dropped no later than the command source
     /// it was opened from: when a partition is released, and with the
-    /// runner when it returns.
+    /// runner when it returns. On a stop by `stop` the writers are dropped
+    /// first and then [`CommandSource::close`] is awaited, so the node has
+    /// left the membership when this returns.
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
         let (storage, node_id, name) = (
             Arc::clone(&self.config.storage),
@@ -161,6 +163,11 @@ impl<A: Agent> Runner<A> {
         let served = self.serve(source.as_ref(), &mut stop).await;
         // The writers first, on every exit: they hold the source's membership too.
         self.parts.clear();
+        if served.is_ok() {
+            // A graceful stop: leave now, so that the other nodes take the
+            // partitions without waiting for the liveness timeout.
+            source.close().await;
+        }
         drop(source);
         served?;
         tracing::info!(

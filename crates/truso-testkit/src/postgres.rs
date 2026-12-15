@@ -1,5 +1,7 @@
 //! A PostgreSQL server for integration tests.
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,8 +34,8 @@ static NEXT_NAME: AtomicU64 = AtomicU64::new(0);
 /// fixture is dropped or, for a fixture held in a `static`, shortly after
 /// the test process exits.
 pub struct PostgresFixture {
-    /// Kept to keep the container running.
-    _container: ContainerAsync<Postgres>,
+    /// The server's container; kept to keep it running.
+    container: ContainerAsync<Postgres>,
     url: String,
     run_id: u128,
 }
@@ -62,7 +64,7 @@ impl PostgresFixture {
             .await
             .expect("PostgreSQL host port");
         let fixture = PostgresFixture {
-            _container: container,
+            container,
             url: format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
             run_id,
         };
@@ -92,6 +94,46 @@ impl PostgresFixture {
     /// Connection settings for the server, every other setting at its default.
     pub fn config(&self) -> PostgresConfig {
         PostgresConfig::new(self.url.clone())
+    }
+
+    /// Runs `sql` with the server's own `psql`, inside the container, as the
+    /// image's superuser, and returns what it printed, unaligned and
+    /// without headers (`psql -tA`), trimmed. Each `(name, value)` of `vars`
+    /// is a `psql` variable, used in `sql` as `:'name'` (a quoted literal):
+    /// values are never formatted into the statement. Blocks until `psql`
+    /// exits. For tests that look at the backend's tables from a process
+    /// that has no database client.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec` cannot run or `psql` fails.
+    pub fn psql(&self, sql: &str, vars: &[(&str, &str)]) -> String {
+        let mut cmd = Command::new("docker");
+        cmd.args(["exec", "-i", self.container.id(), "psql", "-U", "postgres"]);
+        cmd.args(["-tA", "-v", "ON_ERROR_STOP=1"]);
+        for (name, value) in vars {
+            cmd.arg("-v").arg(format!("{name}={value}"));
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run docker exec psql");
+        child
+            .stdin
+            .take()
+            .expect("psql stdin")
+            .write_all(sql.as_bytes())
+            .expect("write to psql");
+        let out = child.wait_with_output().expect("wait for psql");
+        assert!(
+            out.status.success(),
+            "psql failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     /// A name no other call on this fixture returns, for an agent type or a

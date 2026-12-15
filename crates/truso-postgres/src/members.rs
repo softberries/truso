@@ -34,8 +34,11 @@
 //! The task leaves (frees its claims, deletes its row and revokes every
 //! partition) when [`truso_storage::CommandSource::next`] has not been
 //! called for the maximum poll gap, and joins again when it is. It leaves
-//! and stops when the [`Membership`] is dropped, which happens once the
-//! source and every writer opened from it are gone.
+//! and stops when [`Membership::close`] is called (a graceful stop, which
+//! waits for the leave) or, failing that, when the [`Membership`] is
+//! dropped, which happens once the source and every writer opened from it
+//! are gone. A leave on drop is not waited for: if the process exits first,
+//! the row ages out after the liveness timeout.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +46,7 @@ use std::time::Instant;
 
 use sqlx::Row;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use truso_storage::{ConsumerEvent, StorageError};
 
 use crate::Db;
@@ -53,6 +57,8 @@ use crate::error::sql;
 /// stops.
 pub(crate) struct Membership {
     shared: Arc<Shared>,
+    /// The background task, until [`Membership::close`] waits for it.
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// What the source, its writers and the background task share.
@@ -224,8 +230,36 @@ impl Membership {
             changed: Notify::new(),
             poke: Notify::new(),
         });
-        tokio::spawn(run(Arc::clone(&shared)));
-        Ok(Arc::new(Membership { shared }))
+        let task = tokio::spawn(run(Arc::clone(&shared)));
+        Ok(Arc::new(Membership {
+            shared,
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
+    /// Ends the membership now and waits until the background task has
+    /// left (the `LEAVE` statement: claims freed, row deleted) and
+    /// stopped. A heartbeat running meanwhile finishes first, so it cannot
+    /// re-create the row afterwards. A failed leave is logged and the row
+    /// then ages out. Later calls return at once.
+    pub(crate) async fn close(&self) {
+        self.shared.state().stopped = true;
+        self.shared.poke.notify_one();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = task
+            && let Err(e) = task.await
+        {
+            tracing::warn!(
+                agent_type = self.shared.agent_type,
+                member_id = self.shared.member_id,
+                error = %e,
+                "membership task ended abnormally; its row ages out"
+            );
+        }
     }
 
     /// The oldest assignment change not yet yielded.
