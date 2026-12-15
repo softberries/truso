@@ -29,14 +29,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    OutputCount, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup, store,
+    Follower, OutputCount, Step, all_outputs, assert_store_trusted, assert_store_used, field,
+    fixture, setup, store,
 };
 use counter::{Cmd, Output};
 use counter_values::last_values;
 use rng::Rng;
 use takeover::takeover_bound;
-use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use truso_storage::{Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
@@ -178,56 +178,57 @@ type ProbeSeen = BTreeMap<String, (i64, Instant)>;
 /// Follows the outputs topic and records when each probe agent's outputs
 /// arrive.
 struct Probes {
-    seen: watch::Receiver<ProbeSeen>,
-    task: JoinHandle<()>,
+    seen: Follower<ProbeSeen>,
 }
 
 impl Probes {
     /// Starts following the outputs of agent type `name`; outputs of agents
     /// in `agents` are recorded.
     async fn follow(storage: &dyn Storage, name: &str, agents: BTreeSet<String>) -> Probes {
-        let mut tail = storage.outputs(name).await.unwrap();
-        let (tx, seen) = watch::channel(ProbeSeen::new());
-        let task = tokio::spawn(async move {
-            loop {
-                let o = tail.next().await.expect("read output");
-                if agents.contains(&o.agent_id) {
-                    let at = Instant::now();
-                    let value = serde_json::from_slice::<Output>(&o.payload).unwrap().value;
-                    tx.send_modify(|s| {
-                        s.insert(o.agent_id, (value, at));
-                    });
-                }
+        let seen = Follower::follow(storage, name, ProbeSeen::new(), move |s, o| {
+            if !agents.contains(&o.agent_id) {
+                return false;
             }
-        });
-        Probes { seen, task }
+            let at = Instant::now();
+            let value = serde_json::from_slice::<Output>(&o.payload).unwrap().value;
+            s.insert(o.agent_id, (value, at));
+            true
+        })
+        .await;
+        Probes { seen }
     }
 
     /// Waits until every agent in `agents` has output at least `value`, and
     /// returns when each of them reached it. Agents that did not within
-    /// [`WAIT`] are missing from the result.
-    async fn wait_for(&mut self, agents: &[String], value: i64) -> BTreeMap<String, Instant> {
+    /// `within` are missing from the result.
+    ///
+    /// # Errors
+    ///
+    /// At once, with the reader's error, if the output reader has stopped:
+    /// no probe can be answered after that.
+    async fn wait_for(
+        &mut self,
+        agents: &[String],
+        value: i64,
+        within: Duration,
+    ) -> Result<BTreeMap<String, Instant>, String> {
         let reached = |s: &ProbeSeen| {
             agents
                 .iter()
                 .all(|a| s.get(a).is_some_and(|(v, _)| *v >= value))
         };
-        // On timeout the result below shows which agents did not answer.
-        let _ = tokio::time::timeout(WAIT, self.seen.wait_for(reached)).await;
-        let seen = self.seen.borrow();
-        agents
+        // On `Pending` the result below shows which agents did not answer.
+        if let Step::ReaderStopped(error) = self.seen.wait_step(within, reached).await {
+            return Err(error);
+        }
+        let seen = self.seen.get();
+        Ok(agents
             .iter()
             .filter_map(|a| match seen.get(a) {
                 Some((v, at)) if *v >= value => Some((a.clone(), *at)),
                 _ => None,
             })
-            .collect()
-    }
-}
-
-impl Drop for Probes {
-    fn drop(&mut self) {
-        self.task.abort();
+            .collect())
     }
 }
 
@@ -403,7 +404,16 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
             probe_client.send_json(agent, &Cmd::Add { amount: 1 }).await;
             *model.entry(agent.clone()).or_default() += 1;
         }
-        let answered_at = probes.wait_for(&probe_agents, kill as i64).await;
+        let answered_at = probes
+            .wait_for(&probe_agents, kill as i64, WAIT)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "kill {kill} (node {node}): the output reader stopped while probes were \
+                     awaited: {error}; seed {}",
+                    rng.seed
+                )
+            });
         let missing: Vec<&String> = probe_agents
             .iter()
             .filter(|a| !answered_at.contains_key(*a))
@@ -516,5 +526,49 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
             KILL_SHARE * 100.0,
             rng.seed
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::tests::{follower, stopped};
+    use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn a_stopped_probe_reader_is_reported_at_once_with_its_error() {
+        let (tx, _) = watch::channel(ProbeSeen::new());
+        let mut probes = Probes {
+            seen: follower(tx, Some("AllBrokersDown")),
+        };
+        stopped(&mut probes.seen).await;
+        // Bounded, so a wait that ignores the stopped reader fails here
+        // rather than after its full wait.
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            probes.wait_for(&["probe-0".to_owned()], 1, WAIT),
+        )
+        .await
+        .expect("the wait did not end at once");
+        assert_eq!(waited, Err("AllBrokersDown".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn answered_probes_are_returned() {
+        let (tx, _) = watch::channel(ProbeSeen::new());
+        let mut probes = Probes {
+            seen: follower(tx.clone(), None),
+        };
+        let at = Instant::now();
+        tx.send_modify(|s| {
+            s.insert("probe-0".to_owned(), (2, at));
+            s.insert("probe-1".to_owned(), (0, at));
+        });
+        let agents = ["probe-0".to_owned(), "probe-1".to_owned()];
+        let answered = probes
+            .wait_for(&agents, 1, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(answered, BTreeMap::from([("probe-0".to_owned(), at)]));
     }
 }

@@ -40,38 +40,49 @@ pub async fn setup<const N: usize>(
     (storage, names)
 }
 
-/// Follows an agent type's committed outputs in the background and
-/// publishes how many it has read.
-pub struct OutputCount {
-    count: watch::Receiver<usize>,
+/// Follows an agent type's committed outputs in the background, folding
+/// each into a value of type `S` it publishes. If reading fails, the reader
+/// records its error and stops, which ends every wait at once: a stopped
+/// reader is not mistaken for outputs that never came.
+pub struct Follower<S> {
+    state: watch::Receiver<S>,
     /// The error that stopped the reader, once it stopped.
     reader_error: Arc<Mutex<Option<String>>>,
     task: JoinHandle<()>,
 }
 
-/// One bounded wait of [`OutputCount::wait_step`].
+/// One bounded wait of [`Follower::wait_step`].
 #[derive(Debug, PartialEq, Eq)]
-enum Step {
-    /// The count reached the target.
+pub enum Step {
+    /// The value reached the target.
     Reached,
-    /// Not yet, within one [`EXIT_CHECK`].
+    /// Not yet, within the wait's bound.
     Pending,
-    /// The reader stopped, with its error if it recorded one; the count
-    /// will never grow again.
+    /// The reader stopped, with its error if it recorded one; the value
+    /// will never change again.
     ReaderStopped(String),
 }
 
-impl OutputCount {
-    /// Starts following the outputs of agent type `name` from the first.
-    pub async fn follow(storage: &dyn Storage, name: &str) -> OutputCount {
+impl<S: Send + Sync + 'static> Follower<S> {
+    /// Starts following the outputs of agent type `name` from the first,
+    /// from `init`; `fold` takes each output into the value and returns
+    /// whether it changed it.
+    pub async fn follow(
+        storage: &dyn Storage,
+        name: &str,
+        init: S,
+        mut fold: impl FnMut(&mut S, OutputMessage) -> bool + Send + 'static,
+    ) -> Follower<S> {
         let mut source = storage.outputs(name).await.unwrap();
-        let (tx, count) = watch::channel(0);
+        let (tx, state) = watch::channel(init);
         let reader_error = Arc::new(Mutex::new(None));
         let error = Arc::clone(&reader_error);
         let task = tokio::spawn(async move {
             loop {
                 match source.next().await {
-                    Ok(_) => tx.send_modify(|n| *n += 1),
+                    Ok(o) => {
+                        tx.send_if_modified(|s| fold(s, o));
+                    }
                     Err(e) => {
                         // Recorded before `tx` drops, which wakes the waiter.
                         *error.lock().unwrap() = Some(e.to_string());
@@ -80,16 +91,16 @@ impl OutputCount {
                 }
             }
         });
-        OutputCount {
-            count,
+        Follower {
+            state,
             reader_error,
             task,
         }
     }
 
-    /// Waits up to [`EXIT_CHECK`] for at least `n` outputs.
-    async fn wait_step(&mut self, n: usize) -> Step {
-        match tokio::time::timeout(EXIT_CHECK, self.count.wait_for(|c| *c >= n)).await {
+    /// Waits up to `within` for the value to satisfy `reached`.
+    pub async fn wait_step(&mut self, within: Duration, reached: impl FnMut(&S) -> bool) -> Step {
+        match tokio::time::timeout(within, self.state.wait_for(reached)).await {
             Ok(Ok(_)) => Step::Reached,
             Ok(Err(_)) => Step::ReaderStopped(
                 self.reader_error
@@ -102,9 +113,43 @@ impl OutputCount {
         }
     }
 
+    /// The value as of the last output read.
+    pub fn get(&self) -> watch::Ref<'_, S> {
+        self.state.borrow()
+    }
+}
+
+impl<S> Drop for Follower<S> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Follows an agent type's committed outputs in the background and
+/// publishes how many it has read.
+pub struct OutputCount {
+    count: Follower<usize>,
+}
+
+impl OutputCount {
+    /// Starts following the outputs of agent type `name` from the first.
+    pub async fn follow(storage: &dyn Storage, name: &str) -> OutputCount {
+        let count = Follower::follow(storage, name, 0, |n, _| {
+            *n += 1;
+            true
+        })
+        .await;
+        OutputCount { count }
+    }
+
+    /// Waits up to [`EXIT_CHECK`] for at least `n` outputs.
+    async fn wait_step(&mut self, n: usize) -> Step {
+        self.count.wait_step(EXIT_CHECK, |c| *c >= n).await
+    }
+
     /// How many committed outputs have been read so far.
     pub fn get(&self) -> usize {
-        *self.count.borrow()
+        *self.count.get()
     }
 
     /// Waits until at least `n` outputs are committed while `nodes` of
@@ -163,12 +208,6 @@ const LOG_TAIL: usize = 40;
 fn tail(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
-}
-
-impl Drop for OutputCount {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 /// Every committed output of agent type `name`, which has `partitions`
@@ -252,28 +291,39 @@ pub fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    /// An `OutputCount` fed by `tx` instead of a reader of storage.
-    fn counter(tx: watch::Sender<usize>, error: Option<&str>) -> OutputCount {
-        let count = tx.subscribe();
+    /// A `Follower` fed by `tx` instead of a reader of storage; its reader
+    /// "stops" (drops `tx`) at once, with `error` recorded if given.
+    pub fn follower<S: Send + Sync + 'static>(
+        tx: watch::Sender<S>,
+        error: Option<&str>,
+    ) -> Follower<S> {
+        let state = tx.subscribe();
         let reader_error = Arc::new(Mutex::new(error.map(str::to_owned)));
         let task = tokio::spawn(async move {
             drop(tx);
         });
-        OutputCount {
-            count,
+        Follower {
+            state,
             reader_error,
             task,
         }
     }
 
+    /// Waits until the reader task of `f` has ended.
+    pub async fn stopped<S>(f: &mut Follower<S>) {
+        (&mut f.task).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_stopped_reader_is_reported_at_once_with_its_error() {
         let (tx, _) = watch::channel(0);
-        let mut outputs = counter(tx, Some("AllBrokersDown"));
-        (&mut outputs.task).await.unwrap();
+        let mut outputs = OutputCount {
+            count: follower(tx, Some("AllBrokersDown")),
+        };
+        stopped(&mut outputs.count).await;
         let started = tokio::time::Instant::now();
         assert_eq!(
             outputs.wait_step(1).await,
@@ -288,7 +338,8 @@ mod tests {
     #[tokio::test]
     async fn a_live_reader_is_pending_then_reached() {
         let (tx, _) = watch::channel(0);
-        let mut outputs = counter(tx.clone(), None);
+        let count = follower(tx.clone(), None);
+        let mut outputs = OutputCount { count };
         assert_eq!(outputs.wait_step(1).await, Step::Pending);
         tx.send_replace(1);
         assert_eq!(outputs.wait_step(1).await, Step::Reached);
