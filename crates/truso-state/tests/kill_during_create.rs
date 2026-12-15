@@ -12,6 +12,7 @@
 #![cfg(feature = "redb")]
 
 use std::hash::{BuildHasher, RandomState};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ const ROUNDS: u64 = 30;
 /// The kill comes up to this long after the child's first store directory
 /// appears.
 const MAX_DELAY_MS: u64 = 40;
+/// The signal `Child::kill` sends on Unix.
+const SIGKILL: i32 = 9;
 /// Name of the database file inside a store directory.
 const FILE: &str = "state.redb";
 /// Name of the file a first creation builds the database in.
@@ -57,9 +60,10 @@ fn kill_during_first_creation_leaves_an_openable_store() {
         std::thread::sleep(Duration::from_millis(delay));
         child.kill().unwrap();
         let status = child.wait().unwrap();
-        assert!(
-            !status.success(),
-            "round {round}: the child exited: {status}"
+        assert_eq!(
+            status.signal(),
+            Some(SIGKILL),
+            "round {round}: the child did not die of the kill: {status}"
         );
 
         for dir in store_dirs(&root) {

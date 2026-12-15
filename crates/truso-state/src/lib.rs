@@ -138,7 +138,12 @@ impl FromStr for StoreKind {
 /// [`StoreKind::Memory`] ignores `dir` and always starts empty. The disk
 /// kinds create `dir` if needed, reopen what an earlier store left there, and
 /// fail with [`StateError::MissingDir`] if `dir` is `None`. A directory holds
-/// one store at a time: a second open of it fails.
+/// one store at a time: a second open of it fails while the first is open.
+/// One exception: two first creations of a redb store in the same directory
+/// at the same moment are not serialised. Then one of them fails, or both
+/// open and one works on a file that is no longer in the directory, so its
+/// writes are lost when it closes. The journal is unaffected (a store is a
+/// cache of it).
 pub fn open(kind: StoreKind, dir: Option<&Path>) -> Result<Box<dyn StateStore>, StateError> {
     match kind {
         StoreKind::Memory => {
