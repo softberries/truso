@@ -4330,6 +4330,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "truso-blob",
  "truso-core",
 ]
 

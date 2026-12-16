@@ -332,9 +332,9 @@ fn parse_http_url(url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// The HTTP client of one tool: no redirects, no retries; TLS is rustls
+/// The HTTP client of one tool or provider: no redirects, no retries; TLS is rustls
 /// with the aws-lc-rs provider and the platform's certificate verifier.
-fn client() -> Result<reqwest::Client, String> {
+pub(crate) fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -349,7 +349,7 @@ fn encode_id(id: &str) -> String {
 }
 
 /// A response body read up to a limit.
-enum Body {
+pub(crate) enum Body {
     /// The whole body, at most the limit.
     Whole(Vec<u8>),
     /// The body is longer than the limit: its first bytes, at most the
@@ -359,7 +359,7 @@ enum Body {
 
 impl Body {
     /// The bytes read.
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Body::Whole(bytes) | Body::Cut(bytes) => bytes,
         }
@@ -370,7 +370,7 @@ impl Body {
 /// bytes have arrived; with `skip_long`, a body whose `Content-Length` is
 /// over `limit` is not read at all. Dropping the response then closes the
 /// connection.
-async fn read_body(
+pub(crate) async fn read_body(
     response: &mut Response,
     limit: usize,
     skip_long: bool,
@@ -395,7 +395,7 @@ async fn read_body(
 }
 
 /// `e` and its sources, without the URL.
-fn describe(e: reqwest::Error) -> String {
+pub(crate) fn describe(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut source = e.source();

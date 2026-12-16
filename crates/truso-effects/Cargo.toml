@@ -22,6 +22,8 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] 
 percent-encoding = "2.3.2"
 serde_json = "1.0.157"
 thiserror = "2.0.21"
+# `MAX_BLOB_BYTES`, the most bytes of an LLM response read.
+truso-blob = { version = "0.0.0", path = "../truso-blob" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 
 [dev-dependencies]

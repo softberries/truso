@@ -1,14 +1,16 @@
 //! Test support for Truso: an in-memory agent harness, the storage fixture
 //! integration tests run on (by `TRUSO_TEST_STORAGE`: a Kafka or a
 //! PostgreSQL container), a command client, a journal invariant checker,
-//! node processes for crash tests, a manual clock for nodes and an HTTP tool
-//! server that logs every call.
+//! node processes for crash tests, a manual clock for nodes, an HTTP tool
+//! server that logs every call and a scripted HTTP server that stands in
+//! for an LLM provider's API.
 
 mod checker;
 mod client;
 mod clock;
 mod fixture;
 mod harness;
+mod http_script;
 mod kafka;
 mod postgres;
 mod process;
@@ -19,6 +21,7 @@ pub use client::CommandClient;
 pub use clock::ManualClock;
 pub use fixture::{Backend, StorageFixture, skip_unless};
 pub use harness::AgentHarness;
+pub use http_script::{RecordedRequest, Reply, ScriptedServer};
 pub use kafka::KafkaFixture;
 pub use postgres::{Paused, PostgresFixture, Refused};
 pub use process::{NodeHandle, ProcessCluster};
