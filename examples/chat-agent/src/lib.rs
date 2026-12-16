@@ -30,8 +30,8 @@ pub const LOOKUP: &str = "lookup";
 static MODEL: OnceLock<String> = OnceLock::new();
 
 /// Sets the model every turn asks, for the life of the process. Returns
-/// `false`, changing nothing, if a model is already set or a turn has
-/// already read the default; call it before the node starts.
+/// `false`, changing nothing, if a model is already set. Call it before the
+/// node starts: turns started earlier asked [`DEFAULT_MODEL`].
 ///
 /// The model of a turn is recorded in the turn's first event, so replay and
 /// the rest of the turn do not depend on this setting.
@@ -39,9 +39,9 @@ pub fn set_model(model: impl Into<String>) -> bool {
     MODEL.set(model.into()).is_ok()
 }
 
-/// The model a new turn asks.
+/// The model a new turn asks. Reads the setting without writing it.
 fn configured_model() -> &'static str {
-    MODEL.get_or_init(|| DEFAULT_MODEL.to_owned())
+    MODEL.get().map_or(DEFAULT_MODEL, String::as_str)
 }
 
 /// The chat agent.
@@ -123,8 +123,12 @@ pub enum Event {
     },
     /// The model replied.
     Replied {
-        /// Its message.
-        message: Message,
+        /// Its message as recorded in the conversation: as received when
+        /// it stopped for tool use; otherwise without its tool uses (no
+        /// result will answer them), and without its opaque blocks if a
+        /// tool use was removed. `None` if no text is left: the turn is
+        /// dropped, as for [`Event::Failed`].
+        message: Option<Message>,
         /// The tool calls made for its tool uses: Truso call id to the
         /// model's tool-use id. Empty unless it stopped for tool use.
         calls: BTreeMap<CallId, String>,
@@ -201,16 +205,20 @@ impl Agent for ChatAgent {
                         }
                     }
                 }
-                // A tool-use stop without a tool use ends the turn too:
-                // there is nothing to wait for.
-                if calls.is_empty() {
-                    ctx.emit(&Answer {
-                        answer: output.message.text(),
-                        stop: output.stop,
-                    });
+                if !calls.is_empty() {
+                    return Decision::Accept(vec![Event::Replied {
+                        message: Some(output.message),
+                        calls,
+                    }]);
                 }
+                // The turn ends, a tool-use stop without a tool use too:
+                // there is nothing to wait for.
+                ctx.emit(&Answer {
+                    answer: output.message.text(),
+                    stop: output.stop,
+                });
                 Decision::Accept(vec![Event::Replied {
-                    message: output.message,
+                    message: final_message(output.message),
                     calls,
                 }])
             }
@@ -266,12 +274,16 @@ impl Agent for ChatAgent {
                 state.messages.push(Message::user(text.clone()));
                 state.model.clone_from(model);
             }
-            Event::Replied { message, calls } => {
+            Event::Replied {
+                message: Some(message),
+                calls,
+            } => {
                 state.messages.push(message.clone());
                 state
                     .waiting
                     .extend(calls.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
+            Event::Replied { message: None, .. } => drop_turn(state),
             Event::ToolDone { call_id, result } => {
                 state.waiting.remove(call_id);
                 state.results.push(result.clone());
@@ -294,21 +306,41 @@ impl Agent for ChatAgent {
                 });
             }
             Event::Late { .. } => {}
-            Event::Failed { .. } => {
-                // Drops the failed turn, up to and including the user's
-                // text that started it (tool results are never text), so
-                // the next turn sends a conversation the model can continue.
-                state.waiting.clear();
-                state.results.clear();
-                while let Some(message) = state.messages.pop() {
-                    let text = |block: &Block| matches!(block, Block::Text { .. });
-                    if message.role == Role::User && message.content.iter().any(text) {
-                        break;
-                    }
-                }
-            }
+            Event::Failed { .. } => drop_turn(state),
         }
     }
+}
+
+/// Drops the current turn, up to and including the user's text that
+/// started it (tool results are never text), so the next turn sends a
+/// conversation the model can continue.
+fn drop_turn(state: &mut State) {
+    state.waiting.clear();
+    state.results.clear();
+    while let Some(message) = state.messages.pop() {
+        if message.role == Role::User && message.content.iter().any(is_text) {
+            break;
+        }
+    }
+}
+
+/// Whether `block` is text.
+fn is_text(block: &Block) -> bool {
+    matches!(block, Block::Text { .. })
+}
+
+/// The message that ends a turn, as the conversation keeps it. Its tool
+/// uses are removed: no result will answer them, and both providers refuse
+/// a tool use without one. If one was removed, its opaque blocks go too:
+/// they may belong to it, and a message of text only is one every
+/// provider accepts. `None` if no text is left: an assistant message
+/// without text may be refused (Anthropic refuses an empty one).
+fn final_message(mut message: Message) -> Option<Message> {
+    let has_tool_use = |b: &Block| matches!(b, Block::ToolUse { .. });
+    if message.content.iter().any(has_tool_use) {
+        message.content.retain(is_text);
+    }
+    message.content.iter().any(is_text).then_some(message)
 }
 
 /// Records `events`, then calls the model with the conversation they leave
@@ -568,31 +600,158 @@ mod tests {
         h.assert_replay_matches();
     }
 
+    /// Whether any message of `request` holds a tool use.
+    fn sends_a_tool_use(request: &LlmRequest) -> bool {
+        request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, Block::ToolUse { .. }))
+    }
+
+    /// Answers the pending call with `content` and `stop`, which must end
+    /// the turn with `answer`; then starts a new turn and returns its
+    /// request.
+    fn end_turn_then_ask(
+        h: &mut AgentHarness<ChatAgent>,
+        content: Vec<Block>,
+        stop: StopReason,
+        answer: &str,
+    ) -> LlmRequest {
+        let (call, _) = llm_call(h);
+        h.resolve_llm_with(&call, reply(content, stop.clone()));
+        let last = h.outputs::<Value>().pop().expect("an output");
+        assert_eq!(
+            serde_json::from_value::<Answer>(last).expect("an answer"),
+            Answer {
+                answer: answer.into(),
+                stop,
+            }
+        );
+        assert!(h.pending_tools().is_empty() && h.pending_llm().is_empty());
+        assert!(!h.state().busy(), "the turn is not over");
+        h.send(ask("Where is order 7?"));
+        llm_call(h).1
+    }
+
     #[test]
     fn refusal_emits_the_stop_reason() {
         let mut h = AgentHarness::<ChatAgent>::new(AGENT);
         h.send(ask("Do something bad."));
-        let (call, _) = llm_call(&h);
-        // A refusal with a tool use in it still calls no tool.
+        // A refusal with a tool use in it calls no tool, and the tool use
+        // is never sent back: no result would answer it.
+        let text = Block::Text {
+            text: "I can't help with that.".into(),
+        };
+        let content = vec![text.clone(), tool_use("tu_1", 7)];
+        let next = end_turn_then_ask(
+            &mut h,
+            content,
+            StopReason::Refusal,
+            "I can't help with that.",
+        );
+        assert!(!sends_a_tool_use(&next), "{next:?}");
+        assert_eq!(
+            next.messages,
+            [
+                Message::user("Do something bad."),
+                assistant(vec![text]),
+                Message::user("Where is order 7?"),
+            ]
+        );
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn max_tokens_drops_the_truncated_tool_use() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Where is order 7?"));
+        let text = Block::Text {
+            text: "Let me look.".into(),
+        };
+        // The opaque block went with the dropped tool use: dropped too.
         let content = vec![
-            Block::Text {
-                text: "I can't help with that.".into(),
+            Block::Opaque {
+                provider: "anthropic".into(),
+                data: json!({"type": "thinking", "thinking": "hm", "signature": "s"}),
             },
+            text.clone(),
             tool_use("tu_1", 7),
         ];
-        h.resolve_llm_with(&call, reply(content, StopReason::Refusal));
-        assert_eq!(
-            h.outputs::<Answer>(),
-            [Answer {
-                answer: "I can't help with that.".into(),
-                stop: StopReason::Refusal,
-            }]
-        );
-        assert!(h.pending_tools().is_empty() && h.pending_llm().is_empty());
-        // The turn is over: a new one may start.
-        h.send(ask("Where is order 7?"));
-        assert_eq!(llm_call(&h).1.messages.len(), 3);
+        let next = end_turn_then_ask(&mut h, content, StopReason::MaxTokens, "Let me look.");
+        assert!(!sends_a_tool_use(&next), "{next:?}");
+        assert_eq!(next.messages[1], assistant(vec![text]));
         h.assert_replay_matches();
+    }
+
+    #[test]
+    fn opaque_blocks_are_kept_when_nothing_is_dropped() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Hi"));
+        let content = vec![
+            Block::Opaque {
+                provider: "anthropic".into(),
+                data: json!({"type": "thinking", "thinking": "hm", "signature": "s"}),
+            },
+            Block::Text {
+                text: "Hello.".into(),
+            },
+        ];
+        let next = end_turn_then_ask(&mut h, content.clone(), StopReason::EndTurn, "Hello.");
+        assert_eq!(next.messages[1], assistant(content));
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn reply_without_text_drops_the_turn() {
+        // Empty, opaque only, or only a tool use once that is dropped: no
+        // message the provider accepts is left, so the turn is dropped as
+        // a failed one is, and the conversation stays valid.
+        let opaque = Block::Opaque {
+            provider: "anthropic".into(),
+            data: json!({"type": "thinking", "thinking": "hm", "signature": "s"}),
+        };
+        for (content, stop) in [
+            (vec![], StopReason::EndTurn),
+            (vec![opaque.clone()], StopReason::MaxTokens),
+            (vec![opaque, tool_use("tu_1", 7)], StopReason::MaxTokens),
+        ] {
+            let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+            h.send(ask("Hi"));
+            let (call, _) = llm_call(&h);
+            h.resolve_llm(&call, "Hello.");
+            let answered = h.state().messages.clone();
+            h.send(ask("And?"));
+            let next = end_turn_then_ask(&mut h, content.clone(), stop, "");
+            let mut expected = answered.clone();
+            expected.push(Message::user("Where is order 7?"));
+            assert_eq!(next.messages, expected, "{content:?}");
+            h.assert_replay_matches();
+        }
+    }
+
+    #[test]
+    fn tool_use_stop_without_tool_uses_ends_the_turn() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Where is order 7?"));
+        let text = Block::Text {
+            text: "Looking.".into(),
+        };
+        // Nothing to wait for: the turn ends with the text as the answer.
+        let next = end_turn_then_ask(&mut h, vec![text.clone()], StopReason::ToolUse, "Looking.");
+        assert_eq!(next.messages[1], assistant(vec![text]));
+        assert_eq!(count(&h, Kind::ToolIntent), 0);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn ask_does_not_set_the_model() {
+        // `handle` reads the setting without writing it: no test calls
+        // `set_model`, so it stays unset.
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Hi"));
+        assert_eq!(llm_call(&h).1.model, DEFAULT_MODEL);
+        assert!(MODEL.get().is_none(), "handle wrote the model setting");
     }
 
     #[test]
