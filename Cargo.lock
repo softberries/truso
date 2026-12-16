@@ -529,6 +529,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat-agent"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "truso-backends",
+ "truso-core",
+ "truso-effects",
+ "truso-runtime",
+ "truso-storage",
+ "truso-testkit",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,719 @@
+//! An agent that runs a tool-use loop on any LLM provider: it asks the
+//! model, calls every tool the model asks for, sends all the results back
+//! in one message, and repeats until the model answers.
+//!
+//! Every change to the conversation comes from a journaled event, so the
+//! state replays exactly: the results of one round are sent in the order of
+//! the model's tool uses, not in the order they arrived.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use truso_core::{
+    Agent, Block, CallId, Ctx, Decision, Input, LlmFailure, LlmRequest, Message, Role, StopReason,
+    ToolOutcome, ToolSpec,
+};
+use truso_effects::{HttpTool, HttpToolError, Semantics};
+
+/// The model asked when none is set with [`set_model`].
+pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// Most tokens the agent asks the model to generate per call.
+pub const MAX_TOKENS: u32 = 1024;
+
+/// Name of the one tool the agent offers the model.
+pub const LOOKUP: &str = "lookup";
+
+/// The model of every turn that starts after it is first read.
+static MODEL: OnceLock<String> = OnceLock::new();
+
+/// Sets the model every turn asks, for the life of the process. Returns
+/// `false`, changing nothing, if a model is already set or a turn has
+/// already read the default; call it before the node starts.
+///
+/// The model of a turn is recorded in the turn's first event, so replay and
+/// the rest of the turn do not depend on this setting.
+pub fn set_model(model: impl Into<String>) -> bool {
+    MODEL.set(model.into()).is_ok()
+}
+
+/// The model a new turn asks.
+fn configured_model() -> &'static str {
+    MODEL.get_or_init(|| DEFAULT_MODEL.to_owned())
+}
+
+/// The chat agent.
+pub struct ChatAgent;
+
+impl ChatAgent {
+    /// The tools offered to the model on every call: [`LOOKUP`].
+    pub fn tools() -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: LOOKUP.to_owned(),
+            description: "Looks up an order by its id and returns what is known about it."
+                .to_owned(),
+            input_schema: lookup_schema(),
+        }]
+    }
+}
+
+/// JSON Schema of the [`LOOKUP`] tool's arguments: `{"id": <integer>}`.
+fn lookup_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"id": {"type": "integer"}},
+        "required": ["id"]
+    })
+}
+
+/// The [`LOOKUP`] tool as an idempotent [`HttpTool`] posting to `url`.
+///
+/// # Errors
+///
+/// If `url` is not an absolute `http` or `https` URL, or the HTTP client
+/// cannot be built.
+pub fn http_tool(url: &str) -> Result<HttpTool, HttpToolError> {
+    HttpTool::new(LOOKUP, url, Semantics::Idempotent, lookup_schema())
+}
+
+/// Chat-agent state.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct State {
+    /// The conversation so far, oldest first.
+    pub messages: Vec<Message>,
+    /// Tool calls without an outcome yet: Truso call id to the id of the
+    /// model's tool use it answers.
+    pub waiting: BTreeMap<CallId, String>,
+    /// Tool results collected for the next call, in arrival order.
+    pub results: Vec<Block>,
+    /// The model of the current turn, or of the last one.
+    pub model: String,
+}
+
+impl State {
+    /// Whether a call is pending: an LLM call (the conversation ends with a
+    /// user message) or a tool call.
+    pub fn busy(&self) -> bool {
+        !self.waiting.is_empty() || self.messages.last().is_some_and(|m| m.role == Role::User)
+    }
+}
+
+/// Commands the agent accepts.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    /// Starts a turn: sends `text` as a user message to the model. Rejected
+    /// while a call is pending.
+    Ask {
+        /// The text of the user message.
+        text: String,
+    },
+}
+
+/// Events the agent records.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A turn started.
+    Asked {
+        /// The user's text.
+        text: String,
+        /// The model the turn asks.
+        model: String,
+    },
+    /// The model replied.
+    Replied {
+        /// Its message.
+        message: Message,
+        /// The tool calls made for its tool uses: Truso call id to the
+        /// model's tool-use id. Empty unless it stopped for tool use.
+        calls: BTreeMap<CallId, String>,
+    },
+    /// A tool call got its outcome.
+    ToolDone {
+        /// Id of the call.
+        call_id: CallId,
+        /// The [`Block::ToolResult`] sent to the model for it.
+        result: Block,
+    },
+    /// The results of the round were sent to the model, as one user
+    /// message, in the order of the model's tool uses.
+    ResultsSent,
+    /// A call whose outcome was unknown got its outcome after all. Changes
+    /// nothing: the model was already told the outcome is unknown.
+    Late {
+        /// Id of the call.
+        call_id: CallId,
+        /// The value the tool returned, or why it failed.
+        outcome: Result<Value, String>,
+    },
+    /// An LLM call failed for good; the turn ends without an answer.
+    Failed {
+        /// Id of the call.
+        call_id: CallId,
+        /// Why it failed.
+        reason: String,
+    },
+}
+
+/// Output emitted when the model ends a turn:
+/// `{"answer": <text>, "stop": <stop reason>}`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The text of the model's last message.
+    pub answer: String,
+    /// Why the model stopped.
+    pub stop: StopReason,
+}
+
+/// Output emitted when an LLM call fails for good:
+/// `{"failed": <call id>, "reason": <reason>}`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// Id of the call that failed.
+    pub failed: String,
+    /// Why it failed.
+    pub reason: String,
+}
+
+impl Agent for ChatAgent {
+    const TYPE: &'static str = "chat-agent";
+    type State = State;
+    type Command = Cmd;
+    type Event = Event;
+
+    fn handle(state: &State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Event> {
+        match input {
+            Input::Command(Cmd::Ask { text }) => {
+                if state.busy() {
+                    return Decision::Reject("a call is pending".to_owned());
+                }
+                let model = configured_model().to_owned();
+                call_model(state, vec![Event::Asked { text, model }], ctx)
+            }
+            Input::LlmResult(result) => {
+                let output = result.output;
+                let mut calls = BTreeMap::new();
+                if output.stop == StopReason::ToolUse {
+                    for block in &output.message.content {
+                        if let Block::ToolUse { id, name, input } = block {
+                            calls.insert(ctx.call_tool(name, input), id.clone());
+                        }
+                    }
+                }
+                // A tool-use stop without a tool use ends the turn too:
+                // there is nothing to wait for.
+                if calls.is_empty() {
+                    ctx.emit(&Answer {
+                        answer: output.message.text(),
+                        stop: output.stop,
+                    });
+                }
+                Decision::Accept(vec![Event::Replied {
+                    message: output.message,
+                    calls,
+                }])
+            }
+            Input::ToolResult(outcome) => {
+                let Some(tool_use_id) = state.waiting.get(&outcome.call_id) else {
+                    return Decision::Reject(format!(
+                        "no tool call {} is waiting",
+                        outcome.call_id
+                    ));
+                };
+                let (content, is_error) = match outcome.outcome {
+                    ToolOutcome::Ok(value) => (text_of(value), false),
+                    ToolOutcome::Failed(reason)
+                    | ToolOutcome::Rejected(reason)
+                    | ToolOutcome::Unknown(reason) => (reason, true),
+                };
+                let mut events = vec![Event::ToolDone {
+                    call_id: outcome.call_id,
+                    result: Block::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content,
+                        is_error,
+                    },
+                }];
+                if state.waiting.len() > 1 {
+                    return Decision::Accept(events);
+                }
+                events.push(Event::ResultsSent);
+                call_model(state, events, ctx)
+            }
+            Input::LateResult(late) => Decision::Accept(vec![Event::Late {
+                call_id: late.call_id,
+                outcome: late.outcome,
+            }]),
+            _ => Decision::Reject("unsupported input".to_owned()),
+        }
+    }
+
+    fn on_llm_failed(_state: &State, failure: LlmFailure, ctx: &mut Ctx) -> Decision<Event> {
+        ctx.emit(&Failure {
+            failed: failure.call_id.to_string(),
+            reason: failure.reason.clone(),
+        });
+        Decision::Accept(vec![Event::Failed {
+            call_id: failure.call_id,
+            reason: failure.reason,
+        }])
+    }
+
+    fn apply(state: &mut State, event: &Event) {
+        match event {
+            Event::Asked { text, model } => {
+                state.messages.push(Message::user(text.clone()));
+                state.model.clone_from(model);
+            }
+            Event::Replied { message, calls } => {
+                state.messages.push(message.clone());
+                state
+                    .waiting
+                    .extend(calls.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            Event::ToolDone { call_id, result } => {
+                state.waiting.remove(call_id);
+                state.results.push(result.clone());
+            }
+            Event::ResultsSent => {
+                let order = last_tool_uses(&state.messages);
+                let mut results = std::mem::take(&mut state.results);
+                // Stable: results the model did not ask for (none, in
+                // practice) keep their arrival order, after the others.
+                results.sort_by_key(|block| match block {
+                    Block::ToolResult { tool_use_id, .. } => order
+                        .iter()
+                        .position(|id| id == tool_use_id)
+                        .unwrap_or(usize::MAX),
+                    _ => usize::MAX,
+                });
+                state.messages.push(Message {
+                    role: Role::User,
+                    content: results,
+                });
+            }
+            Event::Late { .. } => {}
+            Event::Failed { .. } => {
+                // Drops the failed turn, up to and including the user's
+                // text that started it (tool results are never text), so
+                // the next turn sends a conversation the model can continue.
+                state.waiting.clear();
+                state.results.clear();
+                while let Some(message) = state.messages.pop() {
+                    let text = |block: &Block| matches!(block, Block::Text { .. });
+                    if message.role == Role::User && message.content.iter().any(text) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records `events`, then calls the model with the conversation they leave
+/// in the state, the model of the turn and [`ChatAgent::tools`].
+fn call_model(state: &State, events: Vec<Event>, ctx: &mut Ctx) -> Decision<Event> {
+    let mut next = state.clone();
+    for event in &events {
+        ChatAgent::apply(&mut next, event);
+    }
+    ctx.call_llm(LlmRequest {
+        model: next.model,
+        system: None,
+        messages: next.messages,
+        tools: ChatAgent::tools(),
+        max_tokens: MAX_TOKENS,
+        params: serde_json::Map::new(),
+    });
+    Decision::Accept(events)
+}
+
+/// A tool's value as the text of a tool result: a JSON string as its text,
+/// anything else as JSON.
+fn text_of(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
+}
+
+/// The tool-use ids of the last assistant message, in order.
+fn last_tool_uses(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .rfind(|m| m.role == Role::Assistant)
+        .map(|m| {
+            m.content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truso_core::{Kind, LlmOutput, ToolRequest, Usage};
+    use truso_testkit::AgentHarness;
+
+    const AGENT: &str = "chat-1";
+
+    fn ask(text: &str) -> Cmd {
+        Cmd::Ask { text: text.into() }
+    }
+
+    fn tool_use(id: &str, n: u64) -> Block {
+        Block::ToolUse {
+            id: id.into(),
+            name: LOOKUP.into(),
+            input: json!({ "id": n }),
+        }
+    }
+
+    fn result(id: &str, content: &str, is_error: bool) -> Block {
+        Block::ToolResult {
+            tool_use_id: id.into(),
+            content: content.into(),
+            is_error,
+        }
+    }
+
+    fn assistant(content: Vec<Block>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+        }
+    }
+
+    fn reply(content: Vec<Block>, stop: StopReason) -> LlmOutput {
+        LlmOutput {
+            message: assistant(content),
+            stop,
+            usage: Usage::default(),
+            model: DEFAULT_MODEL.into(),
+            latency_ms: 0,
+        }
+    }
+
+    /// The only pending LLM call.
+    fn llm_call(h: &AgentHarness<ChatAgent>) -> (CallId, LlmRequest) {
+        let mut pending = h.pending_llm();
+        assert_eq!(pending.len(), 1, "pending LLM calls: {pending:?}");
+        pending.remove(0)
+    }
+
+    /// The pending tool calls' ids, in call order.
+    fn tool_calls(h: &AgentHarness<ChatAgent>) -> Vec<CallId> {
+        let mut calls: Vec<(u64, CallId)> = h
+            .pending_tools()
+            .into_iter()
+            .map(|(id, _)| (seq(&id), id))
+            .collect();
+        calls.sort();
+        calls.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn seq(call: &CallId) -> u64 {
+        call.as_str().rsplit(':').next().unwrap().parse().unwrap()
+    }
+
+    fn count(h: &AgentHarness<ChatAgent>, kind: Kind) -> usize {
+        h.journal().iter().filter(|e| e.kind() == kind).count()
+    }
+
+    /// Sends `Ask` and answers its call with tool uses `ids`, looking up
+    /// orders 7, 8, ...; returns the tool calls made, in tool-use order.
+    fn ask_with_tools(h: &mut AgentHarness<ChatAgent>, ids: &[&str]) -> Vec<CallId> {
+        h.send(ask("Where are my orders?"));
+        let (call, _) = llm_call(h);
+        let uses = ids.iter().zip(7..).map(|(id, n)| tool_use(id, n)).collect();
+        h.resolve_llm_with(&call, reply(uses, StopReason::ToolUse));
+        tool_calls(h)
+    }
+
+    #[test]
+    fn ask_calls_the_model_with_the_user_message_and_tools() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Where is order 7?"));
+        let (_, request) = llm_call(&h);
+        assert_eq!(
+            request,
+            LlmRequest {
+                model: DEFAULT_MODEL.into(),
+                system: None,
+                messages: vec![Message::user("Where is order 7?")],
+                tools: ChatAgent::tools(),
+                max_tokens: MAX_TOKENS,
+                params: serde_json::Map::new(),
+            }
+        );
+        assert_eq!(request.tools[0].name, LOOKUP);
+        assert_eq!(h.state().messages, [Message::user("Where is order 7?")]);
+        assert_eq!(h.state().model, DEFAULT_MODEL);
+        assert!(h.pending_tools().is_empty());
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn tool_use_stop_calls_each_tool() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Where are orders 7 and 8?"));
+        let (call, _) = llm_call(&h);
+        let content = vec![
+            Block::Text {
+                text: "Looking.".into(),
+            },
+            tool_use("tu_1", 7),
+            tool_use("tu_2", 8),
+        ];
+        h.resolve_llm_with(&call, reply(content.clone(), StopReason::ToolUse));
+
+        let calls = tool_calls(&h);
+        assert_eq!(calls.len(), 2);
+        let requests: BTreeMap<CallId, ToolRequest> = h.pending_tools().into_iter().collect();
+        for (call, n) in calls.iter().zip([7, 8]) {
+            assert_eq!(
+                requests[call],
+                ToolRequest {
+                    tool: LOOKUP.into(),
+                    args: json!({ "id": n }),
+                }
+            );
+        }
+        let waiting: BTreeMap<CallId, String> = calls
+            .iter()
+            .cloned()
+            .zip(["tu_1".to_owned(), "tu_2".to_owned()])
+            .collect();
+        assert_eq!(h.state().waiting, waiting);
+        assert_eq!(h.state().messages[1], assistant(content));
+        assert!(h.pending_llm().is_empty());
+        assert!(h.outputs::<Answer>().is_empty());
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn model_is_called_again_only_after_every_tool_result() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        let calls = ask_with_tools(&mut h, &["tu_1", "tu_2"]);
+        // The second result arrives first.
+        h.resolve_tool(&calls[1], json!("not found"));
+        assert!(h.pending_llm().is_empty(), "called before every result");
+        assert_eq!(h.state().results, [result("tu_2", "not found", false)]);
+
+        h.resolve_tool(&calls[0], json!({"status": "shipped"}));
+        let (_, request) = llm_call(&h);
+        assert_eq!(request.messages.len(), 3);
+        assert_eq!(
+            request.messages[2],
+            Message {
+                role: Role::User,
+                content: vec![
+                    result("tu_1", r#"{"status":"shipped"}"#, false),
+                    result("tu_2", "not found", false),
+                ],
+            }
+        );
+        assert_eq!(request.messages, h.state().messages);
+        assert!(h.state().waiting.is_empty());
+        assert!(h.state().results.is_empty());
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn failed_tool_outcome_is_sent_as_an_error_result() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        let calls = ask_with_tools(&mut h, &["tu_1", "tu_2", "tu_3"]);
+        h.unknown_tool(&calls[2], "timed out")
+            .fail_tool(&calls[0], "boom")
+            .reject_tool(&calls[1], "unknown_tool");
+        let (_, request) = llm_call(&h);
+        assert_eq!(
+            request.messages[2].content,
+            [
+                result("tu_1", "boom", true),
+                result("tu_2", "unknown_tool", true),
+                result("tu_3", "timed out", true),
+            ]
+        );
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn end_turn_emits_the_answer() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        let calls = ask_with_tools(&mut h, &["tu_1"]);
+        h.resolve_tool(&calls[0], json!({"status": "shipped"}));
+        let (call, _) = llm_call(&h);
+        let text = Block::Text {
+            text: "Order 7 has shipped.".into(),
+        };
+        h.resolve_llm_with(&call, reply(vec![text.clone()], StopReason::EndTurn));
+        assert_eq!(
+            h.outputs::<Answer>(),
+            [Answer {
+                answer: "Order 7 has shipped.".into(),
+                stop: StopReason::EndTurn,
+            }]
+        );
+        assert!(h.pending_llm().is_empty() && h.pending_tools().is_empty());
+        assert_eq!(h.state().messages.len(), 4);
+        assert_eq!(h.state().messages[3], assistant(vec![text]));
+        assert!(!h.state().busy());
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn refusal_emits_the_stop_reason() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Do something bad."));
+        let (call, _) = llm_call(&h);
+        // A refusal with a tool use in it still calls no tool.
+        let content = vec![
+            Block::Text {
+                text: "I can't help with that.".into(),
+            },
+            tool_use("tu_1", 7),
+        ];
+        h.resolve_llm_with(&call, reply(content, StopReason::Refusal));
+        assert_eq!(
+            h.outputs::<Answer>(),
+            [Answer {
+                answer: "I can't help with that.".into(),
+                stop: StopReason::Refusal,
+            }]
+        );
+        assert!(h.pending_tools().is_empty() && h.pending_llm().is_empty());
+        // The turn is over: a new one may start.
+        h.send(ask("Where is order 7?"));
+        assert_eq!(llm_call(&h).1.messages.len(), 3);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn second_ask_while_pending_is_rejected() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("first"));
+        // An LLM call is pending.
+        h.send(ask("second"));
+        assert_eq!(count(&h, Kind::InputRejected), 1);
+        let (call, _) = llm_call(&h);
+        assert_eq!(h.state().messages, [Message::user("first")]);
+
+        // Tool calls are pending.
+        h.resolve_llm_with(&call, reply(vec![tool_use("tu_1", 7)], StopReason::ToolUse));
+        let calls = tool_calls(&h);
+        h.send(ask("third"));
+        assert_eq!(count(&h, Kind::InputRejected), 2);
+
+        // The follow-up LLM call is pending.
+        h.resolve_tool(&calls[0], json!("shipped"));
+        h.send(ask("fourth"));
+        assert_eq!(count(&h, Kind::InputRejected), 3);
+        assert_eq!(count(&h, Kind::LlmIntent), 2);
+        assert_eq!(h.state().messages.len(), 3);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn late_result_calls_nothing() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        let calls = ask_with_tools(&mut h, &["tu_1"]);
+        h.unknown_tool(&calls[0], "owner_changed");
+        let (follow_up, _) = llm_call(&h);
+        let before = h.state().clone();
+        let (llm, tools) = (count(&h, Kind::LlmIntent), count(&h, Kind::ToolIntent));
+
+        h.resolve_tool(&calls[0], json!("shipped"));
+        assert_eq!(count(&h, Kind::LateResult), 1);
+        assert_eq!(h.journal().last().unwrap().kind(), Kind::Event);
+        assert_eq!(count(&h, Kind::LlmIntent), llm);
+        assert_eq!(count(&h, Kind::ToolIntent), tools);
+        assert_eq!(llm_call(&h).0, follow_up);
+        assert!(h.pending_tools().is_empty());
+        assert_eq!(h.state(), &before);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn failed_llm_call_ends_the_turn() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Hi"));
+        let (call, _) = llm_call(&h);
+        h.resolve_llm(&call, "Hello.");
+        let answered = h.state().messages.clone();
+
+        let calls = ask_with_tools(&mut h, &["tu_1"]);
+        h.resolve_tool(&calls[0], json!("shipped"));
+        let (call, _) = llm_call(&h);
+        h.fail_llm(&call, "overloaded");
+        let last = h.outputs::<Value>().pop().unwrap();
+        assert_eq!(
+            serde_json::from_value::<Failure>(last).unwrap(),
+            Failure {
+                failed: call.to_string(),
+                reason: "overloaded".into(),
+            }
+        );
+        // Back to the last answered turn; a new turn may start.
+        assert_eq!(h.state().messages, answered);
+        assert!(!h.state().busy());
+        h.send(ask("Again?"));
+        assert_eq!(llm_call(&h).1.messages.len(), answered.len() + 1);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn replay_of_the_journal_gives_the_same_state() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        // Checked after every phase, so a divergence a later event would
+        // hide (such as a later turn setting the model again) is caught.
+        // Two rounds of tools, results out of order, one unknown with a
+        // late result, then an answer.
+        let calls = ask_with_tools(&mut h, &["tu_1", "tu_2"]);
+        h.unknown_tool(&calls[1], "owner_changed")
+            .resolve_tool(&calls[0], json!({"status": "shipped"}));
+        h.assert_replay_matches();
+        h.resolve_tool(&calls[1], json!("late"));
+        h.assert_replay_matches();
+        let (call, _) = llm_call(&h);
+        h.resolve_llm_with(
+            &call,
+            reply(
+                vec![
+                    Block::Opaque {
+                        provider: "anthropic".into(),
+                        data: json!({"type": "thinking", "thinking": "hm", "signature": "s"}),
+                    },
+                    tool_use("tu_3", 9),
+                ],
+                StopReason::ToolUse,
+            ),
+        );
+        let round_two = tool_calls(&h);
+        h.assert_replay_matches();
+        h.fail_tool(&round_two[0], "down");
+        h.assert_replay_matches();
+        let (call, _) = llm_call(&h);
+        h.resolve_llm(&call, "Order 7 shipped; 8 is unknown; 9 failed.");
+        // A rejected Ask, then a turn whose call fails, then one answered.
+        h.send(ask("Thanks"));
+        let (call, _) = llm_call(&h);
+        h.send(ask("rejected"));
+        h.assert_replay_matches();
+        h.fail_llm(&call, "down");
+        h.assert_replay_matches();
+        h.send(ask("Thanks"));
+        let (call, _) = llm_call(&h);
+        h.resolve_llm(&call, "You're welcome.");
+
+        assert_eq!(h.state().messages.len(), 8);
+        assert_eq!(h.outputs::<Value>().len(), 3);
+        h.assert_replay_matches();
+    }
+}
