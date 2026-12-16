@@ -1,0 +1,274 @@
+//! [`BlobStore`] on any `object_store` backend.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use object_store::aws::AmazonS3Builder;
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use sha2::{Digest, Sha256};
+
+use crate::{BlobError, BlobFuture, BlobRef, BlobStore, MAX_BLOB_BYTES};
+
+/// Settings of an S3 (or S3-compatible, such as MinIO) bucket.
+#[derive(Clone)]
+pub struct S3Config {
+    /// Bucket name.
+    pub bucket: String,
+    /// Region, for example `us-east-1`.
+    pub region: String,
+    /// Endpoint URL; `None` uses the AWS endpoint of the region.
+    pub endpoint: Option<String>,
+    /// Access key id.
+    pub access_key_id: String,
+    /// Secret access key; redacted in `Debug`.
+    pub secret_access_key: String,
+    /// Allow plain `http://` endpoints.
+    pub allow_http: bool,
+    /// Address the bucket in the path (`host/bucket/key`), not the host name.
+    pub path_style: bool,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field("allow_http", &self.allow_http)
+            .field("path_style", &self.path_style)
+            .finish()
+    }
+}
+
+/// A [`BlobStore`] over an `object_store` backend. Objects are keyed
+/// `blobs/<first 2 hex chars>/<64 hex chars>`.
+#[derive(Clone)]
+pub struct ObjectBlobStore {
+    store: Arc<dyn ObjectStore>,
+}
+
+impl fmt::Debug for ObjectBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectBlobStore").finish_non_exhaustive()
+    }
+}
+
+fn key(hex: &str) -> ObjectPath {
+    ObjectPath::from(format!("blobs/{}/{hex}", &hex[..2]))
+}
+
+fn unavailable(error: object_store::Error) -> BlobError {
+    BlobError::Unavailable(error.to_string())
+}
+
+impl ObjectBlobStore {
+    fn new(store: Arc<dyn ObjectStore>) -> ObjectBlobStore {
+        ObjectBlobStore { store }
+    }
+
+    /// A store held in memory; for tests and single-process use.
+    pub fn memory() -> ObjectBlobStore {
+        ObjectBlobStore::new(Arc::new(InMemory::new()))
+    }
+
+    /// A store in the directory `dir`, which is created if missing.
+    pub fn local(dir: impl AsRef<Path>) -> Result<ObjectBlobStore, BlobError> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)
+            .map_err(|e| BlobError::Config(format!("create {}: {e}", dir.display())))?;
+        let fs = LocalFileSystem::new_with_prefix(dir)
+            .map_err(|e| BlobError::Config(format!("open {}: {e}", dir.display())))?;
+        Ok(ObjectBlobStore::new(Arc::new(fs)))
+    }
+
+    /// A store in an S3 bucket. The bucket must already exist.
+    pub fn s3(cfg: S3Config) -> Result<ObjectBlobStore, BlobError> {
+        let mut builder = AmazonS3Builder::new()
+            .with_bucket_name(cfg.bucket)
+            .with_region(cfg.region)
+            .with_access_key_id(cfg.access_key_id)
+            .with_secret_access_key(cfg.secret_access_key)
+            .with_allow_http(cfg.allow_http)
+            .with_virtual_hosted_style_request(!cfg.path_style);
+        if let Some(endpoint) = cfg.endpoint {
+            builder = builder.with_endpoint(endpoint);
+        }
+        let s3 = builder
+            .build()
+            .map_err(|e| BlobError::Config(e.to_string()))?;
+        Ok(ObjectBlobStore::new(Arc::new(s3)))
+    }
+
+    async fn put_inner(&self, bytes: &[u8], media_type: &str) -> Result<BlobRef, BlobError> {
+        if bytes.len() > MAX_BLOB_BYTES {
+            return Err(BlobError::TooLarge { size: bytes.len() });
+        }
+        let blob = BlobRef::of(bytes, media_type);
+        // Same key, same bytes: an overwrite is harmless and heals a damaged object.
+        self.store
+            .put(&key(&blob.hex()), PutPayload::from(bytes.to_vec()))
+            .await
+            .map_err(unavailable)?;
+        Ok(blob)
+    }
+
+    async fn get_inner(&self, blob: &BlobRef) -> Result<Vec<u8>, BlobError> {
+        let hex = blob.hex();
+        if blob.size > MAX_BLOB_BYTES as u64 {
+            return Err(BlobError::TooLarge {
+                size: usize::try_from(blob.size).unwrap_or(usize::MAX),
+            });
+        }
+        let bytes = match self.store.get(&key(&hex)).await {
+            Ok(result) => result.bytes().await.map_err(unavailable)?,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(BlobError::NotFound { hash: hex });
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        if bytes.len() as u64 != blob.size {
+            return Err(BlobError::Corrupt {
+                reason: format!("stored {} bytes, reference says {}", bytes.len(), blob.size),
+                hash: hex,
+            });
+        }
+        if Sha256::digest(&bytes).as_slice() != blob.hash {
+            return Err(BlobError::Corrupt {
+                reason: "SHA-256 of the stored bytes differs".to_owned(),
+                hash: hex,
+            });
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
+impl BlobStore for ObjectBlobStore {
+    fn put<'a>(&'a self, bytes: &'a [u8], media_type: &'a str) -> BlobFuture<'a, BlobRef> {
+        Box::pin(self.put_inner(bytes, media_type))
+    }
+
+    fn get<'a>(&'a self, blob: &'a BlobRef) -> BlobFuture<'a, Vec<u8>> {
+        Box::pin(self.get_inner(blob))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stores under test; the directory must outlive them.
+    fn backends() -> (tempfile::TempDir, Vec<(&'static str, ObjectBlobStore)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let local = ObjectBlobStore::local(dir.path().join("nested/blobs")).unwrap();
+        (
+            dir,
+            vec![("memory", ObjectBlobStore::memory()), ("local", local)],
+        )
+    }
+
+    #[tokio::test]
+    async fn put_then_get_returns_the_bytes() {
+        let (_dir, stores) = backends();
+        for (name, store) in stores {
+            let blob = store.put(b"payload", "text/plain").await.unwrap();
+            assert_eq!(blob, BlobRef::of(b"payload", "text/plain"), "{name}");
+            assert_eq!(store.get(&blob).await.unwrap(), b"payload", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_twice_returns_the_same_ref() {
+        let (_dir, stores) = backends();
+        for (name, store) in stores {
+            let first = store.put(b"same", "a/b").await.unwrap();
+            let second = store.put(b"same", "a/b").await.unwrap();
+            assert_eq!(first, second, "{name}");
+            assert_eq!(store.get(&second).await.unwrap(), b"same", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_of_an_unknown_ref_is_not_found() {
+        let (_dir, stores) = backends();
+        for (name, store) in stores {
+            let unknown = BlobRef::of(b"never stored", "a/b");
+            match store.get(&unknown).await {
+                Err(BlobError::NotFound { hash }) => assert_eq!(hash, unknown.hex(), "{name}"),
+                other => panic!("{name}: expected NotFound, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_detects_changed_bytes() {
+        let backend = Arc::new(InMemory::new());
+        let store = ObjectBlobStore::new(backend.clone());
+        let blob = store.put(b"original", "a/b").await.unwrap();
+        // Same length, different content: only the hash check can notice.
+        backend
+            .put(&key(&blob.hex()), PutPayload::from(b"tampered".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get(&blob).await,
+            Err(BlobError::Corrupt { .. })
+        ));
+        // A different length is caught as well.
+        backend
+            .put(&key(&blob.hex()), PutPayload::from(b"short".to_vec()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get(&blob).await,
+            Err(BlobError::Corrupt { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_detects_a_wrong_size_in_the_ref() {
+        let (_dir, stores) = backends();
+        for (name, store) in stores {
+            let mut blob = store.put(b"twelve bytes", "a/b").await.unwrap();
+            blob.size += 1;
+            assert!(
+                matches!(store.get(&blob).await, Err(BlobError::Corrupt { .. })),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_over_the_limit_is_too_large() {
+        let store = ObjectBlobStore::memory();
+        let bytes = vec![0u8; MAX_BLOB_BYTES + 1];
+        assert!(matches!(
+            store.put(&bytes, "a/b").await,
+            Err(BlobError::TooLarge { size }) if size == MAX_BLOB_BYTES + 1
+        ));
+        // Exactly at the limit is accepted.
+        let blob = store.put(&bytes[..MAX_BLOB_BYTES], "a/b").await.unwrap();
+        assert_eq!(blob.size, MAX_BLOB_BYTES as u64);
+    }
+
+    #[test]
+    fn debug_of_s3_config_hides_the_secret() {
+        let cfg = S3Config {
+            bucket: "b".into(),
+            region: "r".into(),
+            endpoint: None,
+            access_key_id: "AKID".into(),
+            secret_access_key: "s3cr3t-value".into(),
+            allow_http: false,
+            path_style: true,
+        };
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("s3cr3t-value"), "{shown}");
+        assert!(shown.contains("AKID"));
+    }
+}
