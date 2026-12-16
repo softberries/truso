@@ -45,6 +45,16 @@ const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 /// content should also carry it as text, and 64 KiB for the envelope.
 const MAX_MESSAGE_BYTES: usize = 2 * MAX_BLOB_BYTES + 64 * 1024;
 
+/// The JSON-RPC error codes that mean the request was refused before the
+/// tool ran: parse error, invalid request, method not found, invalid
+/// params. Every other code is ambiguous.
+const PRE_EXECUTION_CODES: [ErrorCode; 4] = [
+    ErrorCode::PARSE_ERROR,
+    ErrorCode::INVALID_REQUEST,
+    ErrorCode::METHOD_NOT_FOUND,
+    ErrorCode::INVALID_PARAMS,
+];
+
 /// The most bytes of a [`ToolError::Failed`] reason quoted from the server.
 const MAX_FAILED_TEXT: usize = 2048;
 
@@ -162,15 +172,19 @@ struct Session {
 /// | either of those over [`MAX_BLOB_BYTES`] as JSON | [`ToolError::Failed`]`("response_too_large: over <n> bytes; the tool ran")` |
 /// | a message over twice [`MAX_BLOB_BYTES`] and 64 KiB, which the SDK does not read | [`ToolError::Ambiguous`] (the SDK reports a closed transport) |
 /// | a result with `isError: true` | [`ToolError::Failed`]`(<its text blocks, joined by newlines, cut to 2048 bytes>)` |
-/// | a JSON-RPC error response, code `-32603` (internal error) | [`ToolError::Ambiguous`]`("json-rpc error -32603: <message>")` |
-/// | a JSON-RPC error response, any other code | [`ToolError::Failed`]`("json-rpc error <code>: <message>")`, cut to 2048 bytes |
+/// | a JSON-RPC error response, code `-32700`, `-32600`, `-32601` or `-32602` (the request could not be read or routed) | [`ToolError::Failed`]`("json-rpc error <code>: <message>")`, cut to 2048 bytes |
+/// | a JSON-RPC error response, any other code | [`ToolError::Ambiguous`]`("json-rpc error <code>: <message>")`, cut to 2048 bytes |
 /// | no answer within the call timeout | [`ToolError::Ambiguous`]; the SDK sends `notifications/cancelled` |
 /// | any other failure (connecting, the connection dropping, a lost session that cannot be re-initialised, an answer that is not a result) | [`ToolError::Ambiguous`] |
 ///
-/// The SDK reports a call whose answer was lost with its session (the
-/// server restarted while the call ran) as a JSON-RPC error `-32603` that no
-/// server sent, so that code is ambiguous whoever sent it, as an HTTP `5xx`
-/// is for [`crate::HttpTool`].
+/// Only the four JSON-RPC codes for a request the server could not parse,
+/// validate or route mean the tool did not run. Any other code may come
+/// from a call that ran: a server error raised mid-execution, a gateway
+/// `5xx` whose JSON-RPC body the SDK turns into an error and whose HTTP
+/// status it drops, or `-32603`, which the SDK itself reports for a call
+/// whose answer was lost with its session (the server restarted while the
+/// call ran). Those are ambiguous, as an HTTP `5xx` is for
+/// [`crate::HttpTool`].
 ///
 /// MCP has no call to ask whether an earlier call took effect, so an MCP
 /// tool cannot be [`Semantics::Queryable`]. Which of the others a tool is
@@ -376,13 +390,12 @@ impl McpTool {
                     token,
                     &format!("json-rpc error {}: {}", error.code.0, error.message),
                 );
-                // An internal error is the server failing, or the SDK
-                // reporting an answer lost with its session: the call may
-                // have run.
-                if error.code == ErrorCode::INTERNAL_ERROR {
-                    Err(ToolError::Ambiguous(reason))
-                } else {
+                // Only a request the server could not read or route
+                // certainly did not run the tool.
+                if PRE_EXECUTION_CODES.contains(&error.code) {
                     Err(ToolError::Failed(reason))
+                } else {
+                    Err(ToolError::Ambiguous(reason))
                 }
             }
             Err(error) => Err(ToolError::Ambiguous(redact(token, &error.to_string()))),

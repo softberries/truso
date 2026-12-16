@@ -255,12 +255,15 @@ async fn tool_error_result_is_failed() {
     assert_eq!(server.invocations().len(), 1);
 }
 
+/// The JSON-RPC codes for a request the server could not read or route
+/// (parse error, invalid request, unknown method, invalid params): the tool
+/// did not run, the call is refused.
 #[tokio::test]
-async fn json_rpc_error_is_failed() {
+async fn pre_execution_json_rpc_errors_are_failed() {
     let server = McpTestServer::start().await;
     let mcp = connect(&server).await;
     let tool = mcp.tool("amo", Semantics::AtMostOnce).unwrap();
-    for code in [-32602, -32600, -32000, 1] {
+    for code in [-32700, -32600, -32601, -32602] {
         server.respond("amo", McpBehaviour::RpcError(code));
         let result = tool.call(&call("c-1", json!({"n": 1}))).await;
         let Err(ToolError::Failed(reason)) = result else {
@@ -273,20 +276,26 @@ async fn json_rpc_error_is_failed() {
     }
 }
 
-/// `-32603` is what the SDK itself reports for a call whose answer was lost
-/// with its session, so the call may have run: ambiguous, as an HTTP `5xx`
-/// is for `HttpTool`.
+/// Every other code may come from a call that ran: a server error raised
+/// mid-execution, a gateway `5xx` with a JSON-RPC body (the SDK drops the
+/// HTTP status), or `-32603`, which the SDK itself reports for an answer
+/// lost with its session. Ambiguous, as an HTTP `5xx` is for `HttpTool`.
 #[tokio::test]
-async fn json_rpc_internal_error_is_ambiguous() {
+async fn other_json_rpc_errors_are_ambiguous() {
     let server = McpTestServer::start().await;
-    server.respond("amo", McpBehaviour::RpcError(-32603));
     let mcp = connect(&server).await;
     let tool = mcp.tool("amo", Semantics::AtMostOnce).unwrap();
-    let result = tool.call(&call("c-1", json!({"n": 1}))).await;
-    let Err(ToolError::Ambiguous(reason)) = result else {
-        panic!("not Ambiguous: {result:?}");
-    };
-    assert!(reason.contains("tool server refused"), "{reason}");
+    for code in [-32000, -32603, 1] {
+        server.respond("amo", McpBehaviour::RpcError(code));
+        let result = tool.call(&call("c-1", json!({"n": 1}))).await;
+        let Err(ToolError::Ambiguous(reason)) = result else {
+            panic!("{code}: not Ambiguous: {result:?}");
+        };
+        assert_eq!(
+            reason,
+            format!("json-rpc error {code}: tool server refused")
+        );
+    }
 }
 
 #[tokio::test]
