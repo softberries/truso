@@ -6,15 +6,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::{Map, Value, json};
-use truso_blob::MAX_BLOB_BYTES;
 use truso_core::{Block, LlmOutput, LlmRequest, Message, Role, StopReason, Usage};
 
-use crate::http_tool::{Body, client, describe, read_body};
+use crate::http_tool::client;
 use crate::llm::{LLM_TIMEOUT, LlmError, LlmProvider};
-use crate::registry::truncate_reason;
+use crate::provider::{Answers, ProviderError, REDACTED, bearer, endpoint, send};
 
 /// The `anthropic-version` header value sent with every request.
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
@@ -43,39 +42,17 @@ const RESERVED: [&str; 6] = [
     "stream",
 ];
 
+/// The messages endpoint, under the base URL.
+const MESSAGES_PATH: &str = "v1/messages";
+
+/// How this provider reads answers.
+const ANSWERS: Answers = Answers {
+    retryable: should_retry,
+    parse: parse_output,
+};
+
 /// The body key the refusal fallback sets.
 const FALLBACKS: &str = "fallbacks";
-
-/// The most bytes of an error reason.
-const MAX_REASON: usize = 2048;
-
-/// The most bytes of an error answer's body read.
-const MAX_ERROR_READ: usize = 64 * 1024;
-
-/// What replaces the API key wherever text from outside could carry it.
-const REDACTED: &str = "[redacted]";
-
-/// Failure to create an [`AnthropicProvider`]. Never holds the API key.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ProviderError {
-    /// No API key: the named environment variable is unset, empty or not
-    /// UTF-8, or an empty key was given.
-    #[error("no API key: {0} is unset or empty")]
-    MissingKey(&'static str),
-    /// The base URL was refused.
-    #[error("invalid base URL {url:?}: {reason}")]
-    InvalidUrl {
-        /// The URL given, with any credentials removed (`[redacted]` in
-        /// place of a URL that does not parse and holds `@`).
-        url: String,
-        /// Why it was refused.
-        reason: String,
-    },
-    /// The HTTP client could not be built, or the key cannot be sent in a
-    /// header.
-    #[error("cannot build the HTTP client: {0}")]
-    Client(String),
-}
 
 /// Calls the Anthropic Messages API (`POST <base>/v1/messages`), not
 /// streamed.
@@ -107,8 +84,9 @@ pub enum ProviderError {
 /// without the header transient for 408, 409, 429 and every status from
 /// 500, permanent otherwise. A numeric `retry-after` header (seconds) is
 /// the transient error's `retry_after`. The reason is `<status>
-/// <error.type>: <error.message>` (or the body's text if it is not the
-/// API's error JSON), cut to 2048 bytes. A success whose body is not a
+/// <error.type>: <error.message>` (`<status> <error.message>` without a
+/// type, or the body's text if it is not the API's error JSON), cut to 2048
+/// bytes. A success whose body is not a
 /// message, or is over [`MAX_BLOB_BYTES`], is permanent.
 ///
 /// The API key never appears in `Debug` output or in an error: any copy of
@@ -147,14 +125,10 @@ impl AnthropicProvider {
         if key.is_empty() {
             return Err(ProviderError::MissingKey(API_KEY_VAR));
         }
-        let mut auth = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-            ProviderError::Client("the API key is not a valid HTTP header value".to_owned())
-        })?;
-        auth.set_sensitive(true);
         Ok(AnthropicProvider {
+            auth: bearer(&key)?,
             key,
-            auth,
-            url: messages_url(DEFAULT_BASE_URL).expect("the default base URL is valid"),
+            url: endpoint(DEFAULT_BASE_URL, MESSAGES_PATH).expect("the default base URL is valid"),
             timeout: LLM_TIMEOUT,
             refusal_fallback: false,
             client: client().map_err(ProviderError::Client)?,
@@ -170,11 +144,7 @@ impl AnthropicProvider {
     /// Sets the base URL, an absolute `http` or `https` URL without
     /// credentials, query or fragment; requests go to `<url>/v1/messages`.
     pub fn base_url(mut self, url: impl Into<String>) -> Result<Self, ProviderError> {
-        let url = url.into();
-        self.url = messages_url(&url).map_err(|reason| ProviderError::InvalidUrl {
-            url: without_credentials(&url),
-            reason,
-        })?;
+        self.url = endpoint(&url.into(), MESSAGES_PATH)?;
         Ok(self)
     }
 
@@ -209,39 +179,13 @@ impl AnthropicProvider {
         if self.refusal_fallback {
             request = request.header("anthropic-beta", FALLBACK_BETA);
         }
-        let mut response = match request.body(body.to_string()).send().await {
-            Ok(response) => response,
-            Err(e) => return Err(self.transport(e)),
-        };
-        let status = response.status();
-        if status.is_success() {
-            return match read_body(&mut response, MAX_BLOB_BYTES, true).await {
-                Ok(Body::Whole(body)) => parse_output(&body).map_err(|reason| {
-                    LlmError::Permanent(self.reason(&format!("{} {reason}", status.as_u16())))
-                }),
-                Ok(Body::Cut(_)) => Err(LlmError::Permanent(format!(
-                    "response too large: over {MAX_BLOB_BYTES} bytes"
-                ))),
-                Err(e) => Err(self.transport(e)),
-            };
-        }
-        let retry = should_retry(status, response.headers());
-        let retry_after = retry_after(response.headers());
-        // An error answer whose body cannot be read is still classified by
-        // its status.
-        let body = read_body(&mut response, MAX_ERROR_READ, false)
-            .await
-            .map(|body| body.bytes().to_vec())
-            .unwrap_or_default();
-        let reason = self.reason(&error_text(status, &body));
-        if retry {
-            Err(LlmError::Transient {
-                reason,
-                retry_after,
-            })
-        } else {
-            Err(LlmError::Permanent(reason))
-        }
+        send(
+            request.body(body.to_string()),
+            Some(&self.key),
+            self.timeout,
+            &ANSWERS,
+        )
+        .await
     }
 
     /// The request body of `req`, or the permanent error of a `params` key
@@ -286,25 +230,6 @@ impl AnthropicProvider {
         }
         Ok(Value::Object(body))
     }
-
-    /// The transient error of a transport failure.
-    fn transport(&self, e: reqwest::Error) -> LlmError {
-        let reason = if e.is_timeout() {
-            format!("timed out after {:?}", self.timeout)
-        } else {
-            describe(e)
-        };
-        LlmError::Transient {
-            reason: self.reason(&reason),
-            retry_after: None,
-        }
-    }
-
-    /// `text` with every copy of the key replaced, cut to [`MAX_REASON`]
-    /// bytes.
-    fn reason(&self, text: &str) -> String {
-        truncate_reason(&text.replace(&self.key, REDACTED), MAX_REASON).into_owned()
-    }
 }
 
 impl LlmProvider for AnthropicProvider {
@@ -325,42 +250,6 @@ fn from_env_value(value: Option<String>) -> Result<AnthropicProvider, ProviderEr
     match value {
         Some(key) if !key.is_empty() => AnthropicProvider::new(key),
         _ => Err(ProviderError::MissingKey(API_KEY_VAR)),
-    }
-}
-
-/// The messages endpoint under `base`, if `base` is an absolute `http` or
-/// `https` URL with a host and without credentials, query or fragment.
-fn messages_url(base: &str) -> Result<Url, String> {
-    let mut url = Url::parse(base).map_err(|e| e.to_string())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("scheme {:?} is not http or https", url.scheme()));
-    }
-    if !url.has_host() {
-        return Err("no host".to_owned());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("credentials in the URL are not allowed".to_owned());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("a query or fragment is not allowed".to_owned());
-    }
-    let path = format!("{}/v1/messages", url.path().trim_end_matches('/'));
-    url.set_path(&path);
-    Ok(url)
-}
-
-/// `url` without its user name and password; `[redacted]` if it does not
-/// parse and holds `@`, which may set off credentials.
-fn without_credentials(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut parsed) => {
-            // Both fail only for URLs that cannot hold credentials.
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        Err(_) if url.contains('@') => REDACTED.to_owned(),
-        Err(_) => url.to_owned(),
     }
 }
 
@@ -478,7 +367,7 @@ fn parse_block(block: &Value) -> Result<Block, String> {
 
 /// Whether an error answer is worth retrying: as its `x-should-retry`
 /// header says, otherwise for 408, 409, 429 and every status from 500.
-fn should_retry(status: StatusCode, headers: &HeaderMap) -> bool {
+fn should_retry(status: StatusCode, headers: &HeaderMap, _body: &[u8]) -> bool {
     let said = headers
         .get("x-should-retry")
         .and_then(|value| value.to_str().ok())
@@ -487,38 +376,6 @@ fn should_retry(status: StatusCode, headers: &HeaderMap) -> bool {
         Some(value) if value.eq_ignore_ascii_case("true") => true,
         Some(value) if value.eq_ignore_ascii_case("false") => false,
         _ => matches!(status.as_u16(), 408 | 409 | 429) || status.as_u16() >= 500,
-    }
-}
-
-/// The delay a `retry-after` header of seconds asks for; `None` without
-/// one, or for one that is not a non-negative number (such as a date).
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let seconds: f64 = headers
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    Duration::try_from_secs_f64(seconds).ok()
-}
-
-/// `<status> <error.type>: <error.message>` from the API's error JSON, else
-/// `<status> <body text>`, or just the status if the body is empty.
-fn error_text(status: StatusCode, body: &[u8]) -> String {
-    let code = status.as_u16();
-    let error = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|answer| {
-            let error = answer.get("error")?;
-            let kind = error.get("type")?.as_str()?.to_owned();
-            let message = error.get("message")?.as_str()?.to_owned();
-            Some((kind, message))
-        });
-    match error {
-        Some((kind, message)) => format!("{code} {kind}: {message}"),
-        None if body.is_empty() => code.to_string(),
-        None => format!("{code} {}", String::from_utf8_lossy(body)),
     }
 }
 
@@ -541,39 +398,5 @@ mod tests {
             provider.url.as_str(),
             "https://api.anthropic.com/v1/messages"
         );
-    }
-
-    #[test]
-    fn key_that_is_not_a_header_value_is_refused_without_echoing_it() {
-        let err = AnthropicProvider::new("bad\nkey").unwrap_err();
-        assert!(matches!(err, ProviderError::Client(_)), "{err}");
-        assert!(!format!("{err} {err:?}").contains("bad\nkey"));
-    }
-
-    #[test]
-    fn retry_after_takes_seconds_only() {
-        let mut headers = HeaderMap::new();
-        assert_eq!(retry_after(&headers), None);
-        for (value, expected) in [
-            ("7", Some(Duration::from_secs(7))),
-            (" 1.5 ", Some(Duration::from_millis(1500))),
-            ("0", Some(Duration::ZERO)),
-            ("-1", None),
-            ("NaN", None),
-            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
-        ] {
-            headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
-            assert_eq!(retry_after(&headers), expected, "{value}");
-        }
-    }
-
-    #[test]
-    fn without_credentials_strips_userinfo() {
-        assert_eq!(
-            without_credentials("http://user:pass@127.0.0.1:8080/x"),
-            "http://127.0.0.1:8080/x"
-        );
-        assert_eq!(without_credentials("http://user:pass@[::1"), "[redacted]");
-        assert_eq!(without_credentials("not a url"), "not a url");
     }
 }
