@@ -2,7 +2,10 @@
 //!
 //! - `truso send <type> <agent-id> <json>` sends a command to an agent.
 //! - `truso outputs <type>` follows the committed outputs of an agent type.
-//! - `truso journal <type> <agent-id>` prints one agent's journal.
+//! - `truso journal <type> <agent-id>` prints one agent's journal. A record
+//!   whose payload is in the blob store prints `blob=<hash>:<size>` in place
+//!   of it; with `--blob-dir <path>` the payload is read from the local blob
+//!   store in that directory and printed instead.
 //! - `truso dead <type>` prints the records the node dead-lettered.
 //!
 //! Storage is chosen by `--storage` or `TRUSO_STORAGE` (through
@@ -20,6 +23,7 @@
 //! JSON). No message names the database URL.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +33,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use truso_blob::{BlobRef, BlobStore, ObjectBlobStore};
 use truso_core::{Envelope, Kind};
 use truso_storage::{
     DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
@@ -66,6 +71,10 @@ struct Cli {
     /// PostgreSQL schema holding Truso's tables (backend `postgres`); default `truso`.
     #[arg(long, global = true, value_name = "SCHEMA", env = POSTGRES_SCHEMA_ENV)]
     postgres_schema: Option<String>,
+    /// Directory of a local blob store: `journal` prints the payloads it
+    /// holds in place of their references.
+    #[arg(long, global = true, value_name = "PATH")]
+    blob_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -101,7 +110,9 @@ enum Command {
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
         timeout: Option<u64>,
     },
-    /// Print one agent's committed journal in sequence order.
+    /// Print one agent's committed journal in sequence order. A payload in
+    /// the blob store prints as `blob=<hash>:<size>` unless `--blob-dir`
+    /// names the store.
     Journal {
         /// Agent type.
         r#type: String,
@@ -184,6 +195,7 @@ async fn storage(cli: &Cli) -> anyhow::Result<Arc<dyn Storage>> {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    let blobs = cli.blob_dir.as_deref().map(blob_store).transpose()?;
     let storage = storage(&cli).await?;
     let s = storage.as_ref();
     match cli.command {
@@ -204,7 +216,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             r#type,
             agent_id,
             json,
-        } => journal(s, &r#type, &agent_id, json).await,
+        } => journal(s, blobs.as_ref(), &r#type, &agent_id, json).await,
         Command::Dead { r#type } => dead(s, &r#type).await,
         Command::Owners { r#type } => owners(s, &r#type).await,
     }
@@ -296,8 +308,17 @@ async fn stop_requested() -> anyhow::Result<()> {
         .context("cannot listen for Ctrl-C")
 }
 
+/// The local blob store in `dir`, which must exist: the CLI only reads it.
+fn blob_store(dir: &Path) -> anyhow::Result<ObjectBlobStore> {
+    if !dir.is_dir() {
+        return Err(Usage(format!("--blob-dir {} is not a directory", dir.display())).into());
+    }
+    ObjectBlobStore::local(dir).with_context(|| format!("blob store in {}", dir.display()))
+}
+
 async fn journal(
     storage: &dyn Storage,
+    blobs: Option<&ObjectBlobStore>,
     name: &str,
     agent_id: &str,
     as_json: bool,
@@ -316,6 +337,13 @@ async fn journal(
         .filter(|env| env.agent_id == agent_id)
         .collect();
     records.sort_by_key(|env| env.seq);
+    if let Some(blobs) = blobs {
+        for env in &mut records {
+            resolve(blobs, env)
+                .await
+                .with_context(|| format!("payload of seq {}", env.seq))?;
+        }
+    }
     let mut out = io::stdout().lock();
     for env in &records {
         if as_json {
@@ -399,7 +427,29 @@ fn output_line(m: &OutputMessage) -> String {
     )
 }
 
-/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] [reason="<reason>"] <payload>`.
+/// Reads the payload `env.blob` names from `blobs` into `env.payload` and
+/// clears the reference; does nothing to a record without one.
+async fn resolve(blobs: &ObjectBlobStore, env: &mut Envelope) -> anyhow::Result<()> {
+    let Some(wire) = &env.blob else {
+        return Ok(());
+    };
+    let hash: [u8; 32] = wire
+        .hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("blob hash of {} bytes, expected 32", wire.hash.len()))?;
+    let blob = BlobRef {
+        hash,
+        size: wire.size,
+        media_type: wire.media_type.clone(),
+    };
+    env.payload = blobs.get(&blob).await?;
+    env.blob = None;
+    Ok(())
+}
+
+/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] [reason="<reason>"] <payload>`,
+/// with `blob=<hash>:<size>` in place of a payload in the blob store.
 fn journal_line(env: &Envelope) -> anyhow::Result<String> {
     let cause = env.cause.as_ref().map_or_else(
         || "none".to_owned(),
@@ -418,13 +468,28 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
         env.seq,
         kind_name(env.kind()),
         rfc3339(env.timestamp_ms)?,
-        render_payload(&env.payload, &env.payload_codec)
+        match &env.blob {
+            Some(blob) => format!("blob={}:{}", hex(&blob.hash), blob.size),
+            None => render_payload(&env.payload, &env.payload_codec),
+        }
     ))
 }
 
 /// The same fields as [`journal_line`], as one JSON object; `cause`, `call`
-/// and `reason` are null if absent.
+/// and `reason` are null if absent. A payload in the blob store gives
+/// `"payload": null` and `"blob": {"hash", "size", "media_type"}`; `blob` is
+/// null otherwise.
 fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
+    let (payload, blob) = match &env.blob {
+        Some(blob) => (
+            Value::Null,
+            json!({"hash": hex(&blob.hash), "size": blob.size, "media_type": blob.media_type}),
+        ),
+        None => (
+            Value::String(render_payload(&env.payload, &env.payload_codec)),
+            Value::Null,
+        ),
+    };
     Ok(json!({
         "seq": env.seq,
         "kind": kind_name(env.kind()),
@@ -432,8 +497,14 @@ fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
         "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
         "call": env.call_id,
         "reason": env.reason,
-        "payload": render_payload(&env.payload, &env.payload_codec),
+        "payload": payload,
+        "blob": blob,
     }))
+}
+
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The name `truso journal` prints for a record kind. Part of the CLI's output
@@ -544,6 +615,36 @@ mod tests {
         env.reason = None;
         assert!(!journal_line(&env).unwrap().contains("reason"));
         assert!(journal_json(&env).unwrap()["reason"].is_null());
+    }
+
+    #[test]
+    fn journal_line_prints_a_blob_ref_in_place_of_the_payload() {
+        let blob = BlobRef::of(b"{\"a\":1}", "application/json");
+        let env = Envelope {
+            seq: 2,
+            kind: Kind::Event as i32,
+            timestamp_ms: 1_700_000_000_123,
+            payload_codec: "json".into(),
+            blob: Some(truso_core::envelope::BlobRef {
+                hash: blob.hash.to_vec(),
+                size: blob.size,
+                media_type: blob.media_type.clone(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            journal_line(&env).unwrap(),
+            format!(
+                "2 Event 2023-11-14T22:13:20.123Z cause=none blob={}:7",
+                blob.hex()
+            )
+        );
+        let v = journal_json(&env).unwrap();
+        assert!(v["payload"].is_null());
+        assert_eq!(
+            v["blob"],
+            json!({"hash": blob.hex(), "size": 7, "media_type": "application/json"})
+        );
     }
 
     #[test]

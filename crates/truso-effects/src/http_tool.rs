@@ -29,9 +29,10 @@ const ID_KEPT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b':');
 
-/// The most bytes of a response body an [`HttpTool`] reads: a longer
-/// successful call answer is [`ToolError::Failed`] (`response_too_large`),
-/// a longer status answer [`ToolStatus::Unknown`]. Not configurable.
+/// The most bytes of a response body an [`HttpTool`] reads unless
+/// [`HttpTool::max_response_bytes`] sets another limit: a longer successful
+/// call answer is [`ToolError::Failed`] (`response_too_large`), a longer
+/// status answer [`ToolStatus::Unknown`].
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// The timeout of an [`HttpTool`] unless [`HttpTool::timeout`] sets one;
@@ -78,7 +79,7 @@ pub enum HttpToolError {
 /// | `2xx` with a JSON body | `Ok(body)` |
 /// | `2xx` with an empty body | `Ok(null)` |
 /// | `2xx` with any other body | [`ToolError::Ambiguous`] |
-/// | `2xx` with a body over [`MAX_RESPONSE_BYTES`] | [`ToolError::Failed`]`("response_too_large: over 1048576 bytes; the tool ran")`; reading stops at the limit |
+/// | `2xx` with a body over the limit ([`MAX_RESPONSE_BYTES`] unless [`HttpTool::max_response_bytes`] sets another) | [`ToolError::Failed`]`("response_too_large: over <limit> bytes; the tool ran")`; reading stops at the limit |
 /// | `429` | [`ToolError::NotExecuted`] |
 /// | `3xx` (never followed), other `4xx` | [`ToolError::Failed`]`("<status> <body>")`, the body cut to its first 1 KiB (no more is read) |
 /// | `5xx`, any other status | [`ToolError::Ambiguous`] |
@@ -92,7 +93,7 @@ pub enum HttpToolError {
 /// `{"status":"failed","error":"<text>"}` or `{"status":"not_done"}` maps to
 /// [`ToolStatus::Done`]`(Ok(value))`, [`ToolStatus::Done`]`(Err(text))` or
 /// [`ToolStatus::NotDone`]; any other answer, or none, is
-/// [`ToolStatus::Unknown`], a body over [`MAX_RESPONSE_BYTES`] included.
+/// [`ToolStatus::Unknown`], a body over the same limit included.
 /// The `call_id` parameter is form-urlencoded like any query parameter.
 ///
 /// The server must honour [`Semantics`]: an `Idempotent` tool drops a
@@ -117,6 +118,7 @@ pub struct HttpTool {
     semantics: Semantics,
     schema: serde_json::Value,
     timeout: Duration,
+    max_response_bytes: usize,
     client: reqwest::Client,
 }
 
@@ -145,6 +147,7 @@ impl HttpTool {
             semantics,
             schema,
             timeout: DEFAULT_TIMEOUT,
+            max_response_bytes: MAX_RESPONSE_BYTES,
             client: client().map_err(HttpToolError::Client)?,
         })
     }
@@ -161,6 +164,17 @@ impl HttpTool {
     /// timeout fails to register.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets the most bytes of a response body the tool reads, in place of
+    /// [`MAX_RESPONSE_BYTES`]: a longer successful call answer is
+    /// [`ToolError::Failed`] (`response_too_large`), a longer status answer
+    /// [`ToolStatus::Unknown`]. A result larger than the runtime delivers is
+    /// still refused by the runtime (`result_too_large`); with a blob store
+    /// the runtime delivers results up to the blob store's limit.
+    pub fn max_response_bytes(mut self, n: usize) -> Self {
+        self.max_response_bytes = n;
         self
     }
 
@@ -190,7 +204,7 @@ impl HttpTool {
         // A successful answer is the result: whole or nothing. Of an error
         // answer only the start is quoted.
         let read = if status.is_success() {
-            read_body(&mut response, MAX_RESPONSE_BYTES, true).await
+            read_body(&mut response, self.max_response_bytes, true).await
         } else {
             read_body(&mut response, MAX_FAILED_READ, false).await
         };
@@ -202,7 +216,8 @@ impl HttpTool {
         if status.is_success() {
             let Body::Whole(body) = body else {
                 return Err(ToolError::Failed(format!(
-                    "response_too_large: over {MAX_RESPONSE_BYTES} bytes; the tool ran"
+                    "response_too_large: over {} bytes; the tool ran",
+                    self.max_response_bytes
                 )));
             };
             if body.is_empty() {
@@ -242,7 +257,7 @@ impl HttpTool {
         if status != StatusCode::OK {
             return ToolStatus::Unknown(format!("status endpoint answered {}", status.as_u16()));
         }
-        let body = match read_body(&mut response, MAX_RESPONSE_BYTES, true).await {
+        let body = match read_body(&mut response, self.max_response_bytes, true).await {
             Ok(Body::Whole(body)) => body,
             Ok(Body::Cut(_)) => return ToolStatus::Unknown("status response too large".to_owned()),
             Err(e) => return ToolStatus::Unknown(describe(e)),

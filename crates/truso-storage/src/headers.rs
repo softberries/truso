@@ -16,6 +16,11 @@ pub const REASON: &str = "truso-reason";
 /// retries the call had when the order was sent. An order whose value is
 /// not the call's next retry is ignored as a duplicate.
 pub const RETRY: &str = "truso-retry";
+/// Header of an outcome command whose payload is in the blob store: the
+/// payload is empty and the value names the blob,
+/// `<64 lowercase hex characters of its SHA-256>:<size in bytes>:<media type>`
+/// (decision 038).
+pub const BLOB: &str = "truso-blob";
 /// Header carrying a caller-chosen command id.
 pub const COMMAND_ID: &str = "truso-command-id";
 /// Header carrying an output's journal seq.

@@ -1,19 +1,26 @@
 //! Journal payloads in the blob store (decision 038), on the storage of
-//! `TRUSO_TEST_STORAGE`: offloaded before commit, resolved on replay.
+//! `TRUSO_TEST_STORAGE`: offloaded before commit, resolved on replay; tool
+//! results delivered as blob references; the journal checker with and
+//! without the blob store.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_blob::{BlobError, BlobStore, ObjectBlobStore};
-use truso_core::{Agent, Ctx, Decision, Envelope, Input, Kind};
-use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_blob::{BlobError, BlobRef, BlobStore, ObjectBlobStore};
+use truso_core::{Agent, Ctx, Decision, Envelope, Input, Kind, ToolOutcome};
+use truso_effects::{HttpTool, Semantics};
+use truso_runtime::{AgentOptions, BlobOptions, Node, RuntimeError};
 use truso_storage::{Storage, partition_for};
-use truso_testkit::{CommandClient, StorageFixture};
+use truso_testkit::{
+    Behaviour, CommandClient, JournalChecker, StorageFixture, ToolServer, Violation,
+};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -125,13 +132,28 @@ fn local(dir: &Path) -> Arc<dyn BlobStore> {
 /// `blobs` as its blob store, if any, and an in-memory state store, so that
 /// every start replays the whole journal.
 fn start(storage: Arc<dyn Storage>, name: &str, blobs: Option<Arc<dyn BlobStore>>) -> Running {
+    start_with(storage, name, blobs, BlobOptions::default())
+}
+
+/// As [`start`], with the blob store's options `opts`.
+fn start_with(
+    storage: Arc<dyn Storage>,
+    name: &str,
+    blobs: Option<Arc<dyn BlobStore>>,
+    opts: BlobOptions,
+) -> Running {
     let mut builder = Node::builder()
         .storage(storage)
+        .blob_options(opts)
         .register::<Hoard>(AgentOptions::new(PARTITIONS).name(name));
     if let Some(blobs) = blobs {
         builder = builder.blob_store(blobs);
     }
-    let node = builder.build().unwrap();
+    spawn(builder.build().unwrap())
+}
+
+/// Runs `node` in a spawned task.
+fn spawn(node: Node) -> Running {
     let (stop, stopped) = oneshot::channel::<()>();
     let handle = tokio::spawn(node.run(async move {
         let _ = stopped.await;
@@ -355,4 +377,235 @@ async fn blob_of_a_record_replay_does_not_read_is_not_fetched() {
     let after = last_summary(&client, 2).await;
     stop(node).await;
     assert_eq!(after, before);
+}
+
+/// The tool [`Fetcher`] calls.
+const BIG_TOOL: &str = "big";
+/// Bytes of the string the big tool returns: 5 MiB.
+const FIVE_MB: usize = 5 * 1024 * 1024;
+
+/// An agent that calls [`BIG_TOOL`] for every command and, when its result
+/// arrives, records and emits the SHA-256 and the length of the string it
+/// returned.
+struct Fetcher;
+
+/// What [`Fetcher`] makes of a tool result.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Digest {
+    /// SHA-256 of the string, as hex; empty if the result was not a string.
+    sha256: String,
+    /// Length of the string in bytes.
+    len: usize,
+    /// Why the call did not return a value, if it did not.
+    failed: Option<String>,
+}
+
+impl Agent for Fetcher {
+    const TYPE: &'static str = "fetcher";
+    type State = Vec<Digest>;
+    type Command = Value;
+    type Event = Digest;
+
+    fn handle(_state: &Vec<Digest>, input: Input<Value>, ctx: &mut Ctx) -> Decision<Digest> {
+        match input {
+            Input::Command(_) => {
+                ctx.call_tool(BIG_TOOL, &json!({}));
+                Decision::Accept(vec![])
+            }
+            Input::ToolResult(result) => {
+                let digest = match result.outcome {
+                    ToolOutcome::Ok(Value::String(text)) => Digest {
+                        sha256: BlobRef::of(text.as_bytes(), "").hex(),
+                        len: text.len(),
+                        failed: None,
+                    },
+                    other => Digest {
+                        sha256: String::new(),
+                        len: 0,
+                        failed: Some(format!("{other:?}")),
+                    },
+                };
+                ctx.emit(&digest);
+                Decision::Accept(vec![digest])
+            }
+            _ => Decision::Reject("commands and tool results only".into()),
+        }
+    }
+
+    fn apply(state: &mut Vec<Digest>, event: &Digest) {
+        state.push(event.clone());
+    }
+}
+
+/// Every blob object a local blob store in `dir` holds.
+fn blob_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(prefixes) = std::fs::read_dir(dir.join("blobs")) else {
+        return files;
+    };
+    for prefix in prefixes {
+        for file in std::fs::read_dir(prefix.unwrap().path()).unwrap() {
+            files.push(file.unwrap().path());
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn tool_result_of_5_mb_reaches_the_agent() {
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name("blob-tool"));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    let dir = tempfile::tempdir().unwrap();
+    let server = ToolServer::start().await;
+    server.respond(BIG_TOOL, Behaviour::Big(FIVE_MB));
+    let tool = HttpTool::new(
+        BIG_TOOL,
+        server.url(BIG_TOOL),
+        Semantics::Idempotent,
+        json!({}),
+    )
+    .unwrap()
+    .max_response_bytes(FIVE_MB + 2);
+    let node = Node::builder()
+        .storage(f.storage())
+        .blob_store(local(dir.path()))
+        .tool(Arc::new(tool))
+        .register::<Fetcher>(AgentOptions::new(PARTITIONS).name(&name).tools([BIG_TOOL]))
+        .build()
+        .unwrap();
+    let node = spawn(node);
+    client.send_json("a", &json!({})).await;
+    let outs = client.outputs::<Digest>(1, T).await;
+    stop(node).await;
+
+    let expected = "x".repeat(FIVE_MB);
+    assert_eq!(
+        outs.iter().map(|(_, _, d)| d.clone()).collect::<Vec<_>>(),
+        [Digest {
+            sha256: BlobRef::of(expected.as_bytes(), "").hex(),
+            len: FIVE_MB,
+            failed: None,
+        }]
+    );
+    // The `ToolResult` record carries a reference to the result's JSON.
+    let journal = journal_of_a(&storage, &name).await;
+    let results: Vec<&Envelope> = journal
+        .iter()
+        .filter(|env| env.kind() == Kind::ToolResult)
+        .collect();
+    assert_eq!(results.len(), 1, "{journal:?}");
+    let json = serde_json::to_vec(&expected).unwrap();
+    let wire = results[0].blob.as_ref().expect("a blob reference");
+    assert!(results[0].payload.is_empty());
+    assert_eq!(wire.hash, BlobRef::of(&json, "application/json").hash);
+    assert_eq!(wire.size, json.len() as u64);
+    // One blob object: the command's and the record's blob are the same
+    // content, and nothing else was large.
+    let files = blob_files(dir.path());
+    assert_eq!(files, [blob_file(dir.path(), results[0])]);
+    let dead = timeout(T, storage.reader().read_dead(&name))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(dead.is_empty(), "dead-lettered: {dead:?}");
+
+    // The checker agrees, with the blob store; C5 on the resolved journal.
+    let store = ObjectBlobStore::local(dir.path()).unwrap();
+    JournalChecker::check_with_blobs(storage.as_ref(), &name, PARTITIONS, &store)
+        .await
+        .unwrap()
+        .assert_clean();
+    let mut journal = journal;
+    JournalChecker::resolve(&store, &mut journal).await.unwrap();
+    let idempotent = BTreeSet::from([BIG_TOOL.to_owned()]);
+    let violations = JournalChecker::check_tools(&journal, &server.invocations(), &idempotent);
+    assert_eq!(violations, []);
+}
+
+/// Runs a [`Hoard`] node whose blob threshold is 16 bytes, so that events,
+/// inputs and `OutputEmitted` records go to the blob store in `dir`, for
+/// two agents; stops it once their outputs are out.
+async fn small_threshold_history(name: &str, client: &CommandClient, dir: &Path) {
+    let opts = BlobOptions { threshold: 16 };
+    let node = start_with(fixture().await.storage(), name, Some(local(dir)), opts);
+    client
+        .send_json("a", &Cmd::Grow { len: 40, fill: 'c' })
+        .await;
+    client
+        .send_json("b", &Cmd::Grow { len: 3, fill: 'd' })
+        .await;
+    client.send_json("a", &Cmd::Report).await;
+    assert_eq!(last_summary(client, 3).await.bytes, 40);
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn checker_with_blobs_is_clean() {
+    let (storage, name, client, dir) = setup("blob-check").await;
+    small_threshold_history(&name, &client, dir.path()).await;
+    let journal = journal_of_a(&storage, &name).await;
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.kind() == Kind::OutputEmitted && e.blob.is_some()),
+        "no output record was offloaded: {journal:?}"
+    );
+
+    let store = ObjectBlobStore::local(dir.path()).unwrap();
+    JournalChecker::check_with_blobs(storage.as_ref(), &name, PARTITIONS, &store)
+        .await
+        .unwrap()
+        .assert_clean();
+}
+
+#[tokio::test]
+async fn checker_without_blobs_reports_unresolved_blob() {
+    let (storage, name, client, dir) = setup("blob-check-no").await;
+    small_threshold_history(&name, &client, dir.path()).await;
+    let mut offloaded = Vec::new();
+    for p in 0..PARTITIONS {
+        let records = timeout(T, storage.reader().read_partition(&name, p, 0))
+            .await
+            .unwrap()
+            .unwrap();
+        offloaded.extend(
+            records
+                .into_iter()
+                .map(|(_, env)| env)
+                .filter(|env| env.blob.is_some()),
+        );
+    }
+    assert!(!offloaded.is_empty());
+
+    let report = JournalChecker::check(storage.as_ref(), &name, PARTITIONS)
+        .await
+        .unwrap();
+    let unresolved: BTreeSet<(String, u64)> = report
+        .violations
+        .iter()
+        .filter_map(|v| match v {
+            Violation::UnresolvedBlob { agent, seq } => Some((agent.clone(), *seq)),
+            _ => None,
+        })
+        .collect();
+    let expected: BTreeSet<(String, u64)> = offloaded
+        .iter()
+        .map(|env| (env.agent_id.clone(), env.seq))
+        .collect();
+    assert_eq!(unresolved, expected);
+    // A blob store without the blobs leaves them unresolved too.
+    let empty = tempfile::tempdir().unwrap();
+    let store = ObjectBlobStore::local(empty.path()).unwrap();
+    let report = JournalChecker::check_with_blobs(storage.as_ref(), &name, PARTITIONS, &store)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::UnresolvedBlob { .. })),
+        "{report:?}"
+    );
 }

@@ -127,6 +127,21 @@ pub enum RuntimeError {
         /// What went wrong.
         source: BlobError,
     },
+    /// The payload of a command could not be fetched from the blob store
+    /// (decision 038): the store stayed unavailable through its retries, or
+    /// is misconfigured. Nothing of the command was committed; the next
+    /// owner of the partition processes it again.
+    #[error("blob of {agent_type} command {partition}:{offset}: {source}")]
+    CommandBlob {
+        /// Agent type name.
+        agent_type: String,
+        /// Commands partition of the command.
+        partition: i32,
+        /// Offset of the command in that partition.
+        offset: i64,
+        /// What went wrong.
+        source: BlobError,
+    },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]
     Config(String),

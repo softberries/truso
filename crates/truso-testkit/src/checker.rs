@@ -35,11 +35,17 @@
 //! - **C6** Every `OutputEmitted` record has exactly one output record with the
 //!   same agent, seq and payload, and every output record has its `OutputEmitted`.
 //!
+//! A journal record that holds a blob reference in place of its payload
+//! (decision 038) is reported as [`Violation::UnresolvedBlob`] unless the
+//! history is checked with the blob store
+//! ([`JournalChecker::check_with_blobs`], [`JournalChecker::resolve`]).
+//!
 //! That the state equals the fold of the journal is checked by tests against
 //! a model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
 use truso_storage::{CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
@@ -223,6 +229,16 @@ pub enum Violation {
         /// Number of invocations logged.
         count: usize,
     },
+    /// A journal record holds a blob reference in place of its payload
+    /// (decision 038) that was not resolved: checked without the blob store,
+    /// or its blob could not be fetched. The checks that read its payload
+    /// see an empty one.
+    UnresolvedBlob {
+        /// The agent.
+        agent: String,
+        /// The seq of the record.
+        seq: u64,
+    },
     /// C6: the `OutputEmitted` record and the outputs topic disagree for this
     /// agent and seq: the output is missing, duplicated, has another payload,
     /// or has no `OutputEmitted` record.
@@ -257,7 +273,8 @@ impl CheckReport {
     }
 }
 
-/// Reads an agent type's committed history from storage and checks C1, C2, C3, C4 and C6.
+/// Reads an agent type's committed history from storage and checks C1, C2,
+/// C3, C4 and C6; checks C5 against a tool server's log.
 pub struct JournalChecker;
 
 impl JournalChecker {
@@ -267,41 +284,56 @@ impl JournalChecker {
     /// Reads committed records only. Run it once the history is quiet:
     /// commands that arrive while it reads are checked only if their offset
     /// was committed before the committed offsets were read.
+    ///
+    /// A journal record holding a blob reference (decision 038) is reported
+    /// as [`Violation::UnresolvedBlob`]; check a history written with a blob
+    /// store with [`JournalChecker::check_with_blobs`].
     pub async fn check(
         storage: &dyn Storage,
         name: &str,
         partitions: i32,
     ) -> Result<CheckReport, StorageError> {
-        let reader = storage.reader();
-        let mut history = History::default();
-        // Offsets first: every command below them is already in the journal,
-        // because the journal records and the command position commit together.
-        for (p, offset) in (0..partitions).zip(reader.committed_offsets(name, partitions).await?) {
-            if let Some(o) = offset {
-                history.committed.insert(p, o);
-            }
-        }
-        for p in 0..partitions {
-            history
-                .commands
-                .extend(reader.read_commands(name, p).await?);
-            history.journal.extend(
-                reader
-                    .read_partition(name, p, 0)
-                    .await?
-                    .into_iter()
-                    .map(|(_, env)| env),
-            );
-            history.outputs.extend(reader.read_outputs(name, p).await?);
-        }
-        history.dead = reader.read_dead(name).await?;
+        let history = read_history(storage, name, partitions).await?;
         Ok(check_history(&history))
+    }
+
+    /// As [`JournalChecker::check`], with the payload of every journal
+    /// record that holds a blob reference fetched from `blobs` first, so
+    /// that C6 compares the full payloads. A record whose blob cannot be
+    /// fetched keeps its reference and is reported as
+    /// [`Violation::UnresolvedBlob`].
+    pub async fn check_with_blobs(
+        storage: &dyn Storage,
+        name: &str,
+        partitions: i32,
+        blobs: &dyn BlobStore,
+    ) -> Result<CheckReport, StorageError> {
+        let mut history = read_history(storage, name, partitions).await?;
+        for env in &mut history.journal {
+            // A failure leaves the reference, which the check reports.
+            let _ = resolve_one(blobs, env).await;
+        }
+        Ok(check_history(&history))
+    }
+
+    /// Fetches from `blobs` the payload of every record of `journal` that
+    /// holds a blob reference, as the runtime does on replay, and clears the
+    /// reference; for callers of [`JournalChecker::check_tools`]. Stops at
+    /// the first blob that cannot be fetched; the records before it are
+    /// resolved.
+    pub async fn resolve(blobs: &dyn BlobStore, journal: &mut [Envelope]) -> Result<(), BlobError> {
+        for env in journal {
+            resolve_one(blobs, env).await?;
+        }
+        Ok(())
     }
 
     /// Checks C5: the tool calls of `journal` (journal records of one or
     /// more agent types, in any order) against `invocations`, every call a
     /// tool server executed. `idempotent_tools` names the tools whose calls
-    /// may be invoked more than once.
+    /// may be invoked more than once. A record holding a blob reference is
+    /// reported as [`Violation::UnresolvedBlob`]: resolve the journal first
+    /// ([`JournalChecker::resolve`]).
     ///
     /// A call is identified by its call id, which is unique across agents
     /// (it starts with the agent id). A `ToolIntent` whose payload does not
@@ -313,6 +345,7 @@ impl JournalChecker {
         idempotent_tools: &BTreeSet<String>,
     ) -> Vec<Violation> {
         let mut violations = Vec::new();
+        check_blobs(journal, &mut violations);
         // The tool each intent names, by call id.
         let intents: BTreeMap<&str, String> = journal
             .iter()
@@ -401,9 +434,73 @@ struct History {
     dead: Vec<DeadRecord>,
 }
 
+/// Reads the committed history of agent type `name`, of `partitions`
+/// partitions, from `storage`.
+async fn read_history(
+    storage: &dyn Storage,
+    name: &str,
+    partitions: i32,
+) -> Result<History, StorageError> {
+    let reader = storage.reader();
+    let mut history = History::default();
+    // Offsets first: every command below them is already in the journal,
+    // because the journal records and the command position commit together.
+    for (p, offset) in (0..partitions).zip(reader.committed_offsets(name, partitions).await?) {
+        if let Some(o) = offset {
+            history.committed.insert(p, o);
+        }
+    }
+    for p in 0..partitions {
+        history
+            .commands
+            .extend(reader.read_commands(name, p).await?);
+        history.journal.extend(
+            reader
+                .read_partition(name, p, 0)
+                .await?
+                .into_iter()
+                .map(|(_, env)| env),
+        );
+        history.outputs.extend(reader.read_outputs(name, p).await?);
+    }
+    history.dead = reader.read_dead(name).await?;
+    Ok(history)
+}
+
+/// Fetches the payload `env.blob` names from `blobs` and clears the
+/// reference; does nothing to a record without one. On failure `env` is
+/// unchanged.
+async fn resolve_one(blobs: &dyn BlobStore, env: &mut Envelope) -> Result<(), BlobError> {
+    let Some(wire) = &env.blob else {
+        return Ok(());
+    };
+    let hash: [u8; 32] = wire.hash.as_slice().try_into().map_err(|_| {
+        BlobError::InvalidRef(format!("hash of {} bytes, expected 32", wire.hash.len()))
+    })?;
+    let blob = BlobRef {
+        hash,
+        size: wire.size,
+        media_type: wire.media_type.clone(),
+    };
+    env.payload = blobs.get(&blob).await?;
+    env.blob = None;
+    Ok(())
+}
+
+/// Journal records that still hold a blob reference.
+fn check_blobs(journal: &[Envelope], violations: &mut Vec<Violation>) {
+    violations.extend(journal.iter().filter(|e| e.blob.is_some()).map(|e| {
+        Violation::UnresolvedBlob {
+            agent: e.agent_id.clone(),
+            seq: e.seq,
+        }
+    }));
+}
+
 /// Checks `history`; pure, so it is tested on hand-built histories.
 fn check_history(history: &History) -> CheckReport {
     let mut violations = Vec::new();
+    check_blobs(&history.journal, &mut violations);
     check_seqs(&history.journal, &mut violations);
     check_inputs(history, &mut violations);
     check_llm_results(&history.journal, &mut violations);
@@ -729,6 +826,8 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use truso_blob::ObjectBlobStore;
+    use truso_core::envelope::BlobRef as WireRef;
     use truso_core::{Cause, MAX_TOOL_RETRIES, ToolRequest};
     use truso_storage::DeadReason;
 
@@ -894,6 +993,71 @@ mod tests {
     #[test]
     fn clean_history_has_no_violations() {
         clean().check().assert_clean();
+    }
+
+    /// `env` with its payload moved to `store`: an empty payload and a
+    /// reference, as the runtime journals a payload over the threshold.
+    async fn offloaded(store: &dyn BlobStore, env: &mut Envelope) {
+        let blob = store.put(&env.payload, "application/json").await.unwrap();
+        env.payload.clear();
+        env.blob = Some(WireRef {
+            hash: blob.hash.to_vec(),
+            size: blob.size,
+            media_type: blob.media_type,
+        });
+    }
+
+    #[tokio::test]
+    async fn detects_unresolved_blob() {
+        let store = ObjectBlobStore::memory();
+        let mut b = clean();
+        // The event of a's first command, and its `OutputEmitted`.
+        offloaded(&store, &mut b.h.journal[1]).await;
+        offloaded(&store, &mut b.h.journal[2]).await;
+        let (event, output) = (b.h.journal[1].seq, b.h.journal[2].seq);
+        let report = b.check();
+        assert_eq!(
+            report.violations,
+            [
+                Violation::UnresolvedBlob {
+                    agent: "a".into(),
+                    seq: event
+                },
+                Violation::UnresolvedBlob {
+                    agent: "a".into(),
+                    seq: output
+                },
+                // C6 compares the payloads, and this one is not resolved.
+                Violation::OutputMismatch {
+                    agent: "a".into(),
+                    seq: output
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_restores_every_payload() {
+        let store = ObjectBlobStore::memory();
+        let mut b = clean();
+        let original = b.h.journal.clone();
+        offloaded(&store, &mut b.h.journal[1]).await;
+        offloaded(&store, &mut b.h.journal[5]).await;
+        JournalChecker::resolve(&store, &mut b.h.journal)
+            .await
+            .unwrap();
+        assert_eq!(b.h.journal, original);
+        b.check().assert_clean();
+    }
+
+    #[tokio::test]
+    async fn resolve_of_a_missing_blob_is_an_error() {
+        let mut b = clean();
+        offloaded(&ObjectBlobStore::memory(), &mut b.h.journal[1]).await;
+        let err = JournalChecker::resolve(&ObjectBlobStore::memory(), &mut b.h.journal)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::NotFound { .. }), "{err:?}");
     }
 
     #[test]
@@ -1651,6 +1815,40 @@ mod tests {
         let journal = &b.h.journal;
         assert_eq!(
             JournalChecker::check_tools(journal, &invocations, &idempotent()),
+            []
+        );
+    }
+
+    #[tokio::test]
+    async fn check_tools_reports_an_unresolved_intent() {
+        let store = ObjectBlobStore::memory();
+        let mut b = Builder::default();
+        let call = call_of(&mut b, "t", "amo");
+        let intent = b.h.journal.len() - 1;
+        offloaded(&store, &mut b.h.journal[intent]).await;
+        let seq = b.h.journal[intent].seq;
+        let invocations = [invocation("amo", &call)];
+        let found = JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent());
+        assert_eq!(
+            found,
+            [
+                Violation::UnresolvedBlob {
+                    agent: "t".into(),
+                    seq
+                },
+                // The intent's payload, which names the tool, is not there.
+                Violation::InvocationWithoutIntent {
+                    tool: "amo".into(),
+                    call_id: call.clone()
+                },
+            ]
+        );
+        // Resolved first, it is clean.
+        JournalChecker::resolve(&store, &mut b.h.journal)
+            .await
+            .unwrap();
+        assert_eq!(
+            JournalChecker::check_tools(&b.h.journal, &invocations, &idempotent()),
             []
         );
     }

@@ -86,17 +86,22 @@ pub enum DeadReason {
     TooLarge,
     /// Folding the step into the agent's state panicked.
     AgentPanic,
+    /// The blob its [`crate::headers::BLOB`] header names cannot be
+    /// fetched: the header is not a valid reference, or the blob is
+    /// missing or corrupt in the blob store.
+    BlobMissing,
 }
 
 impl DeadReason {
     /// Every reason, in declaration order.
-    const ALL: [DeadReason; 6] = [
+    const ALL: [DeadReason; 7] = [
         DeadReason::NoKey,
         DeadReason::BadKey,
         DeadReason::BadHeader,
         DeadReason::Misplaced,
         DeadReason::TooLarge,
         DeadReason::AgentPanic,
+        DeadReason::BlobMissing,
     ];
 
     /// The value written to the [`crate::headers::DEAD_REASON`] header.
@@ -108,6 +113,7 @@ impl DeadReason {
             DeadReason::Misplaced => "misplaced",
             DeadReason::TooLarge => "too_large",
             DeadReason::AgentPanic => "agent_panic",
+            DeadReason::BlobMissing => "blob_missing",
         }
     }
 
@@ -209,7 +215,8 @@ mod tests {
                 "bad_header",
                 "misplaced",
                 "too_large",
-                "agent_panic"
+                "agent_panic",
+                "blob_missing"
             ]
         );
         for r in DeadReason::ALL {

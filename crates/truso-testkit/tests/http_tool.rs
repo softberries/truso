@@ -411,6 +411,52 @@ async fn oversized_2xx_body_is_failed_and_not_read_whole() {
 }
 
 #[tokio::test]
+async fn max_response_bytes_raises_the_cap() {
+    let server = ToolServer::start().await;
+    let big = 2 * MAX_RESPONSE_BYTES;
+    server.respond("lookup", Behaviour::Big(big));
+    // The default cap refuses the body (the string and its two quotes).
+    let result = run(&served(&server), &call("c-1", json!({}))).await;
+    assert_eq!(
+        result,
+        Err(ToolError::Failed(format!(
+            "response_too_large: over {MAX_RESPONSE_BYTES} bytes; the tool ran"
+        )))
+    );
+    // A cap of exactly the body's length reads it whole.
+    let tool = served(&server).max_response_bytes(big + 2);
+    let result = run(&tool, &call("c-2", json!({}))).await;
+    let is_big = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.len() == big && s.bytes().all(|b| b == b'x'))
+    };
+    assert!(
+        result.as_ref().is_ok_and(is_big),
+        "{:?}",
+        result.map(|v| v.as_str().map(str::len))
+    );
+    // One byte less is too little, and the message names the cap.
+    let tool = served(&server).max_response_bytes(big + 1);
+    let result = run(&tool, &call("c-3", json!({}))).await;
+    assert_eq!(
+        result,
+        Err(ToolError::Failed(format!(
+            "response_too_large: over {} bytes; the tool ran",
+            big + 1
+        )))
+    );
+    // The status answer of a call reads under the same cap.
+    let status = tool.status(&call("c-2", json!({}))).await;
+    assert!(matches!(status, ToolStatus::Unknown(_)), "{status:?}");
+    let tool = served(&server).max_response_bytes(big + 64);
+    let status = tool.status(&call("c-2", json!({}))).await;
+    assert!(
+        matches!(&status, ToolStatus::Done(Ok(v)) if is_big(v)),
+        "status of c-2 is not done with the big result"
+    );
+}
+
+#[tokio::test]
 async fn oversized_error_body_keeps_the_first_kib() {
     for with_length in [true, false] {
         let (url, written) = streaming_server("400 Bad Request", with_length).await;

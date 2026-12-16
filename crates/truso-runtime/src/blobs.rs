@@ -1,4 +1,4 @@
-//! Journal payloads over a threshold live in the blob store (decision 038).
+//! Payloads over a threshold live in the blob store (decision 038).
 //!
 //! Before a transaction is begun, [`offload`] stores every journal payload
 //! larger than [`BlobOptions::threshold`] in the node's [`BlobStore`] and
@@ -6,13 +6,21 @@
 //! `payload` is emptied and its `blob` names the stored bytes. On recovery,
 //! [`resolve`] fetches the payload back for the records whose payload replay
 //! reads ([`truso_core::replay_reads_payload`]).
+//!
+//! An LLM or tool result over the threshold travels the same way to its
+//! agent: the executor stores it ([`offload_outcome`]) and sends the outcome
+//! command with an empty payload and a [`headers::BLOB`] header naming it;
+//! the runner fetches it ([`command_ref`], [`fetch`]) before `step`.
 
+use std::fmt::Display;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use truso_blob::{BlobError, BlobStore};
-use truso_core::Envelope;
+use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::envelope::BlobRef as WireRef;
+use truso_core::{CallId, Codec, Envelope, JsonCodec, TEXT_CODEC};
+use truso_storage::{CommandRecord, headers};
 
 use crate::RuntimeError;
 
@@ -41,6 +49,16 @@ impl Default for BlobOptions {
     }
 }
 
+/// Where the executors put outcome payloads over the threshold: the node's
+/// blob store and its [`BlobOptions::threshold`].
+#[derive(Clone)]
+pub(crate) struct Offload {
+    /// The node's blob store.
+    pub store: Arc<dyn BlobStore>,
+    /// Payloads longer than this many bytes are stored.
+    pub threshold: usize,
+}
+
 /// Stores the payload of each record of `envelopes` that is longer than
 /// `opts.threshold` in `store`, then empties it and sets the record's `blob`.
 /// Records that already hold a reference are left as they are. A call that
@@ -56,7 +74,8 @@ pub(crate) async fn offload(
             continue;
         }
         let media_type = media_type(&env.payload_codec);
-        let stored = with_retries(|| store.put(&env.payload, media_type)).await;
+        let stalled = record(env);
+        let stored = with_retries(&stalled, || store.put(&env.payload, media_type)).await;
         let blob = stored.map_err(|source| RuntimeError::Blob {
             agent_id: env.agent_id.clone(),
             seq: env.seq,
@@ -84,38 +103,102 @@ pub(crate) async fn resolve(store: &dyn BlobStore, env: &mut Envelope) -> Result
     let hash: [u8; 32] = wire.hash.as_slice().try_into().map_err(|_| {
         BlobError::InvalidRef(format!("hash of {} bytes, expected 32", wire.hash.len()))
     })?;
-    let blob = truso_blob::BlobRef {
+    let blob = BlobRef {
         hash,
         size: wire.size,
         media_type: wire.media_type.clone(),
     };
-    env.payload = with_retries(|| store.get(&blob)).await?;
+    env.payload = fetch(store, &blob, &record(env)).await?;
     env.blob = None;
     Ok(())
 }
 
+/// Moves `payload`, the payload of codec `codec` of an outcome of call
+/// `call_id`, to the blob store of `blobs` if it is longer than its
+/// threshold: stores it, empties `payload` and returns the
+/// [`headers::BLOB`] value naming it. Returns `None`, leaving `payload` as
+/// it is, without a blob store or for a payload of at most the threshold.
+/// A call that fails with [`BlobError::Unavailable`] is tried
+/// [`MAX_BLOB_ATTEMPTS`] times in all; on failure `payload` is unchanged.
+pub(crate) async fn offload_outcome(
+    blobs: Option<&Offload>,
+    payload: &mut Vec<u8>,
+    codec: &str,
+    call_id: &CallId,
+) -> Result<Option<String>, BlobError> {
+    let Some(blobs) = blobs.filter(|b| payload.len() > b.threshold) else {
+        return Ok(None);
+    };
+    let media_type = media_type(codec);
+    let stalled = format!("call {call_id}");
+    let blob = with_retries(&stalled, || blobs.store.put(payload, media_type)).await?;
+    payload.clear();
+    Ok(Some(blob.to_header()))
+}
+
+/// The blob `rec`'s last [`headers::BLOB`] header names; `None` if it has
+/// none. A value that is not UTF-8 or does not parse is
+/// [`BlobError::InvalidRef`].
+pub(crate) fn command_ref(rec: &CommandRecord) -> Option<Result<BlobRef, BlobError>> {
+    let (_, value) = rec.headers.iter().rev().find(|(k, _)| k == headers::BLOB)?;
+    Some(match std::str::from_utf8(value) {
+        Ok(value) => BlobRef::from_header(value),
+        Err(_) => Err(BlobError::InvalidRef(format!(
+            "{} header is not UTF-8",
+            headers::BLOB
+        ))),
+    })
+}
+
+/// Fetches `blob` from `store`; `stalled` names what needs it in the retry
+/// warnings. A call that fails with [`BlobError::Unavailable`] is tried
+/// [`MAX_BLOB_ATTEMPTS`] times in all.
+pub(crate) async fn fetch(
+    store: &dyn BlobStore,
+    blob: &BlobRef,
+    stalled: &(dyn Display + Sync),
+) -> Result<Vec<u8>, BlobError> {
+    with_retries(stalled, || store.get(blob)).await
+}
+
+/// Names journal record `env` in the retry warnings.
+fn record(env: &Envelope) -> String {
+    format!("agent {} record {}", env.agent_id, env.seq)
+}
+
 /// The media type a payload of codec `codec` is stored under.
 fn media_type(codec: &str) -> &'static str {
-    match codec {
-        "json" => "application/json",
-        "text" => "text/plain",
-        _ => "application/octet-stream",
+    if codec == JsonCodec::NAME {
+        "application/json"
+    } else if codec == TEXT_CODEC {
+        "text/plain"
+    } else {
+        "application/octet-stream"
     }
 }
 
 /// Runs `call` until it returns anything but [`BlobError::Unavailable`], at
 /// most [`MAX_BLOB_ATTEMPTS`] times, pausing [`BLOB_RETRY_BACKOFF`], doubled
-/// each time, between attempts.
-async fn with_retries<'a, T, F>(mut call: impl FnMut() -> F) -> Result<T, BlobError>
+/// each time, between attempts. `stalled` names what waits on the call in
+/// the retry warnings.
+async fn with_retries<T, F>(
+    stalled: &(dyn Display + Sync),
+    mut call: impl FnMut() -> F,
+) -> Result<T, BlobError>
 where
-    F: Future<Output = Result<T, BlobError>> + 'a,
+    F: Future<Output = Result<T, BlobError>>,
 {
     let mut pause = BLOB_RETRY_BACKOFF;
     let mut attempt = 1;
     loop {
         match call().await {
             Err(BlobError::Unavailable(reason)) if attempt < MAX_BLOB_ATTEMPTS => {
-                tracing::warn!(attempt, %reason, "blob store unavailable; retrying");
+                tracing::warn!(
+                    attempt,
+                    %reason,
+                    stalled = %stalled,
+                    "blob store unavailable; retrying"
+                );
                 tokio::time::sleep(pause).await;
                 pause *= 2;
                 attempt += 1;
@@ -125,8 +208,6 @@ where
     }
 }
 
-/// A blob store whose every call fails with the error `error` makes,
-/// counting the calls; for tests.
 #[cfg(test)]
 pub(crate) struct FailingStore {
     error: fn() -> BlobError,

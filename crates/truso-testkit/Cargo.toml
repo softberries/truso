@@ -22,6 +22,7 @@ serde_json = "1.0.157"
 # provider for bollard's Docker-over-TLS client.
 testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka", "postgres"] }
 tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
+truso-blob = { version = "0.0.0", path = "../truso-blob" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
 truso-postgres = { version = "0.0.0", path = "../truso-postgres" }

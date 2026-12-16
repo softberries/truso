@@ -58,11 +58,16 @@
 //! A `tool_retry` orders a run as a call ordered by the commit of its
 //! `ToolRetry` record, inside a fresh start window.
 //!
-//! A result whose JSON encoding is larger than the client's record limit
-//! minus room for the envelope is sent as `tool_failed`. Every reason sent
-//! is cut to [`MAX_OUTCOME_REASON`] bytes. An outcome send is attempted up
-//! to [`MAX_TOOL_ATTEMPTS`] times; if every attempt fails the call stays
-//! pending.
+//! With a blob store (decision 038), a result whose JSON encoding is longer
+//! than the blob threshold is stored there and sent with an empty payload
+//! and a `truso-blob` header naming it; a result over [`MAX_BLOB_BYTES`] is
+//! sent as `tool_failed` (`result_too_large`). If storing it fails after its
+//! retries, nothing is sent and the call stays pending, as after a failed
+//! send. Without a blob store, a result whose JSON encoding is larger than
+//! the client's record limit minus room for the envelope is sent as
+//! `tool_failed`. Every reason sent is cut to [`MAX_OUTCOME_REASON`] bytes.
+//! An outcome send is attempted up to [`MAX_TOOL_ATTEMPTS`] times; if every
+//! attempt fails the call stays pending.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -70,12 +75,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
+use truso_blob::MAX_BLOB_BYTES;
 use truso_core::{AgentId, CallId, Codec, JsonCodec, TEXT_CODEC};
 use truso_effects::{
     RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus, truncate_reason,
 };
 use truso_storage::{Storage, headers};
 
+use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::dispatch::{InFlightGuard, OutcomeSink};
 use crate::failpoint;
@@ -131,24 +138,36 @@ pub(crate) struct ToolExecutor<S: ?Sized> {
     sink: Arc<S>,
     /// Times the start window of `Queryable` calls.
     clock: Arc<dyn Clock>,
-    /// The largest result, in bytes of JSON, delivered as a result.
+    /// The largest result, in bytes of JSON, delivered as a result
+    /// without a blob store.
     max_result: usize,
+    /// Where results over the threshold go; `None` sends every result in
+    /// its command.
+    blobs: Option<Offload>,
 }
 
 impl<S: ?Sized> ToolExecutor<S> {
-    /// An executor sending outcomes to `sink`.
-    pub(crate) fn new(sink: Arc<S>, clock: Arc<dyn Clock>, max_result: usize) -> Self {
+    /// An executor sending outcomes to `sink`, and results over the
+    /// threshold of `blobs`, if set, as blob references.
+    pub(crate) fn new(
+        sink: Arc<S>,
+        clock: Arc<dyn Clock>,
+        max_result: usize,
+        blobs: Option<Offload>,
+    ) -> Self {
         ToolExecutor {
             sink,
             clock,
             max_result,
+            blobs,
         }
     }
 }
 
 /// The largest tool result, in bytes of its JSON encoding, delivered as a
-/// result: the storage's [`Storage::max_record_bytes`], which bounds the
-/// `tool_result` command and the journal record, minus [`ENVELOPE_ROOM`].
+/// result without a blob store: the storage's [`Storage::max_record_bytes`],
+/// which bounds the `tool_result` command and the journal record, minus
+/// [`ENVELOPE_ROOM`]. With a blob store the limit is [`MAX_BLOB_BYTES`].
 pub(crate) fn max_result(storage: &dyn Storage) -> usize {
     storage.max_record_bytes().saturating_sub(ENVELOPE_ROOM)
 }
@@ -218,9 +237,15 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
         }
     };
     let mut retry = None;
-    let (kind, payload, codec, reason) = match outcome {
+    // With a blob store a result travels as a reference (decision 038), so
+    // only the blob store's own limit applies.
+    let limit = match exec.blobs {
+        Some(_) => MAX_BLOB_BYTES,
+        None => exec.max_result,
+    };
+    let (kind, mut payload, codec, reason) = match outcome {
         Outcome::Result(value) => match serde_json::to_vec(&value) {
-            Ok(json) if json.len() <= exec.max_result => {
+            Ok(json) if json.len() <= limit => {
                 (headers::KIND_TOOL_RESULT, json, JsonCodec::NAME, None)
             }
             Ok(json) => (
@@ -279,6 +304,20 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
             (headers::KIND_TOOL_RETRY, Vec::new(), TEXT_CODEC, None)
         }
     };
+    let blob = match blobs::offload_outcome(exec.blobs.as_ref(), &mut payload, codec, &call.call_id)
+        .await
+    {
+        Ok(blob) => blob,
+        Err(error) => {
+            // As a failed outcome send: the call stays pending.
+            tracing::error!(
+                %error,
+                kind,
+                "storing the tool call result in the blob store failed; the call stays pending"
+            );
+            return;
+        }
+    };
     failpoint::hit("after_tool_call_before_outcome_send");
     let record = OutcomeRecord {
         kind,
@@ -286,6 +325,7 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
         codec,
         reason: reason.as_deref(),
         retry,
+        blob: blob.as_deref(),
     };
     send(
         exec.sink.as_ref(),
@@ -334,6 +374,7 @@ pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
         codec: TEXT_CODEC,
         reason: Some(&reason),
         retry: None,
+        blob: None,
     };
     send(exec.sink.as_ref(), agent_id, partition, call_id, &record).await;
 }
@@ -488,14 +529,16 @@ async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
     }
 }
 
-/// An outcome as sent: its kind, payload, payload codec, reason, and for a
-/// `tool_retry` the retry it orders.
+/// An outcome as sent: its kind, payload, payload codec, reason, for a
+/// `tool_retry` the retry it orders, and for a result in the blob store the
+/// [`headers::BLOB`] value naming it.
 struct OutcomeRecord<'a> {
     kind: &'static str,
     payload: &'a [u8],
     codec: &'static str,
     reason: Option<&'a str>,
     retry: Option<u32>,
+    blob: Option<&'a str>,
 }
 
 /// Sends `record`, the outcome of call `call_id` of `agent_id`, to commands
@@ -523,6 +566,9 @@ async fn send(
     let retry = record.retry.map(|n| n.to_string());
     if let Some(retry) = &retry {
         record_headers.push((headers::RETRY, retry));
+    }
+    if let Some(blob) = record.blob {
+        record_headers.push((headers::BLOB, blob));
     }
     let kind = record.kind;
     let mut pause = TOOL_RETRY_BACKOFF;
@@ -900,6 +946,7 @@ mod tests {
         fail_first: u32,
         hold_retry: Option<(Arc<Notify>, Arc<Notify>)>,
         max_result: usize,
+        blobs: Option<Offload>,
     }
 
     impl Default for Options {
@@ -909,6 +956,7 @@ mod tests {
                 fail_first: 0,
                 hold_retry: None,
                 max_result: 1_000_000,
+                blobs: None,
             }
         }
     }
@@ -936,6 +984,7 @@ mod tests {
             allowed: opts.allowed,
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
             max_result: opts.max_result,
+            blobs: opts.blobs,
         };
         Fixture {
             d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup),
@@ -2004,6 +2053,150 @@ mod tests {
         let a = f.next().await;
         assert_eq!(a.kind(), headers::KIND_TOOL_RESULT);
         assert_eq!(a.payload.len(), 1_000);
+    }
+
+    /// A blob store in memory with `threshold`, and the store itself.
+    fn memory_blobs(threshold: usize) -> (Offload, Arc<truso_blob::ObjectBlobStore>) {
+        let store = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let offload = Offload {
+            store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
+            threshold,
+        };
+        (offload, store)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_over_the_threshold_is_sent_as_a_blob_ref() {
+        let value = json!("x".repeat(2_000));
+        let json = serde_json::to_vec(&value).unwrap();
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(value)]));
+        let (blobs, store) = memory_blobs(1_000);
+        // Over the M2a limit too: with a blob store that limit does not apply.
+        let opts = Options {
+            max_result: 1_000,
+            blobs: Some(blobs),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert!(a.payload.is_empty(), "payload sent inline");
+        assert_eq!(a.header(headers::CODEC), Some("json"));
+        let blob = truso_blob::BlobRef::from_header(a.header(headers::BLOB).unwrap()).unwrap();
+        assert_eq!(blob, truso_blob::BlobRef::of(&json, "application/json"));
+        assert_eq!(
+            truso_blob::BlobStore::get(store.as_ref(), &blob)
+                .await
+                .unwrap(),
+            json
+        );
+        f.assert_silent().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_at_the_threshold_is_sent_inline() {
+        let value = json!("y".repeat(998));
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(value.clone())]));
+        let (blobs, _store) = memory_blobs(1_000);
+        let opts = Options {
+            blobs: Some(blobs),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.payload.len(), 1_000);
+        assert_eq!(a.value(), value);
+        assert_eq!(a.header(headers::BLOB), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_over_max_blob_bytes_is_result_too_large() {
+        // Two quotes around the characters: one byte over the limit.
+        let value = json!("z".repeat(truso_blob::MAX_BLOB_BYTES - 1));
+        let at_limit = json!("z".repeat(truso_blob::MAX_BLOB_BYTES - 2));
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::AtMostOnce).acts([ok(value), ok(at_limit)]));
+        let (blobs, _store) = memory_blobs(1_000);
+        let opts = Options {
+            blobs: Some(blobs),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert_eq!(
+            a.reason(),
+            format!(
+                "result_too_large: {} bytes; the tool ran",
+                truso_blob::MAX_BLOB_BYTES + 1
+            )
+        );
+        assert!(a.payload.is_empty());
+        assert_eq!(a.header(headers::BLOB), None);
+        // Exactly at the limit: delivered as a blob.
+        let origin = f.now();
+        f.call("a:4", "t", json!({}), origin);
+        let a = f.next().await;
+        assert_eq!(a.kind(), headers::KIND_TOOL_RESULT);
+        let blob = truso_blob::BlobRef::from_header(a.header(headers::BLOB).unwrap()).unwrap();
+        assert_eq!(blob.size, truso_blob::MAX_BLOB_BYTES as u64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_blob_store_the_m2a_limit_holds() {
+        let under = json!("u".repeat(99_998));
+        let over = json!("o".repeat(100_000));
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(under.clone()), ok(over)]));
+        let opts = Options {
+            max_result: 100_000,
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        // Over the default blob threshold, under the limit: sent inline.
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), under);
+        assert_eq!(a.header(headers::BLOB), None);
+        // Over the limit: result_too_large, as in M2a.
+        let origin = f.now();
+        f.call("a:4", "t", json!({}), origin);
+        let a = f.next().await;
+        assert_eq!(a.kind(), headers::KIND_TOOL_FAILED);
+        assert_eq!(a.reason(), "result_too_large: 100002 bytes; the tool ran");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_whose_put_fails_is_not_sent_and_the_call_stays_pending() {
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(json!("w".repeat(50)))]));
+        let store = Arc::new(crate::blobs::FailingStore::new(|| {
+            truso_blob::BlobError::Unavailable("down".into())
+        }));
+        let opts = Options {
+            blobs: Some(Offload {
+                store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
+                threshold: 10,
+            }),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        f.assert_silent().await;
+        assert_eq!(
+            store.calls.load(Ordering::SeqCst),
+            crate::blobs::MAX_BLOB_ATTEMPTS
+        );
+        assert_eq!(tool.call_count(), 1);
+        // The claim was released: the call can run again, at a recovery.
+        let origin = f.now();
+        f.call(CALL, "t", json!({}), origin);
+        called(&tool, 2).await;
     }
 
     #[tokio::test(start_paused = true)]

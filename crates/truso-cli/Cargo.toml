@@ -20,11 +20,13 @@ serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 truso-backends = { version = "0.0.0", path = "../truso-backends" }
+truso-blob = { version = "0.0.0", path = "../truso-blob" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time"] }
 truso-runtime = { path = "../truso-runtime" }
 truso-testkit = { path = "../truso-testkit" }

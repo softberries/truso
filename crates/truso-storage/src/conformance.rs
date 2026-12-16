@@ -57,6 +57,8 @@ macro_rules! conformance_tests {
             same_agent_id_always_maps_to_one_partition,
             send_to_partition_lands_in_that_partition,
             headers_round_trip,
+            blob_header_round_trips,
+            dead_record_with_reason_blob_missing_reads_back,
             record_without_a_key_arrives_as_dead,
             record_over_max_record_bytes_is_too_large_and_the_writer_recovers,
             two_sources_share_the_partitions_and_one_takes_all_when_the_other_stops,
@@ -754,6 +756,79 @@ pub async fn headers_round_trip(make: StorageFactory, name: String) {
         .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
         .collect();
     assert_eq!(full.headers, want);
+}
+
+/// A command with a [`headers::BLOB`] header and an empty payload, as an
+/// outcome whose payload is in the blob store is sent, arrives with the
+/// header value unchanged and an empty payload.
+pub async fn blob_header_round_trips(make: StorageFactory, name: String) {
+    let storage = make().await;
+    storage.ensure(&name, 1).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let value = format!("{}:5242882:application/json", "0f".repeat(32));
+    let sent = [
+        (headers::KIND, headers::KIND_TOOL_RESULT),
+        (headers::CALL_ID, "acct-1:2"),
+        (headers::CODEC, "json"),
+        (headers::BLOB, value.as_str()),
+    ];
+    let at = sink.send("acct-1", b"", &sent).await.unwrap();
+
+    let source = storage.commands(&name).await.unwrap();
+    let got = next_command(source.as_ref()).await;
+    assert_eq!((got.partition, got.offset), at);
+    assert!(got.payload.is_empty(), "{:?}", got.payload);
+    assert_eq!(got.kind, headers::KIND_TOOL_RESULT);
+    let blob: Vec<_> = got
+        .headers
+        .iter()
+        .filter(|(k, _)| k == headers::BLOB)
+        .map(|(_, v)| v.as_slice())
+        .collect();
+    assert_eq!(blob, [value.as_bytes()]);
+    let read = storage.reader().read_commands(&name, 0).await.unwrap();
+    let read = read[0].as_ref().unwrap();
+    assert!(read.payload.is_empty());
+    assert_eq!(read.headers, got.headers);
+}
+
+/// A command dead-lettered with [`DeadReason::BlobMissing`] reads back with
+/// that reason, its [`headers::BLOB`] header and its empty payload.
+pub async fn dead_record_with_reason_blob_missing_reads_back(make: StorageFactory, name: String) {
+    let storage = make().await;
+    storage.ensure(&name, 1).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let value = format!("{}:70000:text/plain", "ab".repeat(32));
+    let sent = [
+        (headers::KIND, headers::KIND_LLM_RESULT),
+        (headers::BLOB, value.as_str()),
+    ];
+    let (partition, offset) = sink.send("acct-1", b"", &sent).await.unwrap();
+    let source = storage.commands(&name).await.unwrap();
+    let rec = next_command(source.as_ref()).await;
+    let w = source.open_partition(partition).await.unwrap();
+    w.begin().unwrap();
+    w.append_dead(&rec.into_dead(DeadReason::BlobMissing))
+        .unwrap();
+    w.commit(offset + 1).await.unwrap();
+
+    let read = storage.reader().read_dead(&name).await.unwrap();
+    assert_eq!(read.len(), 1, "{read:?}");
+    let got = &read[0];
+    assert_eq!((got.partition, got.offset), (partition, offset));
+    assert_eq!(got.reason, DeadReason::BlobMissing);
+    assert_eq!(got.key.as_deref(), Some(&b"acct-1"[..]));
+    assert!(got.payload.is_empty());
+    assert_eq!(got.truncated, None);
+    let header = |name: &str| {
+        got.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(header(headers::BLOB), Some(value.into_bytes()));
+    assert_eq!(header(headers::DEAD_REASON), Some(b"blob_missing".to_vec()));
 }
 
 /// Records that cannot be decoded as commands (no key, a key or a `truso-*`

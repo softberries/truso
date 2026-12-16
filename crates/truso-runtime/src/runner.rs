@@ -23,12 +23,12 @@ use crate::RuntimeError;
 use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
 use crate::blobs::{self, BlobOptions};
 use crate::clock::Clock;
-use crate::dispatch::Dispatcher;
+use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
 use crate::partition::PartitionState;
 use crate::store::commit_ops;
-use crate::tools::Origin;
+use crate::tools::{self, Origin};
 
 /// Attempts at one transaction before an abortable error stops the node.
 const MAX_TXN_ATTEMPTS: u32 = 5;
@@ -298,14 +298,22 @@ impl<A: Agent> Runner<A> {
 impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// A runner that owns no partitions yet.
     pub fn new(config: RunnerConfig) -> Result<Self, RuntimeError> {
+        let setup = ToolSetup {
+            registry: config.tools.clone(),
+            allowed: config.allowed.clone(),
+            clock: Arc::clone(&config.clock),
+            max_result: tools::max_result(config.storage.as_ref()),
+            blobs: config.blobs.clone().map(|store| blobs::Offload {
+                store,
+                threshold: config.blob_options.threshold,
+            }),
+        };
         let dispatcher = Dispatcher::new(
             config.storage.as_ref(),
             &config.node_id,
             &config.name,
             config.llm.clone(),
-            config.tools.clone(),
-            config.allowed.clone(),
-            Arc::clone(&config.clock),
+            setup,
         )?;
         let owners = config.storage.owners();
         Ok(Runner {
@@ -421,6 +429,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// transaction; the others are unaffected. A batch of only such a
     /// command is dead-lettered as [`Runner::dead_letter`] does.
     ///
+    /// A command with a `truso-blob` header is stepped with the payload the
+    /// header names, fetched from the blob store first ([`command_blob`]);
+    /// one whose payload cannot be fetched is dead-lettered as
+    /// [`DeadReason::BlobMissing`] in the same way. A blob store that stays
+    /// unavailable stops the runner with nothing committed.
+    ///
     /// With a blob store, every journal payload over its threshold is
     /// stored there before the transaction begins, and the appended record
     /// holds a reference instead; the live state and the store write use
@@ -454,8 +468,24 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 items.push(Item::Dead(rec.clone().into_dead(DeadReason::Misplaced)));
                 continue;
             }
+            let mut input = incoming(commands_store, rec);
+            match command_blob(cfg, rec).await? {
+                Fetched::Inline => {}
+                Fetched::Payload(payload) => input.payload = payload,
+                Fetched::Dead(error) => {
+                    tracing::warn!(
+                        node_id = cfg.node_id,
+                        agent_type = cfg.name,
+                        partition = p,
+                        offset = rec.offset,
+                        %error,
+                        "the payload a command names in the blob store cannot be fetched; dead-lettering the command"
+                    );
+                    items.push(Item::Dead(rec.clone().into_dead(DeadReason::BlobMissing)));
+                    continue;
+                }
+            }
             let agent_id = AgentId::from(rec.agent_id.as_str());
-            let input = incoming(commands_store, rec);
             let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
             let clock = cfg.clock.as_ref();
             // Agent code runs here: `apply` and the state's `Clone` and
@@ -911,6 +941,50 @@ async fn transaction<W: TxnWrite>(
     }
     failpoint::hit("after_send_before_commit");
     writer.commit(next_offset).await
+}
+
+/// What [`command_blob`] found.
+enum Fetched {
+    /// The command has no `truso-blob` header: its payload is in the record.
+    Inline,
+    /// The payload the command's `truso-blob` header names.
+    Payload(Vec<u8>),
+    /// The command's `truso-blob` header names no payload that can be
+    /// fetched, for this reason: it is dead-lettered.
+    Dead(BlobError),
+}
+
+/// Fetches the payload `rec`'s [`headers::BLOB`] header names, if it has
+/// one, from the node's blob store (decision 038). A header that is not a
+/// valid reference, a missing or corrupt blob, and a header on a node
+/// without a blob store give [`Fetched::Dead`]. A blob store that stays
+/// unavailable through [`blobs::MAX_BLOB_ATTEMPTS`] attempts, or is
+/// misconfigured, fails with [`RuntimeError::CommandBlob`]: the node stops
+/// rather than dead-letter a command it could process later.
+async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched, RuntimeError> {
+    let blob = match blobs::command_ref(rec) {
+        None => return Ok(Fetched::Inline),
+        Some(Ok(blob)) => blob,
+        Some(Err(error)) => return Ok(Fetched::Dead(error)),
+    };
+    let Some(store) = &cfg.blobs else {
+        return Ok(Fetched::Dead(BlobError::Config(
+            "no blob store is configured on this node".to_owned(),
+        )));
+    };
+    let stalled = format!("command {}:{}", rec.partition, rec.offset);
+    match blobs::fetch(store.as_ref(), &blob, &stalled).await {
+        Ok(payload) => Ok(Fetched::Payload(payload)),
+        Err(source @ (BlobError::Unavailable(_) | BlobError::Config(_))) => {
+            Err(RuntimeError::CommandBlob {
+                agent_type: cfg.name.clone(),
+                partition: rec.partition,
+                offset: rec.offset,
+                source,
+            })
+        }
+        Err(error) => Ok(Fetched::Dead(error)),
+    }
 }
 
 /// Decodes a command record into the input of `step`.
@@ -1885,6 +1959,151 @@ mod tests {
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(restored.cells, part.cells);
+    }
+
+    /// Command `n` for agent `a` at `offset` of commands partition `p`, sent
+    /// with an empty payload and the `truso-blob` header `value`.
+    fn grow_by_ref(p: i32, offset: i64, value: &[u8]) -> CommandRecord {
+        let mut rec = grow_by(p, offset, 0);
+        rec.payload = Vec::new();
+        rec.headers.push((headers::BLOB.to_owned(), value.to_vec()));
+        rec
+    }
+
+    #[tokio::test]
+    async fn command_with_a_blob_ref_reaches_step_with_the_full_payload() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let payload = b"100000";
+        let blob = blobs.put(payload, "application/json").await.unwrap();
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        let rec = grow_by_ref(p, 0, blob.to_header().as_bytes());
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [1]);
+        assert!(log.dead.is_empty(), "{:?}", log.dead);
+        // `step` saw the fetched payload: the journal holds it.
+        assert_eq!(log.journal[0].kind(), truso_core::Kind::InputReceived);
+        assert_eq!(log.journal[0].payload, payload);
+        drop(log);
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state.len(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn command_with_a_missing_blob_is_dead_lettered() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        let missing = truso_blob::BlobRef::of(b"never stored", "application/json");
+        let batch = vec![
+            grow_by(p, 0, 1),
+            grow_by_ref(p, 1, missing.to_header().as_bytes()),
+            grow_by(p, 2, 2),
+        ];
+        runner.process("t.commands", batch).await.unwrap();
+        let log = log.lock().unwrap();
+        // One transaction: the others are processed, the one dead-lettered.
+        assert_eq!(log.committed, [3]);
+        assert_eq!(log.dead, [(1, DeadReason::BlobMissing, false)]);
+        drop(log);
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn command_with_a_corrupt_blob_is_dead_lettered() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let mut blob = blobs.put(b"12", "application/json").await.unwrap();
+        // The reference says another size than the stored bytes have.
+        blob.size = 3;
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        let rec = grow_by_ref(p, 0, blob.to_header().as_bytes());
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead, [(0, DeadReason::BlobMissing, false)]);
+        assert!(log.journal.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blob_header_that_is_not_a_valid_ref_is_dead_lettered() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        let batch = vec![
+            grow_by_ref(p, 0, b"not a reference"),
+            grow_by_ref(p, 1, &[0xff, 0xfe]),
+            grow_by(p, 2, 4),
+        ];
+        runner.process("t.commands", batch).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [3]);
+        assert_eq!(
+            log.dead,
+            [
+                (0, DeadReason::BlobMissing, false),
+                (1, DeadReason::BlobMissing, false)
+            ]
+        );
+        drop(log);
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn command_with_a_blob_ref_and_no_blob_store_is_dead_lettered() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let (mut runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
+        let store = &runner.parts[&p].store;
+        store.run(|s| s.restore::<Big>(0, 0)).await.unwrap();
+
+        let blob = truso_blob::BlobRef::of(b"5", "application/json");
+        let rec = grow_by_ref(p, 0, blob.to_header().as_bytes());
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead, [(0, DeadReason::BlobMissing, false)]);
+        assert!(log.journal.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_blob_of_a_command_stops_the_runner() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(blobs::FailingStore::new(|| {
+            BlobError::Unavailable("down".into())
+        }));
+        let (mut runner, p) = big_runner(writer, blobs.clone()).await;
+
+        let blob = truso_blob::BlobRef::of(b"5", "application/json");
+        let rec = grow_by_ref(p, 7, blob.to_header().as_bytes());
+        let err = runner.process("t.commands", vec![rec]).await.unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::CommandBlob { partition, offset: 7, source: BlobError::Unavailable(_), .. }
+                if *partition == p),
+            "{err:?}"
+        );
+        assert_eq!(
+            blobs.calls.load(std::sync::atomic::Ordering::SeqCst),
+            blobs::MAX_BLOB_ATTEMPTS
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.begun, 0, "a transaction was begun");
+        assert!(log.dead.is_empty());
     }
 
     /// An agent that calls the tool [`PROBE`] for every command.

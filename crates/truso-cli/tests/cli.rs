@@ -2,13 +2,15 @@
 //! and checks its output and exit codes.
 
 use std::process::Output;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use counter::Counter;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_blob::{BlobRef, ObjectBlobStore};
+use truso_runtime::{AgentOptions, BlobOptions, Node, RuntimeError};
 use truso_storage::partition_for;
 use truso_testkit::StorageFixture;
 
@@ -106,6 +108,53 @@ async fn counter_node(prefix: &str) -> (&'static StorageFixture, String, Running
     (f, name, Running { stop, handle })
 }
 
+/// A counter agent type with its storage set up and a node processing it
+/// that moves every journal payload over 16 bytes to a local blob store in
+/// a new directory, returned too.
+async fn counter_node_with_blobs(
+    prefix: &str,
+) -> (&'static StorageFixture, String, Running, tempfile::TempDir) {
+    let f = fixture().await;
+    let name = f.unique_name(prefix);
+    let storage = f.storage();
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(ObjectBlobStore::local(dir.path()).unwrap());
+    let node = Node::builder()
+        .storage(storage)
+        .node_id("cli-node")
+        .blob_store(blobs)
+        .blob_options(BlobOptions { threshold: 16 })
+        .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    (f, name, Running { stop, handle }, dir)
+}
+
+/// The first journal record of `agent`, as stored, and the blob it names.
+async fn first_record_blob(f: &StorageFixture, name: &str, agent: &str) -> BlobRef {
+    let p = partition_for(agent, PARTITIONS);
+    let records = timeout(T, f.storage().reader().read_partition(name, p, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, first) = records
+        .into_iter()
+        .find(|(_, env)| env.agent_id == agent && env.seq == 1)
+        .expect("the agent's first record");
+    assert!(first.payload.is_empty(), "payload left in the record");
+    let wire = first.blob.expect("the record holds a blob reference");
+    BlobRef {
+        hash: wire.hash.as_slice().try_into().unwrap(),
+        size: wire.size,
+        media_type: wire.media_type,
+    }
+}
+
 /// Sends `Add{2}` to the agent through the CLI and waits for its output.
 async fn add_and_wait(f: &StorageFixture, name: &str, agent: &str) {
     let out = truso(f, &["send", name, agent, ADD_2]).await;
@@ -179,6 +228,84 @@ async fn journal_json_is_one_object_per_line() {
     assert_eq!(first["kind"], "InputReceived");
     assert_eq!(first["payload"], ADD_2);
     node.stop().await;
+}
+
+#[tokio::test]
+async fn journal_prints_a_blob_ref() {
+    let (f, name, node, _dir) = counter_node_with_blobs("cli-blob-ref").await;
+    add_and_wait(f, &name, "acct-1").await;
+    node.stop().await;
+    let blob = first_record_blob(f, &name, "acct-1").await;
+    assert_eq!(blob.size, ADD_2.len() as u64);
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let lines: Vec<_> = stdout(&out).lines().map(str::to_owned).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let expected = format!(" blob={}:{}", blob.hex(), blob.size);
+    assert!(
+        lines[0].starts_with("1 InputReceived ") && lines[0].ends_with(&expected),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains(ADD_2), "{}", lines[0]);
+    // The 11-byte output stays in its record.
+    assert!(lines[2].ends_with(r#"{"value":2}"#), "{}", lines[2]);
+
+    let out = truso(f, &["journal", &name, "acct-1", "--json"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let lines: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["payload"], serde_json::Value::Null);
+    assert_eq!(
+        lines[0]["blob"],
+        serde_json::json!({
+            "hash": blob.hex(),
+            "size": blob.size,
+            "media_type": "application/json",
+        })
+    );
+    assert_eq!(lines[2]["blob"], serde_json::Value::Null);
+    assert_eq!(lines[2]["payload"], r#"{"value":2}"#);
+}
+
+#[tokio::test]
+async fn journal_with_blob_dir_prints_the_payload() {
+    let (f, name, node, dir) = counter_node_with_blobs("cli-blob-dir").await;
+    add_and_wait(f, &name, "acct-1").await;
+    node.stop().await;
+    let dir = dir.path().to_str().unwrap();
+
+    let out = truso(f, &["journal", &name, "acct-1", "--blob-dir", dir]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let lines: Vec<_> = stdout(&out).lines().map(str::to_owned).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].starts_with("1 InputReceived ") && lines[0].ends_with(ADD_2),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("blob="), "{}", lines[0]);
+
+    let out = truso(
+        f,
+        &["--blob-dir", dir, "journal", &name, "acct-1", "--json"],
+    )
+    .await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let first: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(first["payload"], ADD_2);
+    assert_eq!(first["blob"], serde_json::Value::Null);
+
+    // A directory without the blob: a runtime error naming the record.
+    let empty = tempfile::tempdir().unwrap();
+    let empty = empty.path().to_str().unwrap();
+    let out = truso(f, &["journal", &name, "acct-1", "--blob-dir", empty]).await;
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("seq 1"), "{}", stderr(&out));
 }
 
 #[tokio::test]

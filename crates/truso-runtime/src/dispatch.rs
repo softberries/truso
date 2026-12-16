@@ -16,6 +16,15 @@
 //! recovered is run again, and `step` ignores any result or failure after
 //! the first.
 //!
+//! With a blob store, a response text longer than the blob threshold is
+//! stored there and the `llm_result` command carries an empty payload and a
+//! `truso-blob` header naming it (decision 038); if storing it fails after
+//! its retries, nothing is sent and the call stays pending, as after a
+//! failed send. A response over the blob store's limit cannot be stored, so
+//! it too leaves the call pending. Without a blob store every response goes
+//! in its command, whatever its size; a send the storage refuses leaves the
+//! call pending.
+//!
 //! Tool calls run by their tool's declared semantics; see [`crate::tools`].
 //!
 //! The LLM calls and the `Idempotent` and `Queryable` tool calls of a
@@ -38,6 +47,7 @@ use truso_effects::{
 use truso_storage::{CommandSink, Storage, StorageError, headers};
 
 use crate::RuntimeError;
+use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::tools::{self, Origin, ToolExecutor};
 
@@ -82,6 +92,9 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
 struct LlmExecutor<S: ?Sized> {
     provider: Arc<dyn LlmProvider>,
     sink: Arc<S>,
+    /// Where a response over the threshold goes; `None` sends every
+    /// response in its command.
+    blobs: Option<Offload>,
 }
 
 impl<S: ?Sized> Clone for LlmExecutor<S> {
@@ -89,39 +102,31 @@ impl<S: ?Sized> Clone for LlmExecutor<S> {
         LlmExecutor {
             provider: Arc::clone(&self.provider),
             sink: Arc::clone(&self.sink),
+            blobs: self.blobs.clone(),
         }
     }
 }
 
 impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
-    /// outcomes to its commands in `storage`. The agent type may call the
-    /// tools of `tools` that are on `allowed`; `clock` times the start
-    /// window of `Queryable` tool calls. The command sink is always created: a node
-    /// without tools still sends the rejection of a tool call.
+    /// outcomes to its commands in `storage`; tool calls run with `tools`.
+    /// The command sink is always created: a node without tools still sends
+    /// the rejection of a tool call.
     pub fn new(
         storage: &dyn Storage,
         node_id: &str,
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
-        tools: ToolRegistry,
-        allowed: AllowList,
-        clock: Arc<dyn Clock>,
+        tools: ToolSetup,
     ) -> Result<Self, RuntimeError> {
         let sink = storage.command_sink(agent_type)?;
-        let setup = ToolSetup {
-            registry: tools,
-            allowed,
-            clock,
-            max_result: tools::max_result(storage),
-        };
         Ok(Dispatcher::with_sink(
-            node_id, agent_type, provider, sink, setup,
+            node_id, agent_type, provider, sink, tools,
         ))
     }
 }
 
-/// What a dispatcher runs tool calls with.
+/// What a dispatcher runs LLM and tool calls with.
 pub(crate) struct ToolSetup {
     /// The node's tools.
     pub registry: ToolRegistry,
@@ -129,8 +134,12 @@ pub(crate) struct ToolSetup {
     pub allowed: AllowList,
     /// Times the start window of `Queryable` tool calls.
     pub clock: Arc<dyn Clock>,
-    /// The largest tool result, in bytes of JSON, delivered as a result.
+    /// The largest tool result, in bytes of JSON, delivered as a result
+    /// without a blob store.
     pub max_result: usize,
+    /// Where LLM and tool results over the threshold go; `None` sends every
+    /// result in its command.
+    pub blobs: Option<Offload>,
 }
 
 impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
@@ -145,8 +154,14 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
         let llm = provider.map(|provider| LlmExecutor {
             provider,
             sink: Arc::clone(&sink),
+            blobs: tools.blobs.clone(),
         });
-        let tool_exec = Arc::new(ToolExecutor::new(sink, tools.clock, tools.max_result));
+        let tool_exec = Arc::new(ToolExecutor::new(
+            sink,
+            tools.clock,
+            tools.max_result,
+            tools.blobs,
+        ));
         Dispatcher {
             node_id: node_id.to_owned(),
             agent_type: agent_type.to_owned(),
@@ -420,25 +435,48 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
     req: &LlmRequest,
 ) {
     let outcome = complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await;
-    send_outcome(llm.sink.as_ref(), agent_id, partition, call_id, outcome).await;
+    let blobs = llm.blobs.as_ref();
+    send_outcome(
+        llm.sink.as_ref(),
+        blobs,
+        agent_id,
+        partition,
+        call_id,
+        outcome,
+    )
+    .await;
 }
 
 /// Sends the outcome of call `call_id` to `sink`. A failure's reason is cut
 /// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
-/// for its reason.
+/// for its reason. A response text longer than the threshold of `blobs`, if
+/// set, is stored there and sent as a reference (decision 038); if storing
+/// it fails, nothing is sent, as when the send fails: the call stays pending.
 async fn send_outcome(
     sink: &(impl OutcomeSink + ?Sized),
+    blobs: Option<&Offload>,
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
     outcome: Result<LlmResponse, LlmError>,
 ) {
-    let (kind, payload, reason) = match outcome {
+    let (kind, mut payload, reason) = match outcome {
         Ok(response) => (headers::KIND_LLM_RESULT, response.text.into_bytes(), None),
         Err(e) => {
             tracing::warn!(error = %e, "LLM call failed; sending the failure to the agent");
             let reason = truncate_reason(&e.to_string(), tools::MAX_OUTCOME_REASON).into_owned();
             (headers::KIND_LLM_FAILED, Vec::new(), Some(reason))
+        }
+    };
+    let blob = match blobs::offload_outcome(blobs, &mut payload, TEXT_CODEC, call_id).await {
+        Ok(blob) => blob,
+        Err(error) => {
+            tracing::error!(
+                %error,
+                kind,
+                "storing the LLM response in the blob store failed; the call stays pending"
+            );
+            return;
         }
     };
     let mut record_headers = vec![
@@ -448,6 +486,9 @@ async fn send_outcome(
     ];
     if let Some(reason) = &reason {
         record_headers.push((headers::REASON, reason));
+    }
+    if let Some(blob) = &blob {
+        record_headers.push((headers::BLOB, blob));
     }
     let sent = sink
         .send(partition, agent_id.as_str(), &payload, &record_headers)
@@ -656,7 +697,15 @@ mod tests {
     async fn outcome_of(provider: &Scripted) -> Vec<SentRecord> {
         let sink = Recorded::default();
         let outcome = complete_with_retry(provider, &req(), LLM_RETRY_BACKOFF).await;
-        send_outcome(&sink, &AgentId::from("a"), 4, &CallId::from("a:2"), outcome).await;
+        send_outcome(
+            &sink,
+            None,
+            &AgentId::from("a"),
+            4,
+            &CallId::from("a:2"),
+            outcome,
+        )
+        .await;
         sink.0.into_inner().unwrap()
     }
 
@@ -737,6 +786,65 @@ mod tests {
         assert_eq!(header(&sent[0], headers::REASON), None);
     }
 
+    #[tokio::test]
+    async fn llm_result_over_the_threshold_is_sent_as_a_blob_ref() {
+        let store = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let blobs = Offload {
+            store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
+            threshold: 5,
+        };
+        let sink = Recorded::default();
+        for text in ["hello", "hello world"] {
+            send_outcome(
+                &sink,
+                Some(&blobs),
+                &AgentId::from("a"),
+                4,
+                &CallId::from("a:2"),
+                ok(text),
+            )
+            .await;
+        }
+        let sent = sink.0.into_inner().unwrap();
+        assert_eq!(sent.len(), 2);
+        // At the threshold: inline.
+        assert_eq!(sent[0].2, b"hello");
+        assert_eq!(header(&sent[0], headers::BLOB), None);
+        // Over it: an empty payload and a reference to the text.
+        let record = &sent[1];
+        assert_eq!((record.0, record.1.as_str()), (4, "a"));
+        assert!(record.2.is_empty(), "payload sent inline");
+        assert_eq!(
+            header(record, headers::KIND),
+            Some(headers::KIND_LLM_RESULT)
+        );
+        assert_eq!(header(record, headers::CODEC), Some(TEXT_CODEC));
+        let blob =
+            truso_blob::BlobRef::from_header(header(record, headers::BLOB).unwrap()).unwrap();
+        assert_eq!(blob, truso_blob::BlobRef::of(b"hello world", "text/plain"));
+        let stored = truso_blob::BlobStore::get(store.as_ref(), &blob).await;
+        assert_eq!(stored.unwrap(), b"hello world");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn llm_result_whose_put_fails_is_not_sent() {
+        let store = Arc::new(crate::blobs::FailingStore::new(|| {
+            truso_blob::BlobError::Unavailable("down".into())
+        }));
+        let blobs = Offload {
+            store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
+            threshold: 5,
+        };
+        let sink = Recorded::default();
+        let (agent, call) = (AgentId::from("a"), CallId::from("a:2"));
+        send_outcome(&sink, Some(&blobs), &agent, 4, &call, ok("hello world")).await;
+        assert!(sink.0.into_inner().unwrap().is_empty());
+        assert_eq!(
+            store.calls.load(Ordering::SeqCst),
+            crate::blobs::MAX_BLOB_ATTEMPTS
+        );
+    }
+
     /// A provider whose calls never end; counts the calls running.
     #[derive(Default)]
     struct Hanging(Arc<AtomicU32>);
@@ -772,16 +880,14 @@ mod tests {
             overrides: Vec::new(),
         });
         let provider: Arc<dyn LlmProvider> = hanging.clone();
-        let mut d = Dispatcher::new(
-            &storage,
-            "node-1",
-            "t",
-            Some(provider),
-            ToolRegistry::default(),
-            AllowList::All,
-            Arc::new(TestClock::default()),
-        )
-        .unwrap();
+        let setup = ToolSetup {
+            registry: ToolRegistry::default(),
+            allowed: AllowList::All,
+            clock: Arc::new(TestClock::default()),
+            max_result: tools::max_result(&storage),
+            blobs: None,
+        };
+        let mut d = Dispatcher::new(&storage, "node-1", "t", Some(provider), setup).unwrap();
         let call = |id: &str| EffectRequest::Llm {
             call_id: CallId::from(id),
             request: req(),

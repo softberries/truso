@@ -45,6 +45,9 @@ pub enum Behaviour {
     Hang,
     /// Answer `200` with the call's result after this many milliseconds.
     DelayMs(u64),
+    /// Answer `200` with a JSON string of this many bytes of `x` (the body
+    /// is two bytes longer, for the quotes), which is the call's result.
+    Big(usize),
 }
 
 /// What the server knows, behind one lock so the log and the results move
@@ -64,7 +67,8 @@ type SharedState = Arc<Mutex<Shared>>;
 /// when dropped.
 ///
 /// It executes a call (logs an [`Invocation`] and remembers
-/// `{"echo": <arguments>, "call_id": <Truso-Call-Id>}` as its result)
+/// `{"echo": <arguments>, "call_id": <Truso-Call-Id>}` as its result, or
+/// for [`Behaviour::Big`] the big string)
 /// unless the tool's [`Behaviour`] is `Status(429)`. A call repeating an
 /// `Idempotency-Key` already seen for the tool gets the remembered result
 /// and is logged again. Its status endpoint reports
@@ -195,12 +199,15 @@ async fn call(
         let result = shared
             .results
             .entry((tool.clone(), idempotency_key))
-            .or_insert_with(|| json!({"echo": args, "call_id": call_id}))
+            .or_insert_with(|| match behaviour {
+                Behaviour::Big(n) => Value::String("x".repeat(n)),
+                _ => json!({"echo": args, "call_id": call_id}),
+            })
             .clone();
         (behaviour, result)
     };
     match behaviour {
-        Behaviour::Ok => json_ok(&result),
+        Behaviour::Ok | Behaviour::Big(_) => json_ok(&result),
         Behaviour::Status(code) => {
             let code = StatusCode::from_u16(code).expect("checked by respond");
             answered(&tool, code)
