@@ -141,3 +141,33 @@ async fn unscripted_request_gets_599() {
     assert_eq!(requests[0].path, "/nothing");
     assert_eq!(requests[0].body, serde_json::Value::Null);
 }
+
+#[tokio::test]
+async fn responder_answers_after_the_queue_from_the_request() {
+    let server = ScriptedServer::start().await;
+    server.push(reply(200, "queued"));
+    server.respond_with(|request| {
+        reply(
+            201,
+            &format!("{} {}", request.path, request.body["n"].as_u64().unwrap()),
+        )
+    });
+
+    let first = send(&server.url(), "POST", "/a", &[], r#"{"n":1}"#).await;
+    assert_eq!((first.status, first.body.as_str()), (200, "queued"));
+    let second = send(&server.url(), "POST", "/b", &[], r#"{"n":2}"#).await;
+    assert_eq!((second.status, second.body.as_str()), (201, "/b 2"));
+    let third = send(&server.url(), "POST", "/c", &[], r#"{"n":3}"#).await;
+    assert_eq!((third.status, third.body.as_str()), (201, "/c 3"));
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn responder_reply_that_cannot_be_sent_is_a_500() {
+    let server = ScriptedServer::start().await;
+    server.respond_with(|_| reply(1000, "never sent"));
+    let answer = send(&server.url(), "POST", "/a", &[], "{}").await;
+    assert_eq!(answer.status, 500);
+    assert_eq!(answer.body, "1000 is not an HTTP status code");
+    assert_eq!(server.requests().len(), 1);
+}

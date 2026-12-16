@@ -1,6 +1,7 @@
 //! A scripted HTTP server for tests: answers each request with the next
-//! queued [`Reply`] and records every request it receives. Stands in for an
-//! LLM provider's API, so provider tests never call a real one.
+//! queued [`Reply`], or with a responder function once none is queued, and
+//! records every request it receives. Stands in for an LLM provider's API,
+//! so provider tests never call a real one.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -71,11 +72,15 @@ impl RecordedRequest {
     }
 }
 
+/// A function answering a request that finds no reply queued.
+type Responder = Arc<dyn Fn(&RecordedRequest) -> Reply + Send + Sync>;
+
 /// What the server holds, behind one lock.
 #[derive(Default)]
 struct Shared {
     replies: VecDeque<Reply>,
     requests: Vec<RecordedRequest>,
+    responder: Option<Responder>,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -83,8 +88,9 @@ type SharedState = Arc<Mutex<Shared>>;
 /// A scripted HTTP/1.1 server for tests on `127.0.0.1`, on a port chosen by
 /// the OS. Every request, whatever its method and path, is recorded and
 /// answered with the next [`Reply`] pushed, in order, one per request; a
-/// request that finds none queued is answered with status 599 and an empty
-/// body. It stops when dropped.
+/// request that finds none queued is answered by the responder set with
+/// [`ScriptedServer::respond_with`], or without one with status 599 and an
+/// empty body. It stops when dropped.
 pub struct ScriptedServer {
     addr: SocketAddr,
     shared: SharedState,
@@ -126,22 +132,24 @@ impl ScriptedServer {
     /// If its status is not between 100 and 999, or a header name or value
     /// is not valid in HTTP.
     pub fn push(&self, reply: Reply) {
-        assert!(
-            StatusCode::from_u16(reply.status).is_ok(),
-            "{} is not an HTTP status code",
-            reply.status
-        );
-        for (name, value) in &reply.headers {
-            assert!(
-                HeaderName::from_bytes(name.as_bytes()).is_ok(),
-                "{name:?} is not a header name"
-            );
-            assert!(
-                HeaderValue::from_str(value).is_ok(),
-                "{value:?} is not a header value"
-            );
+        if let Err(e) = check(&reply) {
+            panic!("{e}");
         }
         lock(&self.shared).replies.push_back(reply);
+    }
+
+    /// Answers every later request that finds no reply queued with
+    /// `responder(&request)`, instead of status 599: for a fake whose answer
+    /// depends on the request, such as an LLM asked for a text of a given
+    /// size. Replies pushed with [`ScriptedServer::push`] still come first.
+    /// A reply the responder makes with a status that is not between 100
+    /// and 999, or a header that is not valid in HTTP, is answered with
+    /// status 500 and the reason as a text body.
+    pub fn respond_with(
+        &self,
+        responder: impl Fn(&RecordedRequest) -> Reply + Send + Sync + 'static,
+    ) {
+        lock(&self.shared).responder = Some(Arc::new(responder));
     }
 
     /// Every request received so far, in the order they arrived.
@@ -162,7 +170,25 @@ fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Records the request, then answers with the next reply or 599.
+/// Why `reply` cannot be sent, if it cannot: a status that is not between
+/// 100 and 999, or a header name or value that is not valid in HTTP.
+fn check(reply: &Reply) -> Result<(), String> {
+    if StatusCode::from_u16(reply.status).is_err() {
+        return Err(format!("{} is not an HTTP status code", reply.status));
+    }
+    for (name, value) in &reply.headers {
+        if HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err(format!("{name:?} is not a header name"));
+        }
+        if HeaderValue::from_str(value).is_err() {
+            return Err(format!("{value:?} is not a header value"));
+        }
+    }
+    Ok(())
+}
+
+/// Records the request, then answers with the next reply, the responder's
+/// reply, or 599.
 async fn answer(
     State(shared): State<SharedState>,
     method: Method,
@@ -190,22 +216,35 @@ async fn answer(
             .collect(),
         body,
     };
-    let reply = {
+    let (reply, responder) = {
         let mut shared = lock(&shared);
-        shared.requests.push(recorded);
-        shared.replies.pop_front()
+        let reply = shared.replies.pop_front();
+        let responder = shared.responder.clone();
+        shared.requests.push(recorded.clone());
+        (reply, responder)
     };
-    let Some(reply) = reply else {
-        return status_only(UNSCRIPTED);
+    let reply = match (reply, responder) {
+        (Some(reply), _) => reply,
+        // Called outside the lock: the responder may take its time.
+        (None, Some(responder)) => {
+            let reply = responder(&recorded);
+            if let Err(e) = check(&reply) {
+                let mut response = Response::new(Body::from(e));
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                return response;
+            }
+            reply
+        }
+        (None, None) => return status_only(UNSCRIPTED),
     };
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
     }
     let mut response = Response::new(Body::from(reply.body));
-    *response.status_mut() = StatusCode::from_u16(reply.status).expect("checked by push");
+    *response.status_mut() = StatusCode::from_u16(reply.status).expect("checked by `check`");
     for (name, value) in reply.headers {
-        let name = HeaderName::from_bytes(name.as_bytes()).expect("checked by push");
-        let value = HeaderValue::from_str(&value).expect("checked by push");
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("checked by `check`");
+        let value = HeaderValue::from_str(&value).expect("checked by `check`");
         response.headers_mut().append(name, value);
     }
     response

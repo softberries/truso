@@ -458,6 +458,7 @@ async fn tool_as_registers_under_another_name() {
 }
 
 #[tokio::test]
+#[ignore = "peaks near 965 MB RSS (debug build); runs nightly with --ignored"]
 async fn result_over_the_blob_limit_is_failed_and_says_the_tool_ran() {
     let server = McpTestServer::start().await;
     // `{"data":"<n bytes>"}` is n + 11 bytes.
@@ -487,6 +488,7 @@ async fn result_under_the_blob_limit_is_returned() {
 /// the SDK reports it as a closed transport, which cannot be told from a
 /// dropped connection, so the call is ambiguous (it ran once).
 #[tokio::test]
+#[ignore = "peaks near 630 MB RSS (debug build); runs nightly with --ignored"]
 async fn message_over_the_transport_limit_is_ambiguous() {
     let server = McpTestServer::start().await;
     server.respond("big", McpBehaviour::Big(MAX_BLOB_BYTES + 64 * 1024));

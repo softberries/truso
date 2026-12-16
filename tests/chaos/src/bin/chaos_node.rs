@@ -1,6 +1,7 @@
 //! A Truso node for the chaos tests: runs the counter and echo-LLM agents,
-//! with a fake LLM and the runtime's fail points compiled in, and the tool
-//! agent with three HTTP tools if given a tool URL, until Ctrl-C or SIGTERM.
+//! with a fake LLM and the runtime's fail points compiled in, the tool
+//! agent with three HTTP tools if given a tool URL, and the digest agent if
+//! given its name, until Ctrl-C or SIGTERM.
 //!
 //! `TRUSO_STORAGE` chooses the storage backend (`kafka`, the default, or
 //! `postgres`), configured from the backend's own variables, as
@@ -35,6 +36,29 @@
 //! agent, allowed all three, under the name `TRUSO_TOOL_AGENT_NAME` (default
 //! `tool-agent`).
 //!
+//! `TRUSO_TOOL_MAX_RESPONSE_BYTES` raises those tools' response limit
+//! (`truso_effects::MAX_RESPONSE_BYTES` unless set). `TRUSO_MCP_URL` (an
+//! MCP endpoint) also registers that server's tool `amo` as `mcp-amo`, at
+//! most once, with the same timeout, and allows it to the tool agent.
+//!
+//! `TRUSO_LLM_URL` replaces the fake LLM with an `AnthropicProvider`
+//! pointed at that base URL (a test's fake of the Messages API).
+//! `TRUSO_BLOB_DIR` gives the node a local blob store in that directory,
+//! which every node of a test must share (decision 038).
+//!
+//! `TRUSO_DIGEST_AGENT_NAME` registers the [`digest`] agent under that name,
+//! allowed the tool `idem`. Its commands, as JSON:
+//! `{"Tool": {"n": <n>, "tool": "<name>"}}` calls the tool with `{"n": <n>}`
+//! and `{"Llm": {"n": <n>, "prompt": "<text>"}}` asks the LLM `<text>`;
+//! each payload received (the tool's result, the text of a JSON string
+//! result as its UTF-8 bytes, or the text of the LLM's answer) is emitted
+//! as `{"n", "len", "sha256", "running"}`, where `running` is the agent's
+//! running digest after it (see [`digest::chain`]); a call that ends
+//! without a payload is emitted as `{"n", "error"}`. The event that records
+//! a payload holds the payload itself, so that a node rebuilding the agent
+//! from the journal reads it back (from the blob store, when it is over the
+//! threshold) and recomputes the digest from it.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -50,13 +74,22 @@ use counter::Counter;
 use echo_llm::EchoLlm;
 use tool_agent::{TOOLS, ToolAgent, http_tools};
 use tracing_subscriber::EnvFilter;
-use truso_effects::FakeLlm;
+use truso_blob::ObjectBlobStore;
+use truso_effects::{AnthropicProvider, FakeLlm, McpOptions, McpServer, Semantics};
 use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
 use truso_storage::Storage;
 
 /// The Kafka backend's name in `TRUSO_STORAGE`, and the default.
 const KAFKA: &str = truso_backends::BACKENDS[0];
+/// The MCP server's tool registered with `TRUSO_MCP_URL`.
+const MCP_TOOL: &str = "amo";
+/// The name `MCP_TOOL` is registered as.
+const MCP_TOOL_AS: &str = "mcp-amo";
+/// The tool the digest agent may call.
+const DIGEST_TOOL: &str = "idem";
+/// The API key sent to the fake LLM of `TRUSO_LLM_URL`; not a real key.
+const FAKE_API_KEY: &str = "chaos-test-key";
 
 /// Runs the counter and echo-LLM agents until Ctrl-C or SIGTERM.
 #[derive(Parser)]
@@ -103,6 +136,22 @@ struct Args {
     /// Agent type name of the tool agent.
     #[arg(long, env = "TRUSO_TOOL_AGENT_NAME", default_value = "tool-agent")]
     tool_agent_name: String,
+    /// Response limit of the HTTP tools, in bytes; the tools' default if
+    /// unset.
+    #[arg(long, env = "TRUSO_TOOL_MAX_RESPONSE_BYTES")]
+    tool_max_response_bytes: Option<usize>,
+    /// MCP endpoint whose tool `amo` is registered as `mcp-amo`.
+    #[arg(long, env = "TRUSO_MCP_URL")]
+    mcp_url: Option<String>,
+    /// Base URL of an Anthropic Messages API fake; the fake LLM if unset.
+    #[arg(long, env = "TRUSO_LLM_URL")]
+    llm_url: Option<String>,
+    /// Directory of a local blob store shared by every node; none if unset.
+    #[arg(long, env = "TRUSO_BLOB_DIR")]
+    blob_dir: Option<PathBuf>,
+    /// Agent type name of the digest agent; not registered if unset.
+    #[arg(long, env = "TRUSO_DIGEST_AGENT_NAME")]
+    digest_agent_name: Option<String>,
 }
 
 #[tokio::main]
@@ -121,9 +170,17 @@ async fn main() -> anyhow::Result<()> {
     }
     let storage = storage(&args).await?;
     let batch = args.batch.unwrap_or_default();
-    let mut builder = Node::builder()
-        .storage(storage)
-        .llm(Arc::new(FakeLlm::new()))
+    let mut builder = Node::builder().storage(storage);
+    builder = match &args.llm_url {
+        Some(url) => builder.llm(Arc::new(
+            AnthropicProvider::new(FAKE_API_KEY)?.base_url(url)?,
+        )),
+        None => builder.llm(Arc::new(FakeLlm::new())),
+    };
+    if let Some(dir) = &args.blob_dir {
+        builder = builder.blob_store(Arc::new(ObjectBlobStore::local(dir)?));
+    }
+    builder = builder
         .register::<Counter>(
             AgentOptions::new(args.partitions)
                 .name(args.counter_name)
@@ -134,15 +191,41 @@ async fn main() -> anyhow::Result<()> {
                 .name(args.echo_llm_name)
                 .batch(batch),
         );
+    let tool_timeout = Duration::from_millis(args.tool_timeout_ms);
     if let Some(url) = &args.tool_url {
-        for tool in http_tools(url, Duration::from_millis(args.tool_timeout_ms))? {
+        for tool in http_tools(url, tool_timeout)? {
+            let tool = match args.tool_max_response_bytes {
+                Some(n) => tool.max_response_bytes(n),
+                None => tool,
+            };
             builder = builder.tool(Arc::new(tool));
+        }
+        let mut allowed: Vec<&str> = TOOLS.map(|(name, _)| name).to_vec();
+        if args.mcp_url.is_some() {
+            allowed.push(MCP_TOOL_AS);
         }
         builder = builder.register::<ToolAgent>(
             AgentOptions::new(args.partitions)
                 .name(args.tool_agent_name)
                 .batch(batch)
-                .tools(TOOLS.map(|(name, _)| name)),
+                .tools(allowed),
+        );
+    }
+    if let Some(url) = &args.mcp_url {
+        let opts = McpOptions {
+            call_timeout: tool_timeout,
+            ..McpOptions::default()
+        };
+        let server = McpServer::connect(url, opts).await?;
+        let tool = server.tool_as(MCP_TOOL, MCP_TOOL_AS, Semantics::AtMostOnce)?;
+        builder = builder.tool(Arc::new(tool));
+    }
+    if let Some(name) = args.digest_agent_name {
+        builder = builder.register::<digest::DigestAgent>(
+            AgentOptions::new(args.partitions)
+                .name(name)
+                .batch(batch)
+                .tools([DIGEST_TOOL]),
         );
     }
     if let Some(store) = args.store {
@@ -189,4 +272,177 @@ async fn storage(args: &Args) -> anyhow::Result<Arc<dyn Storage>> {
             .push(("transaction.timeout.ms".to_owned(), ms.to_string()));
     }
     Ok(Arc::new(KafkaStorage::new(kafka)))
+}
+
+/// An agent that asks a tool or the LLM for a payload on each command and
+/// keeps a running digest of every payload it received.
+mod digest {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use truso_blob::BlobRef;
+    use truso_core::{Agent, Ctx, Decision, Input, LlmFailure, LlmRequest, ToolOutcome};
+
+    /// The model the agent names; the fake LLM ignores it.
+    const MODEL: &str = "claude-opus-5-5";
+    /// Most tokens the agent asks for; the fake LLM ignores it.
+    const MAX_TOKENS: u32 = 1024;
+
+    /// The digest agent.
+    pub struct DigestAgent;
+
+    /// Digest-agent state.
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+    pub struct State {
+        /// The running digest: [`chain`] over the SHA-256 of every payload
+        /// received, oldest first; empty before the first.
+        pub running: String,
+        /// The command number of every call not answered yet, by call id.
+        pub pending: BTreeMap<String, u64>,
+    }
+
+    /// Commands the agent accepts.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum Cmd {
+        /// Calls `tool` with `{"n": n}`.
+        Tool {
+            /// The command number, echoed in the output.
+            n: u64,
+            /// Name of the tool to call.
+            tool: String,
+        },
+        /// Asks the LLM `prompt`.
+        Llm {
+            /// The command number, echoed in the output.
+            n: u64,
+            /// The text of the user message.
+            prompt: String,
+        },
+    }
+
+    /// Events the agent records.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum Event {
+        /// A call was made for command `n`.
+        Called {
+            /// Id of the call.
+            call_id: String,
+            /// The command number.
+            n: u64,
+        },
+        /// The call's payload arrived.
+        Digested {
+            /// Id of the call.
+            call_id: String,
+            /// The payload, whose SHA-256 `apply` adds to the running digest.
+            payload: String,
+        },
+        /// The call ended without a payload.
+        Failed {
+            /// Id of the call.
+            call_id: String,
+        },
+    }
+
+    /// The SHA-256 of `bytes`, 64 lowercase hex characters.
+    pub fn sha256(bytes: &[u8]) -> String {
+        BlobRef::of(bytes, "").hex()
+    }
+
+    /// The running digest after `running` takes in a payload whose SHA-256
+    /// is `sha256`: the SHA-256 of the two hex strings concatenated.
+    pub fn chain(running: &str, sha256: &str) -> String {
+        self::sha256(format!("{running}{sha256}").as_bytes())
+    }
+
+    impl DigestAgent {
+        /// Emits and records the payload of call `call_id`, or rejects the
+        /// input if the call is not pending.
+        fn digest(
+            state: &State,
+            call_id: String,
+            payload: String,
+            ctx: &mut Ctx,
+        ) -> Decision<Event> {
+            let Some(&n) = state.pending.get(&call_id) else {
+                return Decision::Reject(format!("no pending call {call_id}"));
+            };
+            let sha256 = sha256(payload.as_bytes());
+            ctx.emit(&json!({
+                "n": n,
+                "len": payload.len(),
+                "sha256": sha256,
+                "running": chain(&state.running, &sha256),
+            }));
+            Decision::Accept(vec![Event::Digested { call_id, payload }])
+        }
+
+        /// Emits and records that call `call_id` ended without a payload.
+        fn fail(state: &State, call_id: String, error: &str, ctx: &mut Ctx) -> Decision<Event> {
+            let Some(&n) = state.pending.get(&call_id) else {
+                return Decision::Reject(format!("no pending call {call_id}"));
+            };
+            ctx.emit(&json!({"n": n, "error": error}));
+            Decision::Accept(vec![Event::Failed { call_id }])
+        }
+    }
+
+    impl Agent for DigestAgent {
+        const TYPE: &'static str = "digest-agent";
+        type State = State;
+        type Command = Cmd;
+        type Event = Event;
+
+        fn handle(state: &State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Event> {
+            match input {
+                Input::Command(Cmd::Tool { n, tool }) => {
+                    let call_id = ctx.call_tool(&tool, &json!({ "n": n })).to_string();
+                    Decision::Accept(vec![Event::Called { call_id, n }])
+                }
+                Input::Command(Cmd::Llm { n, prompt }) => {
+                    let call_id = ctx
+                        .call_llm(LlmRequest::prompt(MODEL, prompt, MAX_TOKENS))
+                        .to_string();
+                    Decision::Accept(vec![Event::Called { call_id, n }])
+                }
+                Input::LlmResult(result) => {
+                    let text = result.text();
+                    Self::digest(state, result.call_id.to_string(), text, ctx)
+                }
+                Input::ToolResult(result) => {
+                    let call_id = result.call_id.to_string();
+                    match result.outcome {
+                        ToolOutcome::Ok(Value::String(text)) => {
+                            Self::digest(state, call_id, text, ctx)
+                        }
+                        ToolOutcome::Ok(value) => {
+                            Self::digest(state, call_id, value.to_string(), ctx)
+                        }
+                        other => Self::fail(state, call_id, &format!("{other:?}"), ctx),
+                    }
+                }
+                _ => Decision::Reject("unsupported input".to_owned()),
+            }
+        }
+
+        fn on_llm_failed(state: &State, failure: LlmFailure, ctx: &mut Ctx) -> Decision<Event> {
+            Self::fail(state, failure.call_id.to_string(), &failure.reason, ctx)
+        }
+
+        fn apply(state: &mut State, event: &Event) {
+            match event {
+                Event::Called { call_id, n } => {
+                    state.pending.insert(call_id.clone(), *n);
+                }
+                Event::Digested { call_id, payload } => {
+                    state.pending.remove(call_id);
+                    state.running = chain(&state.running, &sha256(payload.as_bytes()));
+                }
+                Event::Failed { call_id } => {
+                    state.pending.remove(call_id);
+                }
+            }
+        }
+    }
 }

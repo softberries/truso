@@ -32,9 +32,7 @@ workspace = true
 rocksdb = ["truso-runtime/rocksdb"]
 
 [dev-dependencies]
-serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-truso-core = { path = "../../crates/truso-core" }
 truso-testkit = { path = "../../crates/truso-testkit" }
 
 [dependencies]
@@ -42,10 +40,14 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 counter = { version = "0.0.0", path = "../../examples/counter" }
 echo-llm = { version = "0.0.0", path = "../../examples/echo-llm" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tool-agent = { version = "0.0.0", path = "../../examples/tool-agent" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-backends = { version = "0.0.0", path = "../../crates/truso-backends" }
+truso-blob = { version = "0.0.0", path = "../../crates/truso-blob" }
+truso-core = { version = "0.0.0", path = "../../crates/truso-core" }
 truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
 truso-kafka = { version = "0.0.0", path = "../../crates/truso-kafka" }
 truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime", features = ["failpoints"] }

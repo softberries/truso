@@ -1,11 +1,12 @@
 //! The M2a done-when test: node processes crash, or stall, around tool
 //! execution, and no tool that is not idempotent runs twice.
 //!
-//! The test process runs a [`ToolServer`], which logs every call it
-//! executes; the nodes call it through the three HTTP tools of the tool
-//! agent: `idem` (idempotent), `amo` (at most once) and `query` (queryable).
-//! Each scenario checks the committed history (C1, C2, C3, C4, C6) and the
-//! server's log against it (C5).
+//! The test process runs a [`ToolServer`] and an [`McpTestServer`], which
+//! log every call they execute; the nodes call them through the four tools
+//! of the tool agent: the HTTP tools `idem` (idempotent), `amo` (at most
+//! once) and `query` (queryable), and `mcp-amo`, the MCP server's `amo` (at
+//! most once). Each scenario checks the committed history (C1, C2, C3, C4,
+//! C6) and both servers' logs against it (C5).
 //!
 //! No random choices: every scenario is fixed, so there is no seed.
 
@@ -24,7 +25,8 @@ use tool_agent::{Cmd, Event, Outcome};
 use truso_core::{Envelope, Kind, ToolRequest};
 use truso_storage::Storage;
 use truso_testkit::{
-    Behaviour, CommandClient, Invocation, JournalChecker, NodeHandle, ProcessCluster, ToolServer,
+    Behaviour, CommandClient, Invocation, JournalChecker, McpTestServer, NodeHandle,
+    ProcessCluster, ToolServer,
 };
 
 mod common;
@@ -49,7 +51,11 @@ const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
 /// `SIGABRT`, what `std::process::abort` raises at a fail point.
 const SIGABRT: i32 = 6;
 /// The tools, by name, as the chaos node registers them.
-const TOOLS: [&str; 3] = ["idem", "amo", "query"];
+const TOOLS: [&str; 4] = ["idem", "amo", "query", MCP_AMO];
+/// The MCP tool, as the chaos node registers the MCP server's `amo`.
+const MCP_AMO: &str = "mcp-amo";
+/// What the chaos node prefixes an MCP server's tool names with.
+const MCP_PREFIX: &str = "mcp-";
 /// The only idempotent tool, for C5.
 const IDEMPOTENT: &str = "idem";
 /// The fail points of the done-when test.
@@ -63,18 +69,24 @@ const FAIL_POINTS: [&str; 5] = [
 /// The cells of the done-when matrix (docs/notes/m2a.md) where the call
 /// the fail point catches cannot have completed under node A, so the new
 /// owner must take a recovery path: (tool, fail point, the record that path
-/// journals). `amo`: at `before_tool_call` the 7th call is caught before
-/// it is made; at `after_tool_call_before_outcome_send` after it ran but
-/// before its outcome is sent. Each is found pending by B and resolved
-/// `ToolUnknown`. `query` at `before_tool_call` was never made: B finds it
+/// journals). `amo` and `mcp-amo`: at `before_tool_call` the 7th call is
+/// caught before it is made; at `after_tool_call_before_outcome_send` after
+/// it ran but before its outcome is sent. Each is found pending by B and
+/// resolved `ToolUnknown`. `query` at `before_tool_call` was never made: B finds it
 /// not done and orders a `ToolRetry`. These fail points count calls. The
 /// `after_commit_before_apply` cells are not asserted: that point counts
 /// transactions, and whether the 7th is a command's or an outcome's
 /// depends on timing.
-const RECOVERY_PATHS: [(&str, &str, Kind); 3] = [
+const RECOVERY_PATHS: [(&str, &str, Kind); 5] = [
     ("amo", "before_tool_call", Kind::ToolUnknown),
     (
         "amo",
+        "after_tool_call_before_outcome_send",
+        Kind::ToolUnknown,
+    ),
+    (MCP_AMO, "before_tool_call", Kind::ToolUnknown),
+    (
+        MCP_AMO,
         "after_tool_call_before_outcome_send",
         Kind::ToolUnknown,
     ),
@@ -101,7 +113,7 @@ const HANG_MS: u64 = 8_000;
 /// broker, so they run one at a time even without `--test-threads=1`.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
-/// One scenario: its agent types' names, its tool server and its nodes.
+/// One scenario: its agent types' names, its tool servers and its nodes.
 struct Scenario {
     /// Storage for the test's clients and readers.
     storage: Arc<dyn Storage>,
@@ -114,6 +126,10 @@ struct Scenario {
     server: ToolServer,
     /// The tools' base URL, `<server>/tools`.
     tool_url: String,
+    /// The MCP server of `mcp-amo`.
+    mcp: McpTestServer,
+    /// Its endpoint.
+    mcp_url: String,
     cluster: ProcessCluster,
     /// The file whose creation ends a fail point's hold.
     release: String,
@@ -122,7 +138,7 @@ struct Scenario {
 impl Scenario {
     /// Sets up the three agent types' storage (so commands sent before a
     /// node starts do not set it up with a default layout) and starts a
-    /// tool server.
+    /// tool server and an MCP server.
     async fn new(prefix: &str) -> Scenario {
         let (storage, [counter, echo, tools]) = setup(
             [
@@ -135,6 +151,8 @@ impl Scenario {
         .await;
         let server = ToolServer::start().await;
         let tool_url = server.url("").trim_end_matches('/').to_owned();
+        let mcp = McpTestServer::start().await;
+        let mcp_url = mcp.url();
         let cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
         let release = cluster.log_dir().join("release");
         let release = release.to_str().expect("UTF-8 log dir").to_owned();
@@ -146,6 +164,8 @@ impl Scenario {
             store: store("memory"),
             server,
             tool_url,
+            mcp,
+            mcp_url,
             cluster,
             release,
         }
@@ -177,6 +197,7 @@ impl Scenario {
             ("TRUSO_ECHO_LLM_NAME", self.echo.as_str()),
             ("TRUSO_TOOL_AGENT_NAME", self.tools.as_str()),
             ("TRUSO_TOOL_URL", self.tool_url.as_str()),
+            ("TRUSO_MCP_URL", self.mcp_url.as_str()),
         ];
         env.extend_from_slice(extra);
         self.cluster.spawn(&env)
@@ -244,15 +265,27 @@ impl Scenario {
         }
     }
 
+    /// Every call the tool server and the MCP server executed: the HTTP
+    /// tools' first, then the MCP server's, each named as the node
+    /// registers it (`mcp-<name>`).
+    fn invocations(&self) -> Vec<Invocation> {
+        let mut invocations = self.server.invocations();
+        invocations.extend(self.mcp.invocations().into_iter().map(|inv| Invocation {
+            tool: format!("{MCP_PREFIX}{}", inv.tool),
+            ..inv
+        }));
+        invocations
+    }
+
     /// Checks the tool agent's committed history (C1, C2, C3, C4, C6) and
-    /// the tool server's log against it (C5); panics on any violation.
+    /// both servers' logs against it (C5); panics on any violation.
     async fn assert_clean(&self) {
         let mut report = JournalChecker::check(self.storage.as_ref(), &self.tools, PARTITIONS)
             .await
             .unwrap();
         // The log first: an invocation's intent, and the invocation of a
         // recorded result, are always committed before it is read.
-        let invocations = self.server.invocations();
+        let invocations = self.invocations();
         let journal = self.journal().await;
         let idempotent = BTreeSet::from([IDEMPOTENT.to_owned()]);
         report.violations.extend(JournalChecker::check_tools(
@@ -405,7 +438,7 @@ async fn crash_around(tool: &str, fail_point: &str) {
         Some(SIGABRT),
         "{tool} at {spec}: node did not abort: {status:?}\n{log}"
     );
-    let at_abort = s.server.invocations().len();
+    let at_abort = s.invocations().len();
 
     // 2. Node B, with the same state directory, resolves every call.
     let _b = s.spawn("node", &[]);
@@ -423,11 +456,11 @@ async fn crash_around(tool: &str, fail_point: &str) {
         calls.values().all(|c| c.tool == tool),
         "{tool} at {spec}: {calls:#?}"
     );
-    let invocations = s.server.invocations();
+    let invocations = s.invocations();
     let per_call = invocations_per_call(&invocations);
     let allowed: &[Kind] = match tool {
         "idem" | "query" => &[Kind::ToolResult],
-        "amo" => &[Kind::ToolResult, Kind::ToolUnknown],
+        "amo" | MCP_AMO => &[Kind::ToolResult, Kind::ToolUnknown],
         _ => unreachable!("one of TOOLS"),
     };
     for (call_id, call) in &calls {
