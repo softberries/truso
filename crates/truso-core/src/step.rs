@@ -13,8 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
-/// Codec name of plain UTF-8 text payloads, such as an LLM result or a
-/// rejection reason.
+/// Codec name of plain UTF-8 text payloads, such as a rejection reason.
 pub const TEXT_CODEC: &str = "text";
 
 /// How many times a pending tool call may be ordered to run again
@@ -113,7 +112,8 @@ where
 pub enum IncomingKind {
     /// A command for the agent.
     Command,
-    /// The result of an LLM call; the payload is the response text as UTF-8.
+    /// The result of an LLM call; the payload is its
+    /// [`LlmOutput`](crate::LlmOutput) as JSON.
     LlmResult,
     /// An LLM call that ended without a result; [`Incoming::reason`] says why.
     LlmFailed,
@@ -343,8 +343,8 @@ struct Answer {
     /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
     /// `ToolRejected` or `LateResult`.
     kind: Kind,
-    /// The result: response text, or a tool's value as JSON; empty if the
-    /// call did not return one.
+    /// The result: an LLM call's output or a tool's value, as JSON; empty
+    /// if the call did not return one.
     payload: Vec<u8>,
     /// Codec of `payload`.
     codec: &'static str,
@@ -356,14 +356,15 @@ struct Answer {
 
 impl Answer {
     /// The answer record of `delivery`, if it answers a call. `incoming` is
-    /// the record delivered: a tool's value is journaled as it arrived.
+    /// the record delivered: an LLM output or a tool's value is journaled
+    /// as it arrived.
     fn of<C>(delivery: &Delivery<C>, incoming: &Incoming) -> Option<Answer> {
         let (kind, payload, codec, call_id, reason) = match delivery {
             Delivery::Command(_) => return None,
             Delivery::LlmResult(r) => (
                 Kind::LlmResult,
-                r.text.clone().into_bytes(),
-                TEXT_CODEC,
+                incoming.payload.clone(),
+                JsonCodec::NAME,
                 &r.call_id,
                 None,
             ),
@@ -633,15 +634,12 @@ fn classify<A: Agent>(
                     reason: reason(incoming),
                 }));
             }
-            let text = String::from_utf8(incoming.payload.clone()).map_err(|e| {
-                Refusal::Rejected(
-                    RejectReason::DecodeFailed,
-                    format!("LLM result is not valid UTF-8: {e}"),
-                )
+            let output = JsonCodec::decode(&incoming.payload).map_err(|e| {
+                Refusal::Rejected(RejectReason::DecodeFailed, format!("LLM result {e}"))
             })?;
             Ok(Delivery::LlmResult(LlmResult {
                 call_id: call_id.clone(),
-                text,
+                output,
             }))
         }
         IncomingKind::ToolResult
@@ -987,10 +985,7 @@ mod tests {
                     Decision::Accept(vec![TallyEvent::Added(n)])
                 }
                 Input::Command(TallyCmd::Ask(prompt)) => {
-                    ctx.call_llm(LlmRequest {
-                        model: "fake".into(),
-                        prompt,
-                    });
+                    ctx.call_llm(LlmRequest::prompt("fake", prompt, 64));
                     Decision::Accept(vec![])
                 }
                 Input::Command(TallyCmd::Boom) => panic!("{BOOM}"),
@@ -999,23 +994,20 @@ mod tests {
                     let (a, b) = (ctx.random(), ctx.random());
                     Decision::Accept(vec![TallyEvent::Stamped(ctx.now().as_millis(), a, b)])
                 }
-                Input::LlmResult(r) if r.text == "refuse" => {
+                Input::LlmResult(r) if r.text() == "refuse" => {
                     // Records of a rejected decision must not reach the journal.
                     ctx.emit(&"never");
                     Decision::Reject("result refused by tally".into())
                 }
-                Input::LlmResult(r) if r.text == "boom" => panic!("{BOOM}"),
-                Input::LlmResult(r) => Decision::Accept(vec![TallyEvent::Answered(r.text)]),
+                Input::LlmResult(r) if r.text() == "boom" => panic!("{BOOM}"),
+                Input::LlmResult(r) => Decision::Accept(vec![TallyEvent::Answered(r.text())]),
                 Input::Command(TallyCmd::Use(tool)) => {
                     ctx.call_tool(&tool, &serde_json::json!({ "n": 1 }));
                     ctx.emit(&tool);
                     Decision::Accept(vec![TallyEvent::Added(1)])
                 }
                 Input::Command(TallyCmd::Mixed) => {
-                    let request = LlmRequest {
-                        model: "fake".into(),
-                        prompt: "p".into(),
-                    };
+                    let request = LlmRequest::prompt("fake", "p", 64);
                     ctx.call_llm(request.clone());
                     ctx.call_tool("lookup", &7);
                     ctx.call_llm(request);
@@ -1093,10 +1085,7 @@ mod tests {
         type Event = ();
 
         fn handle(_: &(), _: Input<String>, ctx: &mut Ctx) -> Decision<()> {
-            ctx.call_llm(LlmRequest {
-                model: "fake".into(),
-                prompt: "q".into(),
-            });
+            ctx.call_llm(LlmRequest::prompt("fake", "q", 64));
             Decision::Accept(vec![])
         }
 
@@ -1128,11 +1117,33 @@ mod tests {
         }
     }
 
+    /// The output of a call that answered `text` and ended its turn.
+    fn output(text: &str) -> crate::LlmOutput {
+        crate::LlmOutput {
+            message: crate::Message {
+                role: crate::Role::Assistant,
+                content: vec![crate::Block::Text { text: text.into() }],
+            },
+            stop: crate::StopReason::EndTurn,
+            usage: crate::Usage {
+                input_tokens: 3,
+                output_tokens: 5,
+            },
+            model: "fake-1".into(),
+            latency_ms: 40,
+        }
+    }
+
+    /// The JSON of [`output`]`(text)`, as an `llm_result` command carries it.
+    fn output_json(text: &str) -> Vec<u8> {
+        serde_json::to_vec(&output(text)).unwrap()
+    }
+
     fn llm_result(call_id: &str, text: &str) -> Incoming {
         Incoming {
             kind: IncomingKind::LlmResult,
-            payload: text.as_bytes().to_vec(),
-            codec: "text".into(),
+            payload: output_json(text),
+            codec: "json".into(),
             call_id: Some(CallId::from(call_id)),
             command_id: None,
             reason: None,
@@ -1316,13 +1327,7 @@ mod tests {
             matches!(&out.effects[0], EffectRequest::Llm { call_id, .. } if call_id.to_string() == "acct-1:2")
         );
         let req: LlmRequest = serde_json::from_slice(&out.journal[1].payload).unwrap();
-        assert_eq!(
-            req,
-            LlmRequest {
-                model: "fake".into(),
-                prompt: "hi".into()
-            }
-        );
+        assert_eq!(req, LlmRequest::prompt("fake", "hi", 64));
         assert_eq!(out.journal[1].payload_codec, "json");
     }
 
@@ -1338,8 +1343,8 @@ mod tests {
         );
         assert_eq!(seqs(&out), [3, 4, 5]);
         assert_eq!(out.journal[1].call_id.as_deref(), Some("acct-1:2"));
-        assert_eq!(out.journal[1].payload, b"hello");
-        assert_eq!(out.journal[1].payload_codec, "text");
+        assert_eq!(out.journal[1].payload, output_json("hello"));
+        assert_eq!(out.journal[1].payload_codec, "json");
         fold(&mut cell, &out);
         assert!(cell.pending_calls.is_empty());
         assert_eq!(cell.state.answers, ["hello"]);
@@ -1359,13 +1364,55 @@ mod tests {
     }
 
     #[test]
-    fn llm_result_with_invalid_utf8_is_rejected() {
+    fn llm_result_payload_is_the_output_json() {
         let mut cell = AgentCell::<Tally>::default();
         step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
-        let mut incoming = llm_result("acct-1:2", "");
-        incoming.payload = vec![0xff, 0xfe];
-        let out = step::<Tally>(&id(), &cell, incoming);
-        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", "hello"));
+        let answer = &out.journal[1];
+        assert_eq!(answer.kind(), Kind::LlmResult);
+        assert_eq!(answer.payload_codec, JsonCodec::NAME);
+        let journaled: crate::LlmOutput = serde_json::from_slice(&answer.payload).unwrap();
+        assert_eq!(journaled, output("hello"));
+        // The agent sees the same output, stop reason and usage included.
+        fold(&mut cell, &out);
+        assert_eq!(cell.state.answers, ["hello"]);
+    }
+
+    #[test]
+    fn llm_result_that_is_not_output_json_is_rejected() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        for payload in [
+            b"hello".to_vec(),
+            vec![0xff, 0xfe],
+            br#"{"text":"hello"}"#.to_vec(),
+            Vec::new(),
+        ] {
+            let mut incoming = llm_result("acct-1:2", "");
+            incoming.payload = payload.clone();
+            let out = step::<Tally>(&id(), &cell, incoming);
+            assert_eq!(kinds(&out), [Kind::InputRejected], "{payload:?}");
+            assert_eq!(out.journal[0].reason.as_deref(), Some("decode_failed"));
+            assert_eq!(out.journal[0].call_id.as_deref(), Some("acct-1:2"));
+            assert!(out.effects.is_empty() && out.outputs.is_empty());
+        }
+        // The call stays pending.
+        assert!(cell.pending_calls.contains_key(&CallId::from("acct-1:2")));
+    }
+
+    #[test]
+    fn answer_input_received_stays_empty() {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        let out = step::<Tally>(&id(), &cell, llm_result("acct-1:2", "hello"));
+        assert_eq!(
+            kinds(&out),
+            [Kind::InputReceived, Kind::LlmResult, Kind::Event]
+        );
+        // Decision 025: the result is in the answer record only.
+        assert!(out.journal[0].payload.is_empty());
+        assert_eq!(out.journal[0].payload_codec, JsonCodec::NAME);
+        assert_eq!(out.journal[1].payload, output_json("hello"));
     }
 
     #[test]
@@ -1431,7 +1478,7 @@ mod tests {
         assert!(out.journal[0].payload.is_empty());
         assert_eq!(out.journal[0].call_id.as_deref(), Some("acct-1:2"));
         assert_eq!(out.journal[1].kind(), Kind::LlmResult);
-        assert_eq!(out.journal[1].payload, b"hello");
+        assert_eq!(out.journal[1].payload, output_json("hello"));
     }
 
     #[test]
@@ -1603,8 +1650,8 @@ mod tests {
         assert!(out.outputs.is_empty() && out.effects.is_empty());
         assert!(out.journal[0].payload.is_empty());
         assert_eq!(out.journal[1].call_id.as_deref(), Some("acct-1:2"));
-        assert_eq!(out.journal[1].payload, text.as_bytes());
-        assert_eq!(out.journal[1].payload_codec, "text");
+        assert_eq!(out.journal[1].payload, output_json(text));
+        assert_eq!(out.journal[1].payload_codec, "json");
         assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
         fold(&mut cell, &out);
         assert!(cell.pending_calls.is_empty());
@@ -1649,10 +1696,7 @@ mod tests {
     fn pending_calls_hold_the_request() {
         let mut cell = AgentCell::<Tally>::default();
         step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
-        let request = LlmRequest {
-            model: "fake".into(),
-            prompt: "hi".into(),
-        };
+        let request = LlmRequest::prompt("fake", "hi", 64);
         assert_eq!(
             cell.pending_calls[&CallId::from("acct-1:2")],
             PendingCall::Llm(request)

@@ -71,13 +71,213 @@ pub enum Decision<E> {
     Reject(String),
 }
 
-/// A request to call an LLM.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A request to call an LLM, in a provider-neutral shape (decisions 036 and
+/// 042). Journaled as JSON in the call's `LlmIntent` record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LlmRequest {
     /// Model name, interpreted by the provider.
     pub model: String,
-    /// Prompt text.
-    pub prompt: String,
+    /// System text, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// The conversation so far, oldest first.
+    pub messages: Vec<Message>,
+    /// Tools the model may ask to call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolSpec>,
+    /// Most tokens the model may generate.
+    pub max_tokens: u32,
+    /// Provider-specific parameters, merged into the provider's request
+    /// body (for example `temperature`). Keys the provider sets itself are
+    /// refused by the provider.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl LlmRequest {
+    /// A request of one user message holding `text`, with no system text,
+    /// tools or params.
+    pub fn prompt(
+        model: impl Into<String>,
+        text: impl Into<String>,
+        max_tokens: u32,
+    ) -> LlmRequest {
+        LlmRequest {
+            model: model.into(),
+            system: None,
+            messages: vec![Message::user(text)],
+            tools: Vec::new(),
+            max_tokens,
+            params: serde_json::Map::new(),
+        }
+    }
+}
+
+/// Who wrote a [`Message`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The user, or the agent on its behalf (tool results included).
+    User,
+    /// The model.
+    Assistant,
+}
+
+/// One turn of a conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    /// Who wrote it.
+    pub role: Role,
+    /// Its blocks, in order.
+    pub content: Vec<Block>,
+}
+
+impl Message {
+    /// A user message of one text block.
+    pub fn user(text: impl Into<String>) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![Block::Text { text: text.into() }],
+        }
+    }
+
+    /// The text of its text blocks, joined in order with nothing between
+    /// them; empty if it has none.
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// One block of a [`Message`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    /// Text.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// The model asks for a tool call.
+    ToolUse {
+        /// Id the provider gave the call; its result names it.
+        id: String,
+        /// Name of the tool.
+        name: String,
+        /// Arguments, as JSON.
+        input: serde_json::Value,
+    },
+    /// The result of a tool call the model asked for.
+    ToolResult {
+        /// Id of the [`Block::ToolUse`] it answers.
+        tool_use_id: String,
+        /// The result, as text.
+        content: String,
+        /// Whether the call failed.
+        is_error: bool,
+    },
+    /// A block Truso does not interpret (for example a thinking block),
+    /// kept as received and sent back unchanged, only to the provider that
+    /// produced it.
+    Opaque {
+        /// Name of the provider that produced it.
+        provider: String,
+        /// The block as the provider sent it.
+        data: serde_json::Value,
+    },
+}
+
+/// A tool the model may ask to call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// Name of the tool.
+    pub name: String,
+    /// What the tool does, for the model.
+    pub description: String,
+    /// JSON Schema of its arguments.
+    pub input_schema: serde_json::Value,
+}
+
+/// Why the model stopped generating.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StopReasonJson", into = "StopReasonJson")]
+pub enum StopReason {
+    /// The model finished its turn.
+    EndTurn,
+    /// The model asks for one or more tool calls.
+    ToolUse,
+    /// The output reached `max_tokens`.
+    MaxTokens,
+    /// The model declined to answer. A successful call, not a failure.
+    Refusal,
+    /// Another reason, as the provider named it.
+    Other(String),
+}
+
+/// The JSON shape of [`StopReason`]: internally tagged, so `Other` carries
+/// its name in a field.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StopReasonJson {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Refusal,
+    Other { reason: String },
+}
+
+impl From<StopReasonJson> for StopReason {
+    fn from(json: StopReasonJson) -> Self {
+        match json {
+            StopReasonJson::EndTurn => StopReason::EndTurn,
+            StopReasonJson::ToolUse => StopReason::ToolUse,
+            StopReasonJson::MaxTokens => StopReason::MaxTokens,
+            StopReasonJson::Refusal => StopReason::Refusal,
+            StopReasonJson::Other { reason } => StopReason::Other(reason),
+        }
+    }
+}
+
+impl From<StopReason> for StopReasonJson {
+    fn from(stop: StopReason) -> Self {
+        match stop {
+            StopReason::EndTurn => StopReasonJson::EndTurn,
+            StopReason::ToolUse => StopReasonJson::ToolUse,
+            StopReason::MaxTokens => StopReasonJson::MaxTokens,
+            StopReason::Refusal => StopReasonJson::Refusal,
+            StopReason::Other(reason) => StopReasonJson::Other { reason },
+        }
+    }
+}
+
+/// Tokens a call used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Tokens of the request.
+    pub input_tokens: u64,
+    /// Tokens generated.
+    pub output_tokens: u64,
+}
+
+/// What an LLM call returned. Journaled as JSON in the call's `LlmResult`
+/// record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LlmOutput {
+    /// The model's message.
+    pub message: Message,
+    /// Why the model stopped.
+    pub stop: StopReason,
+    /// Tokens used.
+    pub usage: Usage,
+    /// The model that answered, as the provider named it.
+    pub model: String,
+    /// How long the call took, in milliseconds, as the runtime measured it.
+    pub latency_ms: u64,
 }
 
 /// A request to call a tool.
@@ -90,12 +290,19 @@ pub struct ToolRequest {
 }
 
 /// The result of an LLM call.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LlmResult {
     /// Id of the call this result answers.
     pub call_id: CallId,
-    /// Response text.
-    pub text: String,
+    /// What the call returned.
+    pub output: LlmOutput,
+}
+
+impl LlmResult {
+    /// The text of the output's text blocks, joined; see [`Message::text`].
+    pub fn text(&self) -> String {
+        self.output.message.text()
+    }
 }
 
 /// The outcome of a tool call, delivered as [`Input::ToolResult`]. The call
@@ -146,4 +353,202 @@ pub struct LlmFailure {
     pub call_id: CallId,
     /// Why it failed, as reported by the runtime.
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A request holding one block of every kind, a system text, a tool and
+    /// a param.
+    fn full_request() -> LlmRequest {
+        LlmRequest {
+            model: "claude-opus-5-5".into(),
+            system: Some("Be brief.".into()),
+            messages: vec![
+                Message::user("Refund order 7?"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Opaque {
+                            provider: "anthropic".into(),
+                            data: json!({"type": "thinking", "thinking": "hm", "signature": "s1"}),
+                        },
+                        Block::ToolUse {
+                            id: "tu_1".into(),
+                            name: "refund".into(),
+                            input: json!({"order": 7}),
+                        },
+                    ],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![Block::ToolResult {
+                        tool_use_id: "tu_1".into(),
+                        content: "done".into(),
+                        is_error: false,
+                    }],
+                },
+            ],
+            tools: vec![ToolSpec {
+                name: "refund".into(),
+                description: "Refunds an order.".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            max_tokens: 1024,
+            params: json!({"effort": "low"}).as_object().unwrap().clone(),
+        }
+    }
+
+    /// The wire shape `LlmIntent` records hold: changing it breaks replay of
+    /// existing journals.
+    #[test]
+    fn request_json_is_pinned() {
+        let golden = concat!(
+            r#"{"model":"claude-opus-5-5","system":"Be brief.","messages":["#,
+            r#"{"role":"user","content":[{"type":"text","text":"Refund order 7?"}]},"#,
+            r#"{"role":"assistant","content":["#,
+            r#"{"type":"opaque","provider":"anthropic","data":{"signature":"s1","thinking":"hm","type":"thinking"}},"#,
+            r#"{"type":"tool_use","id":"tu_1","name":"refund","input":{"order":7}}]},"#,
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"done","is_error":false}]}],"#,
+            r#""tools":[{"name":"refund","description":"Refunds an order.","input_schema":{"type":"object"}}],"#,
+            r#""max_tokens":1024,"params":{"effort":"low"}}"#,
+        );
+        assert_eq!(serde_json::to_string(&full_request()).unwrap(), golden);
+        let decoded: LlmRequest = serde_json::from_str(golden).unwrap();
+        assert_eq!(decoded, full_request());
+    }
+
+    /// The wire shape `LlmResult` records hold.
+    #[test]
+    fn output_json_is_pinned() {
+        let output = LlmOutput {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Text {
+                        text: "Refunding.".into(),
+                    },
+                    Block::ToolUse {
+                        id: "tu_2".into(),
+                        name: "refund".into(),
+                        input: json!({"order": 7}),
+                    },
+                ],
+            },
+            stop: StopReason::ToolUse,
+            usage: Usage {
+                input_tokens: 12,
+                output_tokens: 34,
+            },
+            model: "claude-opus-5-5".into(),
+            latency_ms: 250,
+        };
+        let golden = concat!(
+            r#"{"message":{"role":"assistant","content":["#,
+            r#"{"type":"text","text":"Refunding."},"#,
+            r#"{"type":"tool_use","id":"tu_2","name":"refund","input":{"order":7}}]},"#,
+            r#""stop":{"type":"tool_use"},"usage":{"input_tokens":12,"output_tokens":34},"#,
+            r#""model":"claude-opus-5-5","latency_ms":250}"#,
+        );
+        assert_eq!(serde_json::to_string(&output).unwrap(), golden);
+        assert_eq!(serde_json::from_str::<LlmOutput>(golden).unwrap(), output);
+    }
+
+    #[test]
+    fn every_stop_reason_round_trips() {
+        for (stop, json) in [
+            (StopReason::EndTurn, r#"{"type":"end_turn"}"#),
+            (StopReason::ToolUse, r#"{"type":"tool_use"}"#),
+            (StopReason::MaxTokens, r#"{"type":"max_tokens"}"#),
+            (StopReason::Refusal, r#"{"type":"refusal"}"#),
+            (
+                StopReason::Other("pause_turn".into()),
+                r#"{"type":"other","reason":"pause_turn"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&stop).unwrap(), json);
+            assert_eq!(serde_json::from_str::<StopReason>(json).unwrap(), stop);
+        }
+    }
+
+    #[test]
+    fn request_without_optional_fields_round_trips() {
+        let request = LlmRequest::prompt("m", "hi", 64);
+        assert_eq!(
+            request,
+            LlmRequest {
+                model: "m".into(),
+                system: None,
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                max_tokens: 64,
+                params: serde_json::Map::new(),
+            }
+        );
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            json,
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"max_tokens":64}"#
+        );
+        assert_eq!(serde_json::from_str::<LlmRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn opaque_block_data_round_trips_unchanged() {
+        let data = json!({
+            "type": "redacted_thinking",
+            "z": {"n": 3.25, "big": 12345678901234_i64, "none": null, "list": [1, null, {"b": 2, "a": 1}]},
+            "a": "first",
+        });
+        let block = Block::Opaque {
+            provider: "anthropic".into(),
+            data: data.clone(),
+        };
+        let json = serde_json::to_string(&block).unwrap();
+        let Block::Opaque {
+            provider,
+            data: back,
+        } = serde_json::from_str::<Block>(&json).unwrap()
+        else {
+            panic!("not opaque: {json}");
+        };
+        assert_eq!(provider, "anthropic");
+        assert_eq!(back, data);
+        // Encoding again gives the same bytes.
+        let again = Block::Opaque {
+            provider,
+            data: back,
+        };
+        assert_eq!(serde_json::to_string(&again).unwrap(), json);
+    }
+
+    #[test]
+    fn message_text_joins_the_text_blocks() {
+        let message = Message {
+            role: Role::Assistant,
+            content: vec![
+                Block::Text { text: "a".into() },
+                Block::ToolUse {
+                    id: "t".into(),
+                    name: "n".into(),
+                    input: json!({}),
+                },
+                Block::Text { text: "b".into() },
+            ],
+        };
+        assert_eq!(message.text(), "ab");
+        let result = LlmResult {
+            call_id: CallId::from("x:2"),
+            output: LlmOutput {
+                message,
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "m".into(),
+                latency_ms: 0,
+            },
+        };
+        assert_eq!(result.text(), "ab");
+    }
 }

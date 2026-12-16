@@ -303,7 +303,7 @@ mod tests {
         let other = vec![b'o'; 18];
         let mut envs = [
             record(1, Kind::Event, "json", json.clone()),
-            record(2, Kind::LlmResult, "text", text.clone()),
+            record(2, Kind::InputRejected, "text", text.clone()),
             record(3, Kind::InputReceived, "proto", other.clone()),
             record(4, Kind::Event, "json", vec![b'i'; 3]),
         ];

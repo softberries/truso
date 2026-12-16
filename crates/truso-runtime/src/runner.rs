@@ -989,8 +989,9 @@ async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched
 
 /// Decodes a command record into the input of `step`.
 ///
-/// `truso-kind = llm_result` and `llm_failed` become an LLM result or failure
-/// with codec `text`, whatever the codec header says. `tool_result` becomes
+/// `truso-kind = llm_result` becomes an LLM result with codec `json`, and
+/// `llm_failed` an LLM failure with codec `text` (its payload is empty),
+/// whatever the codec header says. `tool_result` becomes
 /// a tool result with codec `json`; `tool_failed`, `tool_unknown`,
 /// `tool_rejected` and `tool_retry` become tool outcomes with codec `text`
 /// (their payload is empty), whatever the codec header says. Any other kind
@@ -1000,7 +1001,7 @@ fn incoming(commands_store: &str, rec: &CommandRecord) -> Incoming {
     let text = || TEXT_CODEC.to_owned();
     let (kind, codec) = match rec.kind.as_str() {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec.clone()),
-        headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, text()),
+        headers::KIND_LLM_RESULT => (IncomingKind::LlmResult, JsonCodec::NAME.to_owned()),
         headers::KIND_LLM_FAILED => (IncomingKind::LlmFailed, text()),
         headers::KIND_TOOL_RESULT => (IncomingKind::ToolResult, JsonCodec::NAME.to_owned()),
         headers::KIND_TOOL_FAILED => (IncomingKind::ToolFailed, text()),
@@ -1712,10 +1713,12 @@ mod tests {
     }
 
     #[test]
-    fn llm_result_is_text_whatever_the_codec_header() {
-        let i = incoming("t", &record("llm_result", "json"));
-        assert_eq!(i.kind, IncomingKind::LlmResult);
-        assert_eq!(i.codec, "text");
+    fn llm_result_is_json_whatever_the_codec_header() {
+        for codec in ["text", "json", "cbor"] {
+            let i = incoming("t", &record("llm_result", codec));
+            assert_eq!(i.kind, IncomingKind::LlmResult);
+            assert_eq!(i.codec, "json", "{codec}");
+        }
     }
 
     #[test]

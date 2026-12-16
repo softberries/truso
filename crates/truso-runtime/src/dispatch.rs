@@ -8,21 +8,25 @@
 //! journal written before could hold an intent elsewhere, and an outcome sent
 //! there is dead-lettered as misplaced.
 //!
-//! An LLM call's response goes back as an `llm_result` command. A call that
-//! fails for good (a permanent error, or transient errors on every attempt)
-//! goes back as an `llm_failed` command carrying the error as its
-//! `truso-reason`, cut to [`tools::MAX_OUTCOME_REASON`] bytes. An LLM call
+//! An LLM call's output goes back as an `llm_result` command, as JSON, with
+//! the latency this node measured. Each attempt is bounded by its provider's
+//! timeout; a transient failure is retried after the backoff or the delay
+//! the provider asked for, whichever is longer, but at most
+//! [`MAX_RETRY_AFTER`]. A call that fails for good (a permanent error, or
+//! transient errors on every attempt) goes back as an `llm_failed` command
+//! carrying the error as its `truso-reason`, cut to
+//! [`tools::MAX_OUTCOME_REASON`] bytes. An LLM call
 //! is executed at least once: a call still pending when a partition is
 //! recovered is run again, and `step` ignores any result or failure after
 //! the first.
 //!
-//! With a blob store, a response text longer than the blob threshold is
-//! stored there and the `llm_result` command carries an empty payload and a
-//! `truso-blob` header naming it (decision 038); if storing it fails after
+//! With a blob store, an output whose JSON is longer than the blob threshold
+//! is stored there and the `llm_result` command carries an empty payload and
+//! a `truso-blob` header naming it (decision 038); if storing it fails after
 //! its retries, nothing is sent and the call stays pending, as after a
-//! failed send. A response over the blob store's limit cannot be stored, so
-//! it too leaves the call pending. Without a blob store every response goes
-//! in its command, whatever its size; a send the storage refuses leaves the
+//! failed send. An output over the blob store's limit cannot be stored, so
+//! it too leaves the call pending. Without a blob store every output goes in
+//! its command, whatever its size; a send the storage refuses leaves the
 //! call pending.
 //!
 //! Tool calls run by their tool's declared semantics; see [`crate::tools`].
@@ -39,10 +43,11 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tracing::Instrument;
-use truso_core::{AgentId, CallId, EffectRequest, LlmRequest, TEXT_CODEC, ToolRequest};
+use truso_core::{
+    AgentId, CallId, Codec, EffectRequest, JsonCodec, LlmOutput, LlmRequest, ToolRequest,
+};
 use truso_effects::{
-    AllowList, LlmError, LlmProvider, LlmResponse, Semantics, ToolCall, ToolRegistry,
-    truncate_reason,
+    AllowList, LlmError, LlmProvider, Semantics, ToolCall, ToolRegistry, truncate_reason,
 };
 use truso_storage::{CommandSink, Storage, StorageError, headers};
 
@@ -55,6 +60,9 @@ use crate::tools::{self, Origin, ToolExecutor};
 const MAX_LLM_ATTEMPTS: u32 = 5;
 /// Pause after the first transient failure; doubled after each further one.
 const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// Longest wait before a retry that a provider's requested delay
+/// (`retry_after`) can impose: 60 s.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Runs the effects of one agent type, sending their outcomes to `S`: the
 /// agent type's [`CommandSink`], or a fake in unit tests.
@@ -92,6 +100,8 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
 struct LlmExecutor<S: ?Sized> {
     provider: Arc<dyn LlmProvider>,
     sink: Arc<S>,
+    /// Times each attempt, for the output's latency.
+    clock: Arc<dyn Clock>,
     /// Where a response over the threshold goes; `None` sends every
     /// response in its command.
     blobs: Option<Offload>,
@@ -102,6 +112,7 @@ impl<S: ?Sized> Clone for LlmExecutor<S> {
         LlmExecutor {
             provider: Arc::clone(&self.provider),
             sink: Arc::clone(&self.sink),
+            clock: Arc::clone(&self.clock),
             blobs: self.blobs.clone(),
         }
     }
@@ -132,7 +143,8 @@ pub(crate) struct ToolSetup {
     pub registry: ToolRegistry,
     /// The tools the agent type may call.
     pub allowed: AllowList,
-    /// Times the start window of `Queryable` tool calls.
+    /// Times the start window of `Queryable` tool calls and the latency of
+    /// LLM calls.
     pub clock: Arc<dyn Clock>,
     /// The largest tool result, in bytes of JSON, delivered as a result
     /// without a blob store.
@@ -154,6 +166,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
         let llm = provider.map(|provider| LlmExecutor {
             provider,
             sink: Arc::clone(&sink),
+            clock: Arc::clone(&tools.clock),
             blobs: tools.blobs.clone(),
         });
         let tool_exec = Arc::new(ToolExecutor::new(
@@ -424,7 +437,7 @@ impl OutcomeSink for dyn CommandSink {
 }
 
 /// Runs one LLM call and sends its outcome to the agent, in commands
-/// partition `partition`: an `llm_result` with the response text, or an
+/// partition `partition`: an `llm_result` with the output as JSON, or an
 /// `llm_failed` with the error once the call has failed for good. If the
 /// send fails, the call stays pending and is run again at the next recovery.
 async fn run_llm_call<S: OutcomeSink + ?Sized>(
@@ -434,7 +447,13 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
     call_id: &CallId,
     req: &LlmRequest,
 ) {
-    let outcome = complete_with_retry(llm.provider.as_ref(), req, LLM_RETRY_BACKOFF).await;
+    let outcome = complete_with_retry(
+        llm.provider.as_ref(),
+        req,
+        LLM_RETRY_BACKOFF,
+        llm.clock.as_ref(),
+    )
+    .await;
     let blobs = llm.blobs.as_ref();
     send_outcome(
         llm.sink.as_ref(),
@@ -449,8 +468,8 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
 
 /// Sends the outcome of call `call_id` to `sink`. A failure's reason is cut
 /// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
-/// for its reason. A response text longer than the threshold of `blobs`, if
-/// set, is stored there and sent as a reference (decision 038); if storing
+/// for its reason. An output whose JSON is longer than the threshold of
+/// `blobs`, if set, is stored there and sent as a reference (decision 038); if storing
 /// it fails, nothing is sent, as when the send fails: the call stays pending.
 async fn send_outcome(
     sink: &(impl OutcomeSink + ?Sized),
@@ -458,23 +477,27 @@ async fn send_outcome(
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
-    outcome: Result<LlmResponse, LlmError>,
+    outcome: Result<LlmOutput, LlmError>,
 ) {
+    let outcome = outcome.and_then(|output| {
+        JsonCodec::encode(&output)
+            .map_err(|e| LlmError::Permanent(format!("LLM output encoding failed: {e}")))
+    });
     let (kind, mut payload, reason) = match outcome {
-        Ok(response) => (headers::KIND_LLM_RESULT, response.text.into_bytes(), None),
+        Ok(payload) => (headers::KIND_LLM_RESULT, payload, None),
         Err(e) => {
             tracing::warn!(error = %e, "LLM call failed; sending the failure to the agent");
             let reason = truncate_reason(&e.to_string(), tools::MAX_OUTCOME_REASON).into_owned();
             (headers::KIND_LLM_FAILED, Vec::new(), Some(reason))
         }
     };
-    let blob = match blobs::offload_outcome(blobs, &mut payload, TEXT_CODEC, call_id).await {
+    let blob = match blobs::offload_outcome(blobs, &mut payload, JsonCodec::NAME, call_id).await {
         Ok(blob) => blob,
         Err(error) => {
             tracing::error!(
                 %error,
                 kind,
-                "storing the LLM response in the blob store failed; the call stays pending"
+                "storing the LLM output in the blob store failed; the call stays pending"
             );
             return;
         }
@@ -482,7 +505,7 @@ async fn send_outcome(
     let mut record_headers = vec![
         (headers::KIND, kind),
         (headers::CALL_ID, call_id.as_str()),
-        (headers::CODEC, TEXT_CODEC),
+        (headers::CODEC, JsonCodec::NAME),
     ];
     if let Some(reason) = &reason {
         record_headers.push((headers::REASON, reason));
@@ -499,24 +522,50 @@ async fn send_outcome(
 }
 
 /// Calls `provider`, retrying transient errors with exponential backoff
-/// starting at `backoff`, for at most [`MAX_LLM_ATTEMPTS`] attempts. Returns
-/// the last error if a permanent error occurs or every attempt fails.
+/// starting at `backoff`, for at most [`MAX_LLM_ATTEMPTS`] attempts. Each
+/// attempt is bounded by [`LlmProvider::timeout`]; one that runs over it is
+/// a transient error. The wait before a retry is the backoff or the delay
+/// the provider asked for, whichever is longer, but at most
+/// [`MAX_RETRY_AFTER`]. The output's latency is the successful attempt's
+/// time on `clock`. Returns the last error if a permanent error occurs or
+/// every attempt fails.
 async fn complete_with_retry(
     provider: &dyn LlmProvider,
     req: &LlmRequest,
     backoff: Duration,
-) -> Result<LlmResponse, LlmError> {
+    clock: &dyn Clock,
+) -> Result<LlmOutput, LlmError> {
     let mut attempt = 1;
     let mut pause = backoff;
     loop {
-        match provider.complete(req).await {
-            Err(LlmError::Transient(reason)) if attempt < MAX_LLM_ATTEMPTS => {
-                tracing::warn!(attempt, %reason, "transient LLM error; retrying");
-                tokio::time::sleep(pause).await;
+        let timeout = provider.timeout();
+        let started = clock.monotonic();
+        let result = match tokio::time::timeout(timeout, provider.complete(req)).await {
+            Ok(result) => result,
+            Err(_) => Err(LlmError::Transient {
+                reason: format!("call timed out after {timeout:?}"),
+                retry_after: None,
+            }),
+        };
+        match result {
+            Ok(mut output) => {
+                let took = clock.monotonic().saturating_sub(started);
+                output.latency_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+                return Ok(output);
+            }
+            Err(LlmError::Transient {
+                reason,
+                retry_after,
+            }) if attempt < MAX_LLM_ATTEMPTS => {
+                let wait = pause
+                    .max(retry_after.unwrap_or_default())
+                    .min(MAX_RETRY_AFTER);
+                tracing::warn!(attempt, %reason, ?wait, "transient LLM error; retrying");
+                tokio::time::sleep(wait).await;
                 pause *= 2;
                 attempt += 1;
             }
-            other => return other,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -595,19 +644,38 @@ mod tests {
     use crate::clock::TestClock;
     use truso_kafka::{KafkaConfig, KafkaStorage};
 
-    /// A provider returning scripted results, then transient errors.
+    /// What a [`Scripted`] call does.
+    enum Reply {
+        /// Advances the clock by this much, then returns the result.
+        After(Duration, Result<LlmOutput, LlmError>),
+        /// Never ends.
+        Hang,
+    }
+
+    /// A provider returning scripted replies, then transient errors.
     #[derive(Default)]
     struct Scripted {
-        results: Mutex<VecDeque<Result<LlmResponse, LlmError>>>,
+        replies: Mutex<VecDeque<Reply>>,
         calls: AtomicU32,
+        clock: TestClock,
+        timeout: Option<Duration>,
     }
 
     impl Scripted {
-        fn new(results: impl IntoIterator<Item = Result<LlmResponse, LlmError>>) -> Self {
+        fn new(results: impl IntoIterator<Item = Result<LlmOutput, LlmError>>) -> Self {
+            Scripted::replies(results.into_iter().map(|r| Reply::After(Duration::ZERO, r)))
+        }
+
+        fn replies(replies: impl IntoIterator<Item = Reply>) -> Self {
             Scripted {
-                results: Mutex::new(results.into_iter().collect()),
-                calls: AtomicU32::new(0),
+                replies: Mutex::new(replies.into_iter().collect()),
+                ..Scripted::default()
             }
+        }
+
+        /// Runs one call against this provider, with its clock.
+        async fn call(&self) -> Result<LlmOutput, LlmError> {
+            complete_with_retry(self, &req(), LLM_RETRY_BACKOFF, &self.clock).await
         }
     }
 
@@ -615,33 +683,67 @@ mod tests {
         fn complete<'a>(
             &'a self,
             _req: &'a LlmRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let next = self.results.lock().unwrap().pop_front();
-            Box::pin(async move { next.unwrap_or(Err(LlmError::Transient("down".into()))) })
+            let next = self.replies.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(Reply::After(took, result)) => {
+                        self.clock.advance(took);
+                        result
+                    }
+                    Some(Reply::Hang) => std::future::pending().await,
+                    None => Err(transient_err("down", None)),
+                }
+            })
+        }
+
+        fn timeout(&self) -> Duration {
+            self.timeout.unwrap_or(truso_effects::LLM_TIMEOUT)
         }
     }
 
     fn req() -> LlmRequest {
-        LlmRequest {
-            model: "m".into(),
-            prompt: "p".into(),
+        LlmRequest::prompt("m", "p", 16)
+    }
+
+    /// An output of one text block `text`, as a provider returns it.
+    fn output(text: &str) -> LlmOutput {
+        LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text { text: text.into() }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage {
+                input_tokens: 2,
+                output_tokens: 1,
+            },
+            model: "m-1".into(),
+            latency_ms: 0,
         }
     }
 
-    fn ok(text: &str) -> Result<LlmResponse, LlmError> {
-        Ok(LlmResponse { text: text.into() })
+    fn ok(text: &str) -> Result<LlmOutput, LlmError> {
+        Ok(output(text))
     }
 
-    fn transient() -> Result<LlmResponse, LlmError> {
-        Err(LlmError::Transient("busy".into()))
+    fn transient_err(reason: &str, retry_after: Option<Duration>) -> LlmError {
+        LlmError::Transient {
+            reason: reason.into(),
+            retry_after,
+        }
+    }
+
+    fn transient() -> Result<LlmOutput, LlmError> {
+        Err(transient_err("busy", None))
     }
 
     #[tokio::test(start_paused = true)]
     async fn transient_errors_are_retried_until_success() {
         let p = Scripted::new([transient(), transient(), ok("yes")]);
         let started = tokio::time::Instant::now();
-        let r = complete_with_retry(&p, &req(), LLM_RETRY_BACKOFF).await;
+        let r = p.call().await;
         assert_eq!(r, ok("yes"));
         assert_eq!(p.calls.load(Ordering::SeqCst), 3);
         // 100 ms, then 200 ms.
@@ -651,7 +753,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn permanent_error_is_not_retried() {
         let p = Scripted::new([Err(LlmError::Permanent("bad".into())), ok("never")]);
-        let r = complete_with_retry(&p, &req(), LLM_RETRY_BACKOFF).await;
+        let r = p.call().await;
         assert_eq!(r, Err(LlmError::Permanent("bad".into())));
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
     }
@@ -659,9 +761,96 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn transient_errors_give_up_after_five_attempts() {
         let p = Scripted::default();
-        let r = complete_with_retry(&p, &req(), LLM_RETRY_BACKOFF).await;
-        assert!(matches!(r, Err(LlmError::Transient(_))), "{r:?}");
+        let r = p.call().await;
+        assert!(matches!(r, Err(LlmError::Transient { .. })), "{r:?}");
         assert_eq!(p.calls.load(Ordering::SeqCst), MAX_LLM_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_over_its_timeout_is_transient_and_retried() {
+        let p = Scripted {
+            timeout: Some(Duration::from_secs(30)),
+            ..Scripted::replies([Reply::Hang, Reply::After(Duration::ZERO, ok("late"))])
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(p.call().await, ok("late"));
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+        // The timeout, then the first backoff.
+        assert_eq!(started.elapsed(), Duration::from_millis(30_100));
+
+        // A call that times out on every attempt fails as transient.
+        let p = Scripted {
+            timeout: Some(Duration::from_secs(30)),
+            ..Scripted::replies((0..MAX_LLM_ATTEMPTS).map(|_| Reply::Hang))
+        };
+        let r = p.call().await;
+        let Err(LlmError::Transient {
+            reason,
+            retry_after,
+        }) = r
+        else {
+            panic!("{r:?}");
+        };
+        assert!(reason.contains("timed out"), "{reason}");
+        assert_eq!(retry_after, None);
+        assert_eq!(p.calls.load(Ordering::SeqCst), MAX_LLM_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn default_timeout_is_ten_minutes() {
+        assert_eq!(truso_effects::LLM_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(
+            truso_effects::FakeLlm::new().timeout(),
+            truso_effects::LLM_TIMEOUT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_waits_at_least_retry_after() {
+        let busy = |after| Err(transient_err("rate limited", Some(after)));
+        let p = Scripted::new([busy(Duration::from_secs(5)), ok("yes")]);
+        let started = tokio::time::Instant::now();
+        assert_eq!(p.call().await, ok("yes"));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+        // A shorter delay than the backoff: the backoff wins.
+        let p = Scripted::new([busy(Duration::from_millis(10)), ok("yes")]);
+        let started = tokio::time::Instant::now();
+        assert_eq!(p.call().await, ok("yes"));
+        assert_eq!(started.elapsed(), LLM_RETRY_BACKOFF);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_is_capped_at_60_s() {
+        assert_eq!(MAX_RETRY_AFTER, Duration::from_secs(60));
+        let p = Scripted::new([
+            Err(transient_err(
+                "overloaded",
+                Some(Duration::from_secs(3_600)),
+            )),
+            ok("yes"),
+        ]);
+        let started = tokio::time::Instant::now();
+        assert_eq!(p.call().await, ok("yes"));
+        assert_eq!(started.elapsed(), MAX_RETRY_AFTER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn latency_is_recorded_from_the_clock() {
+        // A failed attempt's time is not the answer's latency.
+        let p = Scripted::replies([
+            Reply::After(Duration::from_secs(2), transient()),
+            Reply::After(Duration::from_millis(250), ok("yes")),
+        ]);
+        let output = p.call().await.unwrap();
+        assert_eq!(output.latency_ms, 250);
+        assert_eq!(
+            LlmOutput {
+                latency_ms: 0,
+                ..output
+            },
+            self::output("yes")
+        );
     }
 
     /// A record sent to a [`Recorded`] sink: partition, key, payload, headers.
@@ -696,7 +885,7 @@ mod tests {
     /// Runs one call against `provider` and returns what was sent.
     async fn outcome_of(provider: &Scripted) -> Vec<SentRecord> {
         let sink = Recorded::default();
-        let outcome = complete_with_retry(provider, &req(), LLM_RETRY_BACKOFF).await;
+        let outcome = provider.call().await;
         send_outcome(
             &sink,
             None,
@@ -778,20 +967,23 @@ mod tests {
         let p = Scripted::new([transient(), ok("yes")]);
         let sent = outcome_of(&p).await;
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].2, b"yes");
+        let sent_output: LlmOutput = serde_json::from_slice(&sent[0].2).unwrap();
+        assert_eq!(sent_output, output("yes"));
         assert_eq!(
             header(&sent[0], headers::KIND),
             Some(headers::KIND_LLM_RESULT)
         );
+        assert_eq!(header(&sent[0], headers::CODEC), Some(JsonCodec::NAME));
         assert_eq!(header(&sent[0], headers::REASON), None);
     }
 
     #[tokio::test]
     async fn llm_result_over_the_threshold_is_sent_as_a_blob_ref() {
+        let json = |text| serde_json::to_vec(&output(text)).unwrap();
         let store = Arc::new(truso_blob::ObjectBlobStore::memory());
         let blobs = Offload {
             store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
-            threshold: 5,
+            threshold: json("hello").len(),
         };
         let sink = Recorded::default();
         for text in ["hello", "hello world"] {
@@ -808,9 +1000,9 @@ mod tests {
         let sent = sink.0.into_inner().unwrap();
         assert_eq!(sent.len(), 2);
         // At the threshold: inline.
-        assert_eq!(sent[0].2, b"hello");
+        assert_eq!(sent[0].2, json("hello"));
         assert_eq!(header(&sent[0], headers::BLOB), None);
-        // Over it: an empty payload and a reference to the text.
+        // Over it: an empty payload and a reference to the output's JSON.
         let record = &sent[1];
         assert_eq!((record.0, record.1.as_str()), (4, "a"));
         assert!(record.2.is_empty(), "payload sent inline");
@@ -818,12 +1010,18 @@ mod tests {
             header(record, headers::KIND),
             Some(headers::KIND_LLM_RESULT)
         );
-        assert_eq!(header(record, headers::CODEC), Some(TEXT_CODEC));
+        assert_eq!(header(record, headers::CODEC), Some(JsonCodec::NAME));
         let blob =
             truso_blob::BlobRef::from_header(header(record, headers::BLOB).unwrap()).unwrap();
-        assert_eq!(blob, truso_blob::BlobRef::of(b"hello world", "text/plain"));
-        let stored = truso_blob::BlobStore::get(store.as_ref(), &blob).await;
-        assert_eq!(stored.unwrap(), b"hello world");
+        assert_eq!(
+            blob,
+            truso_blob::BlobRef::of(&json("hello world"), "application/json")
+        );
+        let stored = truso_blob::BlobStore::get(store.as_ref(), &blob)
+            .await
+            .unwrap();
+        let stored: LlmOutput = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored, output("hello world"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -862,7 +1060,7 @@ mod tests {
         fn complete<'a>(
             &'a self,
             _req: &'a LlmRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let running = Running(Arc::clone(&self.0));
             Box::pin(async move {

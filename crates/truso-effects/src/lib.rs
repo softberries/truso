@@ -14,7 +14,7 @@ mod tool;
 
 pub use fake_llm::FakeLlm;
 pub use http_tool::{HttpTool, HttpToolError, MAX_RESPONSE_BYTES};
-pub use llm::{LlmError, LlmProvider, LlmResponse};
+pub use llm::{LLM_TIMEOUT, LlmError, LlmProvider};
 pub use registry::{
     AllowList, MAX_REJECTION_REASON, RegistryError, RejectedCall, ToolRegistry, truncate_reason,
 };

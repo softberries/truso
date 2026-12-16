@@ -3,8 +3,9 @@
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Cause, Codec, Envelope, Incoming, IncomingKind, JsonCodec,
-    LlmRequest, PendingCall, StepOutput, TEXT_CODEC, Timestamp, ToolRequest, apply_journal, step,
+    Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, Envelope, Incoming, IncomingKind,
+    JsonCodec, LlmOutput, LlmRequest, Message, PendingCall, Role, StepOutput, StopReason,
+    TEXT_CODEC, Timestamp, ToolRequest, Usage, apply_journal, step,
 };
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
@@ -72,7 +73,10 @@ impl<A: Agent> AgentHarness<A> {
         )
     }
 
-    /// Delivers `text` as the result of the LLM call `call_id`.
+    /// Delivers an assistant message of one text block `text` as the result
+    /// of the LLM call `call_id`: stop reason `EndTurn`, no token usage,
+    /// latency 0, and the model the call asked for (empty if the call is
+    /// not a pending LLM call).
     ///
     /// A result for a call this agent made that is no longer pending is
     /// journaled as ignored; one for a call it never made, as rejected.
@@ -81,10 +85,39 @@ impl<A: Agent> AgentHarness<A> {
     ///
     /// Panics if `handle` is not deterministic.
     pub fn resolve_llm(&mut self, call_id: &CallId, text: &str) -> &mut Self {
+        let model = match self.cell.pending_calls.get(call_id) {
+            Some(PendingCall::Llm(request)) => request.model.clone(),
+            _ => String::new(),
+        };
+        self.resolve_llm_with(
+            call_id,
+            LlmOutput {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::Text {
+                        text: text.to_owned(),
+                    }],
+                },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model,
+                latency_ms: 0,
+            },
+        )
+    }
+
+    /// Delivers `output`, encoded as JSON, as the result of the LLM call
+    /// `call_id`. Same rules as [`AgentHarness::resolve_llm`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handle` is not deterministic.
+    pub fn resolve_llm_with(&mut self, call_id: &CallId, output: LlmOutput) -> &mut Self {
+        let payload = JsonCodec::encode(&output).expect("an LLM output encodes as JSON");
         self.deliver(
             IncomingKind::LlmResult,
-            text.as_bytes().to_vec(),
-            TEXT_CODEC,
+            payload,
+            JsonCodec::NAME,
             Some(call_id.clone()),
             None,
         )
@@ -363,6 +396,77 @@ mod tests {
     #[should_panic(expected = "handle is not deterministic")]
     fn clock_reading_agent_fails_double_run() {
         AgentHarness::<Clocky>::new("a").send(Stamp);
+    }
+
+    /// Asks the model the command's text; records each result's stop
+    /// reason, model and text.
+    struct Asker;
+
+    impl Agent for Asker {
+        const TYPE: &'static str = "asker";
+        type State = Vec<String>;
+        type Command = String;
+        type Event = String;
+
+        fn handle(_: &Vec<String>, input: Input<String>, ctx: &mut Ctx) -> Decision<String> {
+            match input {
+                Input::Command(text) => {
+                    ctx.call_llm(LlmRequest::prompt("m-1", text, 32));
+                    Decision::Accept(vec![])
+                }
+                Input::LlmResult(r) => Decision::Accept(vec![format!(
+                    "{:?} {} {}",
+                    r.output.stop,
+                    r.output.model,
+                    r.text()
+                )]),
+                _ => Decision::Reject("unexpected input".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    #[test]
+    fn harness_llm_results_carry_the_output() {
+        let mut h = AgentHarness::<Asker>::new("q");
+        h.send("one".into());
+        let (first, request) = h.pending_llm().remove(0);
+        assert_eq!(request, LlmRequest::prompt("m-1", "one", 32));
+        h.resolve_llm(&first, "yes");
+        h.send("two".into());
+        let (second, _) = h.pending_llm().remove(0);
+        h.resolve_llm_with(
+            &second,
+            LlmOutput {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::Text { text: "no".into() }],
+                },
+                stop: StopReason::Refusal,
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                },
+                model: "m-2".into(),
+                latency_ms: 9,
+            },
+        );
+        assert_eq!(h.state(), &["EndTurn m-1 yes", "Refusal m-2 no"]);
+        let answer = h
+            .journal()
+            .iter()
+            .rfind(|e| e.kind() == Kind::LlmResult)
+            .unwrap();
+        assert_eq!(answer.payload_codec, JsonCodec::NAME);
+        let journaled: LlmOutput = serde_json::from_slice(&answer.payload).unwrap();
+        assert_eq!(
+            (journaled.stop, journaled.latency_ms),
+            (StopReason::Refusal, 9)
+        );
+        h.assert_replay_matches();
     }
 
     /// Calls the tool named by the command; records every outcome it gets.

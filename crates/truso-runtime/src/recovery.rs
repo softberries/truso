@@ -180,13 +180,13 @@ mod tests {
     use counter::Counter;
     use echo_llm::EchoLlm;
     use truso_core::{
-        CallId, Cause, Envelope, Incoming, IncomingKind, Kind, LlmRequest, ReplayError, TEXT_CODEC,
-        Timestamp, apply_journal, step,
+        Block, CallId, Cause, Envelope, Incoming, IncomingKind, Kind, LlmOutput, LlmRequest,
+        Message, ReplayError, Role, StopReason, TEXT_CODEC, Timestamp, Usage, apply_journal, step,
     };
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {
         Incoming {
-            codec: if kind == IncomingKind::Command {
+            codec: if matches!(kind, IncomingKind::Command | IncomingKind::LlmResult) {
                 "json".into()
             } else {
                 TEXT_CODEC.into()
@@ -223,6 +223,22 @@ mod tests {
             journal.extend(out.journal);
         }
         journal
+    }
+
+    /// The JSON of an output whose one text block is `text`, as an
+    /// `llm_result` command carries it.
+    fn answer(text: &str) -> Vec<u8> {
+        serde_json::to_vec(&LlmOutput {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![Block::Text { text: text.into() }],
+            },
+            stop: StopReason::EndTurn,
+            usage: Usage::default(),
+            model: "fake".into(),
+            latency_ms: 0,
+        })
+        .unwrap()
     }
 
     #[test]
@@ -265,21 +281,23 @@ mod tests {
         journal.extend(run::<EchoLlm>(
             &mut live,
             "e",
-            vec![incoming(IncomingKind::LlmResult, b"1", Some(&first))],
+            vec![incoming(
+                IncomingKind::LlmResult,
+                &answer("1"),
+                Some(&first),
+            )],
         ));
 
         let rec = fold::<EchoLlm>(journal).unwrap();
         assert_eq!(rec.cells, live);
+        assert_eq!(rec.cells[&AgentId::from("e")].state.answers, ["1"]);
         assert_eq!(
             rec.pending,
             [(
                 AgentId::from("e"),
                 EffectRequest::Llm {
                     call_id: second,
-                    request: LlmRequest {
-                        model: "fake".into(),
-                        prompt: "two".into(),
-                    },
+                    request: LlmRequest::prompt("fake", "two", echo_llm::MAX_TOKENS),
                 },
             )]
         );

@@ -14,11 +14,10 @@ use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_core::{
-    Agent, AgentCell, Ctx, Decision, Envelope, Input, Kind, LlmRequest, TEXT_CODEC, apply_journal,
+    Agent, AgentCell, Codec, Ctx, Decision, Envelope, Input, JsonCodec, Kind, LlmOutput,
+    LlmRequest, Role, StopReason, TEXT_CODEC, Usage, apply_journal,
 };
-use truso_effects::{
-    FakeLlm, LlmError, LlmProvider, LlmResponse, Semantics, Tool, ToolCall, ToolError,
-};
+use truso_effects::{FakeLlm, LlmError, LlmProvider, Semantics, Tool, ToolCall, ToolError};
 use truso_kafka::TopicSet;
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_storage::{
@@ -500,7 +499,7 @@ impl LlmProvider for Stalled {
     fn complete<'a>(
         &'a self,
         _req: &'a LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         self.started.notify_one();
         Box::pin(std::future::pending())
     }
@@ -513,7 +512,7 @@ impl LlmProvider for Broken {
     fn complete<'a>(
         &'a self,
         _req: &'a LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         Box::pin(async { Err(LlmError::Permanent("bad request".into())) })
     }
 }
@@ -574,11 +573,14 @@ async fn llm_intent_and_result_are_journaled() {
             Kind::OutputEmitted
         ]
     );
-    assert!(
-        j[2].payload.is_empty(),
-        "the result text is journaled twice"
-    );
-    assert_eq!(j[3].payload, b"echo: hi");
+    assert!(j[2].payload.is_empty(), "the result is journaled twice");
+    assert_eq!(j[3].payload_codec, JsonCodec::NAME);
+    let output: LlmOutput = JsonCodec::decode(&j[3].payload).unwrap();
+    assert_eq!(output.message.role, Role::Assistant);
+    assert_eq!(output.message.text(), "echo: hi");
+    assert_eq!(output.stop, StopReason::EndTurn);
+    assert_eq!(output.usage, Usage::default());
+    assert_eq!(output.model, "fake");
 }
 
 #[tokio::test]
@@ -643,15 +645,16 @@ async fn duplicate_result_is_journaled_as_ignored() {
     let j = journal_for(&storage, &name, "chat-1").await;
     let intent = j.iter().find(|e| e.kind() == Kind::LlmIntent).unwrap();
     let call_id = intent.call_id.clone().unwrap();
+    let answer = j.iter().find(|e| e.kind() == Kind::LlmResult).unwrap();
     let producer = storage.command_sink(&name).unwrap();
     producer
         .send(
             "chat-1",
-            b"echo: hi",
+            &answer.payload,
             &[
                 (headers::KIND, headers::KIND_LLM_RESULT),
                 (headers::CALL_ID, &call_id),
-                (headers::CODEC, TEXT_CODEC),
+                (headers::CODEC, JsonCodec::NAME),
             ],
         )
         .await

@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use truso_core::{Agent, AgentCell, Kind, LlmRequest, apply_journal};
-use truso_effects::{FakeLlm, LlmError, LlmProvider, LlmResponse};
+use truso_core::{Agent, AgentCell, Kind, LlmOutput, LlmRequest, apply_journal};
+use truso_effects::{FakeLlm, LlmError, LlmProvider};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
 use truso_storage::{Storage, partition_for};
@@ -605,7 +605,7 @@ impl LlmProvider for Stalled {
     fn complete<'a>(
         &'a self,
         _req: &'a LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         self.started.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::pending())
     }

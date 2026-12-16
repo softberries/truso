@@ -19,8 +19,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-use truso_core::{Agent, Kind, LlmRequest};
-use truso_effects::{LlmError, LlmProvider, LlmResponse};
+use truso_core::{Agent, Kind, LlmOutput, LlmRequest};
+use truso_effects::{FakeLlm, LlmError, LlmProvider};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{MemoryStore, StateError, StateStore};
 use truso_storage::{Storage, headers};
@@ -299,9 +299,9 @@ async fn partitions_spread_and_move_on_join_and_leave() {
     assert_eq!(finals, expected);
 }
 
-/// An LLM whose calls wait until a shared gate opens, then answer
-/// `"echo: <prompt>"`. Counts the calls it has running; a call stops
-/// running when it answers or is dropped (cancelled).
+/// An LLM whose calls wait until a shared gate opens, then answer as
+/// [`FakeLlm`] does (`"echo: <text>"`). Counts the calls it has running; a
+/// call stops running when it answers or is dropped (cancelled).
 struct GatedLlm {
     gate: watch::Receiver<bool>,
     running: Arc<AtomicU32>,
@@ -333,7 +333,7 @@ impl LlmProvider for GatedLlm {
     fn complete<'a>(
         &'a self,
         req: &'a LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         self.running.fetch_add(1, Ordering::SeqCst);
         let call = RunningCall(Arc::clone(&self.running));
         let mut gate = self.gate.clone();
@@ -342,9 +342,7 @@ impl LlmProvider for GatedLlm {
             gate.wait_for(|open| *open)
                 .await
                 .map_err(|_| LlmError::Permanent("gate dropped".into()))?;
-            Ok(LlmResponse {
-                text: format!("echo: {}", req.prompt),
-            })
+            FakeLlm::new().complete(req).await
         })
     }
 }

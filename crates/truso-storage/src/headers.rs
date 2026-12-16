@@ -39,7 +39,8 @@ pub const DEAD_TRUNCATED: &str = "truso-dead-truncated";
 
 /// [`KIND`] of a command sent to an agent.
 pub const KIND_COMMAND: &str = "command";
-/// [`KIND`] of an LLM call's result; the payload is the response text.
+/// [`KIND`] of an LLM call's result; the payload is its output as JSON
+/// ([`CODEC`] `json`).
 pub const KIND_LLM_RESULT: &str = "llm_result";
 /// [`KIND`] of an LLM call that ended without a result; the payload is
 /// empty and [`REASON`] says why.

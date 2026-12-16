@@ -8,8 +8,8 @@ pub mod ids;
 pub mod step;
 
 pub use agent::{
-    Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, ToolOutcome,
-    ToolRequest, ToolResult,
+    Agent, Block, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest, LlmResult,
+    Message, Role, StopReason, ToolOutcome, ToolRequest, ToolResult, ToolSpec, Usage,
 };
 pub use codec::{Codec, CodecError, JsonCodec};
 pub use ctx::Ctx;

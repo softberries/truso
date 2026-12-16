@@ -31,8 +31,9 @@ use truso_storage::StorageError;
 use crate::RuntimeError;
 
 /// Version of this key layout and its value encodings. Format 2 stores
-/// pending calls as [`PendingCall`] and adds the unknown calls.
-const FORMAT: u32 = 2;
+/// pending calls as [`PendingCall`] and adds the unknown calls; format 3
+/// stores a pending LLM call's request in its message-based shape.
+const FORMAT: u32 = 3;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
@@ -551,7 +552,7 @@ mod tests {
 
     fn incoming(kind: IncomingKind, payload: &[u8], call_id: Option<&CallId>) -> Incoming {
         Incoming {
-            codec: if kind == IncomingKind::Command {
+            codec: if matches!(kind, IncomingKind::Command | IncomingKind::LlmResult) {
                 "json".into()
             } else {
                 TEXT_CODEC.into()
@@ -577,6 +578,22 @@ mod tests {
             seq,
         };
         serde_json::to_vec(&last).unwrap()
+    }
+
+    /// The JSON of an output whose one text block is `text`, as an
+    /// `llm_result` command carries it.
+    fn llm_answer(text: &str) -> Vec<u8> {
+        serde_json::to_vec(&truso_core::LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text { text: text.into() }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage::default(),
+            model: "fake".into(),
+            latency_ms: 0,
+        })
+        .unwrap()
     }
 
     fn ask(text: &str) -> Incoming {
@@ -687,7 +704,7 @@ mod tests {
         let call = CallId::derive(&AgentId::from("e"), 2);
         sim.step(
             "e",
-            incoming(IncomingKind::LlmResult, b"answer", Some(&call)),
+            incoming(IncomingKind::LlmResult, &llm_answer("answer"), Some(&call)),
             true,
         );
         let live = sim.cells.clone();
@@ -945,13 +962,64 @@ mod tests {
         assert!(reason.starts_with("format"), "{reason}");
         assert!(restored.cells.is_empty());
         assert_eq!(restored.from, 0);
-        // Rebuilt from the journal, in format 2.
+        // Rebuilt from the journal, in the current format.
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_eq!(sim.cells, live);
         assert_eq!(sim.index(), sim.expected_index());
         assert_eq!(
             sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
             FORMAT.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn store_of_format_2_is_wiped_and_rebuilt() {
+        let mut sim = Sim::<EchoLlm>::new();
+        sim.step("e", ask("one"), true);
+        sim.step("e", ask("two"), true);
+        let first = CallId::derive(&AgentId::from("e"), 2);
+        sim.step(
+            "e",
+            incoming(IncomingKind::LlmResult, &llm_answer("1"), Some(&first)),
+            true,
+        );
+        let live = sim.cells.clone();
+        // The store as format 2 wrote it: a pending LLM call held the
+        // request as a model and a prompt.
+        sim.disk.put(KEY_FORMAT, &2_u32.to_be_bytes());
+        sim.disk.put(
+            &cell_key("e"),
+            concat!(
+                r#"{"state":{"answers":["1"]},"next_seq":6,"pending_calls":"#,
+                r#"{"e:4":{"Llm":{"model":"fake","prompt":"two"}}},"unknown_calls":[]}"#,
+            )
+            .as_bytes(),
+        );
+        let restored = sim
+            .disk
+            .open()
+            .restore::<EchoLlm>(0, sim.next_offset)
+            .unwrap();
+        let reason = restored.wiped.expect("a format-2 store is wiped");
+        assert!(reason.starts_with("format"), "{reason}");
+        assert!(restored.cells.is_empty());
+        assert_eq!(restored.from, 0);
+        // Rebuilt from the journal, in format 3, with the pending request
+        // in its new shape.
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_eq!(sim.cells, live);
+        assert_eq!(
+            sim.cells[&AgentId::from("e")].pending_calls[&CallId::derive(&AgentId::from("e"), 4)],
+            PendingCall::Llm(truso_core::LlmRequest::prompt(
+                "fake",
+                "two",
+                echo_llm::MAX_TOKENS
+            ))
+        );
+        assert_eq!(sim.index(), sim.expected_index());
+        assert_eq!(
+            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+            3_u32.to_be_bytes()
         );
     }
 
@@ -1036,17 +1104,14 @@ mod tests {
     }
 
     #[test]
-    fn cell_with_tool_calls_round_trips_in_format_2() {
+    fn cell_with_tool_calls_round_trips_in_format_3() {
         let cell = AgentCell::<Floats> {
             state: FloatState { values: vec![] },
             next_seq: 9,
             pending_calls: BTreeMap::from([
                 (
                     CallId::from("a:2"),
-                    PendingCall::Llm(truso_core::LlmRequest {
-                        model: "m".into(),
-                        prompt: "p".into(),
-                    }),
+                    PendingCall::Llm(truso_core::LlmRequest::prompt("m", "p", 8)),
                 ),
                 (
                     CallId::from("a:5"),
@@ -1066,7 +1131,7 @@ mod tests {
             std::str::from_utf8(&bytes).unwrap(),
             concat!(
                 r#"{"state":{"values":[]},"next_seq":9,"pending_calls":{"#,
-                r#""a:2":{"Llm":{"model":"m","prompt":"p"}},"#,
+                r#""a:2":{"Llm":{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"p"}]}],"max_tokens":8}},"#,
                 r#""a:5":{"Tool":{"request":{"tool":"refund","args":{"amount":5}},"retries":1}}},"#,
                 r#""unknown_calls":["a:7"]}"#,
             )
@@ -1121,10 +1186,7 @@ mod tests {
             use truso_core::{Decision, Input, ToolOutcome};
             match input {
                 Input::Command(MixCmd::Ask) => {
-                    ctx.call_llm(truso_core::LlmRequest {
-                        model: "m".into(),
-                        prompt: "p".into(),
-                    });
+                    ctx.call_llm(truso_core::LlmRequest::prompt("m", "p", 8));
                 }
                 Input::Command(MixCmd::Use) => {
                     ctx.call_tool("t", &serde_json::json!({}));
@@ -1237,7 +1299,7 @@ mod tests {
             Op::Answer(_) => match first_pending(false) {
                 Some((call, _)) => incoming(
                     IncomingKind::LlmResult,
-                    n.to_string().as_bytes(),
+                    &llm_answer(&n.to_string()),
                     Some(&call),
                 ),
                 None => command(r#""Ask""#),

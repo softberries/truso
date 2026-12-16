@@ -16,7 +16,7 @@
 //!   same agent, and no intent has more than one of them (a result and a
 //!   failure count together). An intent with neither is allowed: the call may
 //!   still be pending. The `InputReceived` record of a result or failure (one
-//!   with a call id) has an empty payload: the text is in `LlmResult` only.
+//!   with a call id) has an empty payload: the output is in `LlmResult` only.
 //!   C3 covers LLM calls only.
 //! - **C4** Every `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
 //!   `ToolRetry` and `LateResult` record has a `ToolIntent` of the same agent

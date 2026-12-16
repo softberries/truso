@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use truso_core::{Agent, Ctx, Decision, Input, LlmFailure, LlmRequest};
 
+/// Most tokens the agent asks the model to generate per answer.
+pub const MAX_TOKENS: u32 = 1024;
+
 /// The echo-LLM agent.
 pub struct EchoLlm;
 
@@ -18,7 +21,7 @@ pub struct State {
 pub enum Cmd {
     /// Asks the LLM `text`.
     Ask {
-        /// The prompt sent to the LLM.
+        /// The text of the user message sent to the LLM.
         text: String,
     },
 }
@@ -56,17 +59,15 @@ impl Agent for EchoLlm {
     fn handle(_state: &State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Event> {
         match input {
             Input::Command(Cmd::Ask { text }) => {
-                ctx.call_llm(LlmRequest {
-                    model: "fake".to_owned(),
-                    prompt: text,
-                });
+                ctx.call_llm(LlmRequest::prompt("fake", text, MAX_TOKENS));
                 Decision::Accept(vec![])
             }
             Input::LlmResult(result) => {
+                let text = result.text();
                 ctx.emit(&Output {
-                    answer: result.text.clone(),
+                    answer: text.clone(),
                 });
-                Decision::Accept(vec![Event::Answered { text: result.text }])
+                Decision::Accept(vec![Event::Answered { text }])
             }
             _ => Decision::Reject("unsupported input".to_owned()),
         }
@@ -96,7 +97,7 @@ mod tests {
         let mut h = AgentHarness::<EchoLlm>::new("chat-1");
         h.send(Cmd::Ask { text: "hi".into() });
         let (call, req) = h.pending_llm().remove(0);
-        assert_eq!(req.prompt, "hi");
+        assert_eq!(req, LlmRequest::prompt("fake", "hi", MAX_TOKENS));
         h.resolve_llm(&call, "hello")
             .resolve_llm(&call, "hello again");
         assert_eq!(h.state().answers, ["hello"]);

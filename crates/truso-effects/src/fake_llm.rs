@@ -4,11 +4,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use truso_core::LlmRequest;
+use truso_core::{Block, LlmOutput, LlmRequest, Message, Role, StopReason, Usage};
 
-use crate::llm::{LlmError, LlmProvider, LlmResponse};
+use crate::llm::{LlmError, LlmProvider};
 
-/// An LLM that answers `"echo: <prompt>"` and counts the calls it receives.
+/// An LLM that answers one text block `"echo: <text>"`, where `<text>` is
+/// the text of the request's last user message, ends its turn, reports no
+/// token usage and names the model requested. Counts the calls it receives.
 #[derive(Debug, Default)]
 pub struct FakeLlm {
     calls: AtomicU64,
@@ -30,10 +32,28 @@ impl LlmProvider for FakeLlm {
     fn complete<'a>(
         &'a self,
         req: &'a LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let text = format!("echo: {}", req.prompt);
-        Box::pin(async move { Ok(LlmResponse { text }) })
+        let asked = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(Message::text)
+            .unwrap_or_default();
+        let output = LlmOutput {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![Block::Text {
+                    text: format!("echo: {asked}"),
+                }],
+            },
+            stop: StopReason::EndTurn,
+            usage: Usage::default(),
+            model: req.model.clone(),
+            latency_ms: 0,
+        };
+        Box::pin(async move { Ok(output) })
     }
 }
 
@@ -41,17 +61,43 @@ impl LlmProvider for FakeLlm {
 mod tests {
     use super::*;
 
-    fn req(prompt: &str) -> LlmRequest {
-        LlmRequest {
-            model: "fake".into(),
-            prompt: prompt.into(),
-        }
-    }
-
     #[tokio::test]
     async fn fake_llm_echoes_and_counts() {
         let llm = FakeLlm::new();
-        assert_eq!(llm.complete(&req("hi")).await.unwrap().text, "echo: hi");
+        let output = llm
+            .complete(&LlmRequest::prompt("fake", "hi", 16))
+            .await
+            .unwrap();
+        assert_eq!(
+            output,
+            LlmOutput {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![Block::Text {
+                        text: "echo: hi".into()
+                    }],
+                },
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+                model: "fake".into(),
+                latency_ms: 0,
+            }
+        );
         assert_eq!(llm.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn fake_llm_echoes_the_last_user_message() {
+        let llm = FakeLlm::new();
+        let mut req = LlmRequest::prompt("fake", "first", 16);
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content: vec![Block::Text {
+                text: "reply".into(),
+            }],
+        });
+        req.messages.push(Message::user("second"));
+        let output = llm.complete(&req).await.unwrap();
+        assert_eq!(output.message.text(), "echo: second");
     }
 }
