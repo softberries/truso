@@ -41,6 +41,8 @@ echo-llm = { path = "../../examples/echo-llm" }
 metrics-util = { version = "0.21.0", features = ["debugging"] }
 proptest = "1.12.0"
 tempfile = "3.27.0"
+# `ToolAgent`, run against an MCP tool.
+tool-agent = { path = "../../examples/tool-agent" }
 # `rt-multi-thread`: a test whose agent blocks its thread in `handle`.
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }

@@ -2,8 +2,8 @@
 //! integration tests run on (by `TRUSO_TEST_STORAGE`: a Kafka or a
 //! PostgreSQL container), a command client, a journal invariant checker,
 //! node processes for crash tests, a manual clock for nodes, an HTTP tool
-//! server that logs every call and a scripted HTTP server that stands in
-//! for an LLM provider's API.
+//! server that logs every call, an MCP server that does the same, and a
+//! scripted HTTP server that stands in for an LLM provider's API.
 
 mod checker;
 mod client;
@@ -12,6 +12,7 @@ mod fixture;
 mod harness;
 mod http_script;
 mod kafka;
+mod mcp_server;
 mod postgres;
 mod process;
 mod tool_server;
@@ -23,6 +24,9 @@ pub use fixture::{Backend, StorageFixture, skip_unless};
 pub use harness::AgentHarness;
 pub use http_script::{RecordedRequest, Reply, ScriptedServer};
 pub use kafka::KafkaFixture;
+pub use mcp_server::{
+    META_AGENT_ID, META_CALL_ID, META_IDEMPOTENCY_KEY, McpBehaviour, McpRequest, McpTestServer,
+};
 pub use postgres::{Paused, PostgresFixture, Refused};
 pub use process::{NodeHandle, ProcessCluster};
 pub use tool_server::{Behaviour, Invocation, ToolServer};

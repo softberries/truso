@@ -17,14 +17,18 @@ use truso_core::{
     Agent, AgentCell, Codec, Ctx, Decision, Envelope, Input, JsonCodec, Kind, LlmOutput,
     LlmRequest, Role, StopReason, TEXT_CODEC, Usage, apply_journal,
 };
-use truso_effects::{FakeLlm, LlmError, LlmProvider, Semantics, Tool, ToolCall, ToolError};
+use truso_effects::{
+    FakeLlm, LlmError, LlmProvider, McpOptions, McpServer, Semantics, Tool, ToolCall, ToolError,
+};
 use truso_kafka::TopicSet;
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_storage::{
     CommandSink, DeadReason, DeadRecord, Storage, StorageError, commands_store, headers,
     partition_for,
 };
-use truso_testkit::{Backend, CommandClient, JournalChecker, StorageFixture, skip_unless};
+use truso_testkit::{
+    Backend, CommandClient, JournalChecker, McpTestServer, StorageFixture, skip_unless,
+};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -1307,6 +1311,73 @@ async fn tool_call_round_trip() {
     assert_eq!(value, serde_json::json!({"echo": {"n": 7}}));
     assert_eq!(outs[0].2.call, call_id);
     assert_eq!(pay.calls(), 1, "the tool ran more than once");
+    assert_history_clean(&storage, &name).await;
+}
+
+#[tokio::test]
+async fn mcp_tool_call_is_journaled_and_delivered() {
+    let (storage, name, client) = setup("mcp-tool").await;
+    let server = McpTestServer::start().await;
+    let mcp = McpServer::connect(server.url(), McpOptions::default())
+        .await
+        .unwrap();
+    let amo = mcp.tool("amo", Semantics::AtMostOnce).unwrap();
+    let node = Node::builder()
+        .storage(node_storage())
+        .tool(Arc::new(amo))
+        .register::<tool_agent::ToolAgent>(AgentOptions::new(PARTITIONS).name(&name).tools(["amo"]))
+        .build()
+        .unwrap();
+    let (stop_tx, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    let node = Running {
+        stop: stop_tx,
+        handle,
+    };
+    client
+        .send_json(
+            "a1",
+            &tool_agent::Cmd::Run {
+                tool: "amo".into(),
+                n: 7,
+            },
+        )
+        .await;
+    let outs = client.outputs::<tool_agent::Event>(1, T).await;
+    stop(node).await;
+
+    let j = journal_for(&storage, &name, "a1").await;
+    let effects: Vec<&Envelope> = j
+        .iter()
+        .filter(|e| matches!(e.kind(), Kind::ToolIntent | Kind::ToolResult))
+        .collect();
+    assert_eq!(
+        effects.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+        [Kind::ToolIntent, Kind::ToolResult],
+        "{:?}",
+        kinds(&j)
+    );
+    let call_id = effects[0].call_id.clone().unwrap();
+    assert_eq!(effects[1].call_id.as_deref(), Some(call_id.as_str()));
+    let value: serde_json::Value = serde_json::from_slice(&effects[1].payload).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"echo": {"n": 7}, "call_id": call_id})
+    );
+    assert_eq!(
+        outs.iter().map(|(_, _, e)| e.clone()).collect::<Vec<_>>(),
+        [tool_agent::Event::Resolved {
+            call_id: call_id.clone(),
+            outcome: tool_agent::Outcome::Ok,
+        }]
+    );
+    let invocations = server.invocations();
+    assert_eq!(invocations.len(), 1, "{invocations:?}");
+    assert_eq!(invocations[0].tool, "amo");
+    assert_eq!(invocations[0].call_id, call_id);
+    assert_eq!(invocations[0].idempotency_key, call_id);
     assert_history_clean(&storage, &name).await;
 }
 

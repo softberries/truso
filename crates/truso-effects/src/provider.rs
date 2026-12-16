@@ -71,7 +71,17 @@ pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url, ProviderError> {
 
 /// [`endpoint`] with the reason of a refusal only.
 fn endpoint_url(base: &str, path: &str) -> Result<Url, String> {
-    let mut url = Url::parse(base).map_err(|e| e.to_string())?;
+    let mut url = checked_url(base)?;
+    let path = format!("{}/{path}", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// `url` parsed, if it is an absolute `http` or `https` URL with a host and
+/// without credentials, query or fragment; why not otherwise (the reason
+/// never quotes the URL).
+pub(crate) fn checked_url(url: &str) -> Result<Url, String> {
+    let url = Url::parse(url).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("scheme {:?} is not http or https", url.scheme()));
     }
@@ -84,14 +94,12 @@ fn endpoint_url(base: &str, path: &str) -> Result<Url, String> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err("a query or fragment is not allowed".to_owned());
     }
-    let path = format!("{}/{path}", url.path().trim_end_matches('/'));
-    url.set_path(&path);
     Ok(url)
 }
 
 /// `url` without its user name and password; `[redacted]` if it does not
 /// parse and holds `@`, which may set off credentials.
-fn without_credentials(url: &str) -> String {
+pub(crate) fn without_credentials(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut parsed) => {
             // Both fail only for URLs that cannot hold credentials.
@@ -173,7 +181,7 @@ pub(crate) async fn send(
 }
 
 /// `text` with every copy of `key` replaced, cut to [`MAX_REASON`] bytes.
-fn redact(key: Option<&str>, text: &str) -> String {
+pub(crate) fn redact(key: Option<&str>, text: &str) -> String {
     let text = match key {
         Some(key) if !key.is_empty() => text.replace(key, REDACTED),
         _ => text.to_owned(),
