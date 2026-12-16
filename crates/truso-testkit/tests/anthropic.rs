@@ -685,3 +685,60 @@ async fn body_over_max_blob_bytes_is_permanent() {
     let reason = permanent(answered(reply).await);
     assert!(reason.contains("too large"), "{reason}");
 }
+
+/// Known gap, pinned so it is visible: `text` blocks lose `citations` and
+/// `tool_use` blocks lose `caller` and `toolset_name`, so an earlier
+/// assistant turn is not sent back exactly as the API returned it (the
+/// preserved-thinking prefix checks may answer 400 for that). See
+/// "Anthropic: fields dropped on replay" in `docs/open-questions.md`.
+#[tokio::test]
+async fn text_citations_and_tool_use_caller_are_dropped_on_replay() {
+    let received = json!([
+        {"type": "text", "text": "Per the doc.", "citations": [{
+            "type": "char_location", "cited_text": "x", "document_index": 0,
+            "document_title": null, "start_char_index": 0, "end_char_index": 1
+        }]},
+        {"type": "tool_use", "id": "toolu_04", "name": "lookup", "input": {"id": 7},
+         "caller": {"type": "direct"}, "toolset_name": "orders"}
+    ]);
+    let server = ScriptedServer::start().await;
+    server.push(Reply::json(200, &message(received, "tool_use", MODEL)));
+    server.push(Reply::json(200, &message(json!([]), "end_turn", MODEL)));
+    let provider = provider(&server);
+
+    let first = LlmRequest::prompt(MODEL, "Hi", 1024);
+    let output = provider.complete(&first).await.unwrap();
+    assert_eq!(
+        output.message.content,
+        vec![
+            Block::Text {
+                text: "Per the doc.".to_owned()
+            },
+            Block::ToolUse {
+                id: "toolu_04".to_owned(),
+                name: "lookup".to_owned(),
+                input: json!({"id": 7}),
+            },
+        ]
+    );
+
+    let mut next = first.clone();
+    next.messages.push(output.message);
+    next.messages.push(Message {
+        role: Role::User,
+        content: vec![Block::ToolResult {
+            tool_use_id: "toolu_04".to_owned(),
+            content: "found".to_owned(),
+            is_error: false,
+        }],
+    });
+    provider.complete(&next).await.unwrap();
+
+    assert_eq!(
+        server.requests()[1].body["messages"][1],
+        json!({"role": "assistant", "content": [
+            {"type": "text", "text": "Per the doc."},
+            {"type": "tool_use", "id": "toolu_04", "name": "lookup", "input": {"id": 7}}
+        ]})
+    );
+}
