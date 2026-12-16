@@ -7,10 +7,8 @@ use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
 use truso_storage::{CommandSource, JournalRead};
 
 use crate::RuntimeError;
-use crate::clock::Clock;
-use crate::node::StoreFactory;
 use crate::recovery::{Recovered, recover};
-use crate::runner::Writer;
+use crate::runner::{RunnerConfig, Writer};
 use crate::store::{BlockingStore, PartitionStore};
 
 /// An owned partition: its writer, the agents it holds and its local state
@@ -28,22 +26,21 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
 impl<A: Agent> PartitionState<A> {
     /// Takes over `partition`: opens its writer from `source` first, which
     /// fences any older owner and aborts its open unit of work, then opens
-    /// the partition's store with `make_store` and rebuilds state from it
-    /// and the journal's tail, read with `reader`. Returns the state and the
-    /// effects found pending.
+    /// the partition's store with `cfg.store` and rebuilds state from it and
+    /// the journal's tail, read with `reader`, with the payloads replay
+    /// reads fetched from `cfg.blobs`. Returns the state and the effects
+    /// found pending.
     pub async fn open(
         source: &dyn CommandSource,
         reader: &dyn JournalRead,
-        node_id: &str,
-        name: &str,
+        cfg: &RunnerConfig,
         partition: i32,
-        clock: &dyn Clock,
-        make_store: &StoreFactory,
     ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
+        let (node_id, name, clock) = (cfg.node_id.as_str(), cfg.name.as_str(), cfg.clock.as_ref());
         let started = clock.now();
         let writer = Writer(source.open_partition(partition).await?);
         // Opening a disk store reads it: off the async threads, as every store call.
-        let (open, owned_name) = (Arc::clone(make_store), name.to_owned());
+        let (open, owned_name) = (Arc::clone(&cfg.store), name.to_owned());
         let store = tokio::task::spawn_blocking(move || open(&owned_name, partition))
             .await
             .map_err(|e| RuntimeError::Runner(format!("state store task failed: {e}")))?
@@ -63,7 +60,7 @@ impl<A: Agent> PartitionState<A> {
             pending,
             replayed,
             wiped,
-        } = recover::<A>(reader, name, partition, &store).await?;
+        } = recover::<A>(reader, cfg.blobs.as_deref(), name, partition, &store).await?;
         if let Some(reason) = &wiped {
             tracing::warn!(
                 node_id,

@@ -39,7 +39,7 @@ const KEY_APPLIED: &[u8] = b"m/applied";
 const KEY_LAST: &[u8] = b"m/last";
 const CELL_PREFIX: &str = "c/";
 /// Most journal records whose effect one catch-up write holds.
-const CATCH_UP_BATCH: usize = 1_000;
+pub(crate) const CATCH_UP_BATCH: usize = 1_000;
 
 /// Which partition, of which agent type and schema, a store belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

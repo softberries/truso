@@ -3,11 +3,15 @@
 
 use std::collections::HashMap;
 
-use truso_core::{Agent, AgentCell, AgentId, EffectRequest, PendingCall};
+use truso_blob::{BlobError, BlobStore};
+use truso_core::{
+    Agent, AgentCell, AgentId, EffectRequest, Envelope, PendingCall, replay_reads_payload,
+};
 use truso_storage::JournalRead;
 
 use crate::RuntimeError;
-use crate::store::{BlockingStore, Restored};
+use crate::blobs;
+use crate::store::{BlockingStore, CATCH_UP_BATCH, Restored};
 
 /// The state of one partition, as of the end of its journal.
 pub(crate) struct Recovered<A: Agent> {
@@ -28,10 +32,18 @@ pub(crate) struct Recovered<A: Agent> {
 /// that does not match the journal is wiped first, and the whole journal is
 /// read.
 ///
+/// Records to fold whose payload is in the blob store are resolved from
+/// `blobs` first, for the kinds whose payload replay reads; the records are
+/// resolved and folded [`CATCH_UP_BATCH`] at a time, so the fetched payloads
+/// of one batch at most are held at once. A record with a reference fails
+/// recovery with [`RuntimeError::Blob`] if its blob cannot be fetched, or if
+/// there is no blob store.
+///
 /// Open the partition's writer first: it aborts any unit of work a previous
 /// owner left open, which could otherwise still commit below the end read.
 pub(crate) async fn recover<A: Agent>(
     reader: &dyn JournalRead,
+    blobs: Option<&dyn BlobStore>,
     name: &str,
     partition: i32,
     store: &BlockingStore,
@@ -60,13 +72,22 @@ pub(crate) async fn recover<A: Agent>(
     };
     let Restored { cells, wiped, .. } = restored;
     let replayed = records.len() - held;
-    let cells = store
-        .run(move |s| {
-            let mut cells = cells;
-            s.catch_up(&mut cells, &records[held..])?;
-            Ok(cells)
-        })
-        .await?;
+    let mut cells = cells;
+    let mut tail = records.into_iter().skip(held);
+    loop {
+        let mut chunk: Vec<(i64, Envelope)> = tail.by_ref().take(CATCH_UP_BATCH).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        resolve_blobs(blobs, &mut chunk).await?;
+        cells = store
+            .run(move |s| {
+                let mut cells = cells;
+                s.catch_up(&mut cells, &chunk)?;
+                Ok(cells)
+            })
+            .await?;
+    }
     let pending = pending_calls(&cells);
     Ok(Recovered {
         cells,
@@ -74,6 +95,34 @@ pub(crate) async fn recover<A: Agent>(
         replayed,
         wiped,
     })
+}
+
+/// Fetches from `blobs` the payload of each record of `records` that holds a
+/// blob reference and whose payload replay reads; the others keep their
+/// reference. Fails on the first record with a reference if there is no
+/// blob store.
+async fn resolve_blobs(
+    blobs: Option<&dyn BlobStore>,
+    records: &mut [(i64, Envelope)],
+) -> Result<(), RuntimeError> {
+    for (_, env) in records {
+        if env.blob.is_none() {
+            continue;
+        }
+        let resolved = match blobs {
+            None => Err(BlobError::Config(
+                "a journal record holds a blob reference and no blob store is configured".into(),
+            )),
+            Some(store) if replay_reads_payload(env.kind()) => blobs::resolve(store, env).await,
+            Some(_) => Ok(()),
+        };
+        resolved.map_err(|source| RuntimeError::Blob {
+            agent_id: env.agent_id.clone(),
+            seq: env.seq,
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 /// The LLM and tool calls `cells` hold as pending, as effects to dispatch.

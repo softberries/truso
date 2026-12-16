@@ -36,6 +36,20 @@ message Envelope {
   // on `ToolFailed`, `ToolUnknown` and `ToolRejected` (why), and on a
   // `LateResult` that is a failure (the tool's error).
   optional string reason = 14;
+  // Where the payload is when it was moved to the blob store (decision 038):
+  // `payload` is then empty and `payload_codec` still names the codec of the
+  // real payload.
+  optional BlobRef blob = 15;
+}
+
+// Reference to a payload held in the content-addressed blob store.
+message BlobRef {
+  // SHA-256 of the payload's bytes (32 bytes).
+  bytes hash = 1;
+  // Length of the payload in bytes.
+  uint64 size = 2;
+  // Media type of the payload, for example `application/json`.
+  string media_type = 3;
 }
 
 // Position of the command record that caused a journal record.

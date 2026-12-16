@@ -7,7 +7,7 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/truso.v1.rs"));
 }
 
-pub use generated::{Cause, Encryption, Envelope, Kind};
+pub use generated::{BlobRef, Cause, Encryption, Envelope, Kind};
 
 /// Failure to decode an [`Envelope`].
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +56,7 @@ mod tests {
             encryption: None,
             call_id: None,
             reason: None,
+            blob: None,
         }
     }
 
@@ -116,6 +117,7 @@ mod tests {
             }),
             call_id: Some("call-9".into()),
             reason: None,
+            blob: None,
         }
     }
 
@@ -231,6 +233,73 @@ mod tests {
             to_hex(&golden_tool_intent_envelope().encode_to_vec()),
             GOLDEN_TOOL_INTENT_HEX
         );
+    }
+
+    /// Wire bytes of [`golden_blob_envelope`]: an event whose payload was
+    /// moved to the blob store, so `payload` is empty and `blob` is set.
+    /// Encoded by hand from the Protobuf wire format, then checked against
+    /// this code.
+    const GOLDEN_BLOB_HEX: &str = concat!(
+        "080112076167656e742d31182d20032a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d5093080d095ffbc3152046a736f6e7a380a20dddddddddddddd",
+        "dddddddddddddddddddddddddddddddddddddddddddddddddd108080401a1061",
+        "70706c69636174696f6e2f6a736f6e",
+    );
+
+    fn golden_blob_envelope() -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq: 45,
+            kind: Kind::Event as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_237,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            payload_codec: "json".into(),
+            blob: Some(BlobRef {
+                hash: vec![0xdd; 32],
+                size: 1_048_576,
+                media_type: "application/json".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn golden_blob_bytes_round_trip() {
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_BLOB_HEX)).unwrap();
+        assert_eq!(decoded, golden_blob_envelope());
+        assert!(decoded.payload.is_empty());
+        let blob = decoded.blob.unwrap();
+        assert_eq!((blob.hash.len(), blob.size), (32, 1_048_576));
+        assert_eq!(blob.media_type, "application/json");
+        assert_eq!(
+            to_hex(&golden_blob_envelope().encode_to_vec()),
+            GOLDEN_BLOB_HEX
+        );
+    }
+
+    /// Field 15 is additive: an envelope without a blob encodes to the bytes
+    /// it had in M2a, so every journal written before still decodes as it was.
+    #[test]
+    fn envelope_without_blob_keeps_its_m2a_bytes() {
+        for (envelope, hex) in [
+            (golden_envelope(), GOLDEN_HEX),
+            (golden_failed_envelope(), GOLDEN_FAILED_HEX),
+            (golden_tool_intent_envelope(), GOLDEN_TOOL_INTENT_HEX),
+        ] {
+            assert!(envelope.blob.is_none());
+            assert_eq!(to_hex(&envelope.encode_to_vec()), hex);
+            assert!(
+                Envelope::decode_from(&from_hex(hex))
+                    .unwrap()
+                    .blob
+                    .is_none()
+            );
+        }
     }
 
     #[test]

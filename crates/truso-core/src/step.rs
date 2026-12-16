@@ -302,6 +302,7 @@ impl<'a> Records<'a> {
             encryption: None,
             call_id: call_id.map(|c| c.as_str().to_owned()),
             reason: reason.map(str::to_owned),
+            blob: None,
         });
         seq
     }
@@ -821,6 +822,14 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("non-string panic payload")
 }
 
+/// Whether [`apply_journal`] reads the payload of a record of `kind`: true
+/// for `Event`, `LlmIntent` and `ToolIntent`, false for every other kind.
+/// Recovery fetches a payload held in the blob store only for these kinds
+/// (decision 038); a record of another kind keeps its reference.
+pub fn replay_reads_payload(kind: Kind) -> bool {
+    matches!(kind, Kind::Event | Kind::LlmIntent | Kind::ToolIntent)
+}
+
 /// Folds one journal record into the cell. Used after commit and on recovery.
 ///
 /// On error the cell is left unchanged.
@@ -1167,7 +1176,34 @@ mod tests {
             encryption: None,
             call_id: None,
             reason: None,
+            blob: None,
         }
+    }
+
+    /// `replay_reads_payload` must agree with `apply_journal`: a record of a
+    /// kind it names false for folds the same with any payload, so recovery
+    /// may leave that payload in the blob store; one it names true fails to
+    /// fold without its payload.
+    #[test]
+    fn replay_reads_the_payload_of_exactly_the_kinds_named() {
+        let all = (1..=16).map(|n| Kind::try_from(n).unwrap());
+        for kind in all {
+            let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
+            env.call_id = Some("acct-1:1".into());
+            let folded = apply_journal(&mut AgentCell::<Tally>::default(), &env);
+            assert_eq!(
+                replay_reads_payload(kind),
+                folded.is_err(),
+                "{kind:?}: {folded:?}"
+            );
+            env.payload.clear();
+            let folded = apply_journal(&mut AgentCell::<Tally>::default(), &env);
+            assert_eq!(replay_reads_payload(kind), folded.is_err(), "{kind:?}");
+        }
+        assert!(!replay_reads_payload(Kind::Unspecified));
+        assert!(replay_reads_payload(Kind::Event));
+        assert!(replay_reads_payload(Kind::LlmIntent));
+        assert!(replay_reads_payload(Kind::ToolIntent));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use truso_blob::BlobStore;
 use truso_core::Agent;
 use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
 use truso_state::{StateError, StateStore, StoreKind};
@@ -16,6 +17,7 @@ use truso_storage::Storage;
 
 use crate::RuntimeError;
 use crate::batch::BatchOptions;
+use crate::blobs::BlobOptions;
 use crate::clock::{Clock, SystemClock};
 use crate::runner::{Runner, RunnerConfig};
 
@@ -118,6 +120,8 @@ pub struct NodeBuilder {
     state_dir: Option<PathBuf>,
     store_kind: Option<StoreKind>,
     store_factory: Option<StoreFactory>,
+    blobs: Option<Arc<dyn BlobStore>>,
+    blob_options: BlobOptions,
 }
 
 impl NodeBuilder {
@@ -199,6 +203,33 @@ impl NodeBuilder {
         self
     }
 
+    /// Sets the blob store that holds journal payloads over the
+    /// [threshold](NodeBuilder::blob_options) (decision 038); by default
+    /// there is none, and every payload stays in its journal record. With
+    /// one, a payload over the threshold is stored before its transaction
+    /// begins and the record holds a reference; on recovery, the payloads
+    /// replay reads are fetched back. The state of the agent types is then
+    /// rebuilt from the journal and this store together, so it must be as
+    /// durable as the journal and every node of the agent types must reach
+    /// the same store (a local directory only if all nodes share it).
+    ///
+    /// A journal that holds references cannot be replayed without the
+    /// store: a partition with one fails to open with
+    /// [`RuntimeError::Blob`].
+    pub fn blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.blobs = Some(store);
+        self
+    }
+
+    /// Sets how payloads are moved to the [blob
+    /// store](NodeBuilder::blob_store); defaults to [`BlobOptions::default`],
+    /// a threshold of [`BLOB_THRESHOLD`](crate::BLOB_THRESHOLD) bytes.
+    /// Without a blob store it has no effect.
+    pub fn blob_options(mut self, opts: BlobOptions) -> Self {
+        self.blob_options = opts;
+        self
+    }
+
     /// Registers agent type `A`.
     pub fn register<A: Agent>(mut self, opts: AgentOptions) -> Self {
         self.agents.push(Registration {
@@ -269,6 +300,8 @@ impl NodeBuilder {
             tools,
             agents: self.agents,
             store,
+            blobs: self.blobs,
+            blob_options: self.blob_options,
         })
     }
 }
@@ -294,6 +327,8 @@ pub struct Node {
     tools: ToolRegistry,
     agents: Vec<Registration>,
     store: StoreFactory,
+    blobs: Option<Arc<dyn BlobStore>>,
+    blob_options: BlobOptions,
 }
 
 impl Node {
@@ -311,6 +346,8 @@ impl Node {
             state_dir: None,
             store_kind: None,
             store_factory: None,
+            blobs: None,
+            blob_options: BlobOptions::default(),
         }
     }
 
@@ -335,6 +372,8 @@ impl Node {
                 tools: self.tools.clone(),
                 allowed: a.allowed,
                 store: Arc::clone(&self.store),
+                blobs: self.blobs.clone(),
+                blob_options: self.blob_options,
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }

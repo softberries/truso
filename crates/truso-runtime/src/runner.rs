@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use tokio::sync::watch;
+use truso_blob::{BlobError, BlobStore};
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, EffectRequest, Envelope, Incoming,
     IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
@@ -20,6 +21,7 @@ use truso_storage::{
 
 use crate::RuntimeError;
 use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
+use crate::blobs::{self, BlobOptions};
 use crate::clock::Clock;
 use crate::dispatch::Dispatcher;
 use crate::failpoint;
@@ -63,6 +65,11 @@ pub(crate) struct RunnerConfig {
     pub allowed: AllowList,
     /// Opens the local state store of a partition.
     pub store: StoreFactory,
+    /// Where journal payloads over the threshold go; `None` keeps every
+    /// payload in its record.
+    pub blobs: Option<Arc<dyn BlobStore>>,
+    /// The threshold of the blob store.
+    pub blob_options: BlobOptions,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -265,11 +272,8 @@ impl<A: Agent> Runner<A> {
         let reader = reader.as_ref();
         // Each open's result with the clock reading taken when it finished.
         let opened = join_all(new.iter().map(|&p| async move {
-            let clock = c.clock.as_ref();
-            let opened =
-                PartitionState::<A>::open(source, reader, &c.node_id, &c.name, p, clock, &c.store)
-                    .await;
-            (opened, clock.monotonic())
+            let opened = PartitionState::<A>::open(source, reader, c, p).await;
+            (opened, c.clock.monotonic())
         }))
         .await;
         let mut held = Vec::with_capacity(new.len());
@@ -417,8 +421,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// transaction; the others are unaffected. A batch of only such a
     /// command is dead-lettered as [`Runner::dead_letter`] does.
     ///
+    /// With a blob store, every journal payload over its threshold is
+    /// stored there before the transaction begins, and the appended record
+    /// holds a reference instead; the live state and the store write use
+    /// the full payloads. A blob store failure stops the runner with nothing
+    /// committed.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
-    /// holds a record over the size limit; nothing changed then.
+    /// holds a record over the size limit, or before beginning it if a
+    /// payload is over the blob store's limit; nothing changed then.
     async fn process_batch(
         &mut self,
         commands_store: &str,
@@ -477,7 +488,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 Err(_) => items.push(Item::Dead(rec.clone().into_dead(DeadReason::AgentPanic))),
             }
         }
-        let items = match <[Item; 1]>::try_from(items) {
+        let mut items = match <[Item; 1]>::try_from(items) {
             Ok([Item::Dead(dead)]) => {
                 self.dead_letter(commands_store, dead).await?;
                 return Ok(Outcome::Committed);
@@ -485,6 +496,27 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             Ok(one) => Vec::from(one),
             Err(items) => items,
         };
+
+        // The cells above were folded from the full payloads; only the
+        // records to append carry references (decision 038). The blobs are
+        // stored before the transaction begins, so a committed record never
+        // names a missing blob; an aborted one leaves an orphan.
+        if let Some(store) = &cfg.blobs {
+            for item in &mut items {
+                let Item::Step { out, .. } = item else {
+                    continue;
+                };
+                match blobs::offload(store.as_ref(), &cfg.blob_options, &mut out.journal).await {
+                    Ok(()) => {}
+                    Err(RuntimeError::Blob {
+                        source: BlobError::TooLarge { .. },
+                        ..
+                    }) => return Ok(Outcome::TooLarge),
+                    Err(e) => return Err(e),
+                }
+            }
+            failpoint::hit("after_blob_put_before_commit");
+        }
 
         failpoint::hit("before_txn_begin");
         // Read before the commit is issued, so it is no later than the
@@ -763,7 +795,8 @@ enum Outcome {
     /// The batch is done with: committed, or skipped because the partition
     /// is not (or no longer) this node's.
     Committed,
-    /// Its transaction held a record over the size limit and was aborted.
+    /// Its transaction held a record over the size limit and was aborted,
+    /// or a payload over the blob store's limit and was not begun.
     TooLarge,
 }
 
@@ -967,6 +1000,8 @@ mod tests {
         dead: Vec<(i64, DeadReason, bool)>,
         /// Journal offset the next committed journal record takes.
         next_journal_offset: i64,
+        /// Every journal record added, as added.
+        journal: Vec<Envelope>,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -1015,6 +1050,7 @@ mod tests {
             let mut log = self.log.lock().unwrap();
             log.appended += 1;
             log.txn_journal += 1;
+            log.journal.push(env.clone());
             Ok(())
         }
 
@@ -1098,6 +1134,8 @@ mod tests {
             tools,
             allowed,
             store: Arc::new(|_: &str, _: i32| Ok(Box::new(MemoryStore::default()))),
+            blobs: None,
+            blob_options: BlobOptions::default(),
         }
     }
 
@@ -1670,6 +1708,183 @@ mod tests {
         assert_eq!(out.journal[0].payload, br#"<unsupported kind "timer">"#);
         assert_eq!(out.journal[0].call_id, None);
         assert!(out.outputs.is_empty());
+    }
+
+    /// An agent whose command `n` records an event of `n` bytes of text,
+    /// which its state appends.
+    struct Big;
+
+    impl Agent for Big {
+        const TYPE: &'static str = "big";
+        type State = String;
+        type Command = usize;
+        type Event = String;
+
+        fn handle(
+            _state: &String,
+            input: truso_core::Input<usize>,
+            _ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<String> {
+            match input {
+                truso_core::Input::Command(n) => truso_core::Decision::Accept(vec!["x".repeat(n)]),
+                _ => truso_core::Decision::Reject("commands only".into()),
+            }
+        }
+
+        fn apply(state: &mut String, event: &String) {
+            state.push_str(event);
+        }
+    }
+
+    /// Length of the event [`Big`] records for [`grow`]: over the default
+    /// blob threshold.
+    const BIG: usize = 100_000;
+
+    /// A [`Big`] runner with `blobs` as its blob store, owning the partition
+    /// of agent `a` with `writer` and an empty in-memory store, opened as a
+    /// takeover opens it.
+    async fn big_runner(
+        writer: FakeWriter,
+        blobs: Arc<dyn BlobStore>,
+    ) -> (Runner<Big, FakeWriter>, i32) {
+        let mut config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        config.blobs = Some(blobs);
+        let (runner, p) = runner_with(config, writer, Box::new(MemoryStore::default()));
+        let store = &runner.parts[&p].store;
+        store.run(|s| s.restore::<Big>(0, 0)).await.unwrap();
+        (runner, p)
+    }
+
+    /// Command `n` for agent `a` at `offset` of commands partition `p`.
+    fn grow_by(p: i32, offset: i64, n: usize) -> CommandRecord {
+        let mut rec = add_one(p, offset);
+        rec.payload = n.to_string().into_bytes();
+        rec
+    }
+
+    /// Command [`BIG`] for agent `a` at `offset` of commands partition `p`.
+    fn grow(p: i32, offset: i64) -> CommandRecord {
+        grow_by(p, offset, BIG)
+    }
+
+    #[tokio::test]
+    async fn oversized_event_is_appended_with_a_ref_and_empty_payload() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs.clone()).await;
+
+        runner
+            .process("t.commands", vec![grow(p, 0)])
+            .await
+            .unwrap();
+        let journal = {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [1]);
+            log.journal.clone()
+        };
+        let kinds: Vec<_> = journal.iter().map(Envelope::kind).collect();
+        assert_eq!(
+            kinds,
+            [truso_core::Kind::InputReceived, truso_core::Kind::Event]
+        );
+        // The command's own record is small and stays inline.
+        assert_eq!(journal[0].payload, b"100000");
+        assert!(journal[0].blob.is_none());
+        let event = &journal[1];
+        assert!(event.payload.is_empty(), "payload left in the record");
+        assert_eq!(event.payload_codec, "json");
+        let wire = event.blob.clone().expect("a blob reference");
+        let expected = serde_json::to_vec(&"x".repeat(BIG)).unwrap();
+        assert_eq!(wire.size, expected.len() as u64);
+        assert_eq!(wire.media_type, "application/json");
+        let blob = truso_blob::BlobRef {
+            hash: wire.hash.as_slice().try_into().unwrap(),
+            size: wire.size,
+            media_type: wire.media_type,
+        };
+        assert_eq!(blobs.get(&blob).await.unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blob_put_failure_commits_nothing() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(blobs::FailingStore::new(|| {
+            BlobError::Unavailable("down".into())
+        }));
+        let (mut runner, p) = big_runner(writer, blobs.clone()).await;
+
+        let err = runner
+            .process("t.commands", vec![grow(p, 0)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Blob { agent_id, seq: 2, source: BlobError::Unavailable(_) }
+                if agent_id == "a"),
+            "{err:?}"
+        );
+        assert_eq!(
+            blobs.calls.load(std::sync::atomic::Ordering::SeqCst),
+            blobs::MAX_BLOB_ATTEMPTS
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.begun, 0, "a transaction was begun");
+        assert!(log.committed.is_empty() && log.journal.is_empty());
+        assert!(runner.parts[&p].cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn payload_over_the_blob_limit_dead_letters_its_command() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(blobs::FailingStore::new(|| BlobError::TooLarge {
+            size: BIG,
+        }));
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        runner
+            .process("t.commands", vec![grow_by(p, 0, 1), grow(p, 1)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        // The batch, then each command alone: the first commits, the
+        // second is dead-lettered with its payload.
+        assert_eq!(log.committed, [1, 2]);
+        assert_eq!(log.dead, [(1, DeadReason::TooLarge, false)]);
+        drop(log);
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cell_holds_the_full_payload_after_commit() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs).await;
+
+        runner
+            .process("t.commands", vec![grow(p, 0)])
+            .await
+            .unwrap();
+        let part = &runner.parts[&p];
+        let cell = &part.cells[&AgentId::from("a")];
+        assert_eq!(cell.state, "x".repeat(BIG));
+        assert_eq!(cell.next_seq, 3);
+        // The store holds the same full cell.
+        let end = log.lock().unwrap().next_journal_offset;
+        let restored = part
+            .store
+            .run(move |s| s.restore::<Big>(0, end))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(restored.cells, part.cells);
     }
 
     /// An agent that calls the tool [`PROBE`] for every command.

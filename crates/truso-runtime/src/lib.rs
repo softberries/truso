@@ -38,6 +38,7 @@
 //! by their tool's declared semantics (decisions 032, 034).
 
 mod batch;
+mod blobs;
 mod clock;
 mod dispatch;
 pub mod failpoint;
@@ -50,9 +51,11 @@ mod store;
 mod tools;
 
 pub use batch::BatchOptions;
+pub use blobs::{BLOB_THRESHOLD, BlobOptions};
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
 pub use signal::stop_signal;
+pub use truso_blob::{BlobError, BlobStore};
 pub use truso_state::{StateError, StateStore, StoreKind};
 
 use truso_core::ReplayError;
@@ -109,6 +112,20 @@ pub enum RuntimeError {
         agent_type: String,
         /// The fenced partition.
         partition: i32,
+    },
+    /// A journal payload could not be stored in or fetched from the blob
+    /// store (decision 038). Before a commit, nothing was committed; on
+    /// recovery, the partition is not opened. A journal record that holds a
+    /// blob reference when no blob store is configured is reported with
+    /// [`BlobError::Config`].
+    #[error("blob of agent {agent_id} record {seq}: {source}")]
+    Blob {
+        /// Id of the agent the record belongs to.
+        agent_id: String,
+        /// The record's seq.
+        seq: u64,
+        /// What went wrong.
+        source: BlobError,
     },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]
