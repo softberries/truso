@@ -15,9 +15,12 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-crypt = { version = "0.0.0", path = "../truso-crypt" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
 truso-storage = { path = "../truso-storage", features = ["conformance"] }
 truso-testkit = { path = "../truso-testkit" }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "tracing-log"] }

@@ -2,7 +2,7 @@
 //!
 //! How Kafka meets the contracts:
 //!
-//! - An agent type is six co-partitioned topics ([`crate::TopicSet`]) and
+//! - An agent type is seven co-partitioned topics ([`crate::TopicSet`]) and
 //!   shares the cluster topic [`crate::CLUSTER_TOPIC`] with every other.
 //! - A unit of work is a Kafka transaction of a producer with
 //!   `transactional.id = truso.<name>.<partition>`; opening a partition
@@ -54,20 +54,27 @@
 //!   answering, so a `read_committed` reader may for a moment after `commit`
 //!   returns not see what it wrote. Not observed on a single broker (0 of
 //!   300 immediate reads); the stable committed offsets are waited for.
+//! - Agent keys are records of the compacted keys topic, written in the
+//!   partition's transaction ([`crate::KafkaKeys`] reads them). Kafka
+//!   cannot rewrite a record, so [`PartitionWriter::erase_commands`] does
+//!   nothing: an erased agent's commands stay readable until the commands
+//!   topic's retention removes them.
 
 use std::sync::Arc;
 
 use tokio::sync::OnceCell;
 use truso_core::{Envelope, OutputRecord};
+use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter, Storage,
-    StorageError, check_agent_type,
+    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter,
+    Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
 use crate::config::KafkaConfig;
 use crate::consumer::CommandConsumer;
+use crate::keys::KafkaKeys;
 use crate::outputs::OutputTail;
 use crate::producer::CommandProducer;
 use crate::reader::JournalReader;
@@ -178,6 +185,10 @@ impl Storage for KafkaStorage {
     fn max_record_bytes(&self) -> usize {
         self.cfg.max_record_bytes()
     }
+
+    fn keys(&self) -> Arc<dyn KeyRead> {
+        Arc::new(KafkaKeys::new(self.cfg.clone()))
+    }
 }
 
 /// A member of the agent type's consumer group.
@@ -236,6 +247,21 @@ impl PartitionWriter for KafkaPartitionWriter {
 
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
         self.writer.append_dead(rec)
+    }
+
+    fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+        self.writer.put_key(agent_id, key)
+    }
+
+    fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+        self.writer.delete_key(agent_id)
+    }
+
+    /// Does nothing and returns `Ok`: Kafka cannot rewrite a record. The
+    /// agent's commands stay as they are until the commands topic's
+    /// retention removes them.
+    fn erase_commands(&self, _agent_id: &str) -> Result<(), StorageError> {
+        Ok(())
     }
 
     fn commit(&self, next_offset: i64) -> BoxFuture<'_, Result<CommitInfo, StorageError>> {

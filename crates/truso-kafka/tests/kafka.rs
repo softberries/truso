@@ -2,6 +2,7 @@
 //! configuration, record layout, transaction latency and client limits.
 //! The backend-independent contract is tested by `tests/conformance.rs`.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rdkafka::ClientConfig;
@@ -11,13 +12,14 @@ use rdkafka::admin::{
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use rdkafka::{Offset, TopicPartitionList};
+use rdkafka::{Message, Offset, TopicPartitionList};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use truso_core::{Envelope, Kind, OutputRecord};
+use truso_crypt::AgentKey;
 use truso_kafka::{
-    CLUSTER_TOPIC, CommandConsumer, CommandProducer, JournalReader, KafkaConfig, KafkaStorage,
-    OutputTail, TopicSet, TxnWriter, ensure_topics,
+    CLUSTER_TOPIC, CommandConsumer, CommandProducer, JournalReader, KEYS_CONFIG, KafkaConfig,
+    KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
 use truso_storage::{CommandRecord, ConsumerEvent, Storage, StorageError, partition_for};
 use truso_testkit::KafkaFixture;
@@ -104,7 +106,7 @@ async fn group_of(cfg: &KafkaConfig, name: &str) -> CommandConsumer {
 }
 
 #[tokio::test]
-async fn ensure_topics_creates_six_co_partitioned_topics() {
+async fn ensure_topics_creates_seven_co_partitioned_topics() {
     let k = kafka().await;
     let (cfg, name) = (k.config(), k.unique_name("create"));
     let topics = ensure_topics(&cfg, &name, 4).await.unwrap();
@@ -115,6 +117,7 @@ async fn ensure_topics_creates_six_co_partitioned_topics() {
     assert_eq!(topics.outputs, format!("truso.{name}.outputs"));
     assert_eq!(topics.timers, format!("truso.{name}.timers"));
     assert_eq!(topics.dead, format!("truso.{name}.dead"));
+    assert_eq!(topics.keys, format!("truso.{name}.keys"));
     assert_eq!(topics, expected);
 
     let admin = admin(&cfg);
@@ -125,6 +128,7 @@ async fn ensure_topics_creates_six_co_partitioned_topics() {
         &topics.outputs,
         &topics.timers,
         &topics.dead,
+        &topics.keys,
     ];
     let metadata = admin
         .inner()
@@ -165,6 +169,7 @@ async fn ensure_topics_creates_six_co_partitioned_topics() {
     assert_eq!(value(5, "cleanup.policy"), "delete");
     assert_eq!(value(5, "retention.ms"), "-1");
     assert_eq!(value(5, "retention.bytes"), "-1");
+    assert_eq!(value(6, "cleanup.policy"), "compact");
 }
 
 /// The conformance case `ensure_with_another_partition_count_is_an_error`
@@ -736,4 +741,289 @@ async fn source_that_stops_calling_next_loses_its_partitions() {
         "reassigned before the member could be judged gone"
     );
     drop(first);
+}
+
+/// Value of each configuration key of `topic`, and whether it is set on the
+/// topic itself rather than inherited.
+async fn topic_config(cfg: &KafkaConfig, topic: &str) -> Vec<(String, String, bool)> {
+    let described = admin(cfg)
+        .describe_configs(&[ResourceSpecifier::Topic(topic)], &AdminOptions::new())
+        .await
+        .unwrap();
+    let resource = described[0].as_ref().unwrap();
+    resource
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.name.clone(),
+                e.value.clone().unwrap_or_default(),
+                e.source == ConfigSource::DynamicTopic,
+            )
+        })
+        .collect()
+}
+
+/// Partition count of `topic`, or `None` if the broker does not know it.
+/// Asks for every topic's metadata: a request naming the topic would let
+/// the broker create it.
+fn partitions_of(cfg: &KafkaConfig, topic: &str) -> Option<usize> {
+    let md = admin(cfg)
+        .inner()
+        .fetch_metadata(None, Duration::from_secs(10))
+        .unwrap();
+    md.topics()
+        .iter()
+        .find(|t| t.name() == topic && t.error().is_none())
+        .map(|t| t.partitions().len())
+}
+
+#[tokio::test]
+async fn keys_topic_is_created_compacted_with_the_types_partition_count() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-topic"));
+    let topics = ensure_topics(&cfg, &name, 3).await.unwrap();
+    assert_eq!(topics.keys, format!("truso.{name}.keys"));
+    assert_eq!(partitions_of(&cfg, &topics.keys), Some(3));
+
+    let config = topic_config(&cfg, &topics.keys).await;
+    assert!(
+        KEYS_CONFIG
+            .iter()
+            .any(|(k, v)| *k == "cleanup.policy" && *v == "compact")
+    );
+    for (key, value) in KEYS_CONFIG {
+        let (_, found, on_topic) = config
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .unwrap_or_else(|| panic!("{key} not described"));
+        assert_eq!(found, value, "{key}");
+        assert!(on_topic, "{key} is not set on the topic itself");
+    }
+}
+
+#[tokio::test]
+async fn ensure_adds_the_keys_topic_to_a_type_created_without_it() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-added"));
+    let topics = TopicSet::new(&name);
+    let forever = [
+        ("cleanup.policy", "delete"),
+        ("retention.ms", "-1"),
+        ("retention.bytes", "-1"),
+    ];
+    let commands = [
+        ("cleanup.policy", "delete"),
+        ("message.timestamp.type", "LogAppendTime"),
+    ];
+    let compact = [("cleanup.policy", "compact")];
+    let delete = [("cleanup.policy", "delete")];
+    let old: [(&str, &[(&str, &str)]); 6] = [
+        (&topics.commands, &commands),
+        (&topics.journal, &forever),
+        (&topics.snapshots, &compact),
+        (&topics.outputs, &delete),
+        (&topics.timers, &compact),
+        (&topics.dead, &forever),
+    ];
+    for (topic, config) in old {
+        create_topic(&cfg, topic, 2, config).await;
+    }
+    assert_eq!(partitions_of(&cfg, &topics.keys), None);
+
+    ensure_topics(&cfg, &name, 2).await.unwrap();
+    assert_eq!(partitions_of(&cfg, &topics.keys), Some(2));
+    let config = topic_config(&cfg, &topics.keys).await;
+    assert!(
+        config
+            .iter()
+            .any(|(k, v, _)| k == "cleanup.policy" && v == "compact"),
+        "{config:?}"
+    );
+}
+
+#[tokio::test]
+async fn ensure_refuses_a_keys_topic_with_another_cleanup_policy() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-delete"));
+    let keys = TopicSet::new(&name).keys;
+    create_topic(&cfg, &keys, 2, &[("cleanup.policy", "delete")]).await;
+    let err = ensure_topics(&cfg, &name, 2).await.unwrap_err();
+    match err {
+        StorageError::LayoutMismatch {
+            object,
+            setting,
+            expected,
+            found,
+        } => {
+            assert_eq!(object, keys);
+            assert_eq!(setting, "cleanup.policy");
+            assert_eq!((expected.as_str(), found.as_str()), ("compact", "delete"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Payloads of every record of `topic` partition `partition`, aborted ones
+/// included (`read_uncommitted`), from the first to the end.
+fn raw_payloads(cfg: &KafkaConfig, topic: &str, partition: i32) -> Vec<Vec<u8>> {
+    let c: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &cfg.bootstrap_servers)
+        .set("group.id", "keys-tests-raw")
+        .set("isolation.level", "read_uncommitted")
+        .set("enable.partition.eof", "true")
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, partition, Offset::Beginning)
+        .unwrap();
+    c.assign(&tpl).unwrap();
+    let mut payloads = Vec::new();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        assert!(std::time::Instant::now() < deadline, "raw read of {topic}");
+        match c.poll(Duration::from_millis(500)) {
+            Some(Ok(m)) => payloads.extend(m.payload().map(<[u8]>::to_vec)),
+            Some(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => return payloads,
+            Some(Err(e)) => panic!("raw read of {topic}: {e}"),
+            None => {}
+        }
+    }
+}
+
+/// Whether `haystack` holds `needle` as a contiguous run.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A deleted key's bytes leave the log once the keys topic is compacted.
+/// The topic is created by hand with settings that compact within seconds
+/// (`ensure` verifies only its `cleanup.policy`), and other keys are
+/// written meanwhile so that segments roll.
+///
+/// Kafka only: Redpanda rolls a segment no sooner than its cluster setting
+/// `log_segment_ms_min` (10 minutes by default) whatever the topic's
+/// `segment.ms`, so it cannot compact within the test's 120 s.
+#[tokio::test]
+async fn deleted_key_leaves_the_log_once_compacted() {
+    if std::env::var("TRUSO_TEST_BROKER").is_ok_and(|b| b == "redpanda") {
+        eprintln!("skipped: Redpanda rolls segments no sooner than log_segment_ms_min (10 min)");
+        return;
+    }
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-compacted"));
+    let keys_topic = TopicSet::new(&name).keys;
+    create_topic(
+        &cfg,
+        &keys_topic,
+        1,
+        &[
+            ("cleanup.policy", "compact"),
+            ("segment.ms", "1000"),
+            ("max.compaction.lag.ms", "1000"),
+            ("min.cleanable.dirty.ratio", "0.01"),
+            ("delete.retention.ms", "1000"),
+        ],
+    )
+    .await;
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+
+    let gone = AgentKey::generate().unwrap();
+    w.begin().unwrap();
+    w.put_key("gone", &gone).unwrap();
+    w.commit(0, &group).await.unwrap();
+    assert!(
+        raw_payloads(&cfg, &keys_topic, 0)
+            .iter()
+            .any(|p| holds(p, gone.expose())),
+        "the put key is not in the log"
+    );
+    w.begin().unwrap();
+    w.delete_key("gone").unwrap();
+    w.commit(0, &group).await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    for n in 0.. {
+        w.begin().unwrap();
+        w.put_key(&format!("filler-{n}"), &AgentKey::generate().unwrap())
+            .unwrap();
+        w.commit(0, &group).await.unwrap();
+        let payloads = raw_payloads(&cfg, &keys_topic, 0);
+        if !payloads.iter().any(|p| holds(p, gone.expose())) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the deleted key is still in the log after 120 s"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Lines written to the global tracing subscriber, `log` records (the
+/// client's) included.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writing and committing a key, with the client's debug logging on and
+/// every event down to DEBUG captured, logs neither the key bytes (as hex
+/// or as a byte list) nor the record value.
+///
+/// Installs the binary's global subscriber; no other test here does.
+#[tokio::test]
+async fn key_record_value_is_not_logged_at_debug() {
+    let captured = Captured::default();
+    let sink = captured.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .try_init()
+        .expect("install the global subscriber");
+
+    let k = kafka().await;
+    let (mut cfg, name) = (k.config(), k.unique_name("keys-logged"));
+    cfg.overrides
+        .push(("debug".into(), "msg,protocol,eos,topic,broker".into()));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let key = AgentKey::generate().unwrap();
+    w.begin().unwrap();
+    w.put_key("logged", &key).unwrap();
+    w.commit(0, &group).await.unwrap();
+    drop(w);
+    drop(group);
+
+    let text = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    assert!(
+        text.contains("DEBUG"),
+        "nothing captured at DEBUG: the test would prove nothing"
+    );
+    let hex: String = key.expose().iter().map(|b| format!("{b:02x}")).collect();
+    let list = format!("{:?}", key.expose());
+    let list = list.trim_start_matches('[').trim_end_matches(']');
+    assert!(!text.contains(&hex), "key bytes as hex in the log");
+    assert!(
+        !text.contains(&hex.to_uppercase()),
+        "key bytes as hex in the log"
+    );
+    assert!(!text.contains(list), "key bytes as a list in the log");
 }

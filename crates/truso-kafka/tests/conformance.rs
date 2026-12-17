@@ -22,3 +22,4 @@ async fn kafka_storage() -> (StorageFactory, String) {
 }
 
 truso_storage::conformance_tests!(kafka_storage());
+truso_storage::key_conformance_tests!(kafka_storage(), erases_commands = false);

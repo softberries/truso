@@ -17,7 +17,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `ensure_topics` waits for newly created topics to appear in metadata.
 const CREATE_PROPAGATION: Duration = Duration::from_secs(10);
 
-/// The six co-partitioned topics of one agent type.
+/// The seven co-partitioned topics of one agent type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopicSet {
     /// `truso.<name>.commands`: inputs, keyed by agent id.
@@ -32,6 +32,8 @@ pub struct TopicSet {
     pub timers: String,
     /// `truso.<name>.dead`: commands records that cannot be processed, kept forever.
     pub dead: String,
+    /// `truso.<name>.keys`: compacted agent keys, keyed by agent id.
+    pub keys: String,
 }
 
 impl TopicSet {
@@ -45,6 +47,7 @@ impl TopicSet {
             outputs: t("outputs"),
             timers: t("timers"),
             dead: t("dead"),
+            keys: t("keys"),
         }
     }
 
@@ -57,6 +60,7 @@ impl TopicSet {
             (&self.outputs, OUTPUTS_CONFIG),
             (&self.timers, COMPACTED_CONFIG),
             (&self.dead, DEAD_CONFIG),
+            (&self.keys, KEYS_CONFIG),
         ]
     }
 }
@@ -88,12 +92,41 @@ const DEAD_CONFIG: &[(&str, &str)] = &[
     ("retention.ms", "-1"),
     ("retention.bytes", "-1"),
 ];
+/// Configuration of the keys topic `truso.<name>.keys`, which
+/// [`ensure_topics`] creates it with.
+///
+/// Compacted, so it keeps the last record of each agent, and tuned so that a
+/// deleted key's bytes leave the log soon after the delete's commit (Apache
+/// Kafka topic configuration reference, 4.4):
+///
+/// - `segment.ms` 1 h: the active segment, which is never compacted, is
+///   rolled once it is an hour old. The broker rolls a segment only when a
+///   record is appended to the partition: the bytes of a key deleted by the
+///   last key write of a partition stay until another key write reaches
+///   that partition an hour or more later; from then, they are gone at the
+///   cleaner's next pass.
+/// - `max.compaction.lag.ms` 12 h: a record is eligible for compaction no
+///   later than 12 h after it was written, whatever the dirty ratio.
+/// - `min.cleanable.dirty.ratio` 0.01: a partition is cleaned as soon as
+///   1% of it is superseded, so in practice at the next cleaner pass.
+/// - `delete.retention.ms` 24 h: how long a delete's tombstone is kept
+///   after the compaction that removed the key's record; the tombstone
+///   holds no key bytes.
+///
+/// Only `cleanup.policy` is verified on an existing topic.
+pub const KEYS_CONFIG: &[(&str, &str)] = &[
+    ("cleanup.policy", "compact"),
+    ("max.compaction.lag.ms", "43200000"),
+    ("segment.ms", "3600000"),
+    ("min.cleanable.dirty.ratio", "0.01"),
+    ("delete.retention.ms", "86400000"),
+];
 /// Configuration keys compared on every existing topic.
 const VERIFIED_KEYS: &[&str] = &["cleanup.policy"];
 /// Configuration keys compared on an existing journal topic, besides [`VERIFIED_KEYS`].
 const VERIFIED_JOURNAL_KEYS: &[&str] = &["retention.ms", "retention.bytes"];
 
-/// Creates the agent type's six topics with `partitions` partitions each, or
+/// Creates the agent type's seven topics with `partitions` partitions each, or
 /// accepts those that exist if they are set up as they would be created.
 ///
 /// Fails with [`StorageError::LayoutMismatch`] if any topic has a different

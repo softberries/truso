@@ -1,4 +1,5 @@
-//! The transactional writer: journal, outputs and command offset in one Kafka transaction.
+//! The transactional writer: journal, outputs, dead letters, keys and command
+//! offset in one Kafka transaction.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,6 +9,7 @@ use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::{Offset, TopicPartitionList};
 use truso_core::{Envelope, OutputRecord};
+use truso_crypt::AgentKey;
 use truso_storage::headers::{
     CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
     DEAD_TRUNCATED as HEADER_DEAD_TRUNCATED, SEQ as HEADER_SEQ,
@@ -18,6 +20,7 @@ use crate::config::KafkaConfig;
 use crate::consumer::CommandConsumer;
 use crate::dead::dead_source;
 use crate::error::{blocking, kafka};
+use crate::keys::key_record;
 use crate::topics::TopicSet;
 
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
@@ -211,6 +214,45 @@ impl TxnWriter {
             .payload(&rec.payload)
             .headers(headers);
         record.key = rec.key.as_deref();
+        let delivery = self
+            .producer
+            .send_result(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
+    }
+
+    /// Adds a key record storing `key` as the key of `agent_id` to the open
+    /// transaction, on this writer's partition of `truso.<name>.keys`
+    /// (record layout in [`crate::KafkaKeys`]). A later record of the agent, in
+    /// this transaction or a later one, replaces it.
+    pub fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+        let value = key_record(key);
+        let record = FutureRecord::to(&self.topics.keys)
+            .partition(self.partition)
+            .key(agent_id)
+            .payload(&value);
+        let delivery = self
+            .producer
+            .send_result(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
+    }
+
+    /// Adds a tombstone of `agent_id` (a key record with no value) to the
+    /// open transaction, on this writer's partition of `truso.<name>.keys`:
+    /// once committed, the agent has no key.
+    pub fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+        let record = FutureRecord::<str, [u8]>::to(&self.topics.keys)
+            .partition(self.partition)
+            .key(agent_id);
         let delivery = self
             .producer
             .send_result(record)

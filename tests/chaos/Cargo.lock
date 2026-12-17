@@ -4002,6 +4002,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "truso-core",
+ "truso-crypt",
  "truso-storage",
 ]
 

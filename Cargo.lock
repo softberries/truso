@@ -4455,7 +4455,10 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "truso-core",
+ "truso-crypt",
  "truso-storage",
  "truso-testkit",
 ]
