@@ -17,14 +17,17 @@
 //! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
 //! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased" }` |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
+//! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none |
 //!
 //! `m/applied` and `m/last` are always written in the same batch.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use truso_core::{Agent, AgentCell, AgentId, CallId, Envelope, PendingCall, apply_journal};
+use truso_core::{
+    Agent, AgentCell, AgentId, CallId, Envelope, PendingCall, apply_journal, skip_journal,
+};
 use truso_state::{StateError, StateStore, WriteOp};
 use truso_storage::StorageError;
 
@@ -33,13 +36,14 @@ use crate::RuntimeError;
 /// Version of this key layout and its value encodings. Format 2 stores
 /// pending calls as [`PendingCall`] and adds the unknown calls; format 3
 /// stores a pending LLM call's request in its message-based shape; format 4
-/// adds whether the agent was erased.
+/// adds whether the agent was erased and the key ids (`k/`).
 const FORMAT: u32 = 4;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
 const KEY_LAST: &[u8] = b"m/last";
 const CELL_PREFIX: &str = "c/";
+const KEY_ID_PREFIX: &str = "k/";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
 
@@ -123,6 +127,11 @@ fn cell_key(agent_id: &str) -> Vec<u8> {
     format!("{CELL_PREFIX}{agent_id}").into_bytes()
 }
 
+/// The key of an agent's key id.
+fn key_id_key(agent_id: &str) -> Vec<u8> {
+    format!("{KEY_ID_PREFIX}{agent_id}").into_bytes()
+}
+
 /// The index key of journal record `seq` of an agent.
 fn index_key(agent_id: &str, seq: u64) -> Vec<u8> {
     format!("i/{agent_id}/{seq:020}").into_bytes()
@@ -149,6 +158,9 @@ fn applied_ops(last: &LastApplied) -> [WriteOp; 2] {
 pub(crate) struct Restored<A: Agent> {
     /// The cells the store holds, as of `from`.
     pub cells: HashMap<AgentId, AgentCell<A>>,
+    /// The key id the store holds for each agent with encrypted records,
+    /// as of `from`.
+    pub key_ids: HashMap<AgentId, String>,
     /// The journal offset to fold from.
     pub from: i64,
     /// The last journal record the cells hold, to be checked against the
@@ -165,6 +177,9 @@ impl<A: Agent> Restored<A> {
         self.last.as_ref().map_or(self.from, |l| l.offset)
     }
 }
+
+/// The cells and key ids a store holds.
+type Loaded<A> = (HashMap<AgentId, AgentCell<A>>, HashMap<AgentId, String>);
 
 /// What the store's metadata says about it.
 enum Verdict {
@@ -238,15 +253,17 @@ impl PartitionStore {
                 self.write_meta()?;
                 return Ok(Restored {
                     cells: HashMap::new(),
+                    key_ids: HashMap::new(),
                     from: 0,
                     last: None,
                     wiped: None,
                 });
             }
             Verdict::Trusted { applied, last } => match self.load_cells::<A>()? {
-                Ok(cells) => {
+                Ok((cells, key_ids)) => {
                     return Ok(Restored {
                         cells,
+                        key_ids,
                         from: applied,
                         last,
                         wiped: None,
@@ -290,6 +307,7 @@ impl PartitionStore {
         self.write_meta()?;
         Ok(Restored {
             cells: HashMap::new(),
+            key_ids: HashMap::new(),
             from: 0,
             last: None,
             wiped: Some(reason),
@@ -352,10 +370,8 @@ impl PartitionStore {
         Ok(Verdict::Trusted { applied, last })
     }
 
-    /// The stored cells, or why one of them does not decode.
-    fn load_cells<A: Agent>(
-        &self,
-    ) -> Result<Result<HashMap<AgentId, AgentCell<A>>, String>, RuntimeError> {
+    /// The stored cells and key ids, or why one of them does not decode.
+    fn load_cells<A: Agent>(&self) -> Result<Result<Loaded<A>, String>, RuntimeError> {
         let mut cells = HashMap::new();
         for (key, value) in self.scan_prefix(CELL_PREFIX.as_bytes())? {
             let decoded = std::str::from_utf8(&key[CELL_PREFIX.len()..])
@@ -369,7 +385,15 @@ impl PartitionStore {
                 Err(e) => return Ok(Err(format!("cell {key:?} does not decode: {e}"))),
             };
         }
-        Ok(Ok(cells))
+        let mut key_ids = HashMap::new();
+        for (key, value) in self.scan_prefix(KEY_ID_PREFIX.as_bytes())? {
+            let id = std::str::from_utf8(&key[KEY_ID_PREFIX.len()..]);
+            match (id, String::from_utf8(value)) {
+                (Ok(id), Ok(key_id)) => key_ids.insert(AgentId::from(id), key_id),
+                _ => return Ok(Err(format!("key id {key:?} does not decode"))),
+            };
+        }
+        Ok(Ok((cells, key_ids)))
     }
 
     /// Writes this store's format and identity, with nothing applied.
@@ -386,23 +410,33 @@ impl PartitionStore {
     /// Folds `records`, the journal from [`Restored::from`] to its end, into
     /// `cells`, and writes the result back in batches of at most
     /// [`CATCH_UP_BATCH`] records.
+    ///
+    /// The records of the agents in `opaque` are folded without their
+    /// payloads ([`skip_journal`]): their key is missing. The key id in
+    /// `key_ids` of each agent a batch folds is written with its cell.
     pub fn catch_up<A: Agent>(
         &mut self,
         cells: &mut HashMap<AgentId, AgentCell<A>>,
         records: &[(i64, Envelope)],
+        opaque: &HashSet<AgentId>,
+        key_ids: &HashMap<AgentId, String>,
     ) -> Result<(), RuntimeError> {
         for chunk in records.chunks(CATCH_UP_BATCH) {
             let mut touched = BTreeSet::new();
             let mut index = Vec::with_capacity(chunk.len() + 2);
             for (offset, env) in chunk {
                 let agent_id = AgentId::from(env.agent_id.as_str());
-                apply_journal(cells.entry(agent_id.clone()).or_default(), env).map_err(
-                    |source| RuntimeError::Replay {
-                        agent_type: self.identity.agent_type.clone(),
-                        partition: self.identity.partition,
-                        source,
-                    },
-                )?;
+                let cell = cells.entry(agent_id.clone()).or_default();
+                let folded = if opaque.contains(&agent_id) {
+                    skip_journal(cell, env)
+                } else {
+                    apply_journal(cell, env)
+                };
+                folded.map_err(|source| RuntimeError::Replay {
+                    agent_type: self.identity.agent_type.clone(),
+                    partition: self.identity.partition,
+                    source,
+                })?;
                 index.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
                 touched.insert(agent_id);
             }
@@ -413,6 +447,9 @@ impl PartitionStore {
                     agent_id,
                     &cells[agent_id],
                 )?);
+                if let Some(key_id) = key_ids.get(agent_id) {
+                    batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
+                }
             }
             batch.extend(index);
             if let Some((offset, env)) = chunk.last() {
@@ -441,13 +478,16 @@ fn cell_op<A: Agent>(
 /// The writes that record a committed transaction of agent type
 /// `agent_type` in its partition's store: the cell of each agent in `cells`
 /// (as of the commit), the index entries of the transaction's `journal`
-/// records, in append order, written at `offsets`, and the last of them as
-/// the last record applied. Empty if the transaction has no journal records.
+/// records, in append order, written at `offsets`, the last of them as
+/// the last record applied, and the key id of each agent in `new_keys`, the
+/// keys the transaction stored. Empty if the transaction has no journal
+/// records.
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
     cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
     journal: &[&Envelope],
     offsets: &[i64],
+    new_keys: &[(&AgentId, &str)],
 ) -> Result<Vec<WriteOp>, RuntimeError> {
     if journal.len() != offsets.len() {
         return Err(RuntimeError::Storage(StorageError::Fatal(format!(
@@ -462,6 +502,9 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     let mut batch = Vec::with_capacity(journal.len() + 8);
     for (agent_id, cell) in cells {
         batch.push(cell_op(agent_type, agent_id, cell)?);
+    }
+    for (agent_id, key_id) in new_keys {
+        batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
     }
     for (env, offset) in journal.iter().zip(offsets) {
         batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
@@ -500,6 +543,7 @@ impl BlockingStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     use counter::Counter;
@@ -653,7 +697,7 @@ mod tests {
             self.next_offset += 1;
             if persist {
                 let journal: Vec<&Envelope> = out.journal.iter().collect();
-                let ops = commit_ops::<A>("t", [(&agent_id, &working)], &journal, &offsets);
+                let ops = commit_ops::<A>("t", [(&agent_id, &working)], &journal, &offsets, &[]);
                 self.store.write(ops.unwrap()).unwrap();
             }
             self.cells.insert(agent_id, working);
@@ -678,7 +722,10 @@ mod tests {
                 }
             };
             let mut cells = restored.cells;
-            self.store.catch_up(&mut cells, &records[held..]).unwrap();
+            let none = (HashSet::new(), HashMap::new());
+            self.store
+                .catch_up(&mut cells, &records[held..], &none.0, &none.1)
+                .unwrap();
             self.cells = cells;
             (records.len() - held, restored.wiped.is_some())
         }
@@ -773,7 +820,7 @@ mod tests {
         let refs: Vec<&Envelope> = journal.iter().collect();
         let offsets: Vec<i64> = (10..10 + journal.len() as i64).collect();
         let touched = [(&a, &cells[&a]), (&b, &cells[&b])];
-        let ops = commit_ops::<Counter>("t", touched, &refs, &offsets).unwrap();
+        let ops = commit_ops::<Counter>("t", touched, &refs, &offsets, &[]).unwrap();
 
         let keys: Vec<&[u8]> = ops.iter().map(|op| op.key()).collect();
         let cell_keys: Vec<&[u8]> = keys
@@ -808,7 +855,7 @@ mod tests {
 
     #[test]
     fn commit_without_journal_records_writes_nothing() {
-        let ops = commit_ops::<Counter>("t", [], &[], &[]).unwrap();
+        let ops = commit_ops::<Counter>("t", [], &[], &[], &[]).unwrap();
         assert!(ops.is_empty());
     }
 
@@ -818,7 +865,7 @@ mod tests {
         let out = step(&agent_id, &AgentCell::<Counter>::default(), add(1));
         let refs: Vec<&Envelope> = out.journal.iter().collect();
         let cell = AgentCell::<Counter>::default();
-        let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7]).unwrap_err();
+        let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7], &[]).unwrap_err();
         assert!(
             matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
             "{err:?}"
@@ -841,6 +888,109 @@ mod tests {
             .unwrap();
         assert_ne!(ran_on, caller, "store I/O ran on the async thread");
         assert_eq!(disk.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn key_ids_are_stored_with_the_cell_and_restored() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), true);
+        let a = AgentId::from("a");
+        let journal: Vec<&Envelope> = sim.journal.iter().map(|(_, e)| e).collect();
+        let offsets: Vec<i64> = sim.journal.iter().map(|(o, _)| *o).collect();
+        let cell = &sim.cells[&a];
+        let ops = commit_ops::<Counter>(
+            "t",
+            [(&a, cell)],
+            &journal,
+            &offsets,
+            &[(&a, "0123456789abcdef")],
+        )
+        .unwrap();
+        let cell_at = ops.iter().position(|op| op.key() == b"c/a").unwrap();
+        let key_at = ops.iter().position(|op| op.key() == b"k/a").unwrap();
+        assert!(key_at > cell_at, "the key id is written with the cell");
+        sim.store.write(ops).unwrap();
+
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(
+            restored.key_ids,
+            HashMap::from([(a.clone(), "0123456789abcdef".to_owned())])
+        );
+
+        // Catch-up records the key ids it is given with the cells it writes.
+        sim.step("b", add(2), false);
+        let (offset, env) = sim.journal.last().unwrap().clone();
+        let mut restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let b = AgentId::from("b");
+        let key_ids = HashMap::from([(b.clone(), "fedcba9876543210".to_owned())]);
+        let records: Vec<(i64, Envelope)> = sim
+            .journal
+            .iter()
+            .filter(|(_, e)| e.agent_id == "b")
+            .cloned()
+            .collect();
+        assert_eq!(records.last().unwrap(), &(offset, env));
+        sim.store
+            .catch_up(&mut restored.cells, &records, &HashSet::new(), &key_ids)
+            .unwrap();
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert_eq!(restored.key_ids.len(), 2);
+        assert_eq!(restored.key_ids[&b], "fedcba9876543210");
+
+        // A wipe drops them with the cells.
+        sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert!(restored.wiped.is_some());
+        assert!(restored.key_ids.is_empty());
+    }
+
+    #[test]
+    fn catch_up_folds_opaque_agents_without_their_payloads() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), false);
+        sim.step("b", add(2), false);
+        sim.step("a", add(3), false);
+        // Agent a's records are unreadable, as ciphertext without its key is.
+        let records: Vec<(i64, Envelope)> = sim
+            .journal
+            .iter()
+            .cloned()
+            .map(|(o, mut env)| {
+                if env.agent_id == "a" {
+                    env.payload = b"\x00not json".to_vec();
+                }
+                (o, env)
+            })
+            .collect();
+        let (a, b) = (AgentId::from("a"), AgentId::from("b"));
+        let mut cells: HashMap<AgentId, AgentCell<Counter>> = HashMap::new();
+        // Folded as readable, a's records fail.
+        let err = sim
+            .store
+            .catch_up(
+                &mut cells.clone(),
+                &records,
+                &HashSet::new(),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Replay { .. }), "{err:?}");
+
+        let opaque = HashSet::from([a.clone()]);
+        let key_ids = HashMap::from([(a.clone(), "0123456789abcdef".to_owned())]);
+        sim.store
+            .catch_up(&mut cells, &records, &opaque, &key_ids)
+            .unwrap();
+        let a_records = records.iter().filter(|(_, e)| e.agent_id == "a").count();
+        assert_eq!(cells[&a].next_seq, a_records as u64 + 1);
+        assert_eq!(cells[&a].state.value, 0, "a's events were not applied");
+        assert_eq!(cells[&b].state.value, 2);
+        assert_eq!(cells[&b], sim.cells[&b]);
+        assert_eq!(sim.index(), sim.expected_index());
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert_eq!(restored.cells, cells);
+        assert_eq!(restored.key_ids, key_ids);
     }
 
     #[test]

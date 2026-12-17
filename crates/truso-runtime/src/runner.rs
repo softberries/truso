@@ -13,6 +13,7 @@ use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, EffectRequest, Envelope, Incoming,
     IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
 };
+use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_storage::{
     CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
@@ -23,6 +24,7 @@ use crate::RuntimeError;
 use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
 use crate::blobs::{self, BlobOptions};
 use crate::clock::Clock;
+use crate::crypt;
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
@@ -70,6 +72,9 @@ pub(crate) struct RunnerConfig {
     pub blobs: Option<Arc<dyn BlobStore>>,
     /// The threshold of the blob store.
     pub blob_options: BlobOptions,
+    /// Whether the journal payloads and reasons the agent type writes are
+    /// encrypted with a key per agent.
+    pub encrypted: bool,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -86,6 +91,9 @@ pub(crate) trait TxnWrite: Send + Sync {
 
     /// Adds a dead-lettered commands record to the open transaction.
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
+
+    /// Stores `key` as the key of `agent_id` in the open transaction.
+    fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError>;
 
     /// Commits the open transaction together with the command position
     /// `next_offset`. Returns the offsets of the transaction's journal records.
@@ -119,6 +127,10 @@ impl TxnWrite for Writer {
 
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
         self.0.append_dead(rec)
+    }
+
+    fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+        self.0.put_key(agent_id, key)
     }
 
     fn commit(
@@ -441,6 +453,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// the full payloads. A blob store failure stops the runner with nothing
     /// committed.
     ///
+    /// For an encrypted agent type, every step's journal records are
+    /// encrypted with its agent's key after the fold and before the blob
+    /// offload ([`crypt::encrypt_records`]); the live state and the store
+    /// write use the plaintext the fold saw. An agent without a key gets a
+    /// new one, stored by the transaction before its records
+    /// ([`Item::Step::new_key`]) and held by the partition once it commits.
+    /// A type that is not encrypted writes plaintext, also for an agent that
+    /// has a key; the key is kept for reading.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
     /// holds a record over the size limit, or before beginning it if a
     /// payload is over the blob store's limit; nothing changed then.
@@ -506,7 +527,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 Ok(Ok((out, cell, took))) => {
                     observe_step(cfg, &agent_id, took);
                     working.insert(agent_id.clone(), cell);
-                    items.push(Item::Step { agent_id, out });
+                    items.push(Item::Step {
+                        agent_id,
+                        out,
+                        new_key: None,
+                    });
                 }
                 Ok(Err(source)) => {
                     return Err(RuntimeError::Replay {
@@ -526,6 +551,39 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             Ok(one) => Vec::from(one),
             Err(items) => items,
         };
+
+        // The cells above were folded from plaintext; only the records to
+        // append are encrypted. An aborted transaction leaves `part.keys`
+        // unchanged, and its retries reuse these items, so the same key.
+        let mut new_keys: HashMap<AgentId, AgentKey> = HashMap::new();
+        if cfg.encrypted {
+            for item in &mut items {
+                let Item::Step {
+                    agent_id,
+                    out,
+                    new_key,
+                } = item
+                else {
+                    continue;
+                };
+                if out.journal.is_empty() {
+                    continue;
+                }
+                let held = part.keys.get(agent_id.as_str()).or(new_keys.get(agent_id));
+                let key = match held {
+                    Some(key) => key.clone(),
+                    None => {
+                        let key = AgentKey::generate().map_err(|e| {
+                            RuntimeError::Runner(format!("key of agent {agent_id}: {e}"))
+                        })?;
+                        new_keys.insert(agent_id.clone(), key.clone());
+                        *new_key = Some(key.clone());
+                        key
+                    }
+                };
+                crypt::encrypt_records(&key, &mut out.journal)?;
+            }
+        }
 
         // The cells above were folded from the full payloads; only the
         // records to append carry references (decision 038). The blobs are
@@ -572,6 +630,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 log_dead_lettered(cfg, commands_store, rec);
             }
         }
+        // `commit_ops` reads only the agent id and seq of each record,
+        // which encryption and offload leave as they are.
         let journal: Vec<&Envelope> = items
             .iter()
             .filter_map(|item| match item {
@@ -580,13 +640,28 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             })
             .flatten()
             .collect();
-        let ops = commit_ops::<A>(&cfg.name, &working, &journal, &info.journal_offsets)?;
+        let key_ids: Vec<(&AgentId, &str)> = new_keys
+            .iter()
+            .map(|(agent_id, key)| (agent_id, key.id()))
+            .collect();
+        let ops = commit_ops::<A>(
+            &cfg.name,
+            &working,
+            &journal,
+            &info.journal_offsets,
+            &key_ids,
+        )?;
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
         }
         part.cells.extend(working);
+        part.keys.extend(
+            new_keys
+                .into_iter()
+                .map(|(agent_id, key)| (agent_id.as_str().to_owned(), key)),
+        );
         for item in items {
-            if let Item::Step { agent_id, out } = item {
+            if let Item::Step { agent_id, out, .. } = item {
                 for effect in out.effects {
                     let origin = Origin::Committed { at: ordered_at };
                     self.hand_off(&agent_id, p, effect, origin);
@@ -814,6 +889,9 @@ enum Item {
         agent_id: AgentId,
         /// The step.
         out: StepOutput,
+        /// The agent's key, new in this transaction: stored before the
+        /// step's records.
+        new_key: Option<AgentKey>,
     },
     /// A dead-lettered record.
     Dead(DeadRecord),
@@ -928,7 +1006,14 @@ async fn transaction<W: TxnWrite>(
     writer.begin()?;
     for item in items {
         match item {
-            Item::Step { agent_id, out } => {
+            Item::Step {
+                agent_id,
+                out,
+                new_key,
+            } => {
+                if let Some(key) = new_key {
+                    writer.put_key(agent_id.as_str(), key)?;
+                }
                 for env in &out.journal {
                     writer.append_journal(env)?;
                 }
@@ -1077,6 +1162,11 @@ mod tests {
         next_journal_offset: i64,
         /// Every journal record added, as added.
         journal: Vec<Envelope>,
+        /// Every key put, as `(agent id, key id)`, as put.
+        keys_put: Vec<(String, String)>,
+        /// Key puts and journal appends in call order: `put_key <agent>`
+        /// and `journal <agent> <seq>`.
+        order: Vec<String>,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -1126,6 +1216,16 @@ mod tests {
             log.appended += 1;
             log.txn_journal += 1;
             log.journal.push(env.clone());
+            log.order
+                .push(format!("journal {} {}", env.agent_id, env.seq));
+            Ok(())
+        }
+
+        fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+            let mut log = self.log.lock().unwrap();
+            log.keys_put
+                .push((agent_id.to_owned(), key.id().to_owned()));
+            log.order.push(format!("put_key {agent_id}"));
             Ok(())
         }
 
@@ -1211,6 +1311,7 @@ mod tests {
             store: Arc::new(|_: &str, _: i32| Ok(Box::new(MemoryStore::default()))),
             blobs: None,
             blob_options: BlobOptions::default(),
+            encrypted: false,
         }
     }
 
@@ -1229,6 +1330,7 @@ mod tests {
                 writer,
                 cells: HashMap::new(),
                 store: BlockingStore::new(PartitionStore::new(store, "t", p, A::SCHEMA_VERSION)),
+                keys: Default::default(),
             },
         );
         (runner, p)
@@ -2216,5 +2318,210 @@ mod tests {
         let calls = probe.calls.load(std::sync::atomic::Ordering::SeqCst);
         let asked = probe.asked.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!((calls, asked), (0, 1), "(calls, status questions)");
+    }
+
+    /// A counter runner of an encrypted type owning the partition of agent
+    /// `a` with `writer` and an empty in-memory store, opened as a takeover
+    /// opens it.
+    async fn encrypted_runner(writer: FakeWriter) -> (Runner<Counter, FakeWriter>, i32) {
+        let (mut runner, p) = fake_runner(writer).await;
+        runner.config.encrypted = true;
+        (runner, p)
+    }
+
+    /// `Add amount` for `agent` at `offset` of commands partition `p`,
+    /// whose payload also holds the text `marker`.
+    fn marked(agent: &str, p: i32, offset: i64, amount: i64) -> CommandRecord {
+        let mut rec = add_to(agent, p, offset, amount);
+        rec.payload = format!(r#"{{"Add":{{"amount":{amount},"note":"marker"}}}}"#).into_bytes();
+        rec
+    }
+
+    fn holds_marker(bytes: &[u8]) -> bool {
+        bytes.windows(6).any(|w| w == b"marker")
+    }
+
+    /// The key ids of the non-empty records of `journal`.
+    fn key_ids(journal: &[Envelope]) -> Vec<String> {
+        journal
+            .iter()
+            .filter(|env| !env.payload.is_empty())
+            .map(|env| {
+                let enc = env.encryption.as_ref().expect("encrypted record");
+                enc.key_id.clone()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn encrypted_type_appends_ciphertext_and_puts_one_key_in_the_first_transaction() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5)])
+            .await
+            .unwrap();
+        let key_id = {
+            let log = log.lock().unwrap();
+            assert_eq!(log.keys_put.len(), 1, "{:?}", log.keys_put);
+            let (agent, key_id) = log.keys_put[0].clone();
+            assert_eq!(agent, "a");
+            let appended: Vec<String> = log
+                .journal
+                .iter()
+                .map(|env| format!("journal a {}", env.seq))
+                .collect();
+            assert!(appended.len() >= 2, "{appended:?}");
+            let mut expected = vec!["put_key a".to_owned()];
+            expected.extend(appended);
+            assert_eq!(
+                log.order, expected,
+                "the key is put before the agent's records"
+            );
+            assert!(!log.journal.is_empty());
+            for env in &log.journal {
+                assert!(!holds_marker(&env.payload), "plaintext appended: {env:?}");
+            }
+            assert!(key_ids(&log.journal).iter().all(|id| *id == key_id));
+            assert_eq!(key_ids(&log.journal).len(), log.journal.len());
+            key_id
+        };
+        assert_eq!(runner.parts[&p].keys["a"].id(), key_id);
+        // The store records the key id with the cell.
+        let end = log_end(&runner, p);
+        let restored = runner.parts[&p]
+            .store
+            .run(move |s| s.restore::<Counter>(0, end))
+            .await
+            .unwrap();
+        assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
+    }
+
+    #[tokio::test]
+    async fn second_command_reuses_the_key() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        for offset in 0..2 {
+            runner
+                .process("t.commands", vec![marked("a", p, offset, 1)])
+                .await
+                .unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [1, 2]);
+        assert_eq!(log.keys_put.len(), 1, "{:?}", log.keys_put);
+        let ids = key_ids(&log.journal);
+        assert_eq!(ids.len(), log.journal.len());
+        assert!(ids.iter().all(|id| *id == log.keys_put[0].1), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn two_commands_of_one_new_agent_in_one_batch_share_one_key() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let batch = vec![marked("a", p, 0, 1), marked("a", p, 1, 2)];
+        runner.process("t.commands", batch).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [2], "one transaction");
+        assert_eq!(log.keys_put.len(), 1, "{:?}", log.keys_put);
+        assert_eq!(log.order[0], "put_key a");
+        let ids = key_ids(&log.journal);
+        assert_eq!(ids.len(), log.journal.len());
+        assert!(ids.iter().all(|id| *id == log.keys_put[0].1), "{ids:?}");
+        drop(log);
+        assert_eq!(value(&runner, p), Some(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_and_retried_transaction_puts_the_same_key() {
+        let writer = FakeWriter::new([Err(StorageError::Abortable("busy".into())), Ok(())]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 1)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.begun, log.aborted), (2, 1));
+        assert_eq!(log.keys_put.len(), 2, "one put per attempt");
+        assert_eq!(log.keys_put[0], log.keys_put[1], "the same key");
+        let keys = &runner.parts[&p].keys;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys["a"].id(), log.keys_put[0].1);
+    }
+
+    #[tokio::test]
+    async fn unencrypted_type_appends_exactly_what_it_did_before() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        let commands = vec![marked("a", p, 0, 1), marked("a", p, 1, 2)];
+        runner
+            .process("t.commands", commands.clone())
+            .await
+            .unwrap();
+
+        // The golden run: the same commands through `step` alone.
+        let id = AgentId::from("a");
+        let mut cell = AgentCell::<Counter>::default();
+        let mut golden = Vec::new();
+        for rec in &commands {
+            let out = step(&id, &cell, incoming("t.commands", rec));
+            for env in &out.journal {
+                apply_journal(&mut cell, env).unwrap();
+            }
+            golden.extend(out.journal);
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.journal, golden);
+        assert!(log.journal.iter().all(|env| env.encryption.is_none()));
+        assert!(holds_marker(&log.journal[0].payload));
+        assert!(log.keys_put.is_empty());
+        assert!(runner.parts[&p].keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flag_off_with_an_existing_key_writes_plaintext_and_keeps_the_key() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 1)])
+            .await
+            .unwrap();
+        let key_id = runner.parts[&p].keys["a"].id().to_owned();
+        let first = log.lock().unwrap().journal.len() as u64;
+
+        runner.config.encrypted = false;
+        runner
+            .process("t.commands", vec![marked("a", p, 1, 2)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.keys_put.len(), 1, "no key put with the flag off");
+        let later: Vec<&Envelope> = log.journal.iter().filter(|e| e.seq > first).collect();
+        assert_eq!(later.len() as u64, first);
+        assert!(later.iter().all(|env| env.encryption.is_none()));
+        assert!(holds_marker(&later[0].payload));
+        drop(log);
+        assert_eq!(runner.parts[&p].keys["a"].id(), key_id, "key kept");
+        assert_eq!(value(&runner, p), Some(3));
+    }
+
+    #[tokio::test]
+    async fn live_state_is_folded_from_plaintext() {
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        for offset in 0..3 {
+            runner
+                .process("t.commands", vec![marked("a", p, offset, offset + 1)])
+                .await
+                .unwrap();
+        }
+        assert_eq!(value(&runner, p), Some(6));
+        assert_store_matches(&runner, p).await;
     }
 }

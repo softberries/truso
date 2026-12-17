@@ -4496,6 +4496,7 @@ dependencies = [
  "tracing-subscriber",
  "truso-blob",
  "truso-core",
+ "truso-crypt",
  "truso-effects",
  "truso-kafka",
  "truso-state",

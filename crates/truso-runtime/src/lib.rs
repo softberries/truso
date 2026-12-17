@@ -40,6 +40,7 @@
 mod batch;
 mod blobs;
 mod clock;
+mod crypt;
 mod dispatch;
 pub mod failpoint;
 mod node;
@@ -141,6 +142,16 @@ pub enum RuntimeError {
         offset: i64,
         /// What went wrong.
         source: BlobError,
+    },
+    /// A journal record sealed with its agent's key did not open: it was
+    /// altered, or moved to another agent, seq or kind. On recovery, the
+    /// partition is not opened. Names the record only.
+    #[error("record {seq} of agent {agent_id} does not decrypt")]
+    Decrypt {
+        /// Id of the agent the record belongs to.
+        agent_id: String,
+        /// The record's seq.
+        seq: u64,
     },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]

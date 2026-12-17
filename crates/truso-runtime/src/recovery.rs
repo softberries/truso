@@ -1,17 +1,19 @@
 //! Rebuilding a partition's agent state from its local store and the tail
 //! of its journal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
+use std::mem;
 
 use truso_blob::{BlobError, BlobStore, MAX_BLOB_BYTES};
 use truso_core::{
     Agent, AgentCell, AgentId, EffectRequest, Envelope, PendingCall, replay_reads_payload,
 };
-use truso_storage::JournalRead;
+use truso_storage::{AgentKeys, JournalRead};
 
 use crate::RuntimeError;
 use crate::blobs;
+use crate::crypt::decrypt_record;
 use crate::store::{BlockingStore, CATCH_UP_BATCH, Restored};
 
 /// The state of one partition, as of the end of its journal.
@@ -25,6 +27,13 @@ pub(crate) struct Recovered<A: Agent> {
     pub replayed: usize,
     /// Why the store was wiped before the replay, if it was.
     pub wiped: Option<String>,
+    /// The agents with a journal record replay reads that names a key they
+    /// do not have: their records from that one on were folded without
+    /// their payloads.
+    pub keyless: HashSet<AgentId>,
+    /// The id of the key each agent's encrypted records name, as the store
+    /// holds them after the replay.
+    pub key_ids: HashMap<AgentId, String>,
 }
 
 /// Loads partition `partition`'s cells from `store`, then reads the journal
@@ -42,11 +51,19 @@ pub(crate) struct Recovered<A: Agent> {
 /// recovery with [`RuntimeError::Blob`] if its blob cannot be fetched, or if
 /// there is no blob store.
 ///
+/// An encrypted record whose payload replay reads is decrypted with its
+/// agent's key in `keys` after its blob is resolved. If the agent does not
+/// hold the key the record names, the agent is keyless from that record
+/// on: its records are folded without their payloads and their blobs are
+/// not fetched. A record that names the agent's key and does not open fails
+/// recovery with [`RuntimeError::Decrypt`].
+///
 /// Open the partition's writer first: it aborts any unit of work a previous
 /// owner left open, which could otherwise still commit below the end read.
 pub(crate) async fn recover<A: Agent>(
     reader: &dyn JournalRead,
     blobs: Option<&dyn BlobStore>,
+    keys: &AgentKeys,
     name: &str,
     partition: i32,
     store: &BlockingStore,
@@ -73,20 +90,29 @@ pub(crate) async fn recover<A: Agent>(
             0
         }
     };
-    let Restored { cells, wiped, .. } = restored;
+    let Restored {
+        cells,
+        key_ids,
+        wiped,
+        ..
+    } = restored;
     let replayed = records.len() - held;
     let tail = records.into_iter().skip(held);
     let limits = ChunkLimits {
         records: CATCH_UP_BATCH,
         bytes: MAX_BLOB_BYTES as u64,
     };
-    let cells = fold_tail(blobs, tail, store, cells, limits).await?;
-    let pending = pending_calls(&cells);
+    let folded = fold_tail(blobs, keys, tail, store, cells, limits).await?;
+    let pending = pending_calls(&folded.cells);
+    let mut all_key_ids = key_ids;
+    all_key_ids.extend(folded.key_ids);
     Ok(Recovered {
-        cells,
+        cells: folded.cells,
         pending,
         replayed,
         wiped,
+        keyless: folded.keyless,
+        key_ids: all_key_ids,
     })
 }
 
@@ -100,32 +126,101 @@ struct ChunkLimits {
     bytes: u64,
 }
 
-/// Resolves and folds `tail`, in offset order, into `cells` chunk by chunk
-/// ([`next_chunk`]), writing each chunk's result to `store` before the next
-/// chunk's payloads are fetched. Folding is the same as for one chunk of
-/// every record: only where the store writes are cut depends on `limits`.
+/// What [`fold_tail`] gives.
+struct Folded<A: Agent> {
+    /// The cells, with the whole tail folded in.
+    cells: HashMap<AgentId, AgentCell<A>>,
+    /// The agents found keyless in the tail ([`Recovered::keyless`]).
+    keyless: HashSet<AgentId>,
+    /// The key id of each agent with an encrypted record in the tail.
+    key_ids: HashMap<AgentId, String>,
+}
+
+/// Resolves, decrypts and folds `tail`, in offset order, into `cells`
+/// chunk by chunk ([`next_chunk`]), writing each chunk's result to `store`
+/// before the next chunk's payloads are fetched. Folding is the same as for
+/// one chunk of every record: only where the store writes are cut depends
+/// on `limits`.
+///
+/// A record replay reads whose key `keys` lacks makes its agent keyless:
+/// the records before it are folded first, then the agent's records from it
+/// on are folded opaque ([`PartitionStore::catch_up`]), unresolved and
+/// undecrypted.
+///
+/// [`PartitionStore::catch_up`]: crate::store::PartitionStore::catch_up
 async fn fold_tail<A: Agent>(
     blobs: Option<&dyn BlobStore>,
+    keys: &AgentKeys,
     tail: impl Iterator<Item = (i64, Envelope)>,
     store: &BlockingStore,
-    mut cells: HashMap<AgentId, AgentCell<A>>,
+    cells: HashMap<AgentId, AgentCell<A>>,
     limits: ChunkLimits,
-) -> Result<HashMap<AgentId, AgentCell<A>>, RuntimeError> {
+) -> Result<Folded<A>, RuntimeError> {
     let mut tail = tail.peekable();
+    let mut folded = Folded {
+        cells,
+        keyless: HashSet::new(),
+        key_ids: HashMap::new(),
+    };
     loop {
-        let mut chunk = next_chunk(&mut tail, limits);
+        let chunk = next_chunk(&mut tail, limits);
         if chunk.is_empty() {
-            return Ok(cells);
+            return Ok(folded);
         }
-        resolve_blobs(blobs, &mut chunk).await?;
-        cells = store
-            .run(move |s| {
-                let mut cells = cells;
-                s.catch_up(&mut cells, &chunk)?;
-                Ok(cells)
-            })
-            .await?;
+        // The records resolved and decrypted, not folded yet.
+        let mut ready = Vec::with_capacity(chunk.len());
+        for (offset, mut env) in chunk {
+            let agent_id = AgentId::from(env.agent_id.as_str());
+            if let Some(enc) = &env.encryption {
+                folded.key_ids.insert(agent_id.clone(), enc.key_id.clone());
+            }
+            let reads = replay_reads_payload(env.kind());
+            if reads && !folded.keyless.contains(&agent_id) && key_missing(keys, &env) {
+                // The records before this one fold as the agent was until now.
+                fold_chunk(store, &mut folded, mem::take(&mut ready)).await?;
+                folded.keyless.insert(agent_id.clone());
+            }
+            if !folded.keyless.contains(&agent_id) {
+                resolve_blob(blobs, &mut env).await?;
+                if reads {
+                    // Not `KeyMissing`: checked above.
+                    decrypt_record(keys, &mut env)?;
+                }
+            }
+            ready.push((offset, env));
+        }
+        fold_chunk(store, &mut folded, ready).await?;
     }
+}
+
+/// Whether `env` is encrypted with a key its agent does not hold in `keys`.
+fn key_missing(keys: &AgentKeys, env: &Envelope) -> bool {
+    env.encryption.as_ref().is_some_and(|enc| {
+        keys.get(&env.agent_id)
+            .is_none_or(|key| key.id() != enc.key_id)
+    })
+}
+
+/// Folds `records` into `folded.cells` through the store's catch-up, the
+/// keyless agents opaque. Does nothing for no records.
+async fn fold_chunk<A: Agent>(
+    store: &BlockingStore,
+    folded: &mut Folded<A>,
+    records: Vec<(i64, Envelope)>,
+) -> Result<(), RuntimeError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let cells = mem::take(&mut folded.cells);
+    let (opaque, key_ids) = (folded.keyless.clone(), folded.key_ids.clone());
+    folded.cells = store
+        .run(move |s| {
+            let mut cells = cells;
+            s.catch_up(&mut cells, &records, &opaque, &key_ids)?;
+            Ok(cells)
+        })
+        .await?;
+    Ok(())
 }
 
 /// The payload bytes replay fetches from the blob store for `env`: the size
@@ -162,32 +257,28 @@ fn next_chunk(
     chunk
 }
 
-/// Fetches from `blobs` the payload of each record of `records` that holds a
-/// blob reference and whose payload replay reads; the others keep their
-/// reference. Fails on the first record with a reference if there is no
-/// blob store.
-async fn resolve_blobs(
+/// Fetches from `blobs` the payload of `env` if it holds a blob reference
+/// and replay reads its payload; otherwise the record keeps its reference.
+/// Fails for a record with a reference if there is no blob store.
+async fn resolve_blob(
     blobs: Option<&dyn BlobStore>,
-    records: &mut [(i64, Envelope)],
+    env: &mut Envelope,
 ) -> Result<(), RuntimeError> {
-    for (_, env) in records {
-        if env.blob.is_none() {
-            continue;
-        }
-        let resolved = match blobs {
-            None => Err(BlobError::Config(
-                "a journal record holds a blob reference and no blob store is configured".into(),
-            )),
-            Some(store) if replay_reads_payload(env.kind()) => blobs::resolve(store, env).await,
-            Some(_) => Ok(()),
-        };
-        resolved.map_err(|source| RuntimeError::Blob {
-            agent_id: env.agent_id.clone(),
-            seq: env.seq,
-            source,
-        })?;
+    if env.blob.is_none() {
+        return Ok(());
     }
-    Ok(())
+    let resolved = match blobs {
+        None => Err(BlobError::Config(
+            "a journal record holds a blob reference and no blob store is configured".into(),
+        )),
+        Some(store) if replay_reads_payload(env.kind()) => blobs::resolve(store, env).await,
+        Some(_) => Ok(()),
+    };
+    resolved.map_err(|source| RuntimeError::Blob {
+        agent_id: env.agent_id.clone(),
+        seq: env.seq,
+        source,
+    })
 }
 
 /// The LLM and tool calls `cells` hold as pending, as effects to dispatch.
@@ -236,6 +327,8 @@ pub(crate) fn fold<A: Agent>(
         pending,
         replayed,
         wiped: None,
+        keyless: HashSet::new(),
+        key_ids: HashMap::new(),
     })
 }
 
@@ -555,15 +648,233 @@ mod tests {
         ));
         let cells = fold_tail::<Counter>(
             Some(&blobs),
+            &truso_storage::AgentKeys::new(),
             records.into_iter(),
             &store,
             HashMap::new(),
             limits,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .cells;
         assert_eq!(cells, live);
         assert_eq!(cells, fold::<Counter>(journal).unwrap().cells);
+    }
+
+    /// An empty in-memory partition store of agent type `t`, partition 0.
+    fn memory_store() -> BlockingStore {
+        BlockingStore::new(crate::store::PartitionStore::new(
+            Box::new(truso_state::MemoryStore::default()),
+            "t",
+            0,
+            <Counter as Agent>::SCHEMA_VERSION,
+        ))
+    }
+
+    fn add(n: i64) -> Incoming {
+        let payload = format!(r#"{{"Add":{{"amount":{n}}}}}"#);
+        incoming(IncomingKind::Command, payload.as_bytes(), None)
+    }
+
+    type Cells = HashMap<AgentId, AgentCell<Counter>>;
+
+    /// Counter commands for agents `a` and `b`, run live: returns the live
+    /// cells and the journal with offsets, each agent's records sealed with
+    /// its key in `keys` (plaintext for an agent without one).
+    fn sealed_journal(keys: &truso_storage::AgentKeys) -> (Cells, Vec<(i64, Envelope)>) {
+        let mut live = HashMap::new();
+        let mut journal = Vec::new();
+        for n in 0..6 {
+            let agent = ["a", "b"][n % 2];
+            let mut records = run::<Counter>(&mut live, agent, vec![add(n as i64 + 1)]);
+            if let Some(key) = keys.get(agent) {
+                crate::crypt::encrypt_records(key, &mut records).unwrap();
+            }
+            journal.extend(records);
+        }
+        let journal = journal
+            .into_iter()
+            .enumerate()
+            .map(|(offset, env)| (offset as i64, env))
+            .collect();
+        (live, journal)
+    }
+
+    fn limits() -> ChunkLimits {
+        ChunkLimits {
+            records: CATCH_UP_BATCH,
+            bytes: MAX_BLOB_BYTES as u64,
+        }
+    }
+
+    fn two_keys() -> truso_storage::AgentKeys {
+        ["a", "b"]
+            .into_iter()
+            .map(|agent| (agent.to_owned(), truso_crypt::AgentKey::generate().unwrap()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn encrypted_tail_is_decrypted_before_folding() {
+        let keys = two_keys();
+        let (live, journal) = sealed_journal(&keys);
+        assert!(journal.iter().all(|(_, e)| e.encryption.is_some()));
+        let end = journal.len() as i64;
+        let store = memory_store();
+        // An empty store, as a first takeover finds it.
+        store.run(|s| s.restore::<Counter>(0, 0)).await.unwrap();
+        let folded = fold_tail::<Counter>(
+            None,
+            &keys,
+            journal.into_iter(),
+            &store,
+            HashMap::new(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(folded.cells, live);
+        assert!(folded.keyless.is_empty());
+        let ids: HashMap<AgentId, String> = keys
+            .iter()
+            .map(|(agent, key)| (AgentId::from(agent.as_str()), key.id().to_owned()))
+            .collect();
+        assert_eq!(folded.key_ids, ids);
+        // The store holds the decrypted state and the key ids.
+        let restored = store
+            .run(move |s| s.restore::<Counter>(0, end))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(restored.cells, live);
+        assert_eq!(restored.key_ids, ids);
+    }
+
+    #[tokio::test]
+    async fn records_of_an_agent_without_its_key_are_skipped_and_reported_keyless() {
+        let keys = two_keys();
+        let (live, journal) = sealed_journal(&keys);
+        let mut held = keys.clone();
+        held.remove("a");
+        let store = memory_store();
+        let folded = fold_tail::<Counter>(
+            None,
+            &held,
+            journal.into_iter(),
+            &store,
+            HashMap::new(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let (a, b) = (AgentId::from("a"), AgentId::from("b"));
+        assert_eq!(folded.keyless, HashSet::from([a.clone()]));
+        assert_eq!(folded.cells[&b], live[&b]);
+        let opaque = &folded.cells[&a];
+        assert_eq!(opaque.next_seq, live[&a].next_seq, "every record folded");
+        assert_eq!(opaque.state, Default::default(), "no event applied");
+        // The key id of the missing key is recorded too.
+        assert_eq!(folded.key_ids[&a], keys["a"].id());
+    }
+
+    #[tokio::test]
+    async fn records_before_the_first_keyless_one_are_folded_with_their_payloads() {
+        // Agent a wrote plaintext, then records sealed with a key now lost,
+        // all in one chunk; agent b is plaintext throughout.
+        let lost = two_keys();
+        let mut live = HashMap::new();
+        let mut journal = run::<Counter>(&mut live, "a", vec![add(5)]);
+        let mut sealed = run::<Counter>(&mut live, "a", vec![add(7)]);
+        crate::crypt::encrypt_records(&lost["a"], &mut sealed).unwrap();
+        journal.extend(sealed);
+        journal.extend(run::<Counter>(&mut live, "b", vec![add(2)]));
+        let tail = journal
+            .into_iter()
+            .enumerate()
+            .map(|(offset, env)| (offset as i64, env));
+        let folded = fold_tail::<Counter>(
+            None,
+            &truso_storage::AgentKeys::new(),
+            tail,
+            &memory_store(),
+            HashMap::new(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let (a, b) = (AgentId::from("a"), AgentId::from("b"));
+        assert_eq!(folded.keyless, HashSet::from([a.clone()]));
+        assert_eq!(
+            folded.cells[&a].state.value, 5,
+            "the plaintext event applied"
+        );
+        assert_eq!(folded.cells[&a].next_seq, live[&a].next_seq);
+        assert_eq!(folded.cells[&b], live[&b]);
+    }
+
+    #[tokio::test]
+    async fn blob_of_a_keyless_record_is_not_fetched() {
+        let keys = two_keys();
+        let (_, journal) = sealed_journal(&keys);
+        let memory = truso_blob::ObjectBlobStore::memory();
+        let mut records: Vec<Envelope> = journal.into_iter().map(|(_, e)| e).collect();
+        blobs::offload(&memory, &crate::BlobOptions { threshold: 0 }, &mut records)
+            .await
+            .unwrap();
+        assert!(records.iter().all(|e| e.blob.is_some()));
+        let tail = records
+            .into_iter()
+            .enumerate()
+            .map(|(offset, env)| (offset as i64, env));
+        let failing = blobs::FailingStore::new(|| BlobError::Unavailable("down".into()));
+        let folded = fold_tail::<Counter>(
+            Some(&failing),
+            &truso_storage::AgentKeys::new(),
+            tail,
+            &memory_store(),
+            HashMap::new(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(folded.keyless.len(), 2);
+        assert_eq!(
+            failing.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a blob was fetched"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_blob_record_is_resolved_then_decrypted() {
+        let keys = two_keys();
+        let (live, journal) = sealed_journal(&keys);
+        let memory = truso_blob::ObjectBlobStore::memory();
+        let mut records: Vec<Envelope> = journal.into_iter().map(|(_, e)| e).collect();
+        blobs::offload(&memory, &crate::BlobOptions { threshold: 0 }, &mut records)
+            .await
+            .unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|e| e.blob.is_some() && e.encryption.is_some())
+        );
+        let tail = records
+            .into_iter()
+            .enumerate()
+            .map(|(offset, env)| (offset as i64, env));
+        let folded = fold_tail::<Counter>(
+            Some(&memory),
+            &keys,
+            tail,
+            &memory_store(),
+            HashMap::new(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(folded.cells, live);
+        assert!(folded.keyless.is_empty());
     }
 
     #[test]

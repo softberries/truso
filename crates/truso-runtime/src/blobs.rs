@@ -61,6 +61,7 @@ pub(crate) struct Offload {
 
 /// Stores the payload of each record of `envelopes` that is longer than
 /// `opts.threshold` in `store`, then empties it and sets the record's `blob`.
+/// An encrypted payload is stored as `application/octet-stream`.
 /// Records that already hold a reference are left as they are. A call that
 /// fails with [`BlobError::Unavailable`] is tried [`MAX_BLOB_ATTEMPTS`] times
 /// in all; on failure the failing record and those after it are unchanged.
@@ -73,7 +74,12 @@ pub(crate) async fn offload(
         if env.blob.is_some() || env.payload.len() <= opts.threshold {
             continue;
         }
-        let media_type = media_type(&env.payload_codec);
+        // Ciphertext is opaque bytes, whatever the codec of the plaintext.
+        let media_type = if env.encryption.is_some() {
+            "application/octet-stream"
+        } else {
+            media_type(&env.payload_codec)
+        };
         let stalled = record(env);
         let stored = with_retries(&stalled, || store.put(&env.payload, media_type)).await;
         let blob = stored.map_err(|source| RuntimeError::Blob {

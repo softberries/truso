@@ -46,6 +46,7 @@ pub struct AgentOptions {
     batch: BatchOptions,
     slow_handle: Duration,
     tools: AllowList,
+    encrypted: bool,
 }
 
 impl AgentOptions {
@@ -58,6 +59,7 @@ impl AgentOptions {
             batch: BatchOptions::default(),
             slow_handle: DEFAULT_SLOW_HANDLE,
             tools: AllowList::Only(BTreeSet::new()),
+            encrypted: false,
         }
     }
 
@@ -96,6 +98,19 @@ impl AgentOptions {
         self.tools = AllowList::Only(names.into_iter().map(Into::into).collect());
         self
     }
+
+    /// Sets whether the agent type's journal is encrypted; off by default.
+    /// When on, the payload and reason of every journal record are
+    /// encrypted (AES-256-GCM) with a key of the record's agent, created
+    /// with the agent's first record and stored with the partition's
+    /// transactions; blobs then hold ciphertext too. Readers go by each
+    /// record, not this flag: turning it on encrypts new records only, and
+    /// turning it off writes plaintext again while the records already
+    /// encrypted stay readable with their keys.
+    pub fn encrypted(mut self, on: bool) -> Self {
+        self.encrypted = on;
+        self
+    }
 }
 
 /// One registered agent type.
@@ -105,6 +120,7 @@ struct Registration {
     batch: BatchOptions,
     slow_handle: Duration,
     allowed: AllowList,
+    encrypted: bool,
     start: StartFn,
 }
 
@@ -238,6 +254,7 @@ impl NodeBuilder {
             batch: opts.batch,
             slow_handle: opts.slow_handle,
             allowed: opts.tools,
+            encrypted: opts.encrypted,
             start: start_runner::<A>,
         });
         self
@@ -374,6 +391,7 @@ impl Node {
                 store: Arc::clone(&self.store),
                 blobs: self.blobs.clone(),
                 blob_options: self.blob_options,
+                encrypted: a.encrypted,
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }

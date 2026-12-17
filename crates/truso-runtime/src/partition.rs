@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
-use truso_storage::{CommandSource, JournalRead};
+use truso_storage::{AgentKeys, CommandSource, JournalRead};
 
 use crate::RuntimeError;
 use crate::recovery::{Recovered, recover};
@@ -21,6 +21,9 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The cells, offset index and applied offset, written after each
     /// committed transaction; may lag `cells` by a crash.
     pub store: BlockingStore,
+    /// The key of each agent of the partition, as of the last committed
+    /// transaction.
+    pub keys: AgentKeys,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -28,8 +31,9 @@ impl<A: Agent> PartitionState<A> {
     /// fences any older owner and aborts its open unit of work, then opens
     /// the partition's store with `cfg.store` and rebuilds state from it and
     /// the journal's tail, read with `reader`, with the payloads replay
-    /// reads fetched from `cfg.blobs`. Returns the state and the effects
-    /// found pending.
+    /// reads fetched from `cfg.blobs` and decrypted with the partition's
+    /// keys, loaded from `cfg.storage` once the writer is open. Returns the
+    /// state and the effects found pending.
     pub async fn open(
         source: &dyn CommandSource,
         reader: &dyn JournalRead,
@@ -39,6 +43,8 @@ impl<A: Agent> PartitionState<A> {
         let (node_id, name, clock) = (cfg.node_id.as_str(), cfg.name.as_str(), cfg.clock.as_ref());
         let started = clock.now();
         let writer = Writer(source.open_partition(partition).await?);
+        // After the writer: no unit of work of an older owner can still commit a key.
+        let keys = cfg.storage.keys().load(name, partition).await?;
         // Opening a disk store reads it: off the async threads, as every store call.
         let (open, owned_name) = (Arc::clone(&cfg.store), name.to_owned());
         let store = tokio::task::spawn_blocking(move || open(&owned_name, partition))
@@ -60,7 +66,9 @@ impl<A: Agent> PartitionState<A> {
             pending,
             replayed,
             wiped,
-        } = recover::<A>(reader, cfg.blobs.as_deref(), name, partition, &store).await?;
+            keyless,
+            key_ids,
+        } = recover::<A>(reader, cfg.blobs.as_deref(), &keys, name, partition, &store).await?;
         if let Some(reason) = &wiped {
             tracing::warn!(
                 node_id,
@@ -78,6 +86,9 @@ impl<A: Agent> PartitionState<A> {
             pending = pending.len(),
             replayed,
             wiped = wiped.is_some(),
+            keys = keys.len(),
+            key_ids = key_ids.len(),
+            keyless = keyless.len(),
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );
@@ -85,6 +96,7 @@ impl<A: Agent> PartitionState<A> {
             writer,
             cells,
             store,
+            keys,
         };
         Ok((state, pending))
     }
