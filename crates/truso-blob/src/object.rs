@@ -21,9 +21,10 @@ pub struct S3Config {
     pub bucket: String,
     /// Region, for example `us-east-1`.
     pub region: String,
-    /// Endpoint URL; `None` uses the AWS endpoint of the region. An
-    /// endpoint with a user name or password is refused by
-    /// [`ObjectBlobStore::s3`]; `Debug` shows it without them.
+    /// Endpoint URL; `None` uses the AWS endpoint of the region. It must be
+    /// an absolute `http` or `https` URL with a host and without a user name
+    /// or password, or [`ObjectBlobStore::s3`] refuses it; `Debug` shows an
+    /// endpoint that breaks this rule as `<refused>`.
     pub endpoint: Option<String>,
     /// Access key id.
     pub access_key_id: String,
@@ -40,10 +41,7 @@ impl fmt::Debug for S3Config {
         f.debug_struct("S3Config")
             .field("bucket", &self.bucket)
             .field("region", &self.region)
-            .field(
-                "endpoint",
-                &self.endpoint.as_deref().map(without_credentials),
-            )
+            .field("endpoint", &self.endpoint.as_deref().map(shown_endpoint))
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"<redacted>")
             .field("allow_http", &self.allow_http)
@@ -52,26 +50,29 @@ impl fmt::Debug for S3Config {
     }
 }
 
-/// `endpoint` without its user name and password; `<redacted>` if it does
-/// not parse as a URL and holds `@`, which may set off credentials.
-fn without_credentials(endpoint: &str) -> String {
-    match Url::parse(endpoint) {
-        Ok(mut url) => {
-            // Both fail only for URLs that cannot hold credentials.
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.to_string()
-        }
-        Err(_) if endpoint.contains('@') => "<redacted>".to_owned(),
-        Err(_) => endpoint.to_owned(),
+/// How `Debug` shows `endpoint`: as given if [`check_endpoint`] accepts it
+/// (then it holds no credentials), `<refused>` otherwise, since a string it
+/// refuses may hold credentials in a shape that cannot be stripped.
+fn shown_endpoint(endpoint: &str) -> &str {
+    match check_endpoint(endpoint) {
+        Ok(()) => endpoint,
+        Err(_) => "<refused>",
     }
 }
 
-/// Refuses an `endpoint` that holds credentials, or that does not parse
-/// as a URL; the error never quotes it.
+/// Accepts only an absolute `http` or `https` URL with a host and without a
+/// user name or password; the error never quotes `endpoint`.
 fn check_endpoint(endpoint: &str) -> Result<(), BlobError> {
     let url = Url::parse(endpoint)
         .map_err(|e| BlobError::Config(format!("the endpoint is not a valid URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(BlobError::Config(
+            "the endpoint's scheme is not http or https".to_owned(),
+        ));
+    }
+    if !url.has_host() {
+        return Err(BlobError::Config("the endpoint has no host".to_owned()));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(BlobError::Config(
             "credentials in the endpoint URL are not allowed".to_owned(),
@@ -131,8 +132,9 @@ impl ObjectBlobStore {
     }
 
     /// A store in an S3 bucket. The bucket must already exist. An endpoint
-    /// that holds a user name or password, or does not parse as a URL, is
-    /// refused with [`BlobError::Config`], which does not quote it.
+    /// that is not an absolute `http` or `https` URL with a host, or that
+    /// holds a user name or password, is refused with [`BlobError::Config`],
+    /// which does not quote it.
     pub fn s3(cfg: S3Config) -> Result<ObjectBlobStore, BlobError> {
         if let Some(endpoint) = &cfg.endpoint {
             check_endpoint(endpoint)?;
@@ -344,6 +346,61 @@ mod tests {
                 assert!(!text.contains("fake-p4ss"), "{text}");
                 assert!(!text.contains("fake-user"), "{text}");
             }
+        }
+    }
+
+    fn s3_config(endpoint: &str) -> S3Config {
+        S3Config {
+            bucket: "b".into(),
+            region: "r".into(),
+            endpoint: Some(endpoint.into()),
+            access_key_id: "AKID".into(),
+            secret_access_key: "fake-secret".into(),
+            allow_http: true,
+            path_style: true,
+        }
+    }
+
+    #[test]
+    fn endpoint_that_is_not_http_with_a_host_is_refused_without_quoting_it() {
+        for endpoint in [
+            "fake-user:fake-p4ss@minio:9000",
+            "minio:9000",
+            "ftp://minio:9000",
+            "http://",
+        ] {
+            let error = ObjectBlobStore::s3(s3_config(endpoint))
+                .err()
+                .unwrap_or_else(|| panic!("{endpoint:?} was accepted"));
+            assert!(matches!(error, BlobError::Config(_)), "{error:?}");
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains(endpoint), "{endpoint:?}: {text}");
+                assert!(!text.contains("fake-p4ss"), "{text}");
+                assert!(!text.contains("minio"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_a_password_whatever_the_endpoint() {
+        for endpoint in [
+            "fake-user:fake-p4ss@minio:9000",
+            "http://fake-user:fake-p4ss@minio:9000",
+            "ftp://fake-user:fake-p4ss@minio:9000",
+            "fake-p4ss@minio",
+            "not a url fake-p4ss@minio",
+            "s3://fake-user:fake-p4ss@bucket",
+        ] {
+            let shown = format!("{:?}", s3_config(endpoint));
+            assert!(!shown.contains("fake-p4ss"), "{endpoint:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn http_and_https_endpoints_with_a_host_are_accepted() {
+        for endpoint in ["http://minio:9000", "https://s3.example.com"] {
+            ObjectBlobStore::s3(s3_config(endpoint)).unwrap();
+            assert!(format!("{:?}", s3_config(endpoint)).contains(endpoint));
         }
     }
 
