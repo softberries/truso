@@ -2,8 +2,9 @@
 //! of its journal.
 
 use std::collections::HashMap;
+use std::iter::Peekable;
 
-use truso_blob::{BlobError, BlobStore};
+use truso_blob::{BlobError, BlobStore, MAX_BLOB_BYTES};
 use truso_core::{
     Agent, AgentCell, AgentId, EffectRequest, Envelope, PendingCall, replay_reads_payload,
 };
@@ -33,9 +34,11 @@ pub(crate) struct Recovered<A: Agent> {
 /// read.
 ///
 /// Records to fold whose payload is in the blob store are resolved from
-/// `blobs` first, for the kinds whose payload replay reads; the records are
-/// resolved and folded [`CATCH_UP_BATCH`] at a time, so the fetched payloads
-/// of one batch at most are held at once. A record with a reference fails
+/// `blobs` first, for the kinds whose payload replay reads. The records are
+/// resolved and folded in chunks of at most [`CATCH_UP_BATCH`] records and
+/// at most [`MAX_BLOB_BYTES`] of payloads fetched from the blob store,
+/// whichever limit comes first (see [`next_chunk`]), so the fetched
+/// payloads of one chunk at most are held at once. A record with a reference fails
 /// recovery with [`RuntimeError::Blob`] if its blob cannot be fetched, or if
 /// there is no blob store.
 ///
@@ -72,12 +75,47 @@ pub(crate) async fn recover<A: Agent>(
     };
     let Restored { cells, wiped, .. } = restored;
     let replayed = records.len() - held;
-    let mut cells = cells;
-    let mut tail = records.into_iter().skip(held);
+    let tail = records.into_iter().skip(held);
+    let limits = ChunkLimits {
+        records: CATCH_UP_BATCH,
+        bytes: MAX_BLOB_BYTES as u64,
+    };
+    let cells = fold_tail(blobs, tail, store, cells, limits).await?;
+    let pending = pending_calls(&cells);
+    Ok(Recovered {
+        cells,
+        pending,
+        replayed,
+        wiped,
+    })
+}
+
+/// How much of the journal tail recovery resolves and folds at once.
+#[derive(Clone, Copy, Debug)]
+struct ChunkLimits {
+    /// The most records in a chunk.
+    records: usize,
+    /// The most payload bytes a chunk fetches from the blob store, unless
+    /// its one record fetches more.
+    bytes: u64,
+}
+
+/// Resolves and folds `tail`, in offset order, into `cells` chunk by chunk
+/// ([`next_chunk`]), writing each chunk's result to `store` before the next
+/// chunk's payloads are fetched. Folding is the same as for one chunk of
+/// every record: only where the store writes are cut depends on `limits`.
+async fn fold_tail<A: Agent>(
+    blobs: Option<&dyn BlobStore>,
+    tail: impl Iterator<Item = (i64, Envelope)>,
+    store: &BlockingStore,
+    mut cells: HashMap<AgentId, AgentCell<A>>,
+    limits: ChunkLimits,
+) -> Result<HashMap<AgentId, AgentCell<A>>, RuntimeError> {
+    let mut tail = tail.peekable();
     loop {
-        let mut chunk: Vec<(i64, Envelope)> = tail.by_ref().take(CATCH_UP_BATCH).collect();
+        let mut chunk = next_chunk(&mut tail, limits);
         if chunk.is_empty() {
-            break;
+            return Ok(cells);
         }
         resolve_blobs(blobs, &mut chunk).await?;
         cells = store
@@ -88,13 +126,40 @@ pub(crate) async fn recover<A: Agent>(
             })
             .await?;
     }
-    let pending = pending_calls(&cells);
-    Ok(Recovered {
-        cells,
-        pending,
-        replayed,
-        wiped,
-    })
+}
+
+/// The payload bytes replay fetches from the blob store for `env`: the size
+/// its reference gives, for a kind whose payload replay reads; 0 otherwise.
+/// The store refuses bytes whose length differs from the reference's.
+fn fetched_bytes(env: &Envelope) -> u64 {
+    match &env.blob {
+        Some(blob) if replay_reads_payload(env.kind()) => blob.size,
+        _ => 0,
+    }
+}
+
+/// Takes the next chunk off `tail`: records in order, at most
+/// `limits.records` of them, stopping before a record whose payload would
+/// take the bytes the chunk fetches ([`fetched_bytes`]) over `limits.bytes`.
+/// A chunk always holds at least one record, so a record over the byte
+/// limit is a chunk of its own; it is empty only when `tail` is.
+fn next_chunk(
+    tail: &mut Peekable<impl Iterator<Item = (i64, Envelope)>>,
+    limits: ChunkLimits,
+) -> Vec<(i64, Envelope)> {
+    let mut chunk = Vec::new();
+    let mut bytes: u64 = 0;
+    while chunk.len() < limits.records {
+        let first = chunk.is_empty();
+        let Some(record) = tail
+            .next_if(|(_, env)| first || bytes.saturating_add(fetched_bytes(env)) <= limits.bytes)
+        else {
+            break;
+        };
+        bytes = bytes.saturating_add(fetched_bytes(&record.1));
+        chunk.push(record);
+    }
+    chunk
 }
 
 /// Fetches from `blobs` the payload of each record of `records` that holds a
@@ -359,6 +424,146 @@ mod tests {
                 }
             )]
         );
+    }
+
+    /// A record of agent `a` of `kind` at `seq` whose payload is in the
+    /// blob store, `size` bytes long (the reference only: nothing is
+    /// stored).
+    fn referencing(seq: u64, kind: Kind, size: u64) -> (i64, Envelope) {
+        let env = Envelope {
+            agent_id: "a".into(),
+            seq,
+            kind: kind as i32,
+            payload_codec: "json".into(),
+            blob: Some(truso_core::envelope::BlobRef {
+                hash: vec![0; 32],
+                size,
+                media_type: "application/json".into(),
+            }),
+            ..Default::default()
+        };
+        (seq as i64, env)
+    }
+
+    #[test]
+    fn next_chunk_cuts_at_the_record_or_byte_limit_whichever_comes_first() {
+        let limits = ChunkLimits {
+            records: 4,
+            bytes: 100,
+        };
+        let plain = |seq: u64| {
+            let env = Envelope {
+                agent_id: "a".into(),
+                seq,
+                kind: Kind::Event as i32,
+                payload: b"{}".to_vec(),
+                ..Default::default()
+            };
+            (seq as i64, env)
+        };
+        let records = vec![
+            plain(1),
+            referencing(2, Kind::Event, 60),
+            referencing(3, Kind::LlmIntent, 30),
+            // Over the limit with the two before it: starts a chunk.
+            referencing(4, Kind::ToolIntent, 20),
+            // Replay does not read this kind's payload: costs nothing.
+            referencing(5, Kind::InputReceived, 1_000),
+            plain(6),
+            plain(7),
+            // Over the limit on its own: a chunk of its own.
+            referencing(8, Kind::Event, 150),
+            referencing(9, Kind::Event, 100),
+            plain(10),
+            plain(11),
+            plain(12),
+            plain(13),
+            plain(14),
+        ];
+        let mut tail = records.clone().into_iter().peekable();
+        let mut chunks = Vec::new();
+        loop {
+            let chunk = next_chunk(&mut tail, limits);
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let seqs: Vec<Vec<u64>> = chunks
+            .iter()
+            .map(|c| c.iter().map(|(_, e)| e.seq).collect())
+            .collect();
+        assert_eq!(
+            seqs,
+            [
+                vec![1, 2, 3],
+                vec![4, 5, 6, 7],
+                vec![8],
+                vec![9, 10, 11, 12],
+                vec![13, 14],
+            ]
+        );
+        for chunk in &chunks {
+            let bytes: u64 = chunk.iter().map(|(_, e)| fetched_bytes(e)).sum();
+            assert!(chunk.len() <= limits.records, "{seqs:?}");
+            assert!(bytes <= limits.bytes || chunk.len() == 1, "{seqs:?}");
+        }
+        let all: Vec<(i64, Envelope)> = chunks.into_iter().flatten().collect();
+        assert_eq!(all, records);
+    }
+
+    #[tokio::test]
+    async fn fold_tail_with_a_small_byte_limit_folds_every_record() {
+        let add = |n: i64| {
+            incoming(
+                IncomingKind::Command,
+                format!(r#"{{"Add":{{"amount":{n}}}}}"#).as_bytes(),
+                None,
+            )
+        };
+        let mut live = HashMap::new();
+        let mut journal = Vec::new();
+        for n in 0..30 {
+            let agent = ["a", "b", "c"][n % 3];
+            journal.extend(run::<Counter>(&mut live, agent, vec![add(n as i64)]));
+        }
+        let blobs = truso_blob::ObjectBlobStore::memory();
+        let mut offloaded = journal.clone();
+        blobs::offload(&blobs, &crate::BlobOptions { threshold: 0 }, &mut offloaded)
+            .await
+            .unwrap();
+        let events = offloaded
+            .iter()
+            .filter(|e| e.kind() == Kind::Event && e.blob.is_some())
+            .count();
+        assert_eq!(events, 30);
+        let records: Vec<(i64, Envelope)> = offloaded
+            .into_iter()
+            .enumerate()
+            .map(|(offset, env)| (offset as i64, env))
+            .collect();
+        // About two event payloads per chunk.
+        let limits = ChunkLimits {
+            records: CATCH_UP_BATCH,
+            bytes: 50,
+        };
+        let store = BlockingStore::new(crate::store::PartitionStore::new(
+            Box::new(truso_state::MemoryStore::default()),
+            "t",
+            0,
+            <Counter as Agent>::SCHEMA_VERSION,
+        ));
+        let cells = fold_tail::<Counter>(
+            Some(&blobs),
+            records.into_iter(),
+            &store,
+            HashMap::new(),
+            limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cells, live);
+        assert_eq!(cells, fold::<Counter>(journal).unwrap().cells);
     }
 
     #[test]
