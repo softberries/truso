@@ -667,7 +667,9 @@ async fn result_commands_and_dead_letters_hold_no_plaintext() {
         .iter()
         .filter(|rec| rec.headers.iter().any(|(k, _)| k == headers::ENC))
         .count();
-    assert_eq!(with_enc, 2, "{results:?}");
+    // Every result command of an encrypted call carries truso-enc, an
+    // empty payload (the rejection) included.
+    assert_eq!(with_enc, 3, "{results:?}");
     let sealed_reason = results
         .iter()
         .filter(|rec| rec.reason.as_deref().is_some_and(|r| r.starts_with("enc:")))

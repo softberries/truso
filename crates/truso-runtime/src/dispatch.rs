@@ -32,10 +32,11 @@
 //! Tool calls run by their tool's declared semantics; see [`crate::tools`].
 //!
 //! A call of an encrypted agent type is dispatched with its agent's key,
-//! captured at dispatch: its outcome's payload and reason are sealed
-//! before offload and send, and a `truso-enc` header names the key
-//! ([`crate::crypt::seal_outcome`]). Its log lines show the kind and length
-//! of an error, never its text.
+//! captured at dispatch, if it has one: its outcome's payload and reason
+//! are sealed before offload and send, and a `truso-enc` header names the
+//! key ([`crate::crypt::seal_outcome`]). Every call of an encrypted type,
+//! with a key or not, logs the kind and length of an error, never its text
+//! ([`Secrecy`]).
 //!
 //! The LLM calls and the `Idempotent` and `Queryable` tool calls of a
 //! partition this node loses are cancelled ([`Dispatcher::cancel_partition`]):
@@ -52,7 +53,6 @@ use tracing::Instrument;
 use truso_core::{
     AgentId, CallId, Codec, EffectRequest, JsonCodec, LlmOutput, LlmRequest, ToolRequest,
 };
-use truso_crypt::AgentKey;
 use truso_effects::{
     AllowList, LlmError, LlmProvider, Semantics, ToolCall, ToolRegistry, truncate_reason,
 };
@@ -61,7 +61,7 @@ use truso_storage::{CommandSink, Storage, StorageError, headers};
 use crate::RuntimeError;
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
-use crate::crypt::{self, Shown};
+use crate::crypt::{self, Secrecy, Shown};
 use crate::tools::{self, Origin, ToolExecutor};
 
 /// Attempts at one LLM call while it fails with a transient error.
@@ -200,18 +200,18 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
     /// Starts executing `effect` for `agent_id`, whose intent is journaled in
     /// `partition`, and returns without waiting for it. `origin` says how
     /// the call came to be dispatched. The outcome is sent to that
-    /// partition, sealed with `key` if one is given (the agent's key,
-    /// captured now, for an encrypted type); the call's log lines then show
-    /// no request content, error or reason text, only their kind and
-    /// length. A call already running in this process is not started
-    /// again.
+    /// partition, sealed with `secrecy.key` if one is given (the agent's
+    /// key, captured now, for an encrypted type); with `secrecy.hidden` the
+    /// call's log lines show no request content, error or reason text, only
+    /// their kind and length. A call already running in this process is not
+    /// started again.
     pub fn dispatch(
         &mut self,
         agent_id: &AgentId,
         partition: i32,
         effect: EffectRequest,
         origin: Origin,
-        key: Option<AgentKey>,
+        secrecy: Secrecy,
     ) {
         self.reap();
         let (call_id, request) = match effect {
@@ -226,7 +226,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                     request,
                     retries,
                     origin,
-                    key,
+                    secrecy,
                 };
                 self.dispatch_tool(agent_id, partition, call);
                 return;
@@ -269,7 +269,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
         self.tasks.entry(partition).or_default().spawn(
             async move {
                 let _guard = guard;
-                run_llm_call(&llm, &agent_id, partition, &call_id, &request, key.as_ref()).await;
+                run_llm_call(&llm, &agent_id, partition, &call_id, &request, &secrecy).await;
             }
             .instrument(span),
         );
@@ -285,7 +285,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             request,
             retries,
             origin,
-            key,
+            secrecy,
         } = call;
         let exec = Arc::clone(&self.tool_exec);
         let Some(claim) = self.in_flight.claim(&call_id) else {
@@ -329,7 +329,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             partition,
             agent = %agent_id,
             %call_id,
-            tool = key.is_none().then_some(request.tool.as_str())
+            tool = (!secrecy.hidden).then_some(request.tool.as_str())
         );
         let agent_id = agent_id.clone();
         let tool = match self.tools.check(&self.allowed, &request) {
@@ -343,7 +343,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                             call_id: &call_id,
                             rejected: &rejected,
                             origin,
-                            key: key.as_ref(),
+                            secrecy: &secrecy,
                         };
                         tools::reject(&exec, &call, claim).await;
                     }
@@ -369,7 +369,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                     partition,
                     retries,
                     origin,
-                    key: key.as_ref(),
+                    secrecy: &secrecy,
                 };
                 tools::execute(&exec, tool.as_ref(), &call, &run, claim).await;
             }
@@ -432,14 +432,14 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
 }
 
 /// A tool call to dispatch: the effect's fields, how it came to be
-/// dispatched and the key its outcome is sealed with.
+/// dispatched and how its outcome and log lines are protected.
 struct ToolDispatch {
     call_id: CallId,
     request: ToolRequest,
     /// How many times the call had been ordered to run again.
     retries: u32,
     origin: Origin,
-    key: Option<AgentKey>,
+    secrecy: Secrecy,
 }
 
 /// Where the outcome of a call goes: the agent type's commands.
@@ -470,23 +470,23 @@ impl OutcomeSink for dyn CommandSink {
 
 /// Runs one LLM call and sends its outcome to the agent, in commands
 /// partition `partition`: an `llm_result` with the output as JSON, or an
-/// `llm_failed` with the error once the call has failed for good, sealed
-/// with `key` if given. If the send fails, the call stays pending and is
-/// run again at the next recovery.
+/// `llm_failed` with the error once the call has failed for good, protected
+/// as `secrecy` says. If the send fails, the call stays pending and is run
+/// again at the next recovery.
 async fn run_llm_call<S: OutcomeSink + ?Sized>(
     llm: &LlmExecutor<S>,
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
     req: &LlmRequest,
-    key: Option<&AgentKey>,
+    secrecy: &Secrecy,
 ) {
     let outcome = complete_with_retry(
         llm.provider.as_ref(),
         req,
         LLM_RETRY_BACKOFF,
         llm.clock.as_ref(),
-        key.is_some(),
+        secrecy.hidden,
     )
     .await;
     let blobs = llm.blobs.as_ref();
@@ -497,7 +497,7 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
         partition,
         call_id,
         outcome,
-        key,
+        secrecy,
     )
     .await;
 }
@@ -513,10 +513,12 @@ fn llm_error_kind(e: &LlmError) -> &'static str {
 
 /// Sends the outcome of call `call_id` to `sink`. A failure's reason is cut
 /// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
-/// for its reason. With `key`, the payload and the reason are then sealed
-/// ([`crypt::seal_outcome`]) and a `truso-enc` header names the key; if
-/// sealing fails, nothing is sent and the call stays pending. An output
-/// whose JSON (sealed, with a key) is longer than the threshold of `blobs`,
+/// for its reason. With `secrecy.key`, the payload (even empty) and the
+/// reason are then sealed ([`crypt::seal_outcome`]) and a `truso-enc`
+/// header names the key; if sealing fails, nothing is sent and the call
+/// stays pending. With `secrecy.hidden` the failure is logged by kind and
+/// length. An output whose JSON (sealed, with a key) is longer than the
+/// threshold of `blobs`,
 /// if set, is stored there and sent as a reference (decision 038); if storing
 /// it fails, nothing is sent, as when the send fails: the call stays pending.
 async fn send_outcome(
@@ -526,7 +528,7 @@ async fn send_outcome(
     partition: i32,
     call_id: &CallId,
     outcome: Result<LlmOutput, LlmError>,
-    key: Option<&AgentKey>,
+    secrecy: &Secrecy,
 ) {
     let outcome = outcome.and_then(|output| {
         JsonCodec::encode(&output)
@@ -537,7 +539,7 @@ async fn send_outcome(
         Err(e) => {
             let text = e.to_string();
             let error = Shown {
-                hidden: key.is_some(),
+                hidden: secrecy.hidden,
                 kind: llm_error_kind(&e),
                 text: &text,
             };
@@ -546,10 +548,10 @@ async fn send_outcome(
             (headers::KIND_LLM_FAILED, Vec::new(), Some(reason))
         }
     };
-    let enc = match key {
+    let enc = match &secrecy.key {
         None => None,
         Some(key) => match crypt::seal_outcome(key, agent_id, call_id, &mut payload, &mut reason) {
-            Ok(enc) => enc,
+            Ok(enc) => Some(enc),
             Err(error) => {
                 tracing::error!(
                     %error,
@@ -730,7 +732,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::clock::TestClock;
-    use truso_crypt::{Aad, EncHeader, open, open_text};
+    use truso_crypt::{Aad, AgentKey, EncHeader, open, open_text};
     use truso_kafka::{KafkaConfig, KafkaStorage};
 
     /// What a [`Scripted`] call does.
@@ -982,7 +984,7 @@ mod tests {
             4,
             &CallId::from("a:2"),
             outcome,
-            None,
+            &Secrecy::default(),
         )
         .await;
         sink.0.into_inner().unwrap()
@@ -1084,7 +1086,7 @@ mod tests {
                 4,
                 &CallId::from("a:2"),
                 ok(text),
-                None,
+                &Secrecy::default(),
             )
             .await;
         }
@@ -1133,7 +1135,7 @@ mod tests {
             4,
             &call,
             ok("hello world"),
-            None,
+            &Secrecy::default(),
         )
         .await;
         assert!(sink.0.into_inner().unwrap().is_empty());
@@ -1160,7 +1162,11 @@ mod tests {
     ) -> Vec<SentRecord> {
         let sink = Recorded::default();
         let (agent, call) = (AgentId::from("a"), CallId::from("a:2"));
-        send_outcome(&sink, blobs, &agent, 4, &call, outcome, key).await;
+        let secrecy = Secrecy {
+            key: key.cloned(),
+            hidden: key.is_some(),
+        };
+        send_outcome(&sink, blobs, &agent, 4, &call, outcome, &secrecy).await;
         sink.0.into_inner().unwrap()
     }
 
@@ -1203,7 +1209,6 @@ mod tests {
         let sent = sent_with(Some(&key), None, failure).await;
         assert_eq!(sent.len(), 1);
         let record = &sent[0];
-        assert!(record.2.is_empty());
         assert_eq!(
             header(record, headers::KIND),
             Some(headers::KIND_LLM_FAILED)
@@ -1219,8 +1224,13 @@ mod tests {
             open_text(&key, &aad, reason).unwrap(),
             format!("permanent LLM error: refused {MARKER}")
         );
-        // An empty payload carries no encryption.
-        assert_eq!(header(record, headers::ENC), None);
+        // The empty payload is sealed too: truso-enc marks the command as
+        // sealed, never the reason's prefix.
+        assert!(!record.2.is_empty());
+        let enc = EncHeader::parse(header(record, headers::ENC).expect("truso-enc")).unwrap();
+        assert_eq!(enc.key_id, key.id());
+        let plain = open(&key, &outcome_aad(), &enc.nonce, &record.2).unwrap();
+        assert!(plain.is_empty());
     }
 
     #[tokio::test]
@@ -1304,7 +1314,10 @@ mod tests {
                     4,
                     &CallId::from("a:2"),
                     &request,
-                    key.as_ref(),
+                    &Secrecy {
+                        hidden: key.is_some(),
+                        key,
+                    },
                 )
                 .instrument(span)
                 .await;
@@ -1384,9 +1397,27 @@ mod tests {
             request: req(),
         };
         let committed = || Origin::Committed { at: Duration::ZERO };
-        d.dispatch(&AgentId::from("a"), 1, call("a:2"), committed(), None);
-        d.dispatch(&AgentId::from("a"), 1, call("a:4"), committed(), None);
-        d.dispatch(&AgentId::from("b"), 2, call("b:2"), committed(), None);
+        d.dispatch(
+            &AgentId::from("a"),
+            1,
+            call("a:2"),
+            committed(),
+            Secrecy::default(),
+        );
+        d.dispatch(
+            &AgentId::from("a"),
+            1,
+            call("a:4"),
+            committed(),
+            Secrecy::default(),
+        );
+        d.dispatch(
+            &AgentId::from("b"),
+            2,
+            call("b:2"),
+            committed(),
+            Secrecy::default(),
+        );
         let running = || hanging.0.load(Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(10), async {
             while running() < 3 {

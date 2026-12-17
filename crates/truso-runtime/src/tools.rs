@@ -70,9 +70,10 @@
 //! attempt fails the call stays pending.
 //!
 //! A call dispatched with its agent's key (an encrypted type) has its
-//! result and reason sealed after the reason is cut and before the result
-//! is offloaded ([`crate::crypt::seal_outcome`]); its log lines show the kind
-//! and length of an error or reason, never its text.
+//! result (even empty) and reason sealed after the reason is cut and before
+//! the result is offloaded ([`crate::crypt::seal_outcome`]). Every call of
+//! an encrypted type, with a key or not, logs the kind and length of an
+//! error or reason, never its text ([`Secrecy`]).
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -90,7 +91,7 @@ use truso_storage::{Storage, headers};
 
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
-use crate::crypt::{self, Shown};
+use crate::crypt::{self, Secrecy, Shown};
 use crate::dispatch::{InFlightGuard, OutcomeSink};
 use crate::failpoint;
 
@@ -194,12 +195,12 @@ enum Outcome {
 
 /// How a tool call is run: the commands partition its intent is journaled
 /// in, how many times it was ordered to run again so far, how it was
-/// dispatched, and the key its outcome is sealed with, if any.
+/// dispatched, and how its outcome and log lines are protected.
 pub(crate) struct Run<'a> {
     pub partition: i32,
     pub retries: u32,
     pub origin: Origin,
-    pub key: Option<&'a AgentKey>,
+    pub secrecy: &'a Secrecy,
 }
 
 /// The kind of a tool error, which a log line of an encrypted call shows
@@ -223,7 +224,7 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     run: &Run<'_>,
     claim: InFlightGuard,
 ) {
-    let (retries, hidden) = (run.retries, run.key.is_some());
+    let (retries, hidden) = (run.retries, run.secrecy.hidden);
     let outcome = match (run.origin, tool.semantics()) {
         // Found pending: it may have run under the old owner, so it is not
         // run again (decision 034).
@@ -332,7 +333,7 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     };
     let mut reason = reason.map(|r| truncate_reason(&r, MAX_OUTCOME_REASON).into_owned());
     let Some(enc) = seal(
-        run.key,
+        run.secrecy.key.as_ref(),
         &call.agent_id,
         &call.call_id,
         &mut payload,
@@ -383,9 +384,9 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
 
 /// Seals `payload` and `reason`, the outcome of call `call_id` of
 /// `agent_id`, with `key` if given ([`crypt::seal_outcome`]). Returns the
-/// `truso-enc` value to send (`None` without a key or for an empty payload),
-/// or `None` after logging the error if sealing failed: the outcome is not
-/// sent, and the call stays pending.
+/// `truso-enc` value to send (`None` without a key), or `None` after
+/// logging the error if sealing failed: the outcome is not sent, and the
+/// call stays pending.
 fn seal(
     key: Option<&AgentKey>,
     agent_id: &AgentId,
@@ -397,7 +398,7 @@ fn seal(
         return Some(None);
     };
     match crypt::seal_outcome(key, agent_id, call_id, payload, reason) {
-        Ok(enc) => Some(enc),
+        Ok(enc) => Some(Some(enc)),
         Err(error) => {
             tracing::error!(
                 %error,
@@ -410,14 +411,14 @@ fn seal(
 
 /// A tool call the registry refused: call `call_id` of `agent_id`,
 /// journaled in commands partition `partition`, dispatched as `origin`,
-/// with the key its outcome is sealed with, if any.
+/// and how its outcome and log lines are protected.
 pub(crate) struct Rejected<'a> {
     pub agent_id: &'a AgentId,
     pub partition: i32,
     pub call_id: &'a CallId,
     pub rejected: &'a RejectedCall,
     pub origin: Origin,
-    pub key: Option<&'a AgentKey>,
+    pub secrecy: &'a Secrecy,
 }
 
 /// Sends the rejection of `call`: `tool_rejected` if this process committed
@@ -434,7 +435,7 @@ pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
     let _claim = claim;
     let text = call.rejected.to_string();
     let reason = Shown {
-        hidden: call.key.is_some(),
+        hidden: call.secrecy.hidden,
         kind: match call.rejected {
             RejectedCall::Unregistered(_) => "unregistered_tool",
             RejectedCall::NotAllowed(_) => "tool_not_allowed",
@@ -458,7 +459,7 @@ pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
     let mut payload = Vec::new();
     let mut reason = Some(truncate_reason(&text, MAX_OUTCOME_REASON).into_owned());
     let Some(enc) = seal(
-        call.key,
+        call.secrecy.key.as_ref(),
         call.agent_id,
         call.call_id,
         &mut payload,
@@ -1170,9 +1171,12 @@ mod tests {
                 },
                 retries,
             };
-            let key = self.key.clone();
+            let secrecy = Secrecy {
+                key: self.key.clone(),
+                hidden: self.key.is_some(),
+            };
             self.d
-                .dispatch(&AgentId::from(AGENT), P, effect, origin, key);
+                .dispatch(&AgentId::from(AGENT), P, effect, origin, secrecy);
         }
 
         /// Dispatches call [`CALL`] of `tool`, committed now.
@@ -2477,13 +2481,12 @@ mod tests {
             json!({"text": MARKER})
         );
 
-        // A failure: a sealed reason, an empty payload, no truso-enc.
+        // A failure: a sealed reason, and its empty payload sealed too.
         let origin = f.now();
         f.call("a:4", "t", json!({}), origin);
         let a = f.next().await;
         assert_eq!(a.kind(), headers::KIND_TOOL_FAILED);
-        assert!(a.payload.is_empty());
-        assert_eq!(a.header(headers::ENC), None);
+        assert_eq!(opened_payload(&key, &a, "a:4"), b"");
         assert_eq!(
             opened_reason(&key, &a, "a:4"),
             format!("tool failed: no funds {MARKER}")
@@ -2538,22 +2541,66 @@ mod tests {
         );
     }
 
+    /// The plaintext of the payload of `a`, sealed for call `call_id` of
+    /// [`AGENT`] and named by its `truso-enc` header.
+    fn opened_payload(key: &AgentKey, a: &Attempt, call_id: &str) -> Vec<u8> {
+        let enc = EncHeader::parse(a.header(headers::ENC).expect("truso-enc")).unwrap();
+        assert_eq!(enc.key_id, key.id());
+        let aad = Aad::Outcome {
+            agent_id: AGENT,
+            call_id,
+        };
+        open(key, &aad, &enc.nonce, &a.payload).unwrap()
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn tool_retry_order_carries_no_encryption() {
+    async fn tool_retry_order_with_a_key_is_sealed_empty() {
         let tool = Arc::new(
             Scripted::new("t", Semantics::Queryable)
                 .acts([ambiguous()])
                 .statuses([ToolStatus::NotDone]),
         );
         let mut f = fixture(&[&tool]);
-        f.key = Some(AgentKey::generate().unwrap());
+        let key = AgentKey::generate().unwrap();
+        f.key = Some(key.clone());
         f.call_now("t");
         let a = f.next().await;
         assert_sent(&a, headers::KIND_TOOL_RETRY);
-        assert!(a.payload.is_empty());
         assert_eq!(a.header(headers::REASON), None);
-        assert_eq!(a.header(headers::ENC), None);
         assert_eq!(a.header(headers::RETRY), Some("1"));
+        assert_eq!(opened_payload(&key, &a, CALL), b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_reason_starting_with_enc_is_sent_as_is_without_a_key_and_sealed_with_one() {
+        let reason = "enc: unsupported";
+        let tool = || {
+            Arc::new(
+                Scripted::new("t", Semantics::Queryable)
+                    .acts([ambiguous()])
+                    .statuses([ToolStatus::Done(Err(reason.into()))]),
+            )
+        };
+        // Without a key: byte for byte, no truso-enc.
+        let plain = tool();
+        let mut f = fixture(&[&plain]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert_eq!(a.reason(), reason);
+        assert!(a.payload.is_empty());
+        assert_eq!(a.header(headers::ENC), None);
+        // With a key: sealed, and truso-enc marks it so.
+        let sealed = tool();
+        let mut f = fixture(&[&sealed]);
+        let key = AgentKey::generate().unwrap();
+        f.key = Some(key.clone());
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert_ne!(a.reason(), reason);
+        assert_eq!(opened_reason(&key, &a, CALL), reason);
+        assert_eq!(opened_payload(&key, &a, CALL), b"");
     }
 
     #[tokio::test(start_paused = true)]

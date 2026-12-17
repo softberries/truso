@@ -24,7 +24,7 @@ use crate::RuntimeError;
 use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
 use crate::blobs::{self, BlobOptions};
 use crate::clock::Clock;
-use crate::crypt::{self, CommandRefusal};
+use crate::crypt::{self, CommandRefusal, Secrecy};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
@@ -847,9 +847,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// For an encrypted type the call captures its agent's key as the
     /// partition holds it now (for [`Origin::Recovered`], the key loaded at
-    /// open), so its outcome is sealed; the log line then shows the call id,
-    /// the effect's kind and the request's size, not the effect. A type that
-    /// is not encrypted hands on no key, also for an agent that has one.
+    /// open), so its outcome is sealed. Every log line of a call of an
+    /// encrypted type, with a key or not (an effect journaled before the
+    /// type was encrypted), shows ids, kinds and sizes only: here the call
+    /// id, the effect's kind and the request's size, not the effect. A type
+    /// that is not encrypted hands on no key, also for an agent that has
+    /// one, and logs as before.
     fn hand_off(
         &mut self,
         agent_id: &AgentId,
@@ -863,7 +866,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .then(|| self.parts.get(&partition)?.keys.get(agent_id.as_str()))
             .flatten()
             .cloned();
-        if key.is_none() {
+        let secrecy = Secrecy {
+            key,
+            hidden: cfg.encrypted,
+        };
+        if !cfg.encrypted {
             tracing::debug!(
                 node_id = cfg.node_id,
                 agent_type = cfg.name,
@@ -895,7 +902,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             );
         }
         self.dispatcher
-            .dispatch(agent_id, partition, effect, origin, key);
+            .dispatch(agent_id, partition, effect, origin, secrecy);
     }
 }
 
@@ -2804,9 +2811,7 @@ mod tests {
             rec.headers
                 .push((headers::REASON.into(), reason.clone().into_bytes()));
         }
-        if let Some(enc) = enc {
-            rec.headers.push((headers::ENC.into(), enc.into_bytes()));
-        }
+        rec.headers.push((headers::ENC.into(), enc.into_bytes()));
         rec
     }
 
@@ -2873,6 +2878,9 @@ mod tests {
         );
         let sent_reason = rec.reason.clone().unwrap();
         assert!(sent_reason.starts_with("enc:"));
+        // The empty payload is sealed too, and truso-enc marks it.
+        assert!(!rec.payload.is_empty());
+        assert!(rec.headers.iter().any(|(k, _)| k == headers::ENC));
         runner.process("t.commands", vec![rec]).await.unwrap();
 
         let log = runner.parts[&p].writer.log.lock().unwrap();
@@ -3253,6 +3261,212 @@ mod tests {
         assert!(log.keys_put.is_empty());
         drop(log);
         assert!(runner.parts[&p].keys.is_empty());
+    }
+
+    /// Runs a [`Caller`] runner, encrypted if `encrypted`, whose agent `a`
+    /// calls [`PROBE`] at offset 0; then processes `outcome(call_id, key)`,
+    /// with the key `a` holds if any, at offset 1. Returns the log and the
+    /// key.
+    async fn caller_outcome(
+        encrypted: bool,
+        outcome: impl FnOnce(&str, Option<&AgentKey>) -> CommandRecord,
+    ) -> (Arc<Mutex<WriterLog>>, Option<AgentKey>) {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<Caller>(writer, encrypted).await;
+        runner
+            .process("t.commands", vec![command("a", p, 0, b"null")])
+            .await
+            .unwrap();
+        let call_id = {
+            let log = log.lock().unwrap();
+            let intent = log
+                .journal
+                .iter()
+                .find(|env| env.kind() == truso_core::Kind::ToolIntent)
+                .expect("a ToolIntent record");
+            intent.call_id.clone().expect("a call id")
+        };
+        let key = runner.parts[&p].keys.get("a").cloned();
+        let mut rec = outcome(&call_id, key.as_ref());
+        rec.partition = p;
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        (log, key)
+    }
+
+    /// The reason of the `ToolFailed` record journaled, opened with `key` if given.
+    fn tool_failed_reason(log: &WriterLog, key: Option<&AgentKey>) -> String {
+        let failed = log
+            .journal
+            .iter()
+            .find(|env| env.kind() == truso_core::Kind::ToolFailed)
+            .expect("a ToolFailed record");
+        match key {
+            Some(key) => crypt::decrypt_reason(key, failed).expect("the reason opens"),
+            None => failed.reason.clone().expect("a reason"),
+        }
+    }
+
+    /// A `tool_failed` command for `call_id` of `a` at offset 1, sent in
+    /// plaintext with `reason`.
+    fn plain_failure(call_id: &str, reason: &str) -> CommandRecord {
+        let mut rec = command("a", 0, 1, b"");
+        rec.kind = headers::KIND_TOOL_FAILED.into();
+        rec.call_id = Some(call_id.into());
+        rec.reason = Some(reason.into());
+        rec.headers
+            .push((headers::REASON.into(), reason.as_bytes().to_vec()));
+        rec
+    }
+
+    #[tokio::test]
+    async fn enc_prefixed_reason_without_a_header_is_applied_as_is() {
+        let why = "enc: unsupported";
+        // An unencrypted type, and an agent that holds a key: without
+        // truso-enc the reason is plaintext, whatever its prefix.
+        for encrypted in [false, true] {
+            let (log, key) =
+                caller_outcome(encrypted, |call_id, _| plain_failure(call_id, why)).await;
+            assert_eq!(key.is_some(), encrypted);
+            let log = log.lock().unwrap();
+            assert!(log.dead.is_empty(), "dead-lettered: {:?}", log.dead);
+            assert_eq!(tool_failed_reason(&log, key.as_ref()), why);
+        }
+    }
+
+    #[tokio::test]
+    async fn sealed_status_reason_starting_with_enc_opens_to_the_same_text() {
+        let why = "enc: unsupported";
+        let (log, key) = caller_outcome(true, |call_id, key| {
+            let key = key.expect("a key");
+            let rec = outcome(
+                0,
+                1,
+                headers::KIND_TOOL_FAILED,
+                call_id,
+                b"",
+                Some(why),
+                key,
+            );
+            assert_ne!(rec.reason.as_deref(), Some(why), "not sealed on the wire");
+            rec
+        })
+        .await;
+        let log = log.lock().unwrap();
+        assert!(log.dead.is_empty(), "dead-lettered: {:?}", log.dead);
+        assert_eq!(tool_failed_reason(&log, key.as_ref()), why);
+    }
+
+    #[tokio::test]
+    async fn enc_header_with_a_plaintext_reason_is_dead_lettered() {
+        let (log, _) = caller_outcome(true, |call_id, key| {
+            let key = key.expect("a key");
+            let mut rec = outcome(0, 1, headers::KIND_TOOL_FAILED, call_id, b"", None, key);
+            rec.reason = Some(format!("why {MARKER}"));
+            rec.headers
+                .push((headers::REASON.into(), format!("why {MARKER}").into_bytes()));
+            rec
+        })
+        .await;
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead, [(1, DeadReason::BadEncryption, true)]);
+        let dead = &log.dead_records[0];
+        assert!(dead.payload.is_empty(), "{dead:?}");
+        assert_eq!(header_of(dead, headers::REASON), None, "{dead:?}");
+        assert!(
+            !log.journal
+                .iter()
+                .any(|env| env.kind() == truso_core::Kind::ToolFailed)
+        );
+    }
+
+    /// An LLM provider whose every call fails for good with a text holding [`MARKER`].
+    struct Refusing;
+
+    impl LlmProvider for Refusing {
+        fn complete<'a>(
+            &'a self,
+            _req: &'a truso_core::LlmRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<truso_core::LlmOutput, truso_effects::LlmError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(truso_effects::LlmError::Permanent(
+                format!("refused {MARKER}"),
+            ))))
+        }
+    }
+
+    #[tokio::test]
+    async fn keyless_agent_of_an_encrypted_type_logs_no_content_of_a_recovered_call() {
+        let run = |encrypted: bool| async move {
+            let (lines, _guard) = crate::crypt::captured::Lines::capture();
+            let mut config = test_config(
+                Arc::new(SystemClock::new()),
+                ToolRegistry::default(),
+                AllowList::All,
+            );
+            config.encrypted = encrypted;
+            config.llm = Some(Arc::new(Refusing));
+            let (mut runner, p) = runner_with::<echo_llm::EchoLlm>(
+                config,
+                FakeWriter::new([]),
+                Box::new(MemoryStore::default()),
+            );
+            // Journaled before the type was encrypted: `a` has no key.
+            assert!(runner.parts[&p].keys.is_empty());
+            let origin = Origin::Recovered {
+                opened_at: Duration::ZERO,
+            };
+            let llm = EffectRequest::Llm {
+                call_id: CallId::from("a:2"),
+                request: truso_core::LlmRequest::prompt("m", format!("hi {MARKER}"), 16),
+            };
+            let tool = EffectRequest::Tool {
+                call_id: CallId::from("a:4"),
+                request: truso_core::ToolRequest {
+                    tool: format!("t-{MARKER}"),
+                    args: serde_json::json!({ "q": MARKER }),
+                },
+                retries: 0,
+            };
+            runner.hand_off(&AgentId::from("a"), p, llm, origin);
+            runner.hand_off(&AgentId::from("a"), p, tool, origin);
+            // Both calls fail before their send: wait for their lines.
+            let logged = |text: &str| lines.all().iter().any(|l| l.contains(text));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !(logged("LLM call failed") && logged("fails the check")) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the calls did not fail");
+            lines.all()
+        };
+        // Unencrypted: request, tool and error text are logged, so the
+        // capture works.
+        let lines = run(false).await;
+        for text in [
+            format!("hi {MARKER}"),
+            format!("refused {MARKER}"),
+            format!("t-{MARKER}"),
+        ] {
+            assert!(
+                lines.iter().any(|l| l.contains(&text)),
+                "capture saw no {text}: {lines:?}"
+            );
+        }
+        let lines = run(true).await;
+        assert!(
+            lines.iter().any(|l| l.contains("permanent (")),
+            "no kind logged: {lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
     }
 
     #[tokio::test]

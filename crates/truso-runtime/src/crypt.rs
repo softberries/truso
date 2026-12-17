@@ -9,7 +9,7 @@
 //! send ([`seal_outcome`]); the runner opens it before `step`
 //! ([`open_command`]) and seals a dead letter's payload ([`seal_dead`]).
 //! Neither the plaintext nor a key appears in an error; log lines of a call
-//! with a key show only the kind and length of a text ([`Shown`]).
+//! of an encrypted type show only the kind and length of a text ([`Shown`]).
 
 use std::fmt;
 
@@ -129,11 +129,12 @@ pub(crate) fn decrypt_record(keys: &AgentKeys, env: &mut Envelope) -> Result<Ope
 }
 
 /// Seals the outcome of call `call_id` of `agent_id` with `key`, before it
-/// is offloaded or sent: a non-empty `payload` is replaced by its ciphertext
-/// ([`Aad::Outcome`]) and the [`headers::ENC`] value naming the key and
-/// nonce returned (`None` for an empty payload, which stays empty); a
-/// `reason` is replaced by sealed text ([`Aad::OutcomeReason`]). The reason
-/// must be cut to its limit first: sealed text cannot be cut.
+/// is offloaded or sent: `payload` is replaced by its ciphertext
+/// ([`Aad::Outcome`]), an empty payload too, and the [`headers::ENC`] value
+/// naming the key and nonce returned; a `reason` is replaced by sealed text
+/// ([`Aad::OutcomeReason`]). The header, never the reason's prefix, marks a
+/// command as sealed ([`open_command`]). The reason must be cut to its
+/// limit first: sealed text cannot be cut.
 ///
 /// On an error both are unchanged; the error names the call only.
 pub(crate) fn seal_outcome(
@@ -142,7 +143,7 @@ pub(crate) fn seal_outcome(
     call_id: &CallId,
     payload: &mut Vec<u8>,
     reason: &mut Option<String>,
-) -> Result<Option<String>, RuntimeError> {
+) -> Result<String, RuntimeError> {
     let failed = |e: CryptError| {
         RuntimeError::Runner(format!(
             "outcome of call {call_id} of agent {agent_id} could not be encrypted: {e}"
@@ -156,21 +157,15 @@ pub(crate) fn seal_outcome(
         }
         None => None,
     };
-    let sealed = if payload.is_empty() {
-        None
-    } else {
-        let aad = Aad::Outcome { agent_id, call_id };
-        Some(seal(key, &aad, payload).map_err(failed)?)
-    };
+    let aad = Aad::Outcome { agent_id, call_id };
+    let sealed = seal(key, &aad, payload).map_err(failed)?;
     *reason = sealed_reason;
-    Ok(sealed.map(|sealed| {
-        *payload = sealed.ciphertext;
-        EncHeader {
-            key_id: key.id().to_owned(),
-            nonce: sealed.nonce,
-        }
-        .to_value()
-    }))
+    *payload = sealed.ciphertext;
+    Ok(EncHeader {
+        key_id: key.id().to_owned(),
+        nonce: sealed.nonce,
+    }
+    .to_value())
 }
 
 /// A command's payload and reason as `step` reads them: opened if they were
@@ -192,14 +187,16 @@ pub(crate) enum CommandRefusal {
 }
 
 /// Opens command `rec`, whose payload (resolved from the blob store if it
-/// names one) is `payload`, with the key its agent holds in `keys`. A
-/// command without a [`headers::ENC`] header and whose reason is not sealed
-/// text is returned unchanged. A payload sealed by [`seal_outcome`] is
-/// opened; a sealed `truso-reason` is opened the same way.
+/// names one) is `payload`, with the key its agent holds in `keys`. Only
+/// the [`headers::ENC`] header marks a command as sealed ([`seal_outcome`]):
+/// without it, payload and reason are returned unchanged, whatever the
+/// reason's prefix, for every type and whether or not the agent has a key.
+/// With it, the payload is opened, and a reason, if any, must be sealed
+/// text and is opened.
 ///
 /// A [`headers::ENC`] header that is not UTF-8 or does not parse, names a
-/// key the agent does not hold, or whose payload does not open, and a
-/// sealed reason the agent's key does not open, are
+/// key the agent does not hold, or whose payload does not open, and with it
+/// a reason that is not sealed text or does not open, are
 /// [`CommandRefusal::BadEncryption`]. A sealed outcome is bound to its
 /// agent and call id, so a command without a call id cannot carry one.
 pub(crate) fn open_command(
@@ -214,13 +211,12 @@ pub(crate) fn open_command(
         .rev()
         .find(|(name, _)| name == headers::ENC)
         .map(|(_, value)| value);
-    let sealed_reason = rec.reason.as_deref().filter(|r| is_sealed_text(r));
-    if enc.is_none() && sealed_reason.is_none() {
+    let Some(enc) = enc else {
         return Ok(OpenedCommand {
             payload,
             reason: rec.reason.clone(),
         });
-    }
+    };
     let Some(call_id) = rec.call_id.as_deref() else {
         return refuse("encrypted command without a call id");
     };
@@ -228,34 +224,29 @@ pub(crate) fn open_command(
         return refuse("encrypted command of an agent that holds no key");
     };
     let agent_id = rec.agent_id.as_str();
-    let payload = match enc {
-        None => payload,
-        Some(value) => {
-            let Ok(value) = std::str::from_utf8(value) else {
-                return refuse("truso-enc header is not UTF-8");
-            };
-            let Ok(header) = EncHeader::parse(value) else {
-                return refuse("truso-enc header does not parse");
-            };
-            if header.key_id != key.id() {
-                return refuse("truso-enc header names a key the agent does not hold");
-            }
-            let aad = Aad::Outcome { agent_id, call_id };
-            match open(key, &aad, &header.nonce, &payload) {
-                Ok(plain) => plain,
-                Err(_) => return refuse("payload does not decrypt"),
-            }
-        }
+    let Ok(value) = std::str::from_utf8(enc) else {
+        return refuse("truso-enc header is not UTF-8");
     };
-    let reason = match sealed_reason {
-        None => rec.reason.clone(),
-        Some(sealed) => {
+    let Ok(header) = EncHeader::parse(value) else {
+        return refuse("truso-enc header does not parse");
+    };
+    if header.key_id != key.id() {
+        return refuse("truso-enc header names a key the agent does not hold");
+    }
+    let aad = Aad::Outcome { agent_id, call_id };
+    let Ok(payload) = open(key, &aad, &header.nonce, &payload) else {
+        return refuse("payload does not decrypt");
+    };
+    let reason = match rec.reason.as_deref() {
+        None => None,
+        Some(sealed) if is_sealed_text(sealed) => {
             let aad = Aad::OutcomeReason { agent_id, call_id };
             match open_text(key, &aad, sealed) {
                 Ok(text) => Some(text),
                 Err(_) => return refuse("sealed truso-reason does not decrypt"),
             }
         }
+        Some(_) => return refuse("truso-reason of a sealed command is not sealed text"),
     };
     Ok(OpenedCommand { payload, reason })
 }
@@ -296,11 +287,23 @@ pub(crate) fn seal_dead(
     Ok(())
 }
 
+/// How a call's outcome and log lines are protected: `key` seals the
+/// outcome (an encrypted type's agent that has one); `hidden` (any call of
+/// an encrypted type, with a key or not) makes its log lines show only the
+/// kind and length of an error or reason, and no request content.
+#[derive(Clone, Default)]
+pub(crate) struct Secrecy {
+    /// The agent's key, captured at dispatch.
+    pub key: Option<AgentKey>,
+    /// Whether log lines hide content.
+    pub hidden: bool,
+}
+
 /// What a log line shows of an error or reason text of a call: the text
-/// itself for a call without a key, only its kind and length in bytes for
-/// one with a key (an encrypted type logs no content).
+/// itself for a call of a type that is not encrypted, only its kind and
+/// length in bytes for one of an encrypted type (which logs no content).
 pub(crate) struct Shown<'a> {
-    /// Whether the call carries a key, so the text is hidden.
+    /// Whether the call's type is encrypted, so the text is hidden.
     pub hidden: bool,
     /// What kind of error or reason it is, shown in place of the text.
     pub kind: &'static str,
@@ -407,6 +410,91 @@ mod tests {
     use super::*;
     use truso_core::Kind;
     use truso_crypt::{ALGORITHM, NONCE_BYTES, TEXT_PREFIX};
+
+    /// A command of agent `a` for call `a:2` with `payload`, `reason` (also
+    /// as its header) and `enc` as its `truso-enc` header, if any.
+    fn command_of(payload: &[u8], reason: Option<&str>, enc: Option<&str>) -> CommandRecord {
+        let mut sent = Vec::new();
+        if let Some(reason) = reason {
+            sent.push((headers::REASON.to_owned(), reason.as_bytes().to_vec()));
+        }
+        if let Some(enc) = enc {
+            sent.push((headers::ENC.to_owned(), enc.as_bytes().to_vec()));
+        }
+        CommandRecord {
+            agent_id: "a".into(),
+            payload: payload.to_vec(),
+            kind: headers::KIND_TOOL_FAILED.into(),
+            codec: "text".into(),
+            call_id: Some("a:2".into()),
+            command_id: None,
+            reason: reason.map(str::to_owned),
+            partition: 0,
+            offset: 7,
+            timestamp_ms: 0,
+            headers: sent,
+        }
+    }
+
+    /// Seals `payload` and `reason` as the outcome of call `a:2` of `a`.
+    fn sealed_outcome(key: &AgentKey, payload: &[u8], reason: Option<&str>) -> CommandRecord {
+        let mut payload = payload.to_vec();
+        let mut reason = reason.map(str::to_owned);
+        let (agent, call) = (AgentId::from("a"), CallId::from("a:2"));
+        let enc = seal_outcome(key, &agent, &call, &mut payload, &mut reason).unwrap();
+        command_of(&payload, reason.as_deref(), Some(&enc))
+    }
+
+    #[test]
+    fn empty_outcome_with_a_key_carries_truso_enc_and_opens_empty() {
+        let key = AgentKey::generate().unwrap();
+        let rec = sealed_outcome(&key, b"", Some("enc: unsupported"));
+        assert!(!rec.payload.is_empty(), "the empty payload was not sealed");
+        let reason = rec.reason.as_deref().unwrap();
+        assert!(reason.starts_with("enc:") && reason != "enc: unsupported");
+        let keys = AgentKeys::from([("a".to_owned(), key)]);
+        let opened = open_command(&keys, &rec, rec.payload.clone()).unwrap();
+        assert_eq!(
+            opened,
+            OpenedCommand {
+                payload: Vec::new(),
+                reason: Some("enc: unsupported".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn header_with_a_plaintext_reason_is_bad_encryption() {
+        let key = AgentKey::generate().unwrap();
+        let sealed = sealed_outcome(&key, b"", None);
+        let (_, enc) = sealed
+            .headers
+            .iter()
+            .find(|(k, _)| k == headers::ENC)
+            .unwrap();
+        let enc = std::str::from_utf8(enc).unwrap();
+        let rec = command_of(&sealed.payload, Some("plain why"), Some(enc));
+        let keys = AgentKeys::from([("a".to_owned(), key)]);
+        let refused = open_command(&keys, &rec, rec.payload.clone());
+        assert!(
+            matches!(refused, Err(CommandRefusal::BadEncryption(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn enc_prefixed_reason_without_a_header_passes_through() {
+        let key = AgentKey::generate().unwrap();
+        let rec = command_of(b"", Some("enc: unsupported"), None);
+        for keys in [
+            AgentKeys::new(),
+            AgentKeys::from([("a".to_owned(), key.clone())]),
+        ] {
+            let opened = open_command(&keys, &rec, Vec::new()).unwrap();
+            assert_eq!(opened.reason.as_deref(), Some("enc: unsupported"));
+            assert!(opened.payload.is_empty());
+        }
+    }
 
     fn record(agent: &str, seq: u64, kind: Kind, payload: &[u8], reason: Option<&str>) -> Envelope {
         Envelope {
