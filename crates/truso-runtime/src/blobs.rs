@@ -122,20 +122,27 @@ pub(crate) async fn resolve(store: &dyn BlobStore, env: &mut Envelope) -> Result
 /// Moves `payload`, the payload of codec `codec` of an outcome of call
 /// `call_id`, to the blob store of `blobs` if it is longer than its
 /// threshold: stores it, empties `payload` and returns the
-/// [`headers::BLOB`] value naming it. Returns `None`, leaving `payload` as
-/// it is, without a blob store or for a payload of at most the threshold.
-/// A call that fails with [`BlobError::Unavailable`] is tried
-/// [`MAX_BLOB_ATTEMPTS`] times in all; on failure `payload` is unchanged.
+/// [`headers::BLOB`] value naming it. An `encrypted` payload is stored as
+/// `application/octet-stream`, whatever the codec of its plaintext.
+/// Returns `None`, leaving `payload` as it is, without a blob store or for
+/// a payload of at most the threshold. A call that fails with
+/// [`BlobError::Unavailable`] is tried [`MAX_BLOB_ATTEMPTS`] times in all;
+/// on failure `payload` is unchanged.
 pub(crate) async fn offload_outcome(
     blobs: Option<&Offload>,
     payload: &mut Vec<u8>,
     codec: &str,
+    encrypted: bool,
     call_id: &CallId,
 ) -> Result<Option<String>, BlobError> {
     let Some(blobs) = blobs.filter(|b| payload.len() > b.threshold) else {
         return Ok(None);
     };
-    let media_type = media_type(codec);
+    let media_type = if encrypted {
+        "application/octet-stream"
+    } else {
+        media_type(codec)
+    };
     let stalled = format!("call {call_id}");
     let blob = with_retries(&stalled, || blobs.store.put(payload, media_type)).await?;
     payload.clear();

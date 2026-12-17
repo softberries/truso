@@ -68,6 +68,11 @@
 //! `tool_failed`. Every reason sent is cut to [`MAX_OUTCOME_REASON`] bytes.
 //! An outcome send is attempted up to [`MAX_TOOL_ATTEMPTS`] times; if every
 //! attempt fails the call stays pending.
+//!
+//! A call dispatched with its agent's key (an encrypted type) has its
+//! result and reason sealed after the reason is cut and before the result
+//! is offloaded ([`crate::crypt::seal_outcome`]); its log lines show the kind
+//! and length of an error or reason, never its text.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -77,6 +82,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use truso_blob::MAX_BLOB_BYTES;
 use truso_core::{AgentId, CallId, Codec, JsonCodec, TEXT_CODEC};
+use truso_crypt::AgentKey;
 use truso_effects::{
     RejectedCall, Semantics, Tool, ToolCall, ToolError, ToolStatus, truncate_reason,
 };
@@ -84,6 +90,7 @@ use truso_storage::{Storage, headers};
 
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
+use crate::crypt::{self, Shown};
 use crate::dispatch::{InFlightGuard, OutcomeSink};
 use crate::failpoint;
 
@@ -185,20 +192,39 @@ enum Outcome {
     Retry,
 }
 
-/// Runs `call` of `tool`, ordered to run again `retries` times so far and
-/// dispatched as `origin`, then sends its outcome to commands partition
-/// `partition`. `claim` marks the call as running in this process until the
-/// outcome is sent, or until just before a `tool_retry` is sent.
+/// How a tool call is run: the commands partition its intent is journaled
+/// in, how many times it was ordered to run again so far, how it was
+/// dispatched, and the key its outcome is sealed with, if any.
+pub(crate) struct Run<'a> {
+    pub partition: i32,
+    pub retries: u32,
+    pub origin: Origin,
+    pub key: Option<&'a AgentKey>,
+}
+
+/// The kind of a tool error, which a log line of an encrypted call shows
+/// in place of its text.
+fn error_kind(e: &ToolError) -> &'static str {
+    match e {
+        ToolError::Failed(_) => "failed",
+        ToolError::NotExecuted(_) => "not_executed",
+        ToolError::Ambiguous(_) => "ambiguous",
+    }
+}
+
+/// Runs `call` of `tool` as `run` says, then sends its outcome to commands
+/// partition `run.partition`. `claim` marks the call as running in this
+/// process until the outcome is sent, or until just before a `tool_retry`
+/// is sent.
 pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
     call: &ToolCall,
-    partition: i32,
-    retries: u32,
-    origin: Origin,
+    run: &Run<'_>,
     claim: InFlightGuard,
 ) {
-    let outcome = match (origin, tool.semantics()) {
+    let (retries, hidden) = (run.retries, run.key.is_some());
+    let outcome = match (run.origin, tool.semantics()) {
         // Found pending: it may have run under the old owner, so it is not
         // run again (decision 034).
         (Origin::Recovered { .. }, Semantics::AtMostOnce) => {
@@ -208,7 +234,7 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
             Outcome::Unknown(OWNER_CHANGED.to_owned())
         }
         (Origin::Recovered { opened_at }, Semantics::Queryable) => {
-            recover_queryable(exec.clock.as_ref(), tool, call, opened_at).await
+            recover_queryable(exec.clock.as_ref(), tool, call, opened_at, hidden).await
         }
         // Only a `Queryable` call is ever ordered to run again (by the
         // status procedure); a `ToolRetry` of any other is a stray order.
@@ -229,11 +255,11 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
             }
         }
         (Origin::Committed { at }, Semantics::Queryable) => {
-            run_queryable(exec.clock.as_ref(), tool, call, at).await
+            run_queryable(exec.clock.as_ref(), tool, call, at, hidden).await
         }
         (Origin::Committed { .. }, semantics @ (Semantics::Idempotent | Semantics::AtMostOnce))
         | (Origin::Recovered { .. }, semantics @ Semantics::Idempotent) => {
-            run_with_retries(tool, call, semantics).await
+            run_with_retries(tool, call, semantics, hidden).await
         }
     };
     let mut retry = None;
@@ -304,8 +330,25 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
             (headers::KIND_TOOL_RETRY, Vec::new(), TEXT_CODEC, None)
         }
     };
-    let blob = match blobs::offload_outcome(exec.blobs.as_ref(), &mut payload, codec, &call.call_id)
-        .await
+    let mut reason = reason.map(|r| truncate_reason(&r, MAX_OUTCOME_REASON).into_owned());
+    let Some(enc) = seal(
+        run.key,
+        &call.agent_id,
+        &call.call_id,
+        &mut payload,
+        &mut reason,
+    ) else {
+        return;
+    };
+    let encrypted = enc.is_some();
+    let blob = match blobs::offload_outcome(
+        exec.blobs.as_ref(),
+        &mut payload,
+        codec,
+        encrypted,
+        &call.call_id,
+    )
+    .await
     {
         Ok(blob) => blob,
         Err(error) => {
@@ -326,36 +369,80 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
         reason: reason.as_deref(),
         retry,
         blob: blob.as_deref(),
+        enc: enc.as_deref(),
     };
     send(
         exec.sink.as_ref(),
         &call.agent_id,
-        partition,
+        run.partition,
         &call.call_id,
         &record,
     )
     .await;
 }
 
-/// Sends the rejection of call `call_id` of `agent_id`, journaled in
-/// commands partition `partition` and dispatched as `origin`: `tool_rejected`
-/// if this process committed its order, so it certainly did not run; else
-/// (found pending at takeover) `tool_unknown` with the rejection as its
-/// reason, since the previous owner may have checked it against another
-/// registry, allow-list or schema and run it. `claim` marks the call as
-/// running in this process until then.
+/// Seals `payload` and `reason`, the outcome of call `call_id` of
+/// `agent_id`, with `key` if given ([`crypt::seal_outcome`]). Returns the
+/// `truso-enc` value to send (`None` without a key or for an empty payload),
+/// or `None` after logging the error if sealing failed: the outcome is not
+/// sent, and the call stays pending.
+fn seal(
+    key: Option<&AgentKey>,
+    agent_id: &AgentId,
+    call_id: &CallId,
+    payload: &mut Vec<u8>,
+    reason: &mut Option<String>,
+) -> Option<Option<String>> {
+    let Some(key) = key else {
+        return Some(None);
+    };
+    match crypt::seal_outcome(key, agent_id, call_id, payload, reason) {
+        Ok(enc) => Some(enc),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "encrypting the tool call outcome failed; the call stays pending"
+            );
+            None
+        }
+    }
+}
+
+/// A tool call the registry refused: call `call_id` of `agent_id`,
+/// journaled in commands partition `partition`, dispatched as `origin`,
+/// with the key its outcome is sealed with, if any.
+pub(crate) struct Rejected<'a> {
+    pub agent_id: &'a AgentId,
+    pub partition: i32,
+    pub call_id: &'a CallId,
+    pub rejected: &'a RejectedCall,
+    pub origin: Origin,
+    pub key: Option<&'a AgentKey>,
+}
+
+/// Sends the rejection of `call`: `tool_rejected` if this process committed
+/// its order, so it certainly did not run; else (found pending at takeover)
+/// `tool_unknown` with the rejection as its reason, since the previous
+/// owner may have checked it against another registry, allow-list or schema
+/// and run it. `claim` marks the call as running in this process until
+/// then.
 pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
-    agent_id: &AgentId,
-    partition: i32,
-    call_id: &CallId,
-    rejected: &RejectedCall,
-    origin: Origin,
+    call: &Rejected<'_>,
     claim: InFlightGuard,
 ) {
     let _claim = claim;
-    let reason = rejected.to_string();
-    let kind = match origin {
+    let text = call.rejected.to_string();
+    let reason = Shown {
+        hidden: call.key.is_some(),
+        kind: match call.rejected {
+            RejectedCall::Unregistered(_) => "unregistered_tool",
+            RejectedCall::NotAllowed(_) => "tool_not_allowed",
+            RejectedCall::InvalidArguments(_) => "invalid_arguments",
+        },
+        text: &text,
+    };
+    let kind = match call.origin {
         Origin::Committed { .. } => {
             tracing::warn!(%reason, "tool call rejected; the tool is not called");
             headers::KIND_TOOL_REJECTED
@@ -368,23 +455,42 @@ pub(crate) async fn reject<S: OutcomeSink + ?Sized>(
             headers::KIND_TOOL_UNKNOWN
         }
     };
+    let mut payload = Vec::new();
+    let mut reason = Some(truncate_reason(&text, MAX_OUTCOME_REASON).into_owned());
+    let Some(enc) = seal(
+        call.key,
+        call.agent_id,
+        call.call_id,
+        &mut payload,
+        &mut reason,
+    ) else {
+        return;
+    };
     let record = OutcomeRecord {
         kind,
-        payload: &[],
+        payload: &payload,
         codec: TEXT_CODEC,
-        reason: Some(&reason),
+        reason: reason.as_deref(),
         retry: None,
         blob: None,
+        enc: enc.as_deref(),
     };
-    send(exec.sink.as_ref(), agent_id, partition, call_id, &record).await;
+    let sink = exec.sink.as_ref();
+    send(sink, call.agent_id, call.partition, call.call_id, &record).await;
 }
 
 /// Runs a call of an `Idempotent` or `AtMostOnce` tool: a failure that
 /// certainly did not take effect is retried with backoff, up to
 /// [`MAX_TOOL_ATTEMPTS`] calls in all, then fails. An ambiguous failure or a
 /// timeout is retried the same way for an `Idempotent` tool and is final
-/// for any other.
-async fn run_with_retries(tool: &dyn Tool, call: &ToolCall, semantics: Semantics) -> Outcome {
+/// for any other. With `hidden` (an encrypted call) a retry's log line shows
+/// the error's kind and length, not its text.
+async fn run_with_retries(
+    tool: &dyn Tool,
+    call: &ToolCall,
+    semantics: Semantics,
+    hidden: bool,
+) -> Outcome {
     let mut pause = TOOL_RETRY_BACKOFF;
     let mut attempt = 1;
     loop {
@@ -397,9 +503,15 @@ async fn run_with_retries(tool: &dyn Tool, call: &ToolCall, semantics: Semantics
             }
             Err(e) => e,
         };
+        let text = error.to_string();
         if attempt >= MAX_TOOL_ATTEMPTS {
-            return Outcome::Failed(error.to_string());
+            return Outcome::Failed(text);
         }
+        let error = Shown {
+            hidden,
+            kind: error_kind(&error),
+            text: &text,
+        };
         tracing::warn!(attempt, %error, "tool call did not take effect; retrying");
         tokio::time::sleep(pause).await;
         pause *= 2;
@@ -411,12 +523,14 @@ async fn run_with_retries(tool: &dyn Tool, call: &ToolCall, semantics: Semantics
 /// that certainly did not take effect is retried with backoff while inside
 /// the start window, up to [`MAX_TOOL_ATTEMPTS`] calls in all. An ambiguous
 /// failure, a timeout, a closed window or the last attempt leads to the
-/// status procedure.
+/// status procedure. With `hidden` (an encrypted call) log lines show the
+/// kind and length of an error or reason, not its text.
 async fn run_queryable(
     clock: &dyn Clock,
     tool: &dyn Tool,
     call: &ToolCall,
     at: Duration,
+    hidden: bool,
 ) -> Outcome {
     let mut pause = TOOL_RETRY_BACKOFF;
     for attempt in 1..=MAX_TOOL_ATTEMPTS {
@@ -434,10 +548,22 @@ async fn run_queryable(
             Ok(value) => return Outcome::Result(value),
             Err(e @ ToolError::Failed(_)) => return Outcome::Failed(e.to_string()),
             Err(error @ ToolError::Ambiguous(_)) => {
+                let text = error.to_string();
+                let error = Shown {
+                    hidden,
+                    kind: error_kind(&error),
+                    text: &text,
+                };
                 tracing::warn!(%error, "tool call outcome unknown; asking its status");
                 break;
             }
             Err(error @ ToolError::NotExecuted(_)) => {
+                let text = error.to_string();
+                let error = Shown {
+                    hidden,
+                    kind: error_kind(&error),
+                    text: &text,
+                };
                 tracing::warn!(attempt, %error, "tool call did not take effect");
                 if attempt < MAX_TOOL_ATTEMPTS {
                     tokio::time::sleep(pause).await;
@@ -446,7 +572,7 @@ async fn run_queryable(
             }
         }
     }
-    status_procedure(tool, call).await
+    status_procedure(tool, call, hidden).await
 }
 
 /// Resolves a call of a `Queryable` tool found pending by the open that
@@ -459,6 +585,7 @@ async fn recover_queryable(
     tool: &dyn Tool,
     call: &ToolCall,
     opened_at: Duration,
+    hidden: bool,
 ) -> Outcome {
     let deadline = opened_at
         .saturating_add(START_WINDOW)
@@ -470,7 +597,7 @@ async fn recover_queryable(
         "queryable tool call found pending at takeover; asking its status after the wait"
     );
     tokio::time::sleep(wait).await;
-    ask_status(tool, call).await
+    ask_status(tool, call, hidden).await
 }
 
 /// Calls the tool once, under its timeout. A timeout (the call's future is
@@ -493,15 +620,16 @@ async fn unless_panicked<F: Future>(make: impl FnOnce() -> F) -> Option<F::Outpu
 
 /// Waits the tool's timeout, so that any call of it that may still be
 /// running has ended, then asks whether the call took effect.
-async fn status_procedure(tool: &dyn Tool, call: &ToolCall) -> Outcome {
+async fn status_procedure(tool: &dyn Tool, call: &ToolCall, hidden: bool) -> Outcome {
     tokio::time::sleep(tool.timeout()).await;
-    ask_status(tool, call).await
+    ask_status(tool, call, hidden).await
 }
 
 /// Asks [`Tool::status`], under the tool's timeout, up to
 /// [`MAX_TOOL_ATTEMPTS`] times with backoff while it answers `Unknown` (a
-/// timeout or a panic counts as `Unknown`).
-async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
+/// timeout or a panic counts as `Unknown`). With `hidden` (an encrypted
+/// call) a log line shows the reason's length, not its text.
+async fn ask_status(tool: &dyn Tool, call: &ToolCall, hidden: bool) -> Outcome {
     let limit = tool.timeout();
     let mut pause = TOOL_RETRY_BACKOFF;
     let mut attempt = 1;
@@ -520,7 +648,12 @@ async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
                 return Outcome::Unknown(reason);
             }
             ToolStatus::Unknown(reason) => {
-                tracing::warn!(attempt, %reason, "tool call status unknown; asking again");
+                let shown = Shown {
+                    hidden,
+                    kind: "unknown",
+                    text: &reason,
+                };
+                tracing::warn!(attempt, reason = %shown, "tool call status unknown; asking again");
                 tokio::time::sleep(pause).await;
                 pause *= 2;
                 attempt += 1;
@@ -529,9 +662,11 @@ async fn ask_status(tool: &dyn Tool, call: &ToolCall) -> Outcome {
     }
 }
 
-/// An outcome as sent: its kind, payload, payload codec, reason, for a
-/// `tool_retry` the retry it orders, and for a result in the blob store the
-/// [`headers::BLOB`] value naming it.
+/// An outcome as sent: its kind, payload, payload codec, reason (already
+/// cut to [`MAX_OUTCOME_REASON`] bytes, then sealed with a key), for a
+/// `tool_retry` the retry it orders, for a result in the blob store the
+/// [`headers::BLOB`] value naming it, and for a sealed payload the
+/// [`headers::ENC`] value.
 struct OutcomeRecord<'a> {
     kind: &'static str,
     payload: &'a [u8],
@@ -539,12 +674,12 @@ struct OutcomeRecord<'a> {
     reason: Option<&'a str>,
     retry: Option<u32>,
     blob: Option<&'a str>,
+    enc: Option<&'a str>,
 }
 
 /// Sends `record`, the outcome of call `call_id` of `agent_id`, to commands
 /// partition `partition` of `sink`, attempting up to [`MAX_TOOL_ATTEMPTS`]
-/// times with backoff. If every attempt fails, the call stays pending. The
-/// reason is cut to [`MAX_OUTCOME_REASON`] bytes.
+/// times with backoff. If every attempt fails, the call stays pending.
 async fn send(
     sink: &(impl OutcomeSink + ?Sized),
     agent_id: &AgentId,
@@ -557,10 +692,7 @@ async fn send(
         (headers::CALL_ID, call_id.as_str()),
         (headers::CODEC, record.codec),
     ];
-    let reason = record
-        .reason
-        .map(|r| truncate_reason(r, MAX_OUTCOME_REASON));
-    if let Some(reason) = &reason {
+    if let Some(reason) = record.reason {
         record_headers.push((headers::REASON, reason));
     }
     let retry = record.retry.map(|n| n.to_string());
@@ -569,6 +701,9 @@ async fn send(
     }
     if let Some(blob) = record.blob {
         record_headers.push((headers::BLOB, blob));
+    }
+    if let Some(enc) = record.enc {
+        record_headers.push((headers::ENC, enc));
     }
     let kind = record.kind;
     let mut pause = TOOL_RETRY_BACKOFF;
@@ -616,6 +751,7 @@ mod tests {
     use super::*;
     use crate::clock::TokioClock;
     use crate::dispatch::{Dispatcher, ToolSetup};
+    use truso_crypt::{Aad, EncHeader, open, open_text};
 
     /// The partition every test call is journaled in.
     const P: i32 = 3;
@@ -938,6 +1074,8 @@ mod tests {
         d: Dispatcher<Sink>,
         attempts: mpsc::UnboundedReceiver<Attempt>,
         clock: Arc<TokioClock>,
+        /// The key every call is dispatched with; `None` unless a test sets it.
+        key: Option<AgentKey>,
     }
 
     /// Settings of a [`Fixture`].
@@ -990,6 +1128,7 @@ mod tests {
             d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup),
             attempts: rx,
             clock,
+            key: None,
         }
     }
 
@@ -1031,7 +1170,9 @@ mod tests {
                 },
                 retries,
             };
-            self.d.dispatch(&AgentId::from(AGENT), P, effect, origin);
+            let key = self.key.clone();
+            self.d
+                .dispatch(&AgentId::from(AGENT), P, effect, origin, key);
         }
 
         /// Dispatches call [`CALL`] of `tool`, committed now.
@@ -2283,6 +2424,225 @@ mod tests {
         f.call("a:2", "i", json!({}), origin);
         assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
         assert_eq!(idem.call_count(), 2);
+    }
+
+    // ---- Encrypted calls ---------------------------------------------------
+
+    /// Text a tool's result or error holds: it must not leave an encrypted
+    /// call in plaintext.
+    const MARKER: &str = "MARKER-7f3a";
+
+    fn holds_marker(bytes: &[u8]) -> bool {
+        bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+    }
+
+    /// The plaintext of the reason of `a`, sealed for call `call_id` of [`AGENT`].
+    fn opened_reason(key: &AgentKey, a: &Attempt, call_id: &str) -> String {
+        let reason = a.reason();
+        assert!(reason.starts_with("enc:"), "{a:?}");
+        assert!(!reason.contains(MARKER), "{a:?}");
+        let aad = Aad::OutcomeReason {
+            agent_id: AGENT,
+            call_id,
+        };
+        open_text(key, &aad, reason).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_result_and_tool_failure_with_a_key_are_encrypted() {
+        let key = AgentKey::generate().unwrap();
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent).acts([
+            ok(json!({"text": MARKER})),
+            Act::Return(Err(ToolError::Failed(format!("no funds {MARKER}")))),
+        ]));
+        let mut f = fixture(&[&tool]);
+        f.key = Some(key.clone());
+
+        // A result: ciphertext under the call, with truso-enc.
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.header(headers::CODEC), Some("json"));
+        assert_eq!(a.header(headers::REASON), None);
+        assert!(!holds_marker(&a.payload), "plaintext result sent");
+        let enc = EncHeader::parse(a.header(headers::ENC).expect("truso-enc")).unwrap();
+        assert_eq!(enc.key_id, key.id());
+        let aad = Aad::Outcome {
+            agent_id: AGENT,
+            call_id: CALL,
+        };
+        let plain = open(&key, &aad, &enc.nonce, &a.payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain).unwrap(),
+            json!({"text": MARKER})
+        );
+
+        // A failure: a sealed reason, an empty payload, no truso-enc.
+        let origin = f.now();
+        f.call("a:4", "t", json!({}), origin);
+        let a = f.next().await;
+        assert_eq!(a.kind(), headers::KIND_TOOL_FAILED);
+        assert!(a.payload.is_empty());
+        assert_eq!(a.header(headers::ENC), None);
+        assert_eq!(
+            opened_reason(&key, &a, "a:4"),
+            format!("tool failed: no funds {MARKER}")
+        );
+
+        // A rejection: sealed as well.
+        let origin = f.now();
+        f.call("a:6", MARKER, json!({}), origin);
+        let a = f.next().await;
+        assert_eq!(a.kind(), headers::KIND_TOOL_REJECTED);
+        assert_eq!(
+            opened_reason(&key, &a, "a:6"),
+            format!("unregistered_tool: {MARKER}")
+        );
+        f.assert_silent().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_encrypted_tool_result_is_offloaded_as_ciphertext() {
+        let key = AgentKey::generate().unwrap();
+        let store = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let opts = Options {
+            blobs: Some(Offload {
+                store: Arc::clone(&store) as Arc<dyn truso_blob::BlobStore>,
+                threshold: 8,
+            }),
+            ..Options::default()
+        };
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::Idempotent).acts([ok(json!({"text": MARKER}))]));
+        let mut f = fixture_with(&[&tool], opts);
+        f.key = Some(key.clone());
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert!(a.payload.is_empty(), "payload sent inline");
+        let enc = EncHeader::parse(a.header(headers::ENC).expect("truso-enc")).unwrap();
+        let blob = truso_blob::BlobRef::from_header(a.header(headers::BLOB).unwrap()).unwrap();
+        assert_eq!(blob.media_type, "application/octet-stream");
+        let stored = truso_blob::BlobStore::get(store.as_ref(), &blob)
+            .await
+            .unwrap();
+        assert!(!holds_marker(&stored), "plaintext blob");
+        let aad = Aad::Outcome {
+            agent_id: AGENT,
+            call_id: CALL,
+        };
+        let plain = open(&key, &aad, &enc.nonce, &stored).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain).unwrap(),
+            json!({"text": MARKER})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_retry_order_carries_no_encryption() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Queryable)
+                .acts([ambiguous()])
+                .statuses([ToolStatus::NotDone]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.key = Some(AgentKey::generate().unwrap());
+        f.call_now("t");
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RETRY);
+        assert!(a.payload.is_empty());
+        assert_eq!(a.header(headers::REASON), None);
+        assert_eq!(a.header(headers::ENC), None);
+        assert_eq!(a.header(headers::RETRY), Some("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_call_without_a_key_is_sent_exactly_as_before() {
+        let tool = Arc::new(
+            Scripted::new("t", Semantics::Idempotent).acts([ok(json!({"text": MARKER})), failed()]),
+        );
+        let mut f = fixture(&[&tool]);
+        f.call_now("t");
+        let a = f.next().await;
+        assert_eq!(
+            a.payload,
+            serde_json::to_vec(&json!({"text": MARKER})).unwrap()
+        );
+        let expected = |kind: &str, codec: &str, call: &str, reason: Option<&str>| {
+            let mut h = BTreeMap::from([
+                (headers::KIND.to_owned(), kind.to_owned()),
+                (headers::CALL_ID.to_owned(), call.to_owned()),
+                (headers::CODEC.to_owned(), codec.to_owned()),
+            ]);
+            if let Some(reason) = reason {
+                h.insert(headers::REASON.to_owned(), reason.to_owned());
+            }
+            h
+        };
+        assert_eq!(
+            a.headers,
+            expected(headers::KIND_TOOL_RESULT, "json", CALL, None)
+        );
+        let origin = f.now();
+        f.call("a:4", "t", json!({}), origin);
+        let a = f.next().await;
+        assert!(a.payload.is_empty());
+        assert_eq!(
+            a.headers,
+            expected(
+                headers::KIND_TOOL_FAILED,
+                TEXT_CODEC,
+                "a:4",
+                Some("tool failed: no funds")
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encrypted_tool_call_logs_no_request_or_error_text() {
+        let run = |key: Option<AgentKey>| async move {
+            let (lines, _guard) = crate::crypt::captured::Lines::capture();
+            let tool = Arc::new(
+                Scripted::new("t", Semantics::Queryable)
+                    .acts([
+                        Act::Return(Err(ToolError::NotExecuted(format!("busy {MARKER}")))),
+                        Act::Return(Err(ToolError::Ambiguous(format!("reset {MARKER}")))),
+                    ])
+                    .statuses([
+                        ToolStatus::Unknown(format!("lost {MARKER}")),
+                        ToolStatus::Done(Err(format!("no funds {MARKER}"))),
+                    ]),
+            );
+            let idem = Arc::new(Scripted::new("i", Semantics::Idempotent).acts([
+                Act::Return(Err(ToolError::NotExecuted(format!("down {MARKER}")))),
+                ok(json!(1)),
+            ]));
+            let mut f = fixture(&[&tool, &idem]);
+            f.key = key;
+            f.call_now("t");
+            f.next().await;
+            let origin = f.now();
+            f.call("a:4", "i", json!({"arg": MARKER}), origin);
+            f.next().await;
+            let origin = f.now();
+            f.call("a:6", MARKER, json!({"arg": MARKER}), origin);
+            f.next().await;
+            lines.all()
+        };
+        // Without a key the capture holds the error texts: it works.
+        let lines = run(None).await;
+        assert!(
+            lines.iter().filter(|l| l.contains(MARKER)).count() >= 4,
+            "capture saw no error text: {lines:?}"
+        );
+        let lines = run(Some(AgentKey::generate().unwrap())).await;
+        assert!(
+            lines.iter().any(|l| l.contains("not_executed")),
+            "no kind logged: {lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
     }
 
     #[test]

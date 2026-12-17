@@ -16,7 +16,7 @@ use truso_core::{
 use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_storage::{
-    CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
+    AgentKeys, CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
     PartitionWriter, Storage, StorageError, commands_store, headers, partition_for,
 };
 
@@ -24,7 +24,7 @@ use crate::RuntimeError;
 use crate::batch::{BatchOptions, Batches, EventSource, Events, Next, next};
 use crate::blobs::{self, BlobOptions};
 use crate::clock::Clock;
-use crate::crypt;
+use crate::crypt::{self, CommandRefusal};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
@@ -486,7 +486,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let mut items = Vec::with_capacity(commands.len());
         for rec in commands {
             if partition_for(&rec.agent_id, cfg.partitions) != p {
-                items.push(Item::Dead(rec.clone().into_dead(DeadReason::Misplaced)));
+                items.push(Item::dead(rec.clone().into_dead(DeadReason::Misplaced)));
                 continue;
             }
             let mut input = incoming(commands_store, rec);
@@ -502,7 +502,27 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         %error,
                         "the payload a command names in the blob store cannot be fetched; dead-lettering the command"
                     );
-                    items.push(Item::Dead(rec.clone().into_dead(DeadReason::BlobMissing)));
+                    items.push(Item::dead(rec.clone().into_dead(DeadReason::BlobMissing)));
+                    continue;
+                }
+            }
+            match crypt::open_command(&part.keys, rec, std::mem::take(&mut input.payload)) {
+                Ok(opened) => {
+                    input.payload = opened.payload;
+                    input.reason = opened.reason;
+                }
+                Err(CommandRefusal::BadEncryption(fault)) => {
+                    tracing::warn!(
+                        node_id = cfg.node_id,
+                        agent_type = cfg.name,
+                        partition = p,
+                        offset = rec.offset,
+                        fault,
+                        "a command's encryption is unusable; dead-lettering it without its payload"
+                    );
+                    let mut dead = rec.clone().into_dead(DeadReason::BadEncryption);
+                    dead.headers.retain(|(name, _)| name != headers::REASON);
+                    items.push(Item::dead(dead.without_payload()));
                     continue;
                 }
             }
@@ -540,12 +560,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         source,
                     });
                 }
-                Err(_) => items.push(Item::Dead(rec.clone().into_dead(DeadReason::AgentPanic))),
+                Err(_) => items.push(Item::dead(rec.clone().into_dead(DeadReason::AgentPanic))),
             }
         }
         let mut items = match <[Item; 1]>::try_from(items) {
-            Ok([Item::Dead(dead)]) => {
-                self.dead_letter(commands_store, dead).await?;
+            Ok([Item::Dead { rec, .. }]) => {
+                self.dead_letter(commands_store, rec).await?;
                 return Ok(Outcome::Committed);
             }
             Ok(one) => Vec::from(one),
@@ -553,35 +573,31 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         };
 
         // The cells above were folded from plaintext; only the records to
-        // append are encrypted. An aborted transaction leaves `part.keys`
-        // unchanged, and its retries reuse these items, so the same key.
+        // append are encrypted, and the dead letters protected. An aborted
+        // transaction leaves `part.keys` unchanged, and its retries reuse
+        // these items, so the same key.
         let mut new_keys: HashMap<AgentId, AgentKey> = HashMap::new();
         if cfg.encrypted {
             for item in &mut items {
-                let Item::Step {
-                    agent_id,
-                    out,
-                    new_key,
-                } = item
-                else {
-                    continue;
-                };
-                if out.journal.is_empty() {
-                    continue;
-                }
-                let held = part.keys.get(agent_id.as_str()).or(new_keys.get(agent_id));
-                let key = match held {
-                    Some(key) => key.clone(),
-                    None => {
-                        let key = AgentKey::generate().map_err(|e| {
-                            RuntimeError::Runner(format!("key of agent {agent_id}: {e}"))
-                        })?;
-                        new_keys.insert(agent_id.clone(), key.clone());
-                        *new_key = Some(key.clone());
-                        key
+                match item {
+                    Item::Step {
+                        agent_id,
+                        out,
+                        new_key,
+                    } => {
+                        if out.journal.is_empty() {
+                            continue;
+                        }
+                        let (key, created) = key_of(&part.keys, &mut new_keys, agent_id)?;
+                        if created {
+                            *new_key = Some(key.clone());
+                        }
+                        crypt::encrypt_records(&key, &mut out.journal)?;
                     }
-                };
-                crypt::encrypt_records(&key, &mut out.journal)?;
+                    Item::Dead { rec, new_key } => {
+                        *new_key = protect_dead(cfg, &part.keys, &mut new_keys, rec)?;
+                    }
+                }
             }
         }
 
@@ -626,7 +642,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         failpoint::hit("after_commit_before_apply");
 
         for item in &items {
-            if let Item::Dead(rec) = item {
+            if let Item::Dead { rec, .. } = item {
                 log_dead_lettered(cfg, commands_store, rec);
             }
         }
@@ -636,7 +652,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .iter()
             .filter_map(|item| match item {
                 Item::Step { out, .. } => Some(&out.journal),
-                Item::Dead(_) => None,
+                Item::Dead { .. } => None,
             })
             .flatten()
             .collect();
@@ -673,32 +689,53 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
 
     /// Writes `rec` to the dead letters and commits its offset, in one
     /// transaction; without its payload ([`DeadRecord::without_payload`]) if
-    /// it is too large with it. The partition must be open. The transaction
-    /// has no journal records and changes no agent, so the partition's store
-    /// is not written.
+    /// it is too large with it. The partition must be open. For an encrypted
+    /// type the record is protected first ([`protect_dead`]); a key that
+    /// creates is stored by the transaction, held by the partition once it
+    /// commits and its id written to the partition's store. The transaction
+    /// has no journal records and changes no agent, so the store is not
+    /// written otherwise.
     async fn dead_letter(
         &mut self,
         commands_store: &str,
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
-        let Some(writer) = self.parts.get(&p).map(|part| &part.writer) else {
+        let Some(part) = self.parts.get_mut(&p) else {
             return Ok(());
         };
         let cfg = &self.config;
         let next_offset = rec.offset + 1;
         // Rare path: the record is copied into each attempt's transaction.
         let mut rec = rec;
-        let mut result = commit(cfg, writer, p, &[Item::Dead(rec.clone())], next_offset).await;
+        let mut new_keys = HashMap::new();
+        let new_key = protect_dead(cfg, &part.keys, &mut new_keys, &mut rec)?;
+        let item = |rec: &DeadRecord| Item::Dead {
+            rec: rec.clone(),
+            new_key: new_key.clone(),
+        };
+        let mut result = commit(cfg, &part.writer, p, &[item(&rec)], next_offset).await;
         if matches!(result, Err(StorageError::RecordTooLarge)) {
             // Too large even as a dead record (`commit` aborted it): write it
             // without its payload. If that is still too large, the node stops.
             rec = rec.without_payload();
-            result = commit(cfg, writer, p, &[Item::Dead(rec.clone())], next_offset).await;
+            rec.headers.retain(|(name, _)| name != headers::DEAD_ENC);
+            result = commit(cfg, &part.writer, p, &[item(&rec)], next_offset).await;
         }
         match result {
             Ok(_) => {
-                log_dead_lettered(&self.config, commands_store, &rec);
+                log_dead_lettered(cfg, commands_store, &rec);
+                if !new_keys.is_empty() {
+                    let key_ids: Vec<(&AgentId, &str)> =
+                        new_keys.iter().map(|(a, k)| (a, k.id())).collect();
+                    let ops = commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids)?;
+                    part.store.run(move |store| store.write(ops)).await?;
+                    part.keys.extend(
+                        new_keys
+                            .into_iter()
+                            .map(|(agent_id, key)| (agent_id.as_str().to_owned(), key)),
+                    );
+                }
                 Ok(())
             }
             Err(StorageError::Fenced) => {
@@ -807,6 +844,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// effects of every committed step ([`Origin::Committed`]) and for the
     /// effects found pending at recovery ([`Origin::Recovered`]); a result
     /// goes back to `partition`.
+    ///
+    /// For an encrypted type the call captures its agent's key as the
+    /// partition holds it now (for [`Origin::Recovered`], the key loaded at
+    /// open), so its outcome is sealed; the log line then shows the call id,
+    /// the effect's kind and the request's size, not the effect. A type that
+    /// is not encrypted hands on no key, also for an agent that has one.
     fn hand_off(
         &mut self,
         agent_id: &AgentId,
@@ -814,17 +857,45 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         effect: EffectRequest,
         origin: Origin,
     ) {
-        tracing::debug!(
-            node_id = self.config.node_id,
-            agent_type = self.config.name,
-            partition,
-            agent = %agent_id,
-            ?effect,
-            ?origin,
-            "dispatching effect"
-        );
+        let cfg = &self.config;
+        let key = cfg
+            .encrypted
+            .then(|| self.parts.get(&partition)?.keys.get(agent_id.as_str()))
+            .flatten()
+            .cloned();
+        if key.is_none() {
+            tracing::debug!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition,
+                agent = %agent_id,
+                ?effect,
+                ?origin,
+                "dispatching effect"
+            );
+        } else {
+            let (kind, call_id, request_bytes) = match &effect {
+                EffectRequest::Llm { call_id, request } => {
+                    ("llm", call_id, JsonCodec::encode(request).map(|r| r.len()))
+                }
+                EffectRequest::Tool {
+                    call_id, request, ..
+                } => ("tool", call_id, JsonCodec::encode(request).map(|r| r.len())),
+            };
+            tracing::debug!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition,
+                agent = %agent_id,
+                %call_id,
+                kind,
+                request_bytes = request_bytes.ok(),
+                ?origin,
+                "dispatching effect"
+            );
+        }
         self.dispatcher
-            .dispatch(agent_id, partition, effect, origin);
+            .dispatch(agent_id, partition, effect, origin, key);
     }
 }
 
@@ -894,7 +965,101 @@ enum Item {
         new_key: Option<AgentKey>,
     },
     /// A dead-lettered record.
-    Dead(DeadRecord),
+    Dead {
+        /// The record as written.
+        rec: DeadRecord,
+        /// The key of the agent its key names, new in this transaction
+        /// (it sealed the record): stored before the record.
+        new_key: Option<AgentKey>,
+    },
+}
+
+impl Item {
+    /// Dead letter `rec`, with no new key.
+    fn dead(rec: DeadRecord) -> Item {
+        Item::Dead { rec, new_key: None }
+    }
+}
+
+/// The key `agent_id` encrypts with: the one `keys` holds, else one created
+/// earlier in this transaction (in `new_keys`), else a new one, added to
+/// `new_keys`. The flag says whether it was created now.
+fn key_of(
+    keys: &AgentKeys,
+    new_keys: &mut HashMap<AgentId, AgentKey>,
+    agent_id: &AgentId,
+) -> Result<(AgentKey, bool), RuntimeError> {
+    if let Some(key) = keys.get(agent_id.as_str()).or(new_keys.get(agent_id)) {
+        return Ok((key.clone(), false));
+    }
+    let key = AgentKey::generate()
+        .map_err(|e| RuntimeError::Runner(format!("key of agent {agent_id}: {e}")))?;
+    new_keys.insert(agent_id.clone(), key.clone());
+    Ok((key, true))
+}
+
+/// Protects dead letter `rec` of an encrypted type (`cfg.encrypted`; of any
+/// other type it is left as it is), in this partition, whose agents' keys
+/// are `keys` and the keys created earlier in this transaction `new_keys`.
+/// Returns the key created for it, if any, which is also added to
+/// `new_keys`.
+///
+/// - [`DeadReason::Misplaced`], [`DeadReason::NoKey`] and
+///   [`DeadReason::BadKey`]: written without its payload and its
+///   `truso-reason` header. This partition holds no key for the agent (or
+///   it names none) and must not create one.
+/// - [`DeadReason::BadHeader`], [`DeadReason::TooLarge`],
+///   [`DeadReason::AgentPanic`] and [`DeadReason::BlobMissing`]: the payload
+///   is sealed with the key of the agent its key names
+///   ([`crypt::seal_dead`]), created if the agent has none. One whose agent
+///   is of another partition (a record that did not decode, read before its
+///   placement was checked) is treated as misplaced. An empty payload, and
+///   a payload already sealed as an outcome, need no key and are left as
+///   they are.
+/// - Any other reason: left as it is (already without payload).
+fn protect_dead(
+    cfg: &RunnerConfig,
+    keys: &AgentKeys,
+    new_keys: &mut HashMap<AgentId, AgentKey>,
+    rec: &mut DeadRecord,
+) -> Result<Option<AgentKey>, RuntimeError> {
+    if !cfg.encrypted {
+        return Ok(None);
+    }
+    let strip = |rec: &mut DeadRecord| {
+        let payload = std::mem::take(&mut rec.payload);
+        rec.truncated = Some(rec.truncated.unwrap_or(payload.len()));
+        rec.headers.retain(|(name, _)| name != headers::REASON);
+    };
+    match rec.reason {
+        DeadReason::Misplaced | DeadReason::NoKey | DeadReason::BadKey => {
+            strip(rec);
+            Ok(None)
+        }
+        DeadReason::BadHeader
+        | DeadReason::TooLarge
+        | DeadReason::AgentPanic
+        | DeadReason::BlobMissing => {
+            let agent = rec
+                .key
+                .as_deref()
+                .and_then(|key| std::str::from_utf8(key).ok())
+                .filter(|agent| partition_for(agent, cfg.partitions) == rec.partition)
+                .map(AgentId::from);
+            let Some(agent) = agent else {
+                strip(rec);
+                return Ok(None);
+            };
+            let sealed_already = rec.headers.iter().any(|(name, _)| name == headers::ENC);
+            if rec.payload.is_empty() || sealed_already {
+                return Ok(None);
+            }
+            let (key, created) = key_of(keys, new_keys, &agent)?;
+            crypt::seal_dead(&key, rec, agent.as_str())?;
+            Ok(created.then_some(key))
+        }
+        DeadReason::Erased | DeadReason::KeyMissing | DeadReason::BadEncryption => Ok(None),
+    }
 }
 
 /// How [`Runner::process_batch`] ended.
@@ -941,14 +1106,14 @@ async fn commit_attempts<W: TxnWrite>(
     let count = |dead: bool| {
         items
             .iter()
-            .filter(|i| matches!(i, Item::Dead(_)) == dead)
+            .filter(|i| matches!(i, Item::Dead { .. }) == dead)
             .count()
     };
     let outputs: usize = items
         .iter()
         .map(|i| match i {
             Item::Step { out, .. } => out.outputs.len(),
-            Item::Dead(_) => 0,
+            Item::Dead { .. } => 0,
         })
         .sum();
     let mut attempt = 1;
@@ -1021,7 +1186,20 @@ async fn transaction<W: TxnWrite>(
                     writer.append_output(agent_id.as_str(), output)?;
                 }
             }
-            Item::Dead(rec) => writer.append_dead(rec)?,
+            Item::Dead { rec, new_key } => {
+                if let Some(key) = new_key {
+                    // `protect_dead` creates a key only for a UTF-8 record key.
+                    let agent_id = rec
+                        .key
+                        .as_deref()
+                        .and_then(|k| std::str::from_utf8(k).ok())
+                        .ok_or_else(|| {
+                            StorageError::Fatal("a dead letter's new key names no agent".into())
+                        })?;
+                    writer.put_key(agent_id, key)?;
+                }
+                writer.append_dead(rec)?;
+            }
         }
     }
     failpoint::hit("after_send_before_commit");
@@ -1158,14 +1336,18 @@ mod tests {
         txn_dead: Vec<(i64, DeadReason, bool)>,
         /// Dead records of the committed transactions.
         dead: Vec<(i64, DeadReason, bool)>,
+        /// Dead records added to the open transaction, whole.
+        txn_dead_records: Vec<DeadRecord>,
+        /// Dead records of the committed transactions, whole.
+        dead_records: Vec<DeadRecord>,
         /// Journal offset the next committed journal record takes.
         next_journal_offset: i64,
         /// Every journal record added, as added.
         journal: Vec<Envelope>,
         /// Every key put, as `(agent id, key id)`, as put.
         keys_put: Vec<(String, String)>,
-        /// Key puts and journal appends in call order: `put_key <agent>`
-        /// and `journal <agent> <seq>`.
+        /// Key puts, journal appends and dead records in call order:
+        /// `put_key <agent>`, `journal <agent> <seq>` and `dead <offset>`.
         order: Vec<String>,
     }
 
@@ -1207,6 +1389,7 @@ mod tests {
             log.begun += 1;
             log.txn_journal = 0;
             log.txn_dead.clear();
+            log.txn_dead_records.clear();
             Ok(())
         }
 
@@ -1240,6 +1423,8 @@ mod tests {
             log.appended += 1;
             log.txn_dead
                 .push((rec.offset, rec.reason, rec.truncated.is_some()));
+            log.txn_dead_records.push(rec.clone());
+            log.order.push(format!("dead {}", rec.offset));
             Ok(())
         }
 
@@ -1253,6 +1438,8 @@ mod tests {
             log.committed.push(next_offset);
             let dead = std::mem::take(&mut log.txn_dead);
             log.dead.extend(dead);
+            let dead = std::mem::take(&mut log.txn_dead_records);
+            log.dead_records.extend(dead);
             let first = log.next_journal_offset;
             let journal_offsets = (first..first + log.txn_journal).collect();
             log.next_journal_offset = first + log.txn_journal + 1;
@@ -1751,7 +1938,7 @@ mod tests {
     }
 
     /// The fake journal's end: the offset after the last commit marker.
-    fn log_end(runner: &Runner<Counter, FakeWriter>, p: i32) -> i64 {
+    fn log_end<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32) -> i64 {
         runner.parts[&p]
             .writer
             .log
@@ -2523,5 +2710,578 @@ mod tests {
         }
         assert_eq!(value(&runner, p), Some(6));
         assert_store_matches(&runner, p).await;
+    }
+
+    // ---- Encrypted result commands and dead letters ----------------------
+
+    /// Text the tests' commands, results and reasons hold.
+    const MARKER: &str = "MARKER-7f3a";
+
+    fn holds(bytes: &[u8]) -> bool {
+        bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes())
+    }
+
+    /// A runner of `A`, encrypted if `encrypted`, owning the partition of
+    /// agent `a` with `writer` and an empty in-memory store, opened as a
+    /// takeover opens it.
+    async fn runner_of<A: Agent>(
+        writer: FakeWriter,
+        encrypted: bool,
+    ) -> (Runner<A, FakeWriter>, i32) {
+        let mut config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::All,
+        );
+        config.encrypted = encrypted;
+        let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
+        let restored = runner.parts[&p]
+            .store
+            .run(|s| s.restore::<A>(0, 0))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        (runner, p)
+    }
+
+    /// A command of `agent` at `offset` of commands partition `p` with `payload`.
+    fn command(agent: &str, p: i32, offset: i64, payload: &[u8]) -> CommandRecord {
+        let mut rec = record("command", "json");
+        rec.agent_id = agent.into();
+        rec.payload = payload.to_vec();
+        rec.call_id = None;
+        rec.partition = p;
+        rec.offset = offset;
+        rec
+    }
+
+    /// Asks agent `a` of an [`echo_llm::EchoLlm`] runner a question holding
+    /// [`MARKER`] at offset 0; returns the call id of its LLM call.
+    async fn ask(runner: &mut Runner<echo_llm::EchoLlm, FakeWriter>, p: i32) -> String {
+        let ask = serde_json::to_vec(&echo_llm::Cmd::Ask {
+            text: format!("hi {MARKER}"),
+        })
+        .unwrap();
+        runner
+            .process("t.commands", vec![command("a", p, 0, &ask)])
+            .await
+            .unwrap();
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        let intent = log
+            .journal
+            .iter()
+            .find(|env| env.kind() == truso_core::Kind::LlmIntent)
+            .expect("an LlmIntent record");
+        intent.call_id.clone().expect("a call id")
+    }
+
+    /// An outcome command of kind `kind` for call `call_id` of agent `a`, as
+    /// an executor holding `key` sends it.
+    fn outcome(
+        p: i32,
+        offset: i64,
+        kind: &str,
+        call_id: &str,
+        payload: &[u8],
+        reason: Option<&str>,
+        key: &AgentKey,
+    ) -> CommandRecord {
+        let mut payload = payload.to_vec();
+        let mut reason = reason.map(str::to_owned);
+        let enc = crypt::seal_outcome(
+            key,
+            &AgentId::from("a"),
+            &CallId::from(call_id),
+            &mut payload,
+            &mut reason,
+        )
+        .unwrap();
+        let mut rec = command("a", p, offset, &payload);
+        rec.kind = kind.into();
+        rec.call_id = Some(call_id.into());
+        rec.reason.clone_from(&reason);
+        if let Some(reason) = &reason {
+            rec.headers
+                .push((headers::REASON.into(), reason.clone().into_bytes()));
+        }
+        if let Some(enc) = enc {
+            rec.headers.push((headers::ENC.into(), enc.into_bytes()));
+        }
+        rec
+    }
+
+    fn header_of<'a>(rec: &'a DeadRecord, name: &str) -> Option<&'a [u8]> {
+        rec.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    #[tokio::test]
+    async fn encrypted_result_command_is_decrypted_before_step() {
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        let call_id = ask(&mut runner, p).await;
+        let key = runner.parts[&p].keys["a"].clone();
+        let output = truso_core::LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text {
+                    text: format!("echo {MARKER}"),
+                }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage::default(),
+            model: "fake".into(),
+            latency_ms: 3,
+        };
+        let json = serde_json::to_vec(&output).unwrap();
+        let rec = outcome(p, 1, headers::KIND_LLM_RESULT, &call_id, &json, None, &key);
+        assert!(!holds(&rec.payload));
+        runner.process("t.commands", vec![rec]).await.unwrap();
+
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state.answers, [format!("echo {MARKER}")]);
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        assert!(log.dead.is_empty(), "{:?}", log.dead);
+        // Journaled encrypted again, under the journal's own binding.
+        let result = log
+            .journal
+            .iter()
+            .find(|env| env.kind() == truso_core::Kind::LlmResult)
+            .expect("an LlmResult record");
+        assert!(!holds(&result.payload));
+        assert_eq!(result.encryption.as_ref().unwrap().key_id, key.id());
+    }
+
+    #[tokio::test]
+    async fn sealed_reason_header_reaches_the_journal_re_encrypted() {
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        let call_id = ask(&mut runner, p).await;
+        let key = runner.parts[&p].keys["a"].clone();
+        let why = format!("permanent LLM error: refused {MARKER}");
+        let rec = outcome(
+            p,
+            1,
+            headers::KIND_LLM_FAILED,
+            &call_id,
+            b"",
+            Some(&why),
+            &key,
+        );
+        let sent_reason = rec.reason.clone().unwrap();
+        assert!(sent_reason.starts_with("enc:"));
+        runner.process("t.commands", vec![rec]).await.unwrap();
+
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        assert!(log.dead.is_empty(), "{:?}", log.dead);
+        let failed = log
+            .journal
+            .iter()
+            .find(|env| env.kind() == truso_core::Kind::LlmFailed)
+            .expect("an LlmFailed record");
+        let reason = failed.reason.as_deref().expect("a reason");
+        assert!(reason.starts_with("enc:"), "{reason}");
+        assert_ne!(reason, sent_reason, "the outcome's sealed bytes journaled");
+        assert_eq!(crypt::decrypt_reason(&key, failed).as_deref(), Some(&*why));
+    }
+
+    /// Processes, in one batch, a client command of agent `a` at offset 1
+    /// with `enc` as its `truso-enc` header, a reason holding [`MARKER`]
+    /// and `call_id`, then `Add 1` at offset 2; returns the runner's log
+    /// and the counter value after.
+    async fn with_enc_header(
+        enc: &[u8],
+        call_id: Option<&str>,
+        payload: impl FnOnce(&AgentKey) -> Vec<u8>,
+    ) -> (Arc<Mutex<WriterLog>>, Option<i64>) {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![add_one(p, 0)])
+            .await
+            .unwrap();
+        let key = runner.parts[&p].keys["a"].clone();
+        let mut forged = command("a", p, 1, &payload(&key));
+        forged.call_id = call_id.map(str::to_owned);
+        forged.reason = Some(format!("why {MARKER}"));
+        forged.headers = vec![
+            (headers::REASON.into(), format!("why {MARKER}").into_bytes()),
+            (headers::ENC.into(), enc.to_vec()),
+        ];
+        runner
+            .process("t.commands", vec![forged, add_one(p, 2)])
+            .await
+            .unwrap();
+        (log, value(&runner, p))
+    }
+
+    fn assert_bad_encryption(log: &WriterLog) {
+        assert_eq!(log.committed, [1, 3], "one transaction for the batch");
+        assert_eq!(log.dead, [(1, DeadReason::BadEncryption, true)]);
+        let dead = &log.dead_records[0];
+        assert!(dead.payload.is_empty(), "{dead:?}");
+        assert_eq!(header_of(dead, headers::REASON), None, "{dead:?}");
+        assert!(dead.headers.iter().all(|(_, v)| !holds(v)), "{dead:?}");
+    }
+
+    #[tokio::test]
+    async fn forged_enc_header_on_a_client_command_is_dead_lettered() {
+        let forged = b"deadbeefdeadbeef:aes-256-gcm:AAAAAAAAAAAAAAAA";
+        // A client command: no call id.
+        let (log, value) = with_enc_header(forged, None, |_| MARKER.into()).await;
+        assert_bad_encryption(&log.lock().unwrap());
+        assert_eq!(value, Some(2), "the next command was not processed");
+        // With a call id: a key the agent does not hold.
+        let (log, value) = with_enc_header(forged, Some("a:2"), |_| MARKER.into()).await;
+        assert_bad_encryption(&log.lock().unwrap());
+        assert_eq!(value, Some(2));
+    }
+
+    #[tokio::test]
+    async fn garbled_enc_header_is_dead_lettered() {
+        let (log, after) = with_enc_header(b"x", Some("a:2"), |_| MARKER.into()).await;
+        assert_bad_encryption(&log.lock().unwrap());
+        assert_eq!(after, Some(2));
+
+        // A valid header of the agent's key, whose ciphertext was flipped.
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![add_one(p, 0)])
+            .await
+            .unwrap();
+        let key = runner.parts[&p].keys["a"].clone();
+        let mut rec = outcome(
+            p,
+            1,
+            headers::KIND_TOOL_RESULT,
+            "a:2",
+            format!("\"{MARKER}\"").as_bytes(),
+            None,
+            &key,
+        );
+        rec.payload[0] ^= 1;
+        runner
+            .process("t.commands", vec![rec, add_one(p, 2)])
+            .await
+            .unwrap();
+        assert_bad_encryption(&log.lock().unwrap());
+        assert_eq!(value(&runner, p), Some(2));
+    }
+
+    #[tokio::test]
+    async fn misplaced_command_of_an_encrypted_type_is_dead_lettered_without_payload_and_creates_no_key()
+     {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let elsewhere = (0..)
+            .map(|i| format!("y{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        let mut misplaced = marked(&elsewhere, p, 1, 5);
+        misplaced.reason = Some(format!("why {MARKER}"));
+        misplaced
+            .headers
+            .push((headers::REASON.into(), format!("why {MARKER}").into_bytes()));
+        // Alone (the single dead letter path), then in a batch.
+        runner
+            .process("t.commands", vec![misplaced.clone()])
+            .await
+            .unwrap();
+        misplaced.offset = 3;
+        runner
+            .process("t.commands", vec![marked("a", p, 2, 1), misplaced])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead,
+            [
+                (1, DeadReason::Misplaced, true),
+                (3, DeadReason::Misplaced, true)
+            ]
+        );
+        for dead in &log.dead_records {
+            assert!(dead.payload.is_empty(), "{dead:?}");
+            assert!(dead.truncated.is_some_and(|n| n > 0), "{dead:?}");
+            assert_eq!(header_of(dead, headers::REASON), None, "{dead:?}");
+        }
+        let agents: Vec<&str> = log.keys_put.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(agents, ["a"], "a key for the misplaced agent");
+        drop(log);
+        assert!(!runner.parts[&p].keys.contains_key(&elsewhere));
+    }
+
+    /// An agent keeping each command's text; folding a text that starts
+    /// with `boom` panics.
+    struct Brittle;
+
+    impl Agent for Brittle {
+        const TYPE: &'static str = "brittle";
+        type State = Vec<String>;
+        type Command = String;
+        type Event = String;
+
+        fn handle(
+            _state: &Vec<String>,
+            input: truso_core::Input<String>,
+            _ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<String> {
+            match input {
+                truso_core::Input::Command(text) => truso_core::Decision::Accept(vec![text]),
+                _ => truso_core::Decision::Reject("commands only".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            assert!(!event.starts_with("boom"), "brittle");
+            state.push(event.clone());
+        }
+    }
+
+    /// A command of `agent` at `offset` of `p` whose fold panics, holding [`MARKER`].
+    fn boom(agent: &str, p: i32, offset: i64) -> CommandRecord {
+        let text = serde_json::to_vec(&format!("boom {MARKER}")).unwrap();
+        command(agent, p, offset, &text)
+    }
+
+    /// Asserts that `dead` is sealed for agent `agent` with `key`, and opens
+    /// to `plain`.
+    fn assert_sealed_dead(dead: &DeadRecord, agent: &str, key: &AgentKey, plain: &[u8]) {
+        assert!(!holds(&dead.payload), "plaintext dead letter: {dead:?}");
+        let value = header_of(dead, headers::DEAD_ENC).expect("truso-dead-enc");
+        let enc = truso_crypt::EncHeader::parse(std::str::from_utf8(value).unwrap()).unwrap();
+        assert_eq!(enc.key_id, key.id());
+        let aad = truso_crypt::Aad::Dead {
+            agent_id: agent,
+            partition: dead.partition,
+            offset: dead.offset,
+        };
+        let opened = truso_crypt::open(key, &aad, &enc.nonce, &dead.payload).unwrap();
+        assert_eq!(opened, plain);
+    }
+
+    #[tokio::test]
+    async fn panicking_command_of_an_encrypted_type_is_dead_lettered_encrypted() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<Brittle>(writer, true).await;
+        let fine = serde_json::to_vec("fine").unwrap();
+        runner
+            .process("t.commands", vec![command("a", p, 0, &fine)])
+            .await
+            .unwrap();
+        let key = runner.parts[&p].keys["a"].clone();
+        let rec = boom("a", p, 1);
+        runner
+            .process("t.commands", vec![rec.clone(), command("a", p, 2, &fine)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead, [(1, DeadReason::AgentPanic, false)]);
+        assert_sealed_dead(&log.dead_records[0], "a", &key, &rec.payload);
+        assert_eq!(log.keys_put.len(), 1, "a second key: {:?}", log.keys_put);
+    }
+
+    #[tokio::test]
+    async fn dead_letter_of_a_new_agent_puts_its_key_in_the_same_transaction() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<Brittle>(writer, true).await;
+        let other = (0..)
+            .map(|i| format!("z{i}"))
+            .find(|id| partition_for(id, PARTS) == p && id != "a")
+            .unwrap();
+        // Alone (the single dead letter path), then in a batch with
+        // another agent's command.
+        let first = boom("a", p, 0);
+        runner
+            .process("t.commands", vec![first.clone()])
+            .await
+            .unwrap();
+        let fine = serde_json::to_vec("fine").unwrap();
+        let second = boom(&other, p, 2);
+        runner
+            .process(
+                "t.commands",
+                vec![command("a", p, 1, &fine), second.clone()],
+            )
+            .await
+            .unwrap();
+        let (key_a, key_other) = {
+            let keys = &runner.parts[&p].keys;
+            (keys["a"].clone(), keys[&other].clone())
+        };
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [1, 3]);
+            assert_eq!(
+                log.dead,
+                [
+                    (0, DeadReason::AgentPanic, false),
+                    (2, DeadReason::AgentPanic, false)
+                ]
+            );
+            assert_eq!(
+                log.keys_put,
+                [
+                    ("a".to_owned(), key_a.id().to_owned()),
+                    (other.clone(), key_other.id().to_owned())
+                ]
+            );
+            let order: Vec<&str> = log.order.iter().map(String::as_str).collect();
+            assert_eq!(order[..2], ["put_key a", "dead 0"], "{order:?}");
+            let put = order
+                .iter()
+                .position(|o| *o == format!("put_key {other}"))
+                .unwrap();
+            let dead = order.iter().position(|o| *o == "dead 2").unwrap();
+            assert!(put < dead, "{order:?}");
+            assert_sealed_dead(&log.dead_records[0], "a", &key_a, &first.payload);
+            assert_sealed_dead(&log.dead_records[1], &other, &key_other, &second.payload);
+        }
+        // The store records both key ids.
+        let end = log_end(&runner, p);
+        let restored = runner.parts[&p]
+            .store
+            .run(move |s| s.restore::<Brittle>(0, end))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(restored.key_ids[&AgentId::from("a")], key_a.id());
+        assert_eq!(
+            restored.key_ids[&AgentId::from(other.as_str())],
+            key_other.id()
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_letters_from_the_source_of_an_encrypted_type() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let base = DeadRecord {
+            partition: p,
+            offset: 0,
+            key: None,
+            payload: MARKER.into(),
+            headers: vec![(headers::REASON.into(), MARKER.into())],
+            reason: DeadReason::NoKey,
+            truncated: None,
+        };
+        // No key: no agent to seal for, stripped.
+        runner
+            .dead_letter("t.commands", base.clone())
+            .await
+            .unwrap();
+        // A header that is not UTF-8, of agent `a` here: sealed with a new key.
+        let bad_header = DeadRecord {
+            offset: 1,
+            key: Some(b"a".to_vec()),
+            reason: DeadReason::BadHeader,
+            ..base.clone()
+        };
+        runner
+            .dead_letter("t.commands", bad_header.clone())
+            .await
+            .unwrap();
+        // The same, of an agent of another partition: stripped, no key.
+        let elsewhere = (0..)
+            .map(|i| format!("y{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        let misplaced = DeadRecord {
+            offset: 2,
+            key: Some(elsewhere.clone().into_bytes()),
+            ..bad_header.clone()
+        };
+        runner.dead_letter("t.commands", misplaced).await.unwrap();
+
+        let key = runner.parts[&p].keys["a"].clone();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [1, 2, 3]);
+        let [no_key, sealed, other] = &log.dead_records[..] else {
+            panic!("{:?}", log.dead_records);
+        };
+        for stripped in [no_key, other] {
+            assert!(stripped.payload.is_empty(), "{stripped:?}");
+            assert_eq!(stripped.truncated, Some(MARKER.len()));
+            assert_eq!(header_of(stripped, headers::REASON), None);
+        }
+        assert_sealed_dead(sealed, "a", &key, MARKER.as_bytes());
+        assert_eq!(log.keys_put, [("a".to_owned(), key.id().to_owned())]);
+        drop(log);
+        assert!(!runner.parts[&p].keys.contains_key(&elsewhere));
+    }
+
+    #[tokio::test]
+    async fn unencrypted_types_dead_letters_are_unchanged() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<Brittle>(writer, false).await;
+        let elsewhere = (0..)
+            .map(|i| format!("y{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        let mut misplaced = command(&elsewhere, p, 0, MARKER.as_bytes());
+        misplaced.reason = Some(MARKER.into());
+        misplaced
+            .headers
+            .push((headers::REASON.into(), MARKER.into()));
+        let panicking = boom("a", p, 1);
+        let fine = serde_json::to_vec("fine").unwrap();
+        let commands = vec![
+            misplaced.clone(),
+            panicking.clone(),
+            command("a", p, 2, &fine),
+        ];
+        runner.process("t.commands", commands).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead_records,
+            [
+                misplaced.into_dead(DeadReason::Misplaced),
+                panicking.into_dead(DeadReason::AgentPanic)
+            ]
+        );
+        assert!(log.keys_put.is_empty());
+        drop(log);
+        assert!(runner.parts[&p].keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hand_off_of_an_encrypted_agent_logs_no_effect_content() {
+        let run = |encrypted: bool| async move {
+            let (lines, _guard) = crate::crypt::captured::Lines::capture();
+            let writer = FakeWriter::new([]);
+            let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, encrypted).await;
+            ask(&mut runner, p).await;
+            lines.all()
+        };
+        // Unencrypted: the request is logged, so the capture works.
+        let lines = run(false).await;
+        assert!(
+            lines.iter().any(|l| l.contains(MARKER)),
+            "capture saw no request: {lines:?}"
+        );
+        let lines = run(true).await;
+        let dispatching: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("dispatching effect"))
+            .collect();
+        assert_eq!(dispatching.len(), 1, "{lines:?}");
+        let line = dispatching[0];
+        assert!(line.contains("kind=llm"), "{line}");
+        assert!(line.contains("call_id=a:"), "{line}");
+        assert!(line.contains("request_bytes="), "{line}");
+        for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
     }
 }

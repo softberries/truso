@@ -1,15 +1,24 @@
-//! Per-agent encryption of journal records (M2c).
+//! Per-agent encryption of journal records, effect outcomes and dead
+//! letters (M2c).
 //!
 //! For an encrypted agent type the runner seals, after `step` and the fold
 //! into live state and before blob offload, every non-empty payload and
 //! every reason of the records it appends ([`encrypt_records`]). Recovery
 //! opens the payloads replay reads after resolving their blobs
-//! ([`decrypt_record`]). Neither the plaintext nor a key appears in an
-//! error.
+//! ([`decrypt_record`]). The executors seal an outcome before offload and
+//! send ([`seal_outcome`]); the runner opens it before `step`
+//! ([`open_command`]) and seals a dead letter's payload ([`seal_dead`]).
+//! Neither the plaintext nor a key appears in an error; log lines of a call
+//! with a key show only the kind and length of a text ([`Shown`]).
 
-use truso_core::{Encryption, Envelope};
-use truso_crypt::{ALGORITHM, Aad, AgentKey, open, seal, seal_text};
-use truso_storage::AgentKeys;
+use std::fmt;
+
+use truso_core::{AgentId, CallId, Encryption, Envelope};
+use truso_crypt::{
+    ALGORITHM, Aad, AgentKey, CryptError, EncHeader, is_sealed_text, open, open_text, seal,
+    seal_text,
+};
+use truso_storage::{AgentKeys, CommandRecord, DeadRecord, headers};
 
 use crate::RuntimeError;
 
@@ -119,6 +128,196 @@ pub(crate) fn decrypt_record(keys: &AgentKeys, env: &mut Envelope) -> Result<Ope
     Ok(Opened::Decrypted)
 }
 
+/// Seals the outcome of call `call_id` of `agent_id` with `key`, before it
+/// is offloaded or sent: a non-empty `payload` is replaced by its ciphertext
+/// ([`Aad::Outcome`]) and the [`headers::ENC`] value naming the key and
+/// nonce returned (`None` for an empty payload, which stays empty); a
+/// `reason` is replaced by sealed text ([`Aad::OutcomeReason`]). The reason
+/// must be cut to its limit first: sealed text cannot be cut.
+///
+/// On an error both are unchanged; the error names the call only.
+pub(crate) fn seal_outcome(
+    key: &AgentKey,
+    agent_id: &AgentId,
+    call_id: &CallId,
+    payload: &mut Vec<u8>,
+    reason: &mut Option<String>,
+) -> Result<Option<String>, RuntimeError> {
+    let failed = |e: CryptError| {
+        RuntimeError::Runner(format!(
+            "outcome of call {call_id} of agent {agent_id} could not be encrypted: {e}"
+        ))
+    };
+    let (agent_id, call_id) = (agent_id.as_str(), call_id.as_str());
+    let sealed_reason = match reason.as_deref() {
+        Some(text) => {
+            let aad = Aad::OutcomeReason { agent_id, call_id };
+            Some(seal_text(key, &aad, text).map_err(failed)?)
+        }
+        None => None,
+    };
+    let sealed = if payload.is_empty() {
+        None
+    } else {
+        let aad = Aad::Outcome { agent_id, call_id };
+        Some(seal(key, &aad, payload).map_err(failed)?)
+    };
+    *reason = sealed_reason;
+    Ok(sealed.map(|sealed| {
+        *payload = sealed.ciphertext;
+        EncHeader {
+            key_id: key.id().to_owned(),
+            nonce: sealed.nonce,
+        }
+        .to_value()
+    }))
+}
+
+/// A command's payload and reason as `step` reads them: opened if they were
+/// sealed ([`open_command`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OpenedCommand {
+    /// The payload, in plaintext.
+    pub payload: Vec<u8>,
+    /// The `truso-reason` value, in plaintext.
+    pub reason: Option<String>,
+}
+
+/// Why [`open_command`] refused a command.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommandRefusal {
+    /// Its [`headers::ENC`] header or sealed reason is unusable: the text
+    /// names the fault, never a byte of the command or of a key.
+    BadEncryption(&'static str),
+}
+
+/// Opens command `rec`, whose payload (resolved from the blob store if it
+/// names one) is `payload`, with the key its agent holds in `keys`. A
+/// command without a [`headers::ENC`] header and whose reason is not sealed
+/// text is returned unchanged. A payload sealed by [`seal_outcome`] is
+/// opened; a sealed `truso-reason` is opened the same way.
+///
+/// A [`headers::ENC`] header that is not UTF-8 or does not parse, names a
+/// key the agent does not hold, or whose payload does not open, and a
+/// sealed reason the agent's key does not open, are
+/// [`CommandRefusal::BadEncryption`]. A sealed outcome is bound to its
+/// agent and call id, so a command without a call id cannot carry one.
+pub(crate) fn open_command(
+    keys: &AgentKeys,
+    rec: &CommandRecord,
+    payload: Vec<u8>,
+) -> Result<OpenedCommand, CommandRefusal> {
+    let refuse = |fault| Err(CommandRefusal::BadEncryption(fault));
+    let enc = rec
+        .headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name == headers::ENC)
+        .map(|(_, value)| value);
+    let sealed_reason = rec.reason.as_deref().filter(|r| is_sealed_text(r));
+    if enc.is_none() && sealed_reason.is_none() {
+        return Ok(OpenedCommand {
+            payload,
+            reason: rec.reason.clone(),
+        });
+    }
+    let Some(call_id) = rec.call_id.as_deref() else {
+        return refuse("encrypted command without a call id");
+    };
+    let Some(key) = keys.get(&rec.agent_id) else {
+        return refuse("encrypted command of an agent that holds no key");
+    };
+    let agent_id = rec.agent_id.as_str();
+    let payload = match enc {
+        None => payload,
+        Some(value) => {
+            let Ok(value) = std::str::from_utf8(value) else {
+                return refuse("truso-enc header is not UTF-8");
+            };
+            let Ok(header) = EncHeader::parse(value) else {
+                return refuse("truso-enc header does not parse");
+            };
+            if header.key_id != key.id() {
+                return refuse("truso-enc header names a key the agent does not hold");
+            }
+            let aad = Aad::Outcome { agent_id, call_id };
+            match open(key, &aad, &header.nonce, &payload) {
+                Ok(plain) => plain,
+                Err(_) => return refuse("payload does not decrypt"),
+            }
+        }
+    };
+    let reason = match sealed_reason {
+        None => rec.reason.clone(),
+        Some(sealed) => {
+            let aad = Aad::OutcomeReason { agent_id, call_id };
+            match open_text(key, &aad, sealed) {
+                Ok(text) => Some(text),
+                Err(_) => return refuse("sealed truso-reason does not decrypt"),
+            }
+        }
+    };
+    Ok(OpenedCommand { payload, reason })
+}
+
+/// Seals the payload of dead letter `rec` of agent `agent_id` with `key`,
+/// bound to the record's source position ([`Aad::Dead`]), and appends a
+/// [`headers::DEAD_ENC`] header naming the key and nonce (replacing any the
+/// record carried). A record that already has a [`headers::ENC`] header
+/// (its payload is sealed as an outcome) and an empty payload are left as
+/// they are.
+pub(crate) fn seal_dead(
+    key: &AgentKey,
+    rec: &mut DeadRecord,
+    agent_id: &str,
+) -> Result<(), RuntimeError> {
+    if rec.payload.is_empty() || rec.headers.iter().any(|(name, _)| name == headers::ENC) {
+        return Ok(());
+    }
+    let aad = Aad::Dead {
+        agent_id,
+        partition: rec.partition,
+        offset: rec.offset,
+    };
+    let sealed = seal(key, &aad, &rec.payload).map_err(|e| {
+        RuntimeError::Runner(format!(
+            "dead letter {}:{} of agent {agent_id} could not be encrypted: {e}",
+            rec.partition, rec.offset
+        ))
+    })?;
+    let header = EncHeader {
+        key_id: key.id().to_owned(),
+        nonce: sealed.nonce,
+    };
+    rec.payload = sealed.ciphertext;
+    rec.headers.retain(|(name, _)| name != headers::DEAD_ENC);
+    rec.headers
+        .push((headers::DEAD_ENC.to_owned(), header.to_value().into_bytes()));
+    Ok(())
+}
+
+/// What a log line shows of an error or reason text of a call: the text
+/// itself for a call without a key, only its kind and length in bytes for
+/// one with a key (an encrypted type logs no content).
+pub(crate) struct Shown<'a> {
+    /// Whether the call carries a key, so the text is hidden.
+    pub hidden: bool,
+    /// What kind of error or reason it is, shown in place of the text.
+    pub kind: &'static str,
+    /// The text.
+    pub text: &'a str,
+}
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.hidden {
+            write!(f, "{} ({} bytes)", self.kind, self.text.len())
+        } else {
+            f.write_str(self.text)
+        }
+    }
+}
+
 /// The reason of `env` as text: opened with `key` if it is sealed, as it is
 /// otherwise; `None` if the record has none or it does not open.
 #[cfg(test)]
@@ -133,6 +332,74 @@ pub(crate) fn decrypt_reason(key: &AgentKey, env: &Envelope) -> Option<String> {
         kind: env.kind,
     };
     truso_crypt::open_text(key, &aad, reason).ok()
+}
+
+/// Captures every log line and span of the current thread, at every level,
+/// as text, for tests asserting what is not logged.
+#[cfg(test)]
+pub(crate) mod captured {
+    use std::fmt::{self, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    /// The lines captured so far: each event, and each span's fields as
+    /// opened or recorded, as `name=value` pairs.
+    #[derive(Clone, Default)]
+    pub(crate) struct Lines(Arc<Mutex<Vec<String>>>);
+
+    impl Lines {
+        /// Starts capturing on this thread until the guard is dropped.
+        pub(crate) fn capture() -> (Lines, tracing::subscriber::DefaultGuard) {
+            let lines = Lines::default();
+            let subscriber = tracing_subscriber::registry().with(lines.clone());
+            (lines, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// Every line captured so far.
+        pub(crate) fn all(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn push(&self, line: String) {
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    /// Writes each field as ` name=value`.
+    struct Text(String);
+
+    impl Visit for Text {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Lines {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            let mut text = Text(format!("{}", event.metadata().level()));
+            event.record(&mut text);
+            self.push(text.0);
+        }
+
+        fn on_new_span(&self, attrs: &Attributes<'_>, _id: &Id, _ctx: Context<'_, S>) {
+            let mut text = Text(format!("span {}", attrs.metadata().name()));
+            attrs.record(&mut text);
+            self.push(text.0);
+        }
+
+        fn on_record(&self, _span: &Id, values: &Record<'_>, _ctx: Context<'_, S>) {
+            let mut text = Text("span record".to_owned());
+            values.record(&mut text);
+            self.push(text.0);
+        }
+    }
 }
 
 #[cfg(test)]

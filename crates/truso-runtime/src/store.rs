@@ -480,8 +480,9 @@ fn cell_op<A: Agent>(
 /// (as of the commit), the index entries of the transaction's `journal`
 /// records, in append order, written at `offsets`, the last of them as
 /// the last record applied, and the key id of each agent in `new_keys`, the
-/// keys the transaction stored. Empty if the transaction has no journal
-/// records.
+/// keys the transaction stored. A transaction with no journal records
+/// (only dead letters) changes no cell and applies no record: only the key
+/// ids of its new keys are written, if any.
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
     cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
@@ -496,16 +497,17 @@ pub(crate) fn commit_ops<'a, A: Agent>(
             journal.len()
         ))));
     }
+    let key_ids = new_keys
+        .iter()
+        .map(|(agent_id, key_id)| put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
     let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
-        return Ok(Vec::new());
+        return Ok(key_ids.collect());
     };
     let mut batch = Vec::with_capacity(journal.len() + 8);
     for (agent_id, cell) in cells {
         batch.push(cell_op(agent_type, agent_id, cell)?);
     }
-    for (agent_id, key_id) in new_keys {
-        batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
-    }
+    batch.extend(key_ids);
     for (env, offset) in journal.iter().zip(offsets) {
         batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
     }

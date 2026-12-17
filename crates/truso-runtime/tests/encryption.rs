@@ -1,7 +1,8 @@
-//! Per-agent encryption of the journal and its blobs (M2c), on the storage
-//! of `TRUSO_TEST_STORAGE`: what an encrypted type stores holds no
-//! plaintext, an unencrypted type is unchanged, and encrypted partitions
-//! replay on a fresh node, with or without the flag.
+//! Per-agent encryption of the journal and its blobs, result commands and
+//! dead letters (M2c), on the storage of `TRUSO_TEST_STORAGE`: what an
+//! encrypted type stores holds no plaintext, an unencrypted type is
+//! unchanged, and encrypted partitions replay on a fresh node, with or
+//! without the flag.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -11,14 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_blob::{BlobError, BlobRef, BlobStore, ObjectBlobStore};
-use truso_core::{Agent, Ctx, Decision, Envelope, Input};
+use truso_core::{Agent, Ctx, Decision, Envelope, Input, LlmRequest, ToolOutcome};
+use truso_effects::{FakeLlm, HttpTool, Semantics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
-use truso_storage::{Storage, partition_for};
-use truso_testkit::{CommandClient, StorageFixture};
+use truso_storage::{DeadReason, Storage, headers, partition_for};
+use truso_testkit::{CommandClient, StorageFixture, ToolServer};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -414,4 +417,260 @@ async fn node_without_the_flag_replays_and_runs_encrypted_agents() {
     assert!(c.iter().any(|e| holds_marker(&e.payload)));
     let with_keys = agents_with_keys(&storage, &name).await;
     assert_eq!(with_keys, BTreeSet::from(["a".to_owned()]));
+}
+
+/// An agent that asks the LLM and calls tools with the text of its
+/// commands, and keeps what comes back; folding a `Boom` panics.
+struct Researcher;
+
+#[derive(Serialize, Deserialize)]
+enum Query {
+    Ask { text: String },
+    Lookup { tool: String, text: String },
+    Boom { text: String },
+    Report,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+enum Found {
+    Text(String),
+    Boom(String),
+}
+
+impl Agent for Researcher {
+    const TYPE: &'static str = "researcher";
+    type State = State;
+    type Command = Query;
+    type Event = Found;
+
+    fn handle(state: &State, input: Input<Query>, ctx: &mut Ctx) -> Decision<Found> {
+        let found = match input {
+            Input::Command(Query::Ask { text }) => {
+                ctx.call_llm(LlmRequest::prompt("fake", text, 64));
+                return Decision::Accept(vec![]);
+            }
+            Input::Command(Query::Lookup { tool, text }) => {
+                ctx.call_tool(&tool, &json!({ "q": text }));
+                return Decision::Accept(vec![]);
+            }
+            Input::Command(Query::Boom { text }) => Found::Boom(text),
+            Input::Command(Query::Report) => {
+                ctx.emit(&Report {
+                    texts: state.texts.clone(),
+                });
+                return Decision::Accept(vec![]);
+            }
+            Input::LlmResult(result) => Found::Text(result.text()),
+            Input::ToolResult(result) => match result.outcome {
+                ToolOutcome::Ok(value) => Found::Text(value.to_string()),
+                ToolOutcome::Failed(reason)
+                | ToolOutcome::Rejected(reason)
+                | ToolOutcome::Unknown(reason) => Found::Text(reason),
+            },
+            _ => return Decision::Reject("late".into()),
+        };
+        Decision::Accept(vec![found])
+    }
+
+    fn apply(state: &mut State, event: &Found) {
+        match event {
+            Found::Text(text) => state.texts.push(text.clone()),
+            Found::Boom(_) => panic!("boom"),
+        }
+    }
+}
+
+/// Name of the tool [`Researcher`] calls.
+const LOOKUP: &str = "lookup";
+
+/// Waits until `agent` reports `n` texts, sending a `Report` each try;
+/// returns them.
+async fn texts_of(client: &CommandClient, agent: &str, n: usize) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + T;
+    let mut sent = 0;
+    loop {
+        client.send_json(agent, &Query::Report).await;
+        sent += 1;
+        let outs = client
+            .outputs::<Report>(sent, Duration::from_secs(10))
+            .await;
+        if let Some(texts) = outs
+            .iter()
+            .filter(|(a, _, _)| a == agent)
+            .map(|(_, _, r)| r.texts.clone())
+            .find(|texts| texts.len() >= n)
+        {
+            return texts;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "reports: {outs:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Whether any of `headers` holds [`MARKER`] in its name or value.
+fn header_holds_marker(headers: &[(String, Vec<u8>)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.contains(MARKER) || holds_marker(v))
+}
+
+#[tokio::test]
+async fn result_commands_and_dead_letters_hold_no_plaintext() {
+    let (storage, name, client) = setup("enc-results").await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = ToolServer::start().await;
+    let tool = HttpTool::new(LOOKUP, server.url(LOOKUP), Semantics::Idempotent, json!({})).unwrap();
+    let node = Node::builder()
+        .storage(fixture().await.storage())
+        .state_dir(dir.path())
+        .llm(Arc::new(FakeLlm::new()))
+        .tool(Arc::new(tool))
+        .register::<Researcher>(
+            AgentOptions::new(PARTITIONS)
+                .name(&name)
+                .tools([LOOKUP])
+                .encrypted(true),
+        )
+        .build()
+        .unwrap();
+    let (stop_tx, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    let node = Running {
+        stop: stop_tx,
+        handle,
+    };
+
+    // An LLM result, a tool result and a rejection whose reason names the
+    // tool, each holding the marker.
+    let unknown_tool = format!("lookup-{MARKER}");
+    client
+        .send_json(
+            "a",
+            &Query::Ask {
+                text: format!("ask {MARKER}"),
+            },
+        )
+        .await;
+    client
+        .send_json(
+            "a",
+            &Query::Lookup {
+                tool: LOOKUP.into(),
+                text: format!("find {MARKER}"),
+            },
+        )
+        .await;
+    client
+        .send_json(
+            "a",
+            &Query::Lookup {
+                tool: unknown_tool.clone(),
+                text: "x".into(),
+            },
+        )
+        .await;
+    // Dead letters: a panicking fold of `a`, and of a new agent `b` of the
+    // same partition, and a misplaced command of `a` with a reason.
+    let p = partition_for("a", PARTITIONS);
+    let b = (0..)
+        .map(|i| format!("b{i}"))
+        .find(|id| partition_for(id, PARTITIONS) == p)
+        .unwrap();
+    let boom = Query::Boom {
+        text: format!("boom {MARKER}"),
+    };
+    client.send_json("a", &boom).await;
+    client.send_json(&b, &boom).await;
+    let misplaced = serde_json::to_vec(&Query::Boom {
+        text: format!("misplaced {MARKER}"),
+    })
+    .unwrap();
+    let why = format!("why {MARKER}");
+    storage
+        .command_sink(&name)
+        .unwrap()
+        .send_to_partition(1 - p, "a", &misplaced, &[(headers::REASON, &why)])
+        .await
+        .unwrap();
+
+    // The agent used every result.
+    let texts = texts_of(&client, "a", 3).await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts.iter().all(|t| t.contains(MARKER)), "{texts:?}");
+    assert!(texts.contains(&format!("echo: ask {MARKER}")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains(&unknown_tool)), "{texts:?}");
+
+    let dead = timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(&name).await.unwrap();
+            if dead.len() >= 3 {
+                return dead;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("three dead letters");
+    stop(node).await;
+
+    let mut reasons: Vec<DeadReason> = dead.iter().map(|d| d.reason).collect();
+    reasons.sort_by_key(|r| r.as_str());
+    assert_eq!(
+        reasons,
+        [
+            DeadReason::AgentPanic,
+            DeadReason::AgentPanic,
+            DeadReason::Misplaced
+        ]
+    );
+    for rec in &dead {
+        assert!(
+            !holds_marker(&rec.payload),
+            "plaintext dead letter: {rec:?}"
+        );
+        assert!(
+            !header_holds_marker(&rec.headers),
+            "plaintext header: {rec:?}"
+        );
+        if rec.reason == DeadReason::AgentPanic {
+            assert!(!rec.payload.is_empty(), "{rec:?}");
+            let enc = rec.headers.iter().any(|(k, _)| k == headers::DEAD_ENC);
+            assert!(enc, "no truso-dead-enc: {rec:?}");
+        }
+    }
+    assert!(agents_with_keys(&storage, &name).await.contains(&b));
+
+    let mut results = Vec::new();
+    for p in 0..PARTITIONS {
+        let commands = timeout(T, storage.reader().read_commands(&name, p))
+            .await
+            .unwrap()
+            .unwrap();
+        results.extend(
+            commands
+                .into_iter()
+                .flatten()
+                .filter(|rec| rec.call_id.is_some()),
+        );
+    }
+    assert_eq!(results.len(), 3, "{results:?}");
+    for rec in &results {
+        assert!(!holds_marker(&rec.payload), "plaintext result: {rec:?}");
+        assert!(
+            !header_holds_marker(&rec.headers),
+            "plaintext header: {rec:?}"
+        );
+    }
+    let with_enc = results
+        .iter()
+        .filter(|rec| rec.headers.iter().any(|(k, _)| k == headers::ENC))
+        .count();
+    assert_eq!(with_enc, 2, "{results:?}");
+    let sealed_reason = results
+        .iter()
+        .filter(|rec| rec.reason.as_deref().is_some_and(|r| r.starts_with("enc:")))
+        .count();
+    assert_eq!(sealed_reason, 1, "{results:?}");
 }
