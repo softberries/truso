@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rdkafka::ClientConfig;
 use rdkafka::admin::{
-    AdminClient, AdminOptions, ConfigSource, NewTopic, ResourceSpecifier, TopicReplication,
+    AdminClient, AdminOptions, AlterConfig, ConfigSource, NewTopic, ResourceSpecifier,
+    TopicReplication,
 };
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -19,9 +20,9 @@ use truso_core::{Envelope, Kind, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_kafka::{
     CLUSTER_TOPIC, CommandConsumer, CommandProducer, JournalReader, KEYS_CONFIG, KafkaConfig,
-    KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
+    KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
-use truso_storage::{CommandRecord, ConsumerEvent, Storage, StorageError, partition_for};
+use truso_storage::{CommandRecord, ConsumerEvent, KeyRead, Storage, StorageError, partition_for};
 use truso_testkit::KafkaFixture;
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
@@ -945,14 +946,26 @@ async fn deleted_key_leaves_the_log_once_compacted() {
     w.delete_key("gone").unwrap();
     w.commit(0, &group).await.unwrap();
 
+    let kept = AgentKey::generate().unwrap();
+    w.begin().unwrap();
+    w.put_key("kept", &kept).unwrap();
+    w.commit(0, &group).await.unwrap();
+
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     for n in 0.. {
+        let filler = AgentKey::generate().unwrap();
         w.begin().unwrap();
-        w.put_key(&format!("filler-{n}"), &AgentKey::generate().unwrap())
-            .unwrap();
+        w.put_key(&format!("filler-{n}"), &filler).unwrap();
         w.commit(0, &group).await.unwrap();
         let payloads = raw_payloads(&cfg, &keys_topic, 0);
         if !payloads.iter().any(|p| holds(p, gone.expose())) {
+            // The compacted partition still loads: the deleted agent has
+            // no key, the others theirs.
+            let keys = KafkaKeys::new(cfg.clone()).load(&name, 0).await.unwrap();
+            assert!(!keys.contains_key("gone"), "{keys:?}");
+            assert_eq!(keys.get("kept"), Some(&kept));
+            assert_eq!(keys.get(&format!("filler-{n}")), Some(&filler));
+            assert_eq!(keys.len(), n + 2, "{keys:?}");
             return;
         }
         assert!(
@@ -1026,4 +1039,126 @@ async fn key_record_value_is_not_logged_at_debug() {
         "key bytes as hex in the log"
     );
     assert!(!text.contains(list), "key bytes as a list in the log");
+}
+
+/// Keys load when the keys partition's log no longer starts at offset 0:
+/// the surviving keys, and the one committed after the cut. The broker
+/// refuses DeleteRecords on a compact-only topic, so the topic is first
+/// given `cleanup.policy=compact,delete`, as an operator might.
+#[tokio::test]
+async fn keys_load_after_the_log_start_moved_past_zero() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-log-start"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let mut written = Vec::new();
+    for agent in ["a", "b", "c"] {
+        let key = AgentKey::generate().unwrap();
+        w.begin().unwrap();
+        w.put_key(agent, &key).unwrap();
+        w.commit(0, &group).await.unwrap();
+        written.push(key);
+    }
+    let keys = KafkaKeys::new(cfg.clone());
+    assert_eq!(keys.load(&name, 0).await.unwrap().len(), 3);
+
+    // Cut the log just past b's transaction: the first offset holding c's
+    // record (each transaction is its record and a commit marker; Redpanda
+    // may add more, so the cut is found, not assumed).
+    let c_offset = {
+        let c: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &cfg.bootstrap_servers)
+            .set("group.id", "keys-tests-raw")
+            .set("enable.auto.commit", "false")
+            .create()
+            .unwrap();
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset(&topics.keys, 0, Offset::Beginning)
+            .unwrap();
+        c.assign(&tpl).unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "c's record not read");
+            if let Some(m) = c.poll(Duration::from_millis(500)) {
+                let m = m.unwrap();
+                if m.key() == Some(b"c".as_slice()) {
+                    break m.offset();
+                }
+            }
+        }
+    };
+    assert!(c_offset > 0);
+    let policy = AlterConfig::new(ResourceSpecifier::Topic(&topics.keys))
+        .set("cleanup.policy", "compact,delete");
+    for res in admin(&cfg)
+        .alter_configs(&[policy], &AdminOptions::new())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(&topics.keys, 0, Offset::Offset(c_offset))
+        .unwrap();
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    let elem = deleted.find_partition(&topics.keys, 0).unwrap();
+    elem.error().unwrap();
+    assert_eq!(
+        elem.offset(),
+        Offset::Offset(c_offset),
+        "log start after the cut"
+    );
+
+    let d = AgentKey::generate().unwrap();
+    w.begin().unwrap();
+    w.put_key("d", &d).unwrap();
+    w.commit(0, &group).await.unwrap();
+
+    let loaded = timeout(WAIT, keys.load(&name, 0))
+        .await
+        .expect("load must end")
+        .expect("load after the log start moved");
+    assert_eq!(loaded.len(), 2, "{loaded:?}");
+    assert_eq!(loaded.get("c"), Some(&written[2]));
+    assert_eq!(loaded.get("d"), Some(&d));
+}
+
+/// Loading the keys of a type whose keys topic does not exist (set up
+/// before the keys topic was added, and never ensured since) fails
+/// promptly with an error naming the topic, rather than hanging or
+/// returning no keys.
+#[tokio::test]
+async fn keys_load_without_the_keys_topic_is_an_error_naming_it() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-missing"));
+    let topics = TopicSet::new(&name);
+    create_topic(
+        &cfg,
+        &topics.commands,
+        1,
+        &[
+            ("cleanup.policy", "delete"),
+            ("message.timestamp.type", "LogAppendTime"),
+        ],
+    )
+    .await;
+    let res = timeout(WAIT, KafkaKeys::new(cfg.clone()).load(&name, 0))
+        .await
+        .expect("load of a missing keys topic must end, not hang");
+    match res {
+        Err(StorageError::Config(msg)) => assert!(msg.contains(&topics.keys), "{msg}"),
+        other => panic!(
+            "expected a Config error naming {}, got {other:?}",
+            topics.keys
+        ),
+    }
+    assert_eq!(
+        partitions_of(&cfg, &topics.keys),
+        None,
+        "load created the topic"
+    );
 }

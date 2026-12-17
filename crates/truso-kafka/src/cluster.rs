@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use rdkafka::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::{Message, Offset};
 use truso_storage::{Owner, StorageError};
 
 use crate::config::KafkaConfig;
@@ -78,7 +78,7 @@ impl ClusterMap {
         if topic_partitions(cfg, CLUSTER_TOPIC).await?.is_none() {
             return Ok(HashMap::new());
         }
-        let records = read_to_end(cfg, READER_NAME, CLUSTER_TOPIC, 0, 0, |m| {
+        let records = read_to_end(cfg, READER_NAME, CLUSTER_TOPIC, 0, Offset::Offset(0), |m| {
             Ok(decode(m.key(), m.payload()))
         })
         .await?;

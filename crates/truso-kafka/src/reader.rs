@@ -44,12 +44,19 @@ impl JournalReader {
         from_offset: i64,
     ) -> Result<Vec<(i64, Envelope)>, StorageError> {
         let topic = TopicSet::new(name).journal;
-        read_to_end(cfg, name, &topic, partition, from_offset, |m| {
-            let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
-                StorageError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
-            })?;
-            Ok((m.offset(), env))
-        })
+        read_to_end(
+            cfg,
+            name,
+            &topic,
+            partition,
+            Offset::Offset(from_offset),
+            |m| {
+                let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
+                    StorageError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
+                })?;
+                Ok((m.offset(), env))
+            },
+        )
         .await
     }
 
@@ -88,7 +95,10 @@ impl JournalReader {
         partition: i32,
     ) -> Result<Vec<Result<CommandRecord, DeadRecord>>, StorageError> {
         let topic = TopicSet::new(name).commands;
-        read_to_end(cfg, name, &topic, partition, 0, |m| Ok(command_record(m))).await
+        read_to_end(cfg, name, &topic, partition, Offset::Offset(0), |m| {
+            Ok(command_record(m))
+        })
+        .await
     }
 
     /// Reads every committed record of the dead-letter topic
@@ -105,7 +115,8 @@ impl JournalReader {
             .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))?;
         let mut records = Vec::new();
         for p in 0..partitions {
-            records.extend(read_to_end(cfg, name, &topic, p, 0, dead_record).await?);
+            records
+                .extend(read_to_end(cfg, name, &topic, p, Offset::Offset(0), dead_record).await?);
         }
         Ok(records)
     }
@@ -117,7 +128,15 @@ impl JournalReader {
         partition: i32,
     ) -> Result<Vec<OutputMessage>, StorageError> {
         let topic = TopicSet::new(name).outputs;
-        read_to_end(cfg, name, &topic, partition, 0, output_message).await
+        read_to_end(
+            cfg,
+            name,
+            &topic,
+            partition,
+            Offset::Offset(0),
+            output_message,
+        )
+        .await
     }
 
     /// The committed offset (the next offset to consume) of consumer group
@@ -174,22 +193,23 @@ impl JournalReader {
     }
 }
 
-/// Reads committed records of `topic` partition `partition` from `from_offset`
-/// to the end, decoding each with `decode`. The end is the last stable offset
-/// (`read_committed`), signalled by partition EOF. Fails if `from_offset` is
-/// not in the partition's log.
+/// Reads committed records of `topic` partition `partition` from `from` to
+/// the end, decoding each with `decode`. The end is the last stable offset
+/// (`read_committed`), signalled by partition EOF. Fails if `from` is an
+/// offset that is not in the partition's log; [`Offset::Beginning`] starts
+/// at the log's first offset, wherever it is.
 pub(crate) async fn read_to_end<T>(
     cfg: &KafkaConfig,
     name: &str,
     topic: &str,
     partition: i32,
-    from_offset: i64,
+    from: Offset,
     decode: impl Fn(&BorrowedMessage<'_>) -> Result<T, StorageError>,
 ) -> Result<Vec<T>, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
-    // `auto.offset.reset=error`: if `from_offset` is outside the log (for
+    // `auto.offset.reset=error`: if `from` is outside the log (for
     // example below the log start of a truncated journal), the read fails
     // instead of jumping to the end and returning nothing, which would let an
     // agent restart at seq 1 on top of old history.
@@ -201,7 +221,7 @@ pub(crate) async fn read_to_end<T>(
     let consumer: StreamConsumer<EndIsNotAnError> =
         c.create_with_context(EndIsNotAnError).map_err(kafka)?;
     let mut tpl = TopicPartitionList::new();
-    tpl.add_partition_offset(topic, partition, Offset::Offset(from_offset))
+    tpl.add_partition_offset(topic, partition, from)
         .map_err(kafka)?;
     consumer.assign(&tpl).map_err(kafka)?;
 

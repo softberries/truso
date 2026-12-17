@@ -14,14 +14,14 @@
 //! ([`crate::KEYS_CONFIG`] states when); a record of an aborted transaction
 //! likewise until the cleaner removes it.
 
-use rdkafka::Message;
 use rdkafka::message::BorrowedMessage;
+use rdkafka::{Message, Offset};
 use truso_crypt::{AgentKey, KEY_BYTES};
 use truso_storage::{AgentKeys, BoxFuture, KeyRead, StorageError};
 
 use crate::config::KafkaConfig;
 use crate::reader::read_to_end;
-use crate::topics::TopicSet;
+use crate::topics::{TopicSet, topic_partitions};
 
 /// The version byte that starts every key record value.
 const KEY_RECORD_VERSION: u8 = 1;
@@ -100,9 +100,14 @@ impl KafkaKeys {
 
 impl KeyRead for KafkaKeys {
     /// Reads the partition of `truso.<agent_type>.keys` from its first
-    /// record to its end with `read_committed`, as a journal partition is
-    /// replayed; the last record of each agent wins, and a tombstone
-    /// removes the agent's key.
+    /// offset still stored (wherever the log starts) to its end with
+    /// `read_committed`, as a journal partition is replayed; the last
+    /// record of each agent wins, and a tombstone removes the agent's key.
+    ///
+    /// Fails with [`StorageError::Config`] naming the topic if it does not
+    /// exist (a type set up before the keys topic, not ensured since) or
+    /// has no such partition, rather than wait for it: an empty map would
+    /// make an agent with a key look keyless.
     fn load<'a>(
         &'a self,
         agent_type: &'a str,
@@ -110,12 +115,25 @@ impl KeyRead for KafkaKeys {
     ) -> BoxFuture<'a, Result<AgentKeys, StorageError>> {
         Box::pin(async move {
             let topic = TopicSet::new(agent_type).keys;
+            match topic_partitions(&self.cfg, &topic).await? {
+                None => {
+                    return Err(StorageError::Config(format!(
+                        "topic {topic} does not exist"
+                    )));
+                }
+                Some(n) if !(0..n).contains(&partition) => {
+                    return Err(StorageError::Config(format!(
+                        "topic {topic} has no partition {partition} (it has {n})"
+                    )));
+                }
+                Some(_) => {}
+            }
             let records = read_to_end(
                 &self.cfg,
                 agent_type,
                 &topic,
                 partition,
-                0,
+                Offset::Beginning,
                 decode_key_record,
             )
             .await?;
