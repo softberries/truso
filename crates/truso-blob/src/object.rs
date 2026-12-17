@@ -78,12 +78,21 @@ impl ObjectBlobStore {
     }
 
     /// A store in the directory `dir`, which is created if missing.
+    ///
+    /// A put is synced before it returns (`object_store`'s
+    /// `LocalFileSystem::with_fsync`): the written file (`File::sync_all`)
+    /// and, on Unix only, the directory that holds its name, every directory
+    /// the put created and the existing directory above them. A reference
+    /// handed back by a put therefore names bytes on stable storage as far as
+    /// the file system and the device honour the sync. `dir` itself, when
+    /// this function creates it, is not synced.
     pub fn local(dir: impl AsRef<Path>) -> Result<ObjectBlobStore, BlobError> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| BlobError::Config(format!("create {}: {e}", dir.display())))?;
         let fs = LocalFileSystem::new_with_prefix(dir)
-            .map_err(|e| BlobError::Config(format!("open {}: {e}", dir.display())))?;
+            .map_err(|e| BlobError::Config(format!("open {}: {e}", dir.display())))?
+            .with_fsync(true);
         Ok(ObjectBlobStore::new(Arc::new(fs)))
     }
 
