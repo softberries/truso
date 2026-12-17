@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use tokio::time::{sleep, timeout};
 use truso_core::{Envelope, Kind, OutputRecord};
+use truso_crypt::AgentKey;
 
 use crate::{
-    CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
-    PartitionWriter, Storage, StorageError, StorageFactory, headers, partition_for,
+    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage,
+    Owner, PartitionWriter, Storage, StorageError, StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
@@ -85,6 +86,50 @@ macro_rules! conformance_tests {
             long_partitions_read_back_whole_and_in_order,
             reads_end_promptly_when_empty_or_after_an_aborted_tail,
         );
+    };
+}
+
+/// Expands to one `#[tokio::test]` per key conformance case (the key store,
+/// [`PartitionWriter::erase_commands`] and the dead-letter reasons of
+/// encryption), each running the case against the backend `$make` yields,
+/// as [`conformance_tests!`](crate::conformance_tests) does.
+///
+/// `erases_commands` states the backend's contract of
+/// [`PartitionWriter::erase_commands`]: `true` if it blanks the agent's
+/// commands, `false` if it leaves them as they are.
+#[macro_export]
+macro_rules! key_conformance_tests {
+    (@cases $make:expr; $($case:ident),* $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                let (make, name) = $make.await;
+                $crate::conformance::$case(make, name).await;
+            }
+        )*
+    };
+    ($make:expr, erases_commands = $erases:expr) => {
+        $crate::key_conformance_tests!(@cases $make;
+            key_put_in_a_committed_unit_is_loaded,
+            key_put_then_abort_is_not_loaded,
+            key_delete_removes_it,
+            key_put_replaces_the_agents_key,
+            keys_are_per_partition,
+            fenced_writers_key_write_never_appears,
+            key_and_journal_commit_together,
+            key_debug_and_errors_hold_no_key_bytes,
+            erase_commands_then_abort_changes_nothing,
+            dead_record_with_the_new_reasons_reads_back,
+        );
+
+        #[tokio::test]
+        async fn erase_commands_follows_the_backends_contract() {
+            let (make, name) = $make.await;
+            $crate::conformance::erase_commands_follows_the_backends_contract(
+                make, name, $erases,
+            )
+            .await;
+        }
     };
 }
 
@@ -1973,4 +2018,383 @@ pub async fn reads_end_promptly_when_empty_or_after_an_aborted_tail(
         read(after).await.is_empty(),
         "from after the last committed record"
     );
+}
+
+/// Partitions of the agent types of the key cases.
+const KEY_PARTITIONS: i32 = 2;
+
+/// A new random agent key.
+fn new_key() -> AgentKey {
+    AgentKey::generate().expect("generate a key")
+}
+
+/// The committed keys of partition `partition` of `name`, read through `storage`.
+async fn keys_of(storage: &dyn Storage, name: &str, partition: i32) -> AgentKeys {
+    storage
+        .keys()
+        .load(name, partition)
+        .await
+        .expect("load keys")
+}
+
+/// Commits one unit of work that puts `key` as the key of `agent_id`.
+async fn commit_key(w: &dyn PartitionWriter, agent_id: &str, key: &AgentKey) {
+    w.begin().expect("begin");
+    w.put_key(agent_id, key).expect("put_key");
+    w.commit(0).await.expect("commit");
+}
+
+/// A key put in a committed unit of work is loaded, through this storage
+/// instance and through another; nothing else is.
+pub async fn key_put_in_a_committed_unit_is_loaded(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    assert!(keys_of(storage.as_ref(), &name, 0).await.is_empty());
+
+    let k = new_key();
+    commit_key(w.as_ref(), "a", &k).await;
+    let keys = keys_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("a"), Some(&k));
+    let other = make().await;
+    assert_eq!(keys_of(other.as_ref(), &name, 0).await.get("a"), Some(&k));
+}
+
+/// A key put in a unit of work that is aborted is not loaded; the writer
+/// then commits keys as usual.
+pub async fn key_put_then_abort_is_not_loaded(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    w.put_key("a", &new_key()).unwrap();
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    assert!(keys_of(storage.as_ref(), &name, 0).await.is_empty());
+
+    let k = new_key();
+    commit_key(w.as_ref(), "b", &k).await;
+    let keys = keys_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("b"), Some(&k));
+}
+
+/// A committed delete removes the agent's key and no other; deleting a key
+/// that does not exist commits; a put then a delete in one unit of work
+/// leaves no key.
+pub async fn key_delete_removes_it(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let kb = new_key();
+    commit_key(w.as_ref(), "a", &new_key()).await;
+    commit_key(w.as_ref(), "b", &kb).await;
+
+    w.begin().unwrap();
+    w.delete_key("a").unwrap();
+    w.commit(0).await.unwrap();
+    let keys = keys_of(make().await.as_ref(), &name, 0).await;
+    assert!(!keys.contains_key("a"), "{keys:?}");
+    assert_eq!(keys.get("b"), Some(&kb));
+
+    w.begin().unwrap();
+    w.delete_key("a").unwrap();
+    w.delete_key("never-had-one").unwrap();
+    w.commit(0).await.expect("delete of an absent key");
+
+    w.begin().unwrap();
+    w.put_key("c", &new_key()).unwrap();
+    w.delete_key("c").unwrap();
+    w.commit(0).await.unwrap();
+    let keys = keys_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("b"), Some(&kb));
+}
+
+/// A put replaces the agent's key, in a later unit of work and within one
+/// (the later put wins); a delete then a put in one unit leaves the put.
+pub async fn key_put_replaces_the_agents_key(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (k1, k2) = (new_key(), new_key());
+    commit_key(w.as_ref(), "a", &k1).await;
+    commit_key(w.as_ref(), "a", &k2).await;
+    let keys = keys_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("a"), Some(&k2));
+
+    let (k3, k4) = (new_key(), new_key());
+    w.begin().unwrap();
+    w.put_key("a", &k3).unwrap();
+    w.put_key("a", &k4).unwrap();
+    w.commit(0).await.unwrap();
+    assert_eq!(
+        keys_of(make().await.as_ref(), &name, 0).await.get("a"),
+        Some(&k4)
+    );
+
+    let k5 = new_key();
+    w.begin().unwrap();
+    w.delete_key("a").unwrap();
+    w.put_key("a", &k5).unwrap();
+    w.commit(0).await.unwrap();
+    assert_eq!(
+        keys_of(make().await.as_ref(), &name, 0).await.get("a"),
+        Some(&k5)
+    );
+}
+
+/// Keys belong to a partition: a key put on one is not loaded from another,
+/// the same agent id has a key of its own on each, and a delete on one
+/// leaves the other's.
+pub async fn keys_are_per_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w0 = source.open_partition(0).await.unwrap();
+    let w1 = source.open_partition(1).await.unwrap();
+    let (k0, k1) = (new_key(), new_key());
+    commit_key(w0.as_ref(), "a", &k0).await;
+    assert!(keys_of(storage.as_ref(), &name, 1).await.is_empty());
+
+    commit_key(w1.as_ref(), "a", &k1).await;
+    assert_eq!(
+        keys_of(storage.as_ref(), &name, 0).await.get("a"),
+        Some(&k0)
+    );
+    assert_eq!(
+        keys_of(storage.as_ref(), &name, 1).await.get("a"),
+        Some(&k1)
+    );
+
+    w0.begin().unwrap();
+    w0.delete_key("a").unwrap();
+    w0.commit(0).await.unwrap();
+    assert!(keys_of(storage.as_ref(), &name, 0).await.is_empty());
+    assert_eq!(
+        keys_of(storage.as_ref(), &name, 1).await.get("a"),
+        Some(&k1)
+    );
+}
+
+/// A key put by a writer that is fenced before its commit never appears,
+/// to this storage instance or another; the new writer's key does.
+pub async fn fenced_writers_key_write_never_appears(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w1 = source.open_partition(0).await.unwrap();
+    w1.begin().unwrap();
+    w1.put_key("a", &new_key()).unwrap();
+    sleep(SETTLE).await;
+
+    let w2 = source.open_partition(0).await.unwrap();
+    let res = w1.commit(0).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+    assert!(keys_of(storage.as_ref(), &name, 0).await.is_empty());
+    assert!(keys_of(make().await.as_ref(), &name, 0).await.is_empty());
+    let res = w1.put_key("a", &new_key());
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+
+    let k = new_key();
+    commit_key(w2.as_ref(), "a", &k).await;
+    let keys = keys_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("a"), Some(&k));
+}
+
+/// A key and a journal record put in one unit of work are invisible until
+/// its commit, and visible together once it returns.
+pub async fn key_and_journal_commit_together(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let observer = make().await;
+    let reader = observer.reader();
+    let k = new_key();
+
+    w.begin().unwrap();
+    w.put_key(AGENT, &k).unwrap();
+    w.append_journal(&env(1)).unwrap();
+    sleep(SETTLE).await;
+    assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
+    assert!(keys_of(observer.as_ref(), &name, 0).await.is_empty());
+
+    w.commit(0).await.unwrap();
+    assert_eq!(
+        seqs(&reader.read_partition(&name, 0, 0).await.unwrap()),
+        [1]
+    );
+    assert_eq!(
+        keys_of(observer.as_ref(), &name, 0).await.get(AGENT),
+        Some(&k)
+    );
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Neither the `Debug` of loaded keys nor the error of a fenced writer that
+/// held a key shows the key bytes, as hex or as a byte list; the key id is
+/// shown.
+pub async fn key_debug_and_errors_hold_no_key_bytes(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let k = new_key();
+    commit_key(w.as_ref(), "a", &k).await;
+    let loaded = keys_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(loaded.get("a"), Some(&k));
+
+    let hex_bytes = hex(k.expose());
+    let list = format!("{:?}", k.expose());
+    let list = list.trim_start_matches('[').trim_end_matches(']');
+    let check = |text: &str| {
+        assert!(!text.contains(&hex_bytes), "key bytes as hex in {text}");
+        assert!(
+            !text.contains(&hex_bytes.to_uppercase()),
+            "key bytes as hex in {text}"
+        );
+        assert!(!text.contains(list), "key bytes as a list in {text}");
+    };
+    let debug = format!("{loaded:?}");
+    assert!(debug.contains(k.id()), "{debug}");
+    check(&debug);
+
+    w.begin().unwrap();
+    w.put_key("b", &new_key()).unwrap();
+    w.put_key("a", &k).unwrap();
+    sleep(SETTLE).await;
+    let _newer = source.open_partition(0).await.unwrap();
+    let err = w.commit(0).await.unwrap_err();
+    check(&format!("{err:?} {err}"));
+}
+
+/// Sends two commands of agent `a` and one of `b` to partition 0, with
+/// headers, and returns every command of the partition as read back.
+async fn send_commands_of_a_and_b(storage: &dyn Storage, name: &str) -> Vec<CommandRecord> {
+    let sink = storage.command_sink(name).unwrap();
+    let sent = [
+        (headers::KIND, headers::KIND_COMMAND),
+        (headers::COMMAND_ID, "cmd-1"),
+        (headers::CODEC, "text"),
+    ];
+    for (agent, payload) in [("a", "secret-1"), ("b", "keep"), ("a", "secret-2")] {
+        sink.send_to_partition(0, agent, payload.as_bytes(), &sent)
+            .await
+            .unwrap();
+    }
+    let commands = commands_of(storage, name, 0).await;
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    commands
+}
+
+/// After a committed [`PartitionWriter::erase_commands`] of `a`, every
+/// command of the partition is still read and delivered, at its offset,
+/// with its key and timestamp. If the backend erases commands (`erases`),
+/// `a`'s have an empty payload and no headers and `b`'s is unchanged;
+/// otherwise every command is unchanged.
+pub async fn erase_commands_follows_the_backends_contract(
+    make: StorageFactory,
+    name: String,
+    erases: bool,
+) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let before = send_commands_of_a_and_b(storage.as_ref(), &name).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    w.erase_commands("a").unwrap();
+    w.commit(0).await.unwrap();
+
+    let expected: Vec<CommandRecord> = before
+        .iter()
+        .map(|c| {
+            if erases && c.agent_id == "a" {
+                CommandRecord {
+                    payload: Vec::new(),
+                    kind: headers::KIND_COMMAND.into(),
+                    codec: "json".into(),
+                    command_id: None,
+                    headers: Vec::new(),
+                    ..c.clone()
+                }
+            } else {
+                c.clone()
+            }
+        })
+        .collect();
+    let after = commands_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(after, expected);
+
+    // Delivered the same way, from the committed position 0.
+    drop(w);
+    source.close().await;
+    drop(source);
+    let fresh = make().await;
+    let source = joined(fresh.as_ref(), &name, KEY_PARTITIONS).await;
+    let mut delivered = Vec::new();
+    for _ in 0..expected.len() {
+        delivered.push(next_command(source.as_ref()).await);
+    }
+    assert_eq!(delivered, expected);
+}
+
+/// An [`PartitionWriter::erase_commands`] in a unit of work that is aborted
+/// changes no command.
+pub async fn erase_commands_then_abort_changes_nothing(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let before = send_commands_of_a_and_b(storage.as_ref(), &name).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    w.erase_commands("a").unwrap();
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    assert_eq!(commands_of(make().await.as_ref(), &name, 0).await, before);
+}
+
+/// Commands dead-lettered with [`DeadReason::Erased`],
+/// [`DeadReason::KeyMissing`] and [`DeadReason::BadEncryption`] read back
+/// with those reasons, in their [`headers::DEAD_REASON`] header too.
+pub async fn dead_record_with_the_new_reasons_reads_back(make: StorageFactory, name: String) {
+    let storage = make().await;
+    storage.ensure(&name, KEY_PARTITIONS).await.unwrap();
+    let sink = storage.command_sink(&name).unwrap();
+    let reasons = [
+        DeadReason::Erased,
+        DeadReason::KeyMissing,
+        DeadReason::BadEncryption,
+    ];
+    for _ in reasons {
+        sink.send("acct-1", b"", &[]).await.unwrap();
+    }
+    let source = storage.commands(&name).await.unwrap();
+    let mut recs = Vec::new();
+    for _ in reasons {
+        recs.push(next_command(source.as_ref()).await);
+    }
+    let partition = recs[0].partition;
+    let w = source.open_partition(partition).await.unwrap();
+    w.begin().unwrap();
+    for (rec, reason) in recs.iter().zip(reasons) {
+        w.append_dead(&rec.clone().into_dead(reason)).unwrap();
+    }
+    w.commit(recs[2].offset + 1).await.unwrap();
+
+    let read = storage.reader().read_dead(&name).await.unwrap();
+    assert_eq!(read.len(), 3, "{read:?}");
+    for ((got, rec), reason) in read.iter().zip(&recs).zip(reasons) {
+        assert_eq!((got.partition, got.offset), (rec.partition, rec.offset));
+        assert_eq!(got.reason, reason);
+        let header = got
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k == headers::DEAD_REASON)
+            .map(|(_, v)| v.clone());
+        assert_eq!(header, Some(reason.as_str().as_bytes().to_vec()));
+    }
 }

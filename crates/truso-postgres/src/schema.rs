@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS {s}.commands (
     timestamp_ms bigint NOT NULL,
     PRIMARY KEY (agent_type, partition, "offset")
 );
+CREATE INDEX IF NOT EXISTS commands_key ON {s}.commands (agent_type, partition, key);
 CREATE TABLE IF NOT EXISTS {s}.journal (
     agent_type text NOT NULL,
     partition integer NOT NULL,
@@ -106,6 +107,14 @@ CREATE TABLE IF NOT EXISTS {s}.claims (
     member_id text,
     PRIMARY KEY (agent_type, partition)
 );
+CREATE TABLE IF NOT EXISTS {s}.keys (
+    agent_type text NOT NULL,
+    partition integer NOT NULL,
+    agent_id text NOT NULL,
+    key_id text NOT NULL,
+    key bytea NOT NULL,
+    PRIMARY KEY (agent_type, partition, agent_id)
+);
 CREATE TABLE IF NOT EXISTS {s}.layout (
     version integer NOT NULL
 );
@@ -114,7 +123,7 @@ CREATE TABLE IF NOT EXISTS {s}.layout (
 /// The version of the layout [`CREATE`] makes, stored in `layout` when the
 /// schema is created and checked by every `ensure`. Raised whenever a
 /// table changes; there is no migration (nothing has been released).
-pub(crate) const LAYOUT_VERSION: i32 = 1;
+pub(crate) const LAYOUT_VERSION: i32 = 2;
 
 /// Stores the layout version of a schema just created. `$1` version.
 const INSERT_VERSION: &str =
@@ -122,6 +131,9 @@ const INSERT_VERSION: &str =
 
 /// The stored layout version.
 const SELECT_VERSION: &str = "SELECT max(version) FROM {s}.layout";
+
+/// Whether the relation `$1` (a qualified name) exists.
+const EXISTS: &str = "SELECT to_regclass($1) IS NOT NULL";
 
 /// Sets, for the session, the `transaction_timeout` of `ensure`'s
 /// transaction (`$1` ms; it applies from the next transaction on, which is
@@ -132,11 +144,12 @@ const SESSION_TRANSACTION_TIMEOUT: &str = "SELECT set_config('transaction_timeou
      set_config('application_name', 'truso-ensure', false)";
 
 /// Every relation [`CREATE`] makes, by name within the schema.
-const RELATIONS: [&str; 12] = [
+const RELATIONS: [&str; 14] = [
     "agent_types",
     "partitions",
     "command_heads",
     "commands",
+    "commands_key",
     "journal",
     "outputs",
     "outputs_agent_seq",
@@ -144,6 +157,7 @@ const RELATIONS: [&str; 12] = [
     "owners",
     "members",
     "claims",
+    "keys",
     "layout",
 ];
 
@@ -288,6 +302,10 @@ const UPSERT_OWNER: &str = "INSERT INTO {s}.owners (agent_type, partition, node_
 const SELECT_OWNERS: &str =
     "SELECT agent_type, partition, node_id, address, since_ms FROM {s}.owners";
 
+/// The committed keys of one partition. `$1` agent type, `$2` partition.
+const SELECT_KEYS: &str =
+    "SELECT agent_id, key_id, key FROM {s}.keys WHERE agent_type = $1 AND partition = $2";
+
 /// Fences every earlier writer of one partition. `$1` agent type, `$2`
 /// partition. Returns the new epoch and the committed command position, or
 /// no row if the partition is not set up.
@@ -302,12 +320,19 @@ const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
 /// ids, `$11` seqs, `$12` codecs, `$13` payloads. Dead: `$14` source
 /// offsets, `$15` keys, `$16` payloads, `$17` reasons, `$18` truncated
 /// lengths, `$19`/`$20` the first index (0-based) and count of each
-/// record's headers in `$21` names and `$22` values.
+/// record's headers in `$21` names and `$22` values. Keys: `$23` agent ids,
+/// `$24` key ids and `$25` keys to store (replacing an agent's key), `$26`
+/// agent ids whose key to delete; the two lists name no agent twice, and
+/// none in both. `$27` the keys (agent ids as bytes) whose commands of the
+/// partition to blank: payload and headers emptied, row, offset, key and
+/// timestamp kept.
 ///
 /// `p` updates the writer row only if its epoch is still `$3`; it holds the
 /// row lock until the statement commits, so offsets are taken in commit
-/// order. Every insert reads `p`'s `RETURNING` (the base offsets) and
-/// inserts nothing if `p` returned no row. The final `SELECT` returns the
+/// order. Every insert, the key delete and the command blanking read `p`
+/// and change nothing if `p` returned no row; all of it commits or fails
+/// with the statement, so a fenced or failed commit writes no key and
+/// blanks no command. The final `SELECT` returns the
 /// journal base offset, one row, or none if the writer was fenced; it also
 /// notifies the outputs channel when outputs were written (`CASE` evaluates
 /// `pg_notify` only then; an unreferenced `WITH` query would not run).
@@ -339,6 +364,20 @@ WITH p AS (
     FROM p, unnest($14::bigint[], $15::bytea[], $16::bytea[], $17::text[], $18::bigint[],
                    $19::integer[], $20::integer[])
         WITH ORDINALITY AS u(source_offset, key, payload, reason, truncated, hs, hc, ord)
+), kp AS (
+    INSERT INTO {s}.keys (agent_type, partition, agent_id, key_id, key)
+    SELECT $1, $2, u.agent_id, u.key_id, u.key
+    FROM p, unnest($23::text[], $24::text[], $25::bytea[]) AS u(agent_id, key_id, key)
+    ON CONFLICT (agent_type, partition, agent_id)
+    DO UPDATE SET key_id = EXCLUDED.key_id, key = EXCLUDED.key
+), kd AS (
+    DELETE FROM {s}.keys AS k USING p
+    WHERE k.agent_type = $1 AND k.partition = $2 AND k.agent_id = ANY($26::text[])
+), e AS (
+    UPDATE {s}.commands AS c
+       SET payload = ''::bytea, header_names = '{}', header_values = '{}'
+      FROM p
+     WHERE c.agent_type = $1 AND c.partition = $2 AND c.key = ANY($27::bytea[])
 )
 SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('{outputs}', $1) END FROM p
 "#;
@@ -516,6 +555,7 @@ pub(crate) struct Statements {
     pub(crate) select_committed: Stmt,
     pub(crate) upsert_owner: Stmt,
     pub(crate) select_owners: Stmt,
+    pub(crate) select_keys: Stmt,
     pub(crate) open: Stmt,
     pub(crate) commit: Stmt,
     pub(crate) poll_commands: Stmt,
@@ -552,6 +592,7 @@ impl Statements {
             select_committed: s(SELECT_COMMITTED),
             upsert_owner: s(UPSERT_OWNER),
             select_owners: s(SELECT_OWNERS),
+            select_keys: s(SELECT_KEYS),
             open: s(OPEN),
             commit: s(COMMIT),
             poll_commands: s(POLL_COMMANDS),
@@ -639,8 +680,11 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
                 .await
                 .map_err(sql)?;
         } else if !all_exist(existing) {
-            // Some tables but not all: a layout from before versioning.
-            return Err(version_mismatch(&stmts.schema, "none"));
+            // Some relations but not all: an older layout, which names its
+            // version if it has a `layout` table (from before versioning
+            // if not).
+            let found = stored_version(&mut tx, stmts).await?;
+            return Err(version_mismatch(&stmts.schema, &found));
         }
     }
     let version: Option<i32> = sqlx::query_scalar(stmts.select_version.sql())
@@ -684,6 +728,27 @@ pub(crate) async fn ensure(db: &Db, agent_type: &str, partitions: i32) -> Result
             .map_err(sql)?;
     }
     tx.commit().await.map_err(sql)
+}
+
+/// The version stored in the schema's `layout` table, or `none` if it has
+/// none or no such table.
+async fn stored_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    stmts: &Statements,
+) -> Result<String, StorageError> {
+    let has_layout: bool = sqlx::query_scalar(EXISTS)
+        .bind(format!("\"{}\".layout", stmts.schema))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(sql)?;
+    if !has_layout {
+        return Ok("none".to_owned());
+    }
+    let version: Option<i32> = sqlx::query_scalar(stmts.select_version.sql())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(sql)?;
+    Ok(version.map_or_else(|| "none".to_owned(), |v| v.to_string()))
 }
 
 /// The layout of `schema` is not [`LAYOUT_VERSION`].
@@ -749,5 +814,20 @@ mod tests {
         assert!(s.send.0.contains("\"my_schema\".command_heads"));
         assert!(!s.send.0.contains("{s}"));
         assert!(!s.create.0.contains("{s}"));
+    }
+
+    #[test]
+    fn every_relation_of_layout_2_is_listed() {
+        assert_eq!(LAYOUT_VERSION, 2);
+        assert_eq!(RELATIONS.len(), 14);
+        let create = Statements::new("x").unwrap().create.0;
+        for r in RELATIONS {
+            let qualified = format!("\"x\".{r} ");
+            let named = format!(" {r} ON \"x\"");
+            assert!(
+                create.contains(&qualified) || create.contains(&named),
+                "{r} is not created"
+            );
+        }
     }
 }

@@ -27,14 +27,19 @@
 //!   which it holds locked until it commits, inserts the command at the
 //!   returned offset with the database clock's time, and notifies
 //!   [`COMMANDS_CHANNEL`]. Offsets of one partition are therefore stored in
-//!   increasing order. Commands are never deleted.
+//!   increasing order. Commands are never deleted; erasing an agent's
+//!   commands empties their payload and headers and keeps the rows.
 //! - Readers are plain `SELECT`s and see only committed rows.
 //! - Opening a partition is one statement that increments the epoch of its
 //!   writer row and returns the committed command position. A commit is
 //!   one statement that updates the writer row only if the epoch is still
 //!   the writer's, and inserts the unit's journal, output and dead records
 //!   at offsets taken from that row only if it did: a writer whose epoch
-//!   moved is [`StorageError::Fenced`] and writes nothing.
+//!   moved is [`StorageError::Fenced`] and writes nothing. The same
+//!   statement stores and deletes the unit's agent keys (`keys`, one row
+//!   per agent of a partition) and blanks the commands
+//!   [`truso_storage::PartitionWriter::erase_commands`] names, so these
+//!   commit or vanish with the records.
 //! - Membership is a row per command source, heartbeated by a background
 //!   task on the database clock; partitions are shared out round-robin over
 //!   the sorted live member ids, and a partition is gained by taking its
@@ -52,6 +57,7 @@
 
 mod config;
 mod error;
+mod keys;
 mod listen;
 mod members;
 mod outputs;
@@ -68,13 +74,14 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, JournalRead, OutputSource, OwnerMap, Storage,
+    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap, Storage,
     StorageError, check_agent_type,
 };
 
 pub use config::PostgresConfig;
 
 use crate::error::sql;
+use crate::keys::PgKeys;
 use crate::outputs::PgOutputSource;
 use crate::owners::PgOwners;
 use crate::reader::PgReader;
@@ -342,6 +349,12 @@ impl Storage for PostgresStorage {
 
     fn owners(&self) -> Arc<dyn OwnerMap> {
         Arc::new(PgOwners {
+            db: Arc::clone(&self.db),
+        })
+    }
+
+    fn keys(&self) -> Arc<dyn KeyRead> {
+        Arc::new(PgKeys {
             db: Arc::clone(&self.db),
         })
     }

@@ -15,6 +15,7 @@ workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-crypt = { version = "0.0.0", path = "../truso-crypt" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 tracing = "0.1.44"
 

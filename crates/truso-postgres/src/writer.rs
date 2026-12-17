@@ -1,12 +1,16 @@
 //! The partition writer: a unit of work buffered in memory and written by
 //! one statement at commit, conditional on the writer's epoch.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sqlx::Row;
 use truso_core::{Envelope, OutputRecord};
-use truso_storage::{BoxFuture, CommitInfo, DeadRecord, PartitionWriter, StorageError};
+use truso_crypt::AgentKey;
+use truso_storage::{
+    BoxFuture, CommitInfo, DeadRecord, PartitionWriter, StorageError, check_agent_id,
+};
 
 use crate::Db;
 use crate::error::{commit_error, corrupt, sql};
@@ -23,7 +27,8 @@ const OUTPUT_HEADER_NAMES: usize = "truso-seq".len() + "truso-codec".len();
 /// epoch is still this writer's, and inserts the records only if it did.
 /// No row returned means a newer writer was opened: [`StorageError::Fenced`],
 /// for this and every later call. Nothing runs in `abort`: nothing was
-/// written.
+/// written. Key writes and command blanking are part of that statement,
+/// so they commit, or are fenced or fail, with the records.
 pub(crate) struct PgPartitionWriter {
     db: Arc<Db>,
     /// Keeps the source's membership alive while the writer is.
@@ -58,6 +63,11 @@ struct Unit {
     dead_header_count: Vec<i32>,
     header_names: Vec<String>,
     header_values: Vec<Vec<u8>>,
+    /// The last key operation of the unit on each agent: a key to store,
+    /// or `None` to delete the agent's key.
+    keys: BTreeMap<String, Option<AgentKey>>,
+    /// Agents whose commands of the partition to blank.
+    erase: BTreeSet<String>,
 }
 
 impl PgPartitionWriter {
@@ -111,6 +121,21 @@ impl PgPartitionWriter {
         let u = std::mem::take(&mut *self.unit());
         let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
         let journal = count(u.journal_envs.len());
+        let mut put_ids = Vec::new();
+        let mut put_key_ids = Vec::new();
+        let mut put_keys = Vec::new();
+        let mut delete_ids = Vec::new();
+        for (agent_id, key) in &u.keys {
+            match key {
+                Some(key) => {
+                    put_ids.push(agent_id.as_str());
+                    put_key_ids.push(key.id());
+                    put_keys.push(key.expose());
+                }
+                None => delete_ids.push(agent_id.as_str()),
+            }
+        }
+        let erase: Vec<&[u8]> = u.erase.iter().map(|a| a.as_bytes()).collect();
         let row = sqlx::query(self.db.stmts.commit.sql())
             .bind(&self.agent_type)
             .bind(self.partition)
@@ -134,6 +159,11 @@ impl PgPartitionWriter {
             .bind(u.dead_header_count)
             .bind(u.header_names)
             .bind(u.header_values)
+            .bind(put_ids)
+            .bind(put_key_ids)
+            .bind(put_keys)
+            .bind(delete_ids)
+            .bind(erase)
             .fetch_optional(&self.db.pool)
             .await
             .map_err(commit_error)?;
@@ -219,6 +249,35 @@ impl PartitionWriter for PgPartitionWriter {
             u.header_names.push(k.clone());
             u.header_values.push(v.clone());
         }
+        Ok(())
+    }
+
+    /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000,
+    /// which the `keys` table's `text` column cannot store.
+    fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        check_agent_id(agent_id)?;
+        self.unit()
+            .keys
+            .insert(agent_id.to_owned(), Some(key.clone()));
+        Ok(())
+    }
+
+    /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000.
+    fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        check_agent_id(agent_id)?;
+        self.unit().keys.insert(agent_id.to_owned(), None);
+        Ok(())
+    }
+
+    /// Blanks the rows: `payload` empty, `header_names` and `header_values`
+    /// empty arrays, offset, key and timestamp kept. A blanked row is read
+    /// and delivered as a command with an empty payload and no headers.
+    /// Rows stored after the commit's statement started are not blanked.
+    fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        self.unit().erase.insert(agent_id.to_owned());
         Ok(())
     }
 

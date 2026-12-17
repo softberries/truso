@@ -4468,6 +4468,7 @@ dependencies = [
  "tokio",
  "tracing",
  "truso-core",
+ "truso-crypt",
  "truso-storage",
  "truso-testkit",
 ]
@@ -4517,6 +4518,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "truso-core",
+ "truso-crypt",
 ]
 
 [[package]]

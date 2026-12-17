@@ -36,6 +36,22 @@ pub const DEAD_SOURCE: &str = "truso-dead-source";
 /// the record with it was too large: the original payload length in bytes,
 /// in decimal.
 pub const DEAD_TRUNCATED: &str = "truso-dead-truncated";
+/// Header of a command whose payload is encrypted with its agent's key
+/// (an effect outcome of an encrypted agent type): which key and nonce
+/// sealed it, `<key id>:aes-256-gcm:<nonce>`, where the key id is 16
+/// lowercase hex characters and the nonce the standard padded base64 of
+/// its 12 bytes (`truso_crypt::EncHeader`). A dead letter of such a command
+/// keeps it, and its payload stays as it was.
+pub const ENC: &str = "truso-enc";
+/// Header of a dead-lettered command whose payload was encrypted when it
+/// was dead-lettered, with the key of the agent its key names: the same
+/// form as [`ENC`], `<key id>:aes-256-gcm:<nonce>`. A separate name, so a
+/// reader knows the payload was sealed as a dead letter, not as an outcome.
+pub const DEAD_ENC: &str = "truso-dead-enc";
+/// Header of a control command, which orders the runtime itself to do
+/// something to the agent; the payload is empty and the value names the
+/// operation (only [`CONTROL_ERASE`] so far).
+pub const CONTROL: &str = "truso-control";
 
 /// [`KIND`] of a command sent to an agent.
 pub const KIND_COMMAND: &str = "command";
@@ -60,3 +76,7 @@ pub const KIND_TOOL_REJECTED: &str = "tool_rejected";
 /// [`KIND`] of an order to run a pending tool call again; the payload
 /// is empty and [`RETRY`] says which retry it orders.
 pub const KIND_TOOL_RETRY: &str = "tool_retry";
+
+/// [`CONTROL`] value ordering the agent's erasure: its key is deleted and it
+/// is never recreated under the same id.
+pub const CONTROL_ERASE: &str = "erase";

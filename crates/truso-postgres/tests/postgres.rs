@@ -111,6 +111,7 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
             "commands",
             "dead",
             "journal",
+            "keys",
             "layout",
             "members",
             "outputs",
@@ -282,8 +283,9 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
 }
 
 /// A schema whose stored layout version is not this build's is a layout
-/// mismatch, and so is one with tables but no version (made before
-/// versioning); nothing is migrated.
+/// mismatch: one of layout 1 (no `keys` table or `commands_key` index, as
+/// layout 1 made it), one of another version, and one with tables but no
+/// version (made before versioning); nothing is migrated.
 #[tokio::test]
 async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
     let p = pg().await;
@@ -305,10 +307,27 @@ async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
         }) => {
             assert_eq!(object, format!("schema {schema}"));
             assert_eq!(setting, "version");
-            assert_eq!((expected.as_str(), f.as_str()), ("1", found));
+            assert_eq!((expected.as_str(), f.as_str()), ("2", found));
         }
         other => panic!("expected a version mismatch, got {other:?}"),
     };
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP TABLE \"{schema}\".keys; DROP INDEX \"{schema}\".commands_key; \
+         UPDATE \"{schema}\".layout SET version = 1"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "1");
+    // Layout 1 with this build's relations added by hand: still version 1.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE TABLE \"{schema}\".keys (x integer); \
+         CREATE INDEX commands_key ON \"{schema}\".commands (key)"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "1");
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{schema}\".layout SET version = 99"
     )))

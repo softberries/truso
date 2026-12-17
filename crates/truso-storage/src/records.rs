@@ -90,11 +90,21 @@ pub enum DeadReason {
     /// fetched: the header is not a valid reference, or the blob is
     /// missing or corrupt in the blob store.
     BlobMissing,
+    /// The agent it names was erased: its key is deleted and it is never
+    /// recreated under the same id.
+    Erased,
+    /// The agent it names had a key that the key store no longer holds,
+    /// and was not erased.
+    KeyMissing,
+    /// Its [`crate::headers::ENC`] header, or a sealed
+    /// [`crate::headers::REASON`] value, does not parse, names a key the
+    /// agent does not hold, or does not open.
+    BadEncryption,
 }
 
 impl DeadReason {
     /// Every reason, in declaration order.
-    const ALL: [DeadReason; 7] = [
+    const ALL: [DeadReason; 10] = [
         DeadReason::NoKey,
         DeadReason::BadKey,
         DeadReason::BadHeader,
@@ -102,6 +112,9 @@ impl DeadReason {
         DeadReason::TooLarge,
         DeadReason::AgentPanic,
         DeadReason::BlobMissing,
+        DeadReason::Erased,
+        DeadReason::KeyMissing,
+        DeadReason::BadEncryption,
     ];
 
     /// The value written to the [`crate::headers::DEAD_REASON`] header.
@@ -114,6 +127,9 @@ impl DeadReason {
             DeadReason::TooLarge => "too_large",
             DeadReason::AgentPanic => "agent_panic",
             DeadReason::BlobMissing => "blob_missing",
+            DeadReason::Erased => "erased",
+            DeadReason::KeyMissing => "key_missing",
+            DeadReason::BadEncryption => "bad_encryption",
         }
     }
 
@@ -216,13 +232,30 @@ mod tests {
                 "misplaced",
                 "too_large",
                 "agent_panic",
-                "blob_missing"
+                "blob_missing",
+                "erased",
+                "key_missing",
+                "bad_encryption"
             ]
         );
         for r in DeadReason::ALL {
             assert_eq!(DeadReason::parse(r.as_str()), Some(r));
         }
         assert_eq!(DeadReason::parse("other"), None);
+    }
+
+    #[test]
+    fn new_dead_reasons_parse_and_print() {
+        for (reason, name) in [
+            (DeadReason::Erased, "erased"),
+            (DeadReason::KeyMissing, "key_missing"),
+            (DeadReason::BadEncryption, "bad_encryption"),
+        ] {
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.to_string(), name);
+            assert_eq!(DeadReason::parse(name), Some(reason));
+        }
+        assert_eq!(DeadReason::ALL.len(), 10);
     }
 
     #[test]

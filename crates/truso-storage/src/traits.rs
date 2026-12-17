@@ -43,6 +43,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use truso_core::{Envelope, OutputRecord};
+use truso_crypt::AgentKey;
 
 use crate::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, OutputMessage, Owner, StorageError,
@@ -60,6 +61,14 @@ pub type StorageFactory = Arc<dyn Fn() -> BoxFuture<'static, Arc<dyn Storage>> +
 
 /// The owner of each (agent type, partition), as [`OwnerMap::load`] returns it.
 pub type Owners = HashMap<(String, i32), Owner>;
+
+/// The key of each agent of one partition, by agent id, as [`KeyRead::load`]
+/// returns it.
+pub type AgentKeys = HashMap<String, AgentKey>;
+
+/// The message of the temporary default bodies of the key methods.
+// Removed in the Kafka task.
+const KEYS_UNSUPPORTED: &str = "keys are not supported by this backend";
 
 /// One storage backend, shared by every agent type of a node.
 pub trait Storage: Send + Sync + 'static {
@@ -141,6 +150,14 @@ pub trait Storage: Send + Sync + 'static {
     /// The conformance suite tests this limit only up to 64 MiB: above it,
     /// its over-limit case is skipped rather than allocate such a record.
     fn max_record_bytes(&self) -> usize;
+
+    /// A reader of the committed agent keys, of any agent type.
+    ///
+    /// The default's [`KeyRead::load`] fails with [`StorageError::Config`].
+    // Removed in the Kafka task.
+    fn keys(&self) -> Arc<dyn KeyRead> {
+        Arc::new(NoKeys)
+    }
 }
 
 /// One node's membership among the nodes processing an agent type's
@@ -248,6 +265,45 @@ pub trait PartitionWriter: Send + Sync {
     /// writer's partition, and with [`StorageError::RecordTooLarge`] if it is
     /// over the limit; the unit of work must then be aborted.
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
+
+    /// Stores `key` as the key of agent `agent_id` on this writer's
+    /// partition, in the open unit of work, replacing the agent's key if it
+    /// has one. Visible to [`KeyRead::load`] once the unit of work commits;
+    /// gone if it is aborted or the writer is fenced.
+    ///
+    /// The default fails with [`StorageError::Config`].
+    // Removed in the Kafka task.
+    fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
+        let _ = (agent_id, key);
+        Err(StorageError::Config(KEYS_UNSUPPORTED.into()))
+    }
+
+    /// Deletes the key of agent `agent_id` on this writer's partition, in
+    /// the open unit of work, as [`PartitionWriter::put_key`] stores one.
+    /// Deleting a key that does not exist is not an error.
+    ///
+    /// The default fails with [`StorageError::Config`].
+    // Removed in the Kafka task.
+    fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+        let _ = agent_id;
+        Err(StorageError::Config(KEYS_UNSUPPORTED.into()))
+    }
+
+    /// In the open unit of work, removes the payload and headers of every
+    /// command record of this writer's partition whose key is `agent_id`,
+    /// keeping the records, their offsets and keys: such a record is then
+    /// read and delivered as a command with an empty payload and no headers.
+    ///
+    /// What a backend does is its own, and stated by it: PostgreSQL does
+    /// this; Kafka cannot rewrite a record and does nothing (commands age
+    /// out with the commands topic's retention).
+    ///
+    /// The default fails with [`StorageError::Config`].
+    // Removed in the Kafka task.
+    fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
+        let _ = agent_id;
+        Err(StorageError::Config(KEYS_UNSUPPORTED.into()))
+    }
 
     /// Makes everything appended since `begin` visible, together with the fact that
     /// this partition's commands below `next_offset` are consumed. All or nothing.
@@ -429,6 +485,37 @@ pub trait OwnerMap: Send + Sync {
     fn load(&self) -> BoxFuture<'_, Result<Owners, StorageError>>;
 }
 
+/// Reads the committed agent keys, which [`PartitionWriter::put_key`] and
+/// [`PartitionWriter::delete_key`] write.
+pub trait KeyRead: Send + Sync {
+    /// The committed key of each agent of one partition. Keys written by a
+    /// unit of work that is still open, was aborted or was fenced are not
+    /// returned.
+    ///
+    /// Open the partition's writer first ([`CommandSource::open_partition`]),
+    /// as for [`JournalRead::read_partition`], so that no unit of work of an
+    /// earlier writer can still commit a key.
+    fn load<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+    ) -> BoxFuture<'a, Result<AgentKeys, StorageError>>;
+}
+
+/// The [`KeyRead`] of [`Storage::keys`]'s default: every load fails.
+// Removed in the Kafka task.
+struct NoKeys;
+
+impl KeyRead for NoKeys {
+    fn load<'a>(
+        &'a self,
+        _agent_type: &'a str,
+        _partition: i32,
+    ) -> BoxFuture<'a, Result<AgentKeys, StorageError>> {
+        Box::pin(async { Err(StorageError::Config(KEYS_UNSUPPORTED.into())) })
+    }
+}
+
 /// Follows an agent type's committed outputs.
 pub trait OutputSource: Send {
     /// Waits for the next committed output. Outputs of one partition come in
@@ -445,6 +532,7 @@ mod tests {
         let storage: Option<Arc<dyn Storage>> = None;
         let source: Option<Box<dyn CommandSource>> = None;
         let writer: Option<Box<dyn PartitionWriter>> = None;
-        assert!(storage.is_none() && source.is_none() && writer.is_none());
+        let keys: Option<Arc<dyn KeyRead>> = None;
+        assert!(storage.is_none() && source.is_none() && writer.is_none() && keys.is_none());
     }
 }

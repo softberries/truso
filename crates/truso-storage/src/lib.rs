@@ -32,8 +32,8 @@ pub use records::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
 };
 pub use traits::{
-    BoxFuture, CommandSink, CommandSource, JournalRead, OutputSource, OwnerMap, Owners,
-    PartitionWriter, Storage, StorageFactory,
+    AgentKeys, BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
+    Owners, PartitionWriter, Storage, StorageFactory,
 };
 
 #[cfg(test)]
