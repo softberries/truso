@@ -380,6 +380,42 @@ async fn arguments_that_are_not_json_are_permanent() {
     assert!(reason.contains("not JSON"), "{reason}");
 }
 
+/// A compatible server may leave `finish_reason` out or send `null`: the
+/// content arrived, so the call succeeds with [`StopReason::Other`]
+/// `"unknown"`. A `finish_reason` of another JSON type stays permanent.
+#[tokio::test]
+async fn missing_or_null_finish_reason_is_other_unknown() {
+    for finish_reason in [None, Some(Value::Null)] {
+        let mut body = text_completion("Hello.");
+        let choice = body["choices"][0].as_object_mut().unwrap();
+        match &finish_reason {
+            None => {
+                choice.remove("finish_reason");
+            }
+            Some(value) => {
+                choice.insert("finish_reason".to_owned(), value.clone());
+            }
+        }
+        let output = answered(Reply::json(200, &body)).await.unwrap();
+        assert_eq!(
+            output.message.content,
+            [Block::Text {
+                text: "Hello.".into()
+            }],
+            "{finish_reason:?}"
+        );
+        assert_eq!(
+            output.stop,
+            StopReason::Other("unknown".into()),
+            "{finish_reason:?}"
+        );
+    }
+    let mut body = text_completion("Hello.");
+    body["choices"][0]["finish_reason"] = json!(7);
+    let reason = permanent(answered(Reply::json(200, &body)).await);
+    assert!(reason.contains("finish_reason"), "{reason}");
+}
+
 #[tokio::test]
 async fn empty_choices_is_permanent() {
     let mut body = text_completion("x");

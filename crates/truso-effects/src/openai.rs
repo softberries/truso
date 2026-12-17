@@ -29,6 +29,10 @@ const DEFAULT_MAX_TOKENS_FIELD: &str = "max_completion_tokens";
 /// in use; a request's `params` may not hold them.
 const RESERVED: [&str; 4] = ["model", "messages", "tools", "stream"];
 
+/// The [`StopReason::Other`] name of a choice whose `finish_reason` is
+/// absent or `null`.
+const UNKNOWN_FINISH_REASON: &str = "unknown";
+
 /// `error.code` (or `error.type`) values of a 429 that retrying does not
 /// fix: billing, quota and spend limits.
 const NOT_RETRYABLE_429: [&str; 6] = [
@@ -80,8 +84,10 @@ const ANSWERS: Answers = Answers {
 /// [`Block::Text`] and [`StopReason::Refusal`]. Otherwise `finish_reason`
 /// `stop`, `tool_calls`, `length` and `content_filter` map to
 /// [`StopReason::EndTurn`], [`StopReason::ToolUse`],
-/// [`StopReason::MaxTokens`] and [`StopReason::Refusal`]; anything else is
-/// [`StopReason::Other`]. A missing `usage` counts 0 tokens. Empty
+/// [`StopReason::MaxTokens`] and [`StopReason::Refusal`]; any other string
+/// is [`StopReason::Other`] with that string, and an absent or `null`
+/// `finish_reason` is [`StopReason::Other`]`("unknown")`; a `finish_reason`
+/// of another JSON type is permanent. A missing `usage` counts 0 tokens. Empty
 /// `choices` is permanent. No [`Block::Opaque`] is produced.
 ///
 /// # Errors
@@ -372,7 +378,12 @@ fn parse_output(body: &[u8]) -> Result<LlmOutput, String> {
         .get("refusal")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty());
-    let stop = match (refusal, choice.get("finish_reason").and_then(Value::as_str)) {
+    let finish_reason = match choice.get("finish_reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(reason.as_str()),
+        Some(_) => return Err(not_completion("finish_reason is not a string")),
+    };
+    let stop = match (refusal, finish_reason) {
         (Some(text), _) => {
             content.push(Block::Text {
                 text: text.to_owned(),
@@ -384,7 +395,7 @@ fn parse_output(body: &[u8]) -> Result<LlmOutput, String> {
         (None, Some("length")) => StopReason::MaxTokens,
         (None, Some("content_filter")) => StopReason::Refusal,
         (None, Some(other)) => StopReason::Other(other.to_owned()),
-        (None, None) => return Err(not_completion("finish_reason is not a string")),
+        (None, None) => StopReason::Other(UNKNOWN_FINISH_REASON.to_owned()),
     };
     let model = answer
         .get("model")
