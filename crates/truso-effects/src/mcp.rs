@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use truso_blob::MAX_BLOB_BYTES;
 
 use crate::provider::{checked_url, redact, without_credentials};
-use crate::registry::truncate_reason;
 use crate::tool::{Semantics, Tool, ToolCall, ToolError};
 
 /// The `_meta` key of a call's idempotency key (its call id).
@@ -54,9 +53,6 @@ const PRE_EXECUTION_CODES: [ErrorCode; 4] = [
     ErrorCode::METHOD_NOT_FOUND,
     ErrorCode::INVALID_PARAMS,
 ];
-
-/// The most bytes of a [`ToolError::Failed`] reason quoted from the server.
-const MAX_FAILED_TEXT: usize = 2048;
 
 /// Options of [`McpServer::connect`]. `Debug` does not show the bearer
 /// token.
@@ -171,11 +167,16 @@ struct Session {
 /// | a result with `isError: false` or none, without `structuredContent` | `Ok({"content": [<content blocks as received>]})` |
 /// | either of those over [`MAX_BLOB_BYTES`] as JSON | [`ToolError::Failed`]`("response_too_large: over <n> bytes; the tool ran")` |
 /// | a message over twice [`MAX_BLOB_BYTES`] and 64 KiB, which the SDK does not read | [`ToolError::Ambiguous`] (the SDK reports a closed transport) |
-/// | a result with `isError: true` | [`ToolError::Failed`]`(<its text blocks, joined by newlines, cut to 2048 bytes>)` |
+/// | a result with `isError: true` | [`ToolError::Failed`]`(<its text blocks, joined by newlines (the content as JSON if none), cut to 2048 bytes>)` |
 /// | a JSON-RPC error response, code `-32700`, `-32600`, `-32601` or `-32602` (the request could not be read or routed) | [`ToolError::Failed`]`("json-rpc error <code>: <message>")`, cut to 2048 bytes |
 /// | a JSON-RPC error response, any other code | [`ToolError::Ambiguous`]`("json-rpc error <code>: <message>")`, cut to 2048 bytes |
 /// | no answer within the call timeout | [`ToolError::Ambiguous`]; the SDK sends `notifications/cancelled` |
 /// | any other failure (connecting, the connection dropping, a lost session that cannot be re-initialised, an answer that is not a result) | [`ToolError::Ambiguous`] |
+///
+/// In every [`ToolError`] reason built from the server's or the transport's
+/// text, each copy of the bearer token is replaced by `[redacted]` before
+/// the reason is cut. A successful result is passed through as received:
+/// it is not searched for the token (nor is an LLM's output).
 ///
 /// Only the four JSON-RPC codes for a request the server could not parse,
 /// validate or route mean the tool did not run. Any other code may come
@@ -384,7 +385,7 @@ impl McpTool {
             })?;
         let token = session.bearer_token.as_deref();
         match answer {
-            Ok(result) => outcome(result),
+            Ok(result) => outcome(result, token),
             Err(ServiceError::McpError(error)) => {
                 let reason = redact(
                     token,
@@ -428,8 +429,9 @@ impl Tool for McpTool {
     }
 }
 
-/// The outcome of a `tools/call` result.
-fn outcome(result: CallToolResult) -> Result<Value, ToolError> {
+/// The outcome of a `tools/call` result; `token` is replaced in the reason
+/// of an error result.
+fn outcome(result: CallToolResult, token: Option<&str>) -> Result<Value, ToolError> {
     if result.is_error == Some(true) {
         let text: Vec<&str> = result
             .content
@@ -441,9 +443,8 @@ fn outcome(result: CallToolResult) -> Result<Value, ToolError> {
         } else {
             text.join("\n")
         };
-        return Err(ToolError::Failed(
-            truncate_reason(&text, MAX_FAILED_TEXT).into_owned(),
-        ));
+        // `redact` also cuts the reason to 2048 bytes.
+        return Err(ToolError::Failed(redact(token, &text)));
     }
     let value = match result.structured_content {
         Some(value) => value,
@@ -536,9 +537,31 @@ mod tests {
     #[test]
     fn error_result_text_is_bounded() {
         let result = CallToolResult::error(vec![rmcp::model::ContentBlock::text("é".repeat(3000))]);
-        let Err(ToolError::Failed(text)) = outcome(result) else {
+        let Err(ToolError::Failed(text)) = outcome(result, None) else {
             panic!("not Failed");
         };
-        assert!(text.len() <= MAX_FAILED_TEXT);
+        assert!(text.len() <= crate::provider::MAX_REASON);
+    }
+
+    #[test]
+    fn error_result_text_does_not_hold_the_token() {
+        let token = "fake-mcp-token-4242";
+        for content in [
+            vec![rmcp::model::ContentBlock::text(format!(
+                "forbidden for token {token}"
+            ))],
+            // No text block: the reason is the content as JSON.
+            vec![rmcp::model::ContentBlock::embedded_text(
+                "file:///reason",
+                format!("forbidden for token {token}"),
+            )],
+        ] {
+            let Err(ToolError::Failed(text)) = outcome(CallToolResult::error(content), Some(token))
+            else {
+                panic!("not Failed");
+            };
+            assert!(!text.contains(token), "{text}");
+            assert!(text.contains("[redacted]"), "{text}");
+        }
     }
 }

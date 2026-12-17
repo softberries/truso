@@ -16,7 +16,7 @@ use crate::llm::LlmError;
 use crate::registry::truncate_reason;
 
 /// The most bytes of an error reason.
-const MAX_REASON: usize = 2048;
+pub(crate) const MAX_REASON: usize = 2048;
 
 /// The most bytes of an error answer's body read.
 const MAX_ERROR_READ: usize = 64 * 1024;
