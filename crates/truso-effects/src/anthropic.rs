@@ -119,11 +119,11 @@ impl fmt::Debug for AnthropicProvider {
 impl AnthropicProvider {
     /// A provider sending `api_key`, at `https://api.anthropic.com`, with
     /// timeout [`LLM_TIMEOUT`] and the refusal fallback off. An empty key is
-    /// [`ProviderError::MissingKey`].
+    /// [`ProviderError::MissingKey`]`("api_key")`, naming the argument.
     pub fn new(api_key: impl Into<String>) -> Result<AnthropicProvider, ProviderError> {
         let key = api_key.into();
         if key.is_empty() {
-            return Err(ProviderError::MissingKey(API_KEY_VAR));
+            return Err(ProviderError::MissingKey("api_key"));
         }
         Ok(AnthropicProvider {
             auth: bearer(&key)?,

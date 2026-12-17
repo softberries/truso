@@ -526,7 +526,7 @@ async fn key_is_absent_from_provider_and_setup_errors() {
     let provider = AnthropicProvider::new(KEY).unwrap().refusal_fallback();
     assert!(!format!("{provider:?}").contains(KEY));
     let err = AnthropicProvider::new("").unwrap_err();
-    assert_eq!(err, ProviderError::MissingKey("ANTHROPIC_API_KEY"));
+    assert_eq!(err, ProviderError::MissingKey("api_key"));
 }
 
 #[tokio::test]
