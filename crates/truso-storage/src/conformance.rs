@@ -116,6 +116,7 @@ macro_rules! key_conformance_tests {
             key_put_replaces_the_agents_key,
             keys_are_per_partition,
             fenced_writers_key_write_never_appears,
+            fenced_writers_key_delete_and_erase_change_nothing,
             key_and_journal_commit_together,
             key_debug_and_errors_hold_no_key_bytes,
             erase_commands_then_abort_changes_nothing,
@@ -2201,6 +2202,47 @@ pub async fn fenced_writers_key_write_never_appears(make: StorageFactory, name: 
     let keys = keys_of(make().await.as_ref(), &name, 0).await;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert_eq!(keys.get("a"), Some(&k));
+}
+
+/// A key delete and an [`PartitionWriter::erase_commands`] of a writer
+/// that is fenced before its commit change nothing: the agent's key still
+/// loads and its commands read back unchanged, through another instance.
+/// Holds whatever the backend's `erase_commands` contract.
+pub async fn fenced_writers_key_delete_and_erase_change_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, KEY_PARTITIONS).await;
+    let before = send_commands_of_a_and_b(storage.as_ref(), &name).await;
+    let w1 = source.open_partition(0).await.unwrap();
+    let k = new_key();
+    commit_key(w1.as_ref(), "a", &k).await;
+
+    w1.begin().unwrap();
+    w1.delete_key("a").unwrap();
+    w1.erase_commands("a").unwrap();
+    sleep(SETTLE).await;
+    let w2 = source.open_partition(0).await.unwrap();
+    let res = w1.commit(0).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+
+    let observer = make().await;
+    let keys = keys_of(observer.as_ref(), &name, 0).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys.get("a"), Some(&k), "a fenced writer deleted the key");
+    assert_eq!(
+        commands_of(observer.as_ref(), &name, 0).await,
+        before,
+        "a fenced writer changed the commands"
+    );
+
+    // The new writer still commits, and the key is untouched by it.
+    commit_journal(w2.as_ref(), [1], 0).await;
+    assert_eq!(
+        keys_of(observer.as_ref(), &name, 0).await.get("a"),
+        Some(&k)
+    );
 }
 
 /// A key and a journal record put in one unit of work are invisible until
