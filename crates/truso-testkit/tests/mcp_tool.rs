@@ -440,6 +440,44 @@ async fn bearer_token_is_sent_and_not_in_debug() {
     assert!(!format!("{err} {err:?}").contains(token), "{err:?}");
 }
 
+/// A server that echoes the `Authorization` header in an error: no
+/// `ToolError` the call returns holds the token, whether the echo comes in
+/// an `isError` result, a pre-execution JSON-RPC error or another one.
+#[tokio::test]
+async fn bearer_token_echoed_by_the_server_is_not_in_any_tool_error() {
+    let token = "fake-mcp-token-9f3e";
+    let server = McpTestServer::start().await;
+    let opts = McpOptions {
+        bearer_token: Some(token.into()),
+        ..McpOptions::default()
+    };
+    let mcp = McpServer::connect(server.url(), opts).await.unwrap();
+    let tool = mcp.tool("amo", Semantics::AtMostOnce).unwrap();
+    for behaviour in [
+        McpBehaviour::EchoAuthToolError,
+        McpBehaviour::EchoAuthRpcError(-32602),
+        McpBehaviour::EchoAuthRpcError(-32000),
+    ] {
+        server.respond("amo", behaviour);
+        let error = tool.call(&call("c-1", json!({"n": 1}))).await.unwrap_err();
+        // The server did echo it: the test would prove nothing otherwise.
+        let last = server.requests().last().cloned().unwrap();
+        assert_eq!(
+            last.authorization.as_deref(),
+            Some(format!("Bearer {token}").as_str())
+        );
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(token), "{behaviour:?}: {shown}");
+        assert!(shown.contains("[redacted]"), "{behaviour:?}: {shown}");
+        match (behaviour, &error) {
+            (McpBehaviour::EchoAuthToolError, ToolError::Failed(_))
+            | (McpBehaviour::EchoAuthRpcError(-32602), ToolError::Failed(_))
+            | (McpBehaviour::EchoAuthRpcError(-32000), ToolError::Ambiguous(_)) => {}
+            _ => panic!("{behaviour:?}: unexpected {error:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_as_registers_under_another_name() {
     let server = McpTestServer::start().await;

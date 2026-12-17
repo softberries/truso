@@ -52,6 +52,14 @@ pub enum McpBehaviour {
     /// A JSON-RPC error response with this code and the message
     /// `tool server refused`.
     RpcError(i32),
+    /// A result with `isError: true` and a text block that echoes the
+    /// request's `Authorization` header: `refused, Authorization was
+    /// <value>` (`<none>` without one).
+    EchoAuthToolError,
+    /// A JSON-RPC error response with this code and the message `refused,
+    /// Authorization was <value>`, echoing the request's `Authorization`
+    /// header (`<none>` without one).
+    EchoAuthRpcError(i32),
     /// Never answer.
     Hang,
     /// Answer as [`McpBehaviour::Ok`] after this many milliseconds.
@@ -305,7 +313,7 @@ impl ServerHandler for Handler {
                 tool: name.clone(),
                 meta: meta.clone(),
                 arguments: arguments.clone(),
-                authorization,
+                authorization: authorization.clone(),
             });
             let (Some(idempotency_key), Some(call_id)) = (idempotency_key, call_id) else {
                 return Err(ErrorData::invalid_params(
@@ -344,6 +352,16 @@ impl ServerHandler for Handler {
             McpBehaviour::RpcError(code) => {
                 return Err(ErrorData::new(ErrorCode(code), "tool server refused", None));
             }
+            McpBehaviour::EchoAuthToolError => CallToolResult::error(vec![ContentBlock::text(
+                echo_auth(authorization.as_deref()),
+            )]),
+            McpBehaviour::EchoAuthRpcError(code) => {
+                return Err(ErrorData::new(
+                    ErrorCode(code),
+                    echo_auth(authorization.as_deref()),
+                    None,
+                ));
+            }
             McpBehaviour::Hang => std::future::pending().await,
             McpBehaviour::DelayMs(ms) => {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -352,6 +370,14 @@ impl ServerHandler for Handler {
         };
         Ok(answer.into())
     }
+}
+
+/// The text of the `EchoAuth` behaviours.
+fn echo_auth(authorization: Option<&str>) -> String {
+    format!(
+        "refused, Authorization was {}",
+        authorization.unwrap_or("<none>")
+    )
 }
 
 /// The tool `name`: arguments `{"n": <integer>}`, required.
