@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chat_agent::{Answer, ChatAgent, Cmd, LOOKUP, http_tool};
+use chat_agent::{Answer, ChatAgent, Cmd, Failure, LOOKUP, http_tool};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
@@ -368,4 +368,106 @@ async fn tool_use_loop_against_the_openai_wire_format() {
     assert_eq!(messages[2]["role"], "tool");
     assert_eq!(messages[2]["tool_call_id"], "call_1");
     check_tool_result(&messages[2]["content"], &run.invocations[0]);
+}
+
+// ---- The API key stays out of everything stored -----------------------------
+
+/// Whether `haystack` holds [`KEY`].
+fn holds_key(haystack: &[u8]) -> bool {
+    haystack
+        .windows(KEY.len())
+        .any(|window| window == KEY.as_bytes())
+}
+
+/// Sends one `Ask` through a node on `llm`, whose server answers `401`
+/// with an error body that echoes [`KEY`] (scripted by the caller), waits
+/// for the [`Failure`] output, then checks that no journal record (its
+/// whole encoding: payload, reason, headers), no output and no dead letter
+/// of the agent type holds the key.
+async fn key_stays_out_of_storage(
+    prefix: &str,
+    llm: Arc<dyn LlmProvider>,
+    server: &ScriptedServer,
+) {
+    let (storage, name, client) = setup(prefix).await;
+    let tools = ToolServer::start().await;
+    let node = start(&name, llm, &tools);
+    client.send_json(AGENT, &ask("Where is order 7?")).await;
+    let outs = client.outputs::<Failure>(1, T).await;
+    stop(node).await;
+    assert_eq!(outs.len(), 1, "no Failure output: {outs:?}");
+    let failure = &outs[0].2;
+    // The server did echo the key: the test would prove nothing otherwise.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+
+    let reader = storage.reader();
+    let mut records = 0;
+    let mut failed = 0;
+    for p in 0..PARTITIONS {
+        let journal = timeout(T, reader.read_partition(&name, p, 0))
+            .await
+            .expect("journal read did not reach the end")
+            .unwrap();
+        for (_, env) in journal {
+            records += 1;
+            if env.kind() == Kind::LlmFailed {
+                failed += 1;
+            }
+            assert!(!holds_key(&env.encode_to_vec()), "journal record: {env:?}");
+        }
+        for out in reader.read_outputs(&name, p).await.unwrap() {
+            assert!(!holds_key(&out.payload), "output: {out:?}");
+            assert!(!holds_key(out.codec.as_bytes()), "output: {out:?}");
+        }
+    }
+    assert_eq!(failed, 1, "one LlmFailed record");
+    assert!(records > 0);
+    for dead in reader.read_dead(&name).await.unwrap() {
+        assert!(!holds_key(&dead.payload), "dead letter: {dead:?}");
+        assert!(
+            dead.key.as_deref().is_none_or(|key| !holds_key(key)),
+            "dead letter: {dead:?}"
+        );
+        for (header, value) in &dead.headers {
+            assert!(!holds_key(header.as_bytes()), "dead letter: {dead:?}");
+            assert!(!holds_key(value), "dead letter: {dead:?}");
+        }
+    }
+    assert!(!failure.reason.contains(KEY), "{failure:?}");
+    assert!(failure.reason.contains("[redacted]"), "{failure:?}");
+}
+
+#[tokio::test]
+async fn api_key_echoed_in_an_anthropic_error_is_not_stored() {
+    let server = ScriptedServer::start().await;
+    server.push(Reply::json(
+        401,
+        &json!({
+            "type": "error",
+            "error": {
+                "type": "authentication_error",
+                "message": format!("invalid x-api-key {KEY}")
+            }
+        }),
+    ));
+    key_stays_out_of_storage("chat-key-anthropic", anthropic(&server), &server).await;
+}
+
+#[tokio::test]
+async fn api_key_echoed_in_an_openai_error_is_not_stored() {
+    let server = ScriptedServer::start().await;
+    server.push(Reply::json(
+        401,
+        &json!({
+            "error": {
+                "message": format!("Incorrect API key provided: {KEY}"),
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "invalid_api_key"
+            }
+        }),
+    ));
+    let llm = OpenAiProvider::new(format!("{}/v1", server.url()), Some(KEY.to_owned())).unwrap();
+    key_stays_out_of_storage("chat-key-openai", Arc::new(llm), &server).await;
 }
