@@ -48,9 +48,25 @@ const TOOL_LIMIT: usize = PAYLOAD + 1024;
 const TOOL: &str = "idem";
 /// The fail points node A is killed at, one scenario each, with the hit
 /// that is held for the kill: past the first payloads, before the last.
+///
+/// Node A gets one command at a time (see [`SEQUENCE`]), so its
+/// transactions alternate: a command's (its `Called` event and intent, no
+/// blob), then that call's result's (the result record and the `Digested`
+/// event, both over the threshold, so both stored as blobs). The two
+/// transaction points are hit once per transaction, after the blob puts,
+/// so an even hit holds a result's transaction: the 4th that of the second
+/// command (`agent-1`, an LLM response), the 6th that of the third
+/// (`agent-2`, a tool result). `after_send_before_commit` is later in the
+/// same transaction than `after_blob_put_before_commit`: its blobs are put
+/// and its records sent, uncommitted. The scenario proves, before the kill,
+/// that the held transaction stored a `Digested` blob no committed record
+/// names ([`Scenario::held_orphans`]); if the count is off, it fails.
+/// `after_tool_call_before_outcome_send` counts tool calls: the 2nd is
+/// `agent-2`'s, the tool has run and its 5 MiB result is neither stored nor
+/// sent.
 const FAIL_POINTS: [(&str, u32); 3] = [
-    ("after_blob_put_before_commit", 5),
-    ("after_send_before_commit", 5),
+    ("after_blob_put_before_commit", 4),
+    ("after_send_before_commit", 6),
     ("after_tool_call_before_outcome_send", 2),
 ];
 /// The most bytes a journal record may take as stored (its encoded
@@ -283,6 +299,47 @@ impl Scenario {
         }
     }
 
+    /// Sends the `k`-th command of [`SEQUENCE`].
+    async fn send_one(&self, k: usize) {
+        let (n, i) = SEQUENCE[k];
+        self.client.send_json(AGENTS[i], &command(i, n)).await;
+    }
+
+    /// The blobs in the store that hold a `Digested` event (a digest
+    /// agent's journal payload, stored only by a runner's offload) and that
+    /// no committed journal record names: what a transaction held between
+    /// its blob puts and its commit has stored. Returns their hex hashes.
+    async fn held_orphans(&self) -> Vec<String> {
+        let journal = tokio::time::timeout(T, self.journal())
+            .await
+            .expect("the committed journal could not be read while node A holds");
+        let named: BTreeSet<String> = journal
+            .iter()
+            .filter_map(|env| env.blob.as_ref())
+            .map(|blob| blob.hash.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        let mut orphans = Vec::new();
+        let Ok(prefixes) = std::fs::read_dir(Path::new(&self.blob_dir).join("blobs")) else {
+            return orphans;
+        };
+        for prefix in prefixes.flatten() {
+            for file in std::fs::read_dir(prefix.path())
+                .expect("read a blob prefix")
+                .flatten()
+            {
+                let hex = file.file_name().to_string_lossy().into_owned();
+                if named.contains(&hex) {
+                    continue;
+                }
+                let bytes = std::fs::read(file.path()).expect("read a blob");
+                if bytes.starts_with(br#"{"Digested":"#) {
+                    orphans.push(hex);
+                }
+            }
+        }
+        orphans
+    }
+
     /// Every committed journal record of the digest agent.
     async fn journal(&self) -> Vec<truso_core::Envelope> {
         let reader = self.storage.reader();
@@ -368,6 +425,23 @@ impl Scenario {
     }
 }
 
+/// The order node A gets commands in, one at a time: `(n, agent index)`,
+/// round by round.
+const SEQUENCE: [(u64, usize); 12] = [
+    (0, 0),
+    (0, 1),
+    (0, 2),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+    (3, 0),
+    (3, 1),
+    (3, 2),
+];
+
 /// One scenario: node A is killed with SIGKILL while it holds at the
 /// `hit`-th hit of `fail_point`; node B, restarted on A's state directory,
 /// finishes the work; node C, with an empty state directory, replays it and
@@ -385,8 +459,10 @@ async fn kill_at(fail_point: &str, hit: u32) {
     let release = s.release.clone();
     let per_round = AGENTS.len();
 
-    // 1. Node A takes one round of commands at a time until it holds at the
-    //    fail point; then it is killed.
+    // 1. Node A takes one command at a time, each answered before the
+    //    next, until it holds at the fail point. For the two transaction
+    //    points the held transaction must have stored a blob no committed
+    //    record names; then A is killed.
     let a = s.spawn(
         "ab",
         &[
@@ -395,19 +471,18 @@ async fn kill_at(fail_point: &str, hit: u32) {
         ],
     );
     s.wait_ready(&a).await;
-    let mut next = 0;
+    let mut sent = 0;
     let mut held = false;
-    while next < COMMANDS && !held {
-        s.send_round(next).await;
-        next += 1;
-        let target = per_round * next as usize;
+    while sent < SEQUENCE.len() && !held {
+        s.send_one(sent).await;
+        sent += 1;
         let deadline = Instant::now() + T;
         loop {
             if s.cluster.log(&a).contains(&hold_line) {
                 held = true;
                 break;
             }
-            if outputs.get() >= target {
+            if outputs.get() >= sent {
                 break;
             }
             assert!(
@@ -417,8 +492,8 @@ async fn kill_at(fail_point: &str, hit: u32) {
             );
             assert!(
                 Instant::now() < deadline,
-                "{spec}: round {} not done within {T:?} ({} outputs)",
-                next - 1,
+                "{spec}: command {} not answered within {T:?} ({} outputs)",
+                sent - 1,
                 outputs.get()
             );
             tokio::time::sleep(POLL).await;
@@ -426,36 +501,37 @@ async fn kill_at(fail_point: &str, hit: u32) {
     }
     assert!(
         held,
-        "{spec}: the fail point was not hit in {COMMANDS} rounds"
+        "{spec}: the fail point was not hit in {sent} commands"
     );
+    let orphans = if fail_point == "after_tool_call_before_outcome_send" {
+        Vec::new()
+    } else {
+        let orphans = s.held_orphans().await;
+        assert!(
+            !orphans.is_empty(),
+            "{spec}: the held transaction stored no blob that no committed record names, \
+             so the kill would not land between a blob put and its commit"
+        );
+        orphans
+    };
     s.cluster.kill9(a);
     let at_kill = outputs.get();
     assert!(
-        at_kill < per_round * COMMANDS as usize,
-        "{spec}: every output was committed before the kill"
+        at_kill < sent,
+        "{spec}: every command sent was answered before the kill ({at_kill} of {sent})"
     );
 
-    // 2. Node B, on A's state directory, finishes the round A was killed in
-    //    and takes the rest.
+    // 2. Node B, on A's state directory, answers the command A held and
+    //    takes the rest, one at a time.
     let b = s.spawn("ab", &[]);
     outputs
-        .wait_for(
-            per_round * next as usize,
-            "B finishes the round A was killed in",
-            &mut s.cluster,
-            &[&b],
-        )
+        .wait_for(sent, "B answers the command A held", &mut s.cluster, &[&b])
         .await;
-    while next < COMMANDS {
-        s.send_round(next).await;
-        next += 1;
+    while sent < SEQUENCE.len() {
+        s.send_one(sent).await;
+        sent += 1;
         outputs
-            .wait_for(
-                per_round * next as usize,
-                "a round on B",
-                &mut s.cluster,
-                &[&b],
-            )
+            .wait_for(sent, "a command on B", &mut s.cluster, &[&b])
             .await;
     }
     s.assert_outputs(COMMANDS).await;
@@ -496,8 +572,8 @@ async fn kill_at(fail_point: &str, hit: u32) {
     assert_store_trusted(&s.store, &s.cluster);
     let blob_bytes = size_of_dir(Path::new(&s.blob_dir));
     eprintln!(
-        "blobs: {spec}: {at_kill} outputs before the kill, {with_blob} records with a blob, \
-         {} tool invocations, blob store {:.1} MiB; {:.1} s",
+        "blobs: {spec}: {at_kill} outputs before the kill, held orphan blobs {orphans:?}, \
+         {with_blob} records with a blob, {} tool invocations, blob store {:.1} MiB; {:.1} s",
         s.server.invocations().len(),
         blob_bytes as f64 / (1024.0 * 1024.0),
         started.elapsed().as_secs_f64()
