@@ -22,9 +22,10 @@ pub struct S3Config {
     /// Region, for example `us-east-1`.
     pub region: String,
     /// Endpoint URL; `None` uses the AWS endpoint of the region. It must be
-    /// an absolute `http` or `https` URL with a host and without a user name
-    /// or password, or [`ObjectBlobStore::s3`] refuses it; `Debug` shows an
-    /// endpoint that breaks this rule as `<refused>`.
+    /// an absolute `http` or `https` URL with a host and without a user
+    /// name, password, query or fragment (a path is allowed), or
+    /// [`ObjectBlobStore::s3`] refuses it. `Debug` shows only its origin
+    /// (`scheme://host[:port]`), or `<refused>` for one that breaks the rule.
     pub endpoint: Option<String>,
     /// Access key id.
     pub access_key_id: String,
@@ -50,19 +51,26 @@ impl fmt::Debug for S3Config {
     }
 }
 
-/// How `Debug` shows `endpoint`: as given if [`check_endpoint`] accepts it
-/// (then it holds no credentials), `<refused>` otherwise, since a string it
+/// How `Debug` shows `endpoint`: only its origin, `scheme://host[:port]`,
+/// rebuilt from the parsed URL if [`check_endpoint`] accepts it (never its
+/// path, which may hold anything); `<refused>` otherwise, since a string it
 /// refuses may hold credentials in a shape that cannot be stripped.
-fn shown_endpoint(endpoint: &str) -> &str {
-    match check_endpoint(endpoint) {
-        Ok(()) => endpoint,
-        Err(_) => "<refused>",
+fn shown_endpoint(endpoint: &str) -> String {
+    let Ok(url) = check_endpoint(endpoint) else {
+        return "<refused>".to_owned();
+    };
+    // `check_endpoint` guarantees a host.
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
     }
 }
 
 /// Accepts only an absolute `http` or `https` URL with a host and without a
-/// user name or password; the error never quotes `endpoint`.
-fn check_endpoint(endpoint: &str) -> Result<(), BlobError> {
+/// user name, password, query or fragment, and returns it parsed; the error
+/// never quotes `endpoint`. A path is allowed.
+fn check_endpoint(endpoint: &str) -> Result<Url, BlobError> {
     let url = Url::parse(endpoint)
         .map_err(|e| BlobError::Config(format!("the endpoint is not a valid URL: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -78,7 +86,12 @@ fn check_endpoint(endpoint: &str) -> Result<(), BlobError> {
             "credentials in the endpoint URL are not allowed".to_owned(),
         ));
     }
-    Ok(())
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(BlobError::Config(
+            "a query or fragment in the endpoint URL is not allowed".to_owned(),
+        ));
+    }
+    Ok(url)
 }
 
 /// A [`BlobStore`] over an `object_store` backend. Objects are keyed
@@ -133,8 +146,8 @@ impl ObjectBlobStore {
 
     /// A store in an S3 bucket. The bucket must already exist. An endpoint
     /// that is not an absolute `http` or `https` URL with a host, or that
-    /// holds a user name or password, is refused with [`BlobError::Config`],
-    /// which does not quote it.
+    /// holds a user name, password, query or fragment, is refused with
+    /// [`BlobError::Config`], which does not quote it.
     pub fn s3(cfg: S3Config) -> Result<ObjectBlobStore, BlobError> {
         if let Some(endpoint) = &cfg.endpoint {
             check_endpoint(endpoint)?;
@@ -394,6 +407,53 @@ mod tests {
             let shown = format!("{:?}", s3_config(endpoint));
             assert!(!shown.contains("fake-p4ss"), "{endpoint:?}: {shown}");
         }
+    }
+
+    #[test]
+    fn endpoint_with_a_query_or_fragment_is_refused_without_quoting_it() {
+        for endpoint in [
+            "http://host/?X-Amz-Credential=fake-s3cr3t",
+            "http://host/?password=fake-s3cr3t",
+            "http://host/#fake-s3cr3t",
+        ] {
+            let shown = format!("{:?}", s3_config(endpoint));
+            assert!(!shown.contains("fake-s3cr3t"), "{endpoint:?}: {shown}");
+            let error = ObjectBlobStore::s3(s3_config(endpoint))
+                .err()
+                .unwrap_or_else(|| panic!("{endpoint:?} was accepted"));
+            assert!(matches!(error, BlobError::Config(_)), "{error:?}");
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains("fake-s3cr3t"), "{text}");
+                assert!(!text.contains("host"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_path_is_accepted_and_never_shown() {
+        for endpoint in [
+            "http://a/user:fake-s3cr3t@host",
+            "http://a\\user:fake-s3cr3t@host",
+        ] {
+            ObjectBlobStore::s3(s3_config(endpoint)).unwrap();
+            let shown = format!("{:?}", s3_config(endpoint));
+            assert!(!shown.contains("fake-s3cr3t"), "{endpoint:?}: {shown}");
+            assert!(shown.contains("\"http://a\""), "{endpoint:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn debug_shows_the_endpoint_origin() {
+        let shown = format!("{:?}", s3_config("http://minio:9000"));
+        assert!(
+            shown.contains("endpoint: Some(\"http://minio:9000\")"),
+            "{shown}"
+        );
+        let shown = format!("{:?}", s3_config("https://s3.example.com"));
+        assert!(
+            shown.contains("endpoint: Some(\"https://s3.example.com\")"),
+            "{shown}"
+        );
     }
 
     #[test]
