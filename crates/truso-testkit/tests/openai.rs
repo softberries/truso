@@ -254,6 +254,28 @@ async fn max_tokens_field_can_be_renamed() {
     assert!(reason.contains("\"max_tokens\""), "{reason}");
 }
 
+/// A max-tokens field that is empty or a key the provider sets itself
+/// would send a body without the token count (or with an empty key): the
+/// call is permanent, naming the field, and nothing is sent.
+#[tokio::test]
+async fn max_tokens_field_that_is_empty_or_reserved_is_permanent_and_sends_nothing() {
+    let server = ScriptedServer::start().await;
+    server.push(Reply::json(200, &text_completion("ok")));
+    for field in ["", "model", "messages", "tools", "stream"] {
+        let provider = provider(&server).max_tokens_field(field);
+        let reason = permanent(
+            provider
+                .complete(&LlmRequest::prompt(MODEL, "Hi", 16))
+                .await,
+        );
+        assert!(
+            reason.contains(&format!("{field:?}")),
+            "{field:?}: {reason}"
+        );
+    }
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+}
+
 #[tokio::test]
 async fn text_response_maps_to_end_turn() {
     let output = answered(Reply::json(200, &text_completion("Hello.")))

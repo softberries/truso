@@ -58,7 +58,9 @@ const ANSWERS: Answers = Answers {
 /// (if any, each `{"type": "function", "function": {name, description,
 /// parameters}}`), then every key of the request's `params`. A `params` key
 /// the provider sets itself (`model`, `messages`, `tools`, `stream` and the
-/// max-tokens field in use) is [`LlmError::Permanent`] and nothing is sent.
+/// max-tokens field in use) is [`LlmError::Permanent`] and nothing is sent;
+/// so is every call when the max-tokens field is empty or one of the other
+/// four.
 ///
 /// The system text is a first `system` message. A user message's
 /// [`Block::ToolResult`]s become one `tool` message each (`tool_call_id`,
@@ -157,7 +159,10 @@ impl OpenAiProvider {
 
     /// Sets the body key that carries [`LlmRequest::max_tokens`], such as
     /// `max_tokens` for a server that does not know the default
-    /// `max_completion_tokens`. The key becomes reserved in `params`.
+    /// `max_completion_tokens`. The key becomes reserved in `params`. A name
+    /// that is empty or one of the keys the provider sets itself (`model`,
+    /// `messages`, `tools`, `stream`) makes every call
+    /// [`LlmError::Permanent`], naming it, before anything is sent.
     pub fn max_tokens_field(mut self, name: impl Into<String>) -> Self {
         self.max_tokens_field = name.into();
         self
@@ -183,9 +188,16 @@ impl OpenAiProvider {
         .await
     }
 
-    /// The request body of `req`, or the permanent error of a `params` key
-    /// the provider sets itself or of a block it cannot send.
+    /// The request body of `req`, or the permanent error of a max-tokens
+    /// field that cannot be used, of a `params` key the provider sets itself
+    /// or of a block it cannot send.
     fn body(&self, req: &LlmRequest) -> Result<Value, LlmError> {
+        let field = &self.max_tokens_field;
+        if field.is_empty() || RESERVED.contains(&field.as_str()) {
+            return Err(LlmError::Permanent(format!(
+                "max-tokens field {field:?} is empty or set by the OpenAI provider"
+            )));
+        }
         if let Some(key) = req
             .params
             .keys()
