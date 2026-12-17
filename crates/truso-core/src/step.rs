@@ -57,6 +57,9 @@ pub struct AgentCell<A: Agent> {
     /// Tool calls recorded as unknown (`ToolUnknown`) whose late outcome
     /// (`LateResult`) is not recorded yet.
     pub unknown_calls: BTreeSet<CallId>,
+    /// Whether the agent was erased (an `Erased` record was folded). An
+    /// erased cell folds no further record.
+    pub erased: bool,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -66,6 +69,7 @@ impl<A: Agent> Default for AgentCell<A> {
             next_seq: 1,
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
+            erased: false,
         }
     }
 }
@@ -77,6 +81,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             next_seq: self.next_seq,
             pending_calls: self.pending_calls.clone(),
             unknown_calls: self.unknown_calls.clone(),
+            erased: self.erased,
         }
     }
 }
@@ -90,6 +95,7 @@ where
             && self.next_seq == other.next_seq
             && self.pending_calls == other.pending_calls
             && self.unknown_calls == other.unknown_calls
+            && self.erased == other.erased
     }
 }
 
@@ -103,6 +109,7 @@ where
             .field("next_seq", &self.next_seq)
             .field("pending_calls", &self.pending_calls)
             .field("unknown_calls", &self.unknown_calls)
+            .field("erased", &self.erased)
             .finish()
     }
 }
@@ -134,6 +141,13 @@ pub enum IncomingKind {
         /// Which retry of the call this order asks for, counted from 1.
         ordinal: Option<u32>,
     },
+    /// An order to erase the agent. The runtime sets `allowed` from whether
+    /// the agent can be erased: it has a key, or its type is encrypted.
+    Erase {
+        /// Whether the agent can be erased; if not, the order is journaled
+        /// as rejected with reason `not_encrypted`.
+        allowed: bool,
+    },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
@@ -151,6 +165,9 @@ pub enum RejectReason {
     /// The agent rejected the input, panicked, or produced something that
     /// cannot be encoded.
     Agent,
+    /// An order to erase an agent that has no key, of a type that is not
+    /// encrypted.
+    NotEncrypted,
 }
 
 impl RejectReason {
@@ -161,6 +178,7 @@ impl RejectReason {
             RejectReason::UnknownKind => "unknown_kind",
             RejectReason::DecodeFailed => "decode_failed",
             RejectReason::Agent => "agent",
+            RejectReason::NotEncrypted => "not_encrypted",
         }
     }
 }
@@ -318,7 +336,7 @@ impl<'a> Records<'a> {
             | IncomingKind::ToolUnknown
             | IncomingKind::ToolRejected
             | IncomingKind::ToolRetry { .. } => self.incoming.call_id.clone(),
-            IncomingKind::Command | IncomingKind::Unknown(_) => None,
+            IncomingKind::Command | IncomingKind::Erase { .. } | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
     }
@@ -444,6 +462,8 @@ enum Refusal {
     /// An order to run a pending tool call again, below the retry limit:
     /// the call, its request and its retries counting this one.
     Retry(CallId, ToolRequest, u32),
+    /// An order to erase the agent that is allowed.
+    Erase,
     /// The record cannot be decoded: reason and detail.
     Rejected(RejectReason, String),
 }
@@ -459,7 +479,10 @@ enum Refusal {
 /// payload; a result is in the answer record. A `tool_retry` below
 /// [`MAX_TOOL_RETRIES`] records `InputReceived`, `ToolRetry` and runs the
 /// call again without calling the agent. A `tool_retry` whose ordinal is not
-/// the call's next retry (a resent or stray order) is a duplicate.
+/// the call's next retry (a resent or stray order) is a duplicate. An
+/// allowed erase order records only its `Erased` record, with an empty
+/// payload; one not allowed records only `InputRejected` with reason
+/// `not_encrypted`. Neither calls the agent.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
@@ -494,6 +517,10 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
                     retries,
                 }],
             };
+        }
+        Err(Refusal::Erase) => {
+            records.push_input(Kind::Erased, Vec::new(), TEXT_CODEC, None);
+            return only(records.journal);
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
@@ -615,6 +642,11 @@ fn classify<A: Agent>(
                 .map(Delivery::Command)
                 .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("command {e}")))
         }
+        IncomingKind::Erase { allowed: true } => Err(Refusal::Erase),
+        IncomingKind::Erase { allowed: false } => Err(Refusal::Rejected(
+            RejectReason::NotEncrypted,
+            "erase refused: the agent has no key and its type is not encrypted".to_owned(),
+        )),
         IncomingKind::Unknown(name) => Err(Refusal::Rejected(
             RejectReason::UnknownKind,
             format!("<unsupported kind {name:?}>"),
@@ -689,6 +721,7 @@ fn classify_tool<C>(
         }
         IncomingKind::ToolRetry { .. } => ToolOutcome::Failed(RETRIES_EXHAUSTED.to_owned()),
         IncomingKind::Command
+        | IncomingKind::Erase { .. }
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
         | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
@@ -830,14 +863,11 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 
 /// Folds one journal record into the cell. Used after commit and on recovery.
 ///
-/// On error the cell is left unchanged.
+/// An `Erased` record resets the state to its default, drops pending and
+/// unknown calls and marks the cell erased; an erased cell folds no further
+/// record (`Unsupported`). On error the cell is left unchanged.
 pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
-    if env.seq != cell.next_seq {
-        return Err(ReplayError::SeqGap {
-            expected: cell.next_seq,
-            found: env.seq,
-        });
-    }
+    check_next(cell, env)?;
     let kind = Kind::try_from(env.kind)
         .map_err(|_| ReplayError::Unsupported(format!("unknown kind {}", env.kind)))?;
     match kind {
@@ -884,6 +914,12 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         Kind::LateResult => {
             cell.unknown_calls.remove(&record_call_id(env)?);
         }
+        Kind::Erased => {
+            cell.state = A::State::default();
+            cell.pending_calls.clear();
+            cell.unknown_calls.clear();
+            cell.erased = true;
+        }
         Kind::InputReceived
         | Kind::InputRejected
         | Kind::DuplicateResultIgnored
@@ -894,6 +930,37 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         }
     }
     cell.next_seq += 1;
+    Ok(())
+}
+
+/// Folds one journal record into the cell without reading its payload or
+/// call id: an `Erased` record folds as in [`apply_journal`]; a record of
+/// any other kind only advances `next_seq`. For records whose payload
+/// cannot be read.
+///
+/// Fails as [`apply_journal`] on a seq gap or on a cell already erased. On
+/// error the cell is left unchanged.
+pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
+    if env.kind() == Kind::Erased {
+        return apply_journal(cell, env);
+    }
+    check_next(cell, env)?;
+    cell.next_seq += 1;
+    Ok(())
+}
+
+/// Checks that the cell can fold `env`: it is not erased and `env` has the
+/// seq it expects next.
+fn check_next<A: Agent>(cell: &AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
+    if cell.erased {
+        return Err(ReplayError::Unsupported("record after erase".to_owned()));
+    }
+    if env.seq != cell.next_seq {
+        return Err(ReplayError::SeqGap {
+            expected: cell.next_seq,
+            found: env.seq,
+        });
+    }
     Ok(())
 }
 
@@ -1197,7 +1264,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=16).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=17).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -2375,5 +2442,169 @@ mod tests {
             Err(ReplayError::Unsupported(_))
         ));
         assert_eq!(cell, AgentCell::default());
+    }
+
+    fn erase(allowed: bool) -> Incoming {
+        Incoming {
+            kind: IncomingKind::Erase { allowed },
+            payload: Vec::new(),
+            codec: TEXT_CODEC.into(),
+            call_id: None,
+            command_id: Some("c-erase".into()),
+            reason: None,
+            cause: cause(),
+            timestamp: Timestamp::from_millis(1_700_000_001_000),
+        }
+    }
+
+    /// A cell after two commands and an LLM call still pending.
+    fn busy_cell() -> AgentCell<Tally> {
+        let mut cell = AgentCell::<Tally>::default();
+        step_and_fold(&mut cell, cmd(r#"{"Add":2}"#));
+        step_and_fold(&mut cell, cmd(r#"{"Ask":"hi"}"#));
+        assert_eq!(cell.pending_calls.len(), 1);
+        assert_eq!(cell.state.total, 2);
+        cell
+    }
+
+    #[test]
+    fn erase_allowed_records_one_erased_record() {
+        let cell = busy_cell();
+        let out = step::<Tally>(&id(), &cell, erase(true));
+        assert_eq!(kinds(&out), [Kind::Erased]);
+        let record = &out.journal[0];
+        assert_eq!(record.seq, cell.next_seq);
+        assert!(record.payload.is_empty());
+        assert_eq!(record.payload_codec, TEXT_CODEC);
+        assert_eq!(
+            (record.reason.as_deref(), record.call_id.as_deref()),
+            (None, None)
+        );
+        assert_eq!(record.command_id.as_deref(), Some("c-erase"));
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+    }
+
+    #[test]
+    fn erase_refused_records_input_rejected_not_encrypted() {
+        let cell = busy_cell();
+        let out = step::<Tally>(&id(), &cell, erase(false));
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].seq, cell.next_seq);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("not_encrypted"));
+        assert_eq!(RejectReason::NotEncrypted.as_str(), "not_encrypted");
+        assert!(out.outputs.is_empty() && out.effects.is_empty());
+    }
+
+    /// An agent whose `handle` panics on any input.
+    struct Panicky;
+
+    impl Agent for Panicky {
+        const TYPE: &'static str = "panicky";
+        type State = ();
+        type Command = String;
+        type Event = ();
+
+        fn handle(_: &(), _: Input<String>, _: &mut Ctx) -> Decision<()> {
+            panic!("handle must not be called")
+        }
+
+        fn apply(_: &mut (), _: &()) {}
+    }
+
+    #[test]
+    fn erase_does_not_call_the_agent() {
+        let cell = AgentCell::<Panicky>::default();
+        let out = step::<Panicky>(&id(), &cell, erase(true));
+        assert_eq!(kinds(&out), [Kind::Erased]);
+        assert_eq!(out.journal[0].seq, 1);
+        let out = step::<Panicky>(&id(), &cell, erase(false));
+        assert_eq!(kinds(&out), [Kind::InputRejected]);
+        assert_eq!(out.journal[0].reason.as_deref(), Some("not_encrypted"));
+    }
+
+    #[test]
+    fn apply_erased_clears_the_cell() {
+        let mut cell = busy_cell();
+        cell.unknown_calls.insert(CallId::from("acct-1:9"));
+        let next_seq = cell.next_seq;
+        let out = step::<Tally>(&id(), &cell, erase(true));
+        fold(&mut cell, &out);
+        assert_eq!(cell.state, TallyState::default());
+        assert!(cell.pending_calls.is_empty() && cell.unknown_calls.is_empty());
+        assert!(cell.erased);
+        assert_eq!(cell.next_seq, next_seq + 1);
+        assert!(cell.clone().erased);
+        assert!(!AgentCell::<Tally>::default().erased);
+    }
+
+    #[test]
+    fn apply_refuses_a_record_after_erased() {
+        let mut cell = busy_cell();
+        let out = step::<Tally>(&id(), &cell, erase(true));
+        fold(&mut cell, &out);
+        let erased = cell.clone();
+        for env in [
+            record(cell.next_seq, Kind::InputReceived, "json", b"{}"),
+            record(cell.next_seq, Kind::Erased, TEXT_CODEC, b""),
+            record(cell.next_seq, Kind::Event, "json", br#"{"Added":1}"#),
+        ] {
+            let err = apply_journal(&mut cell, &env);
+            assert!(
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "record after erase"),
+                "{err:?}"
+            );
+            assert_eq!(cell, erased);
+        }
+    }
+
+    #[test]
+    fn skip_journal_advances_seq_without_reading_payloads() {
+        let mut cell = busy_cell();
+        let before = cell.clone();
+        let mut env = record(cell.next_seq, Kind::Event, "json", b"\xff not json");
+        skip_journal(&mut cell, &env).unwrap();
+        assert_eq!(cell.next_seq, before.next_seq + 1);
+        assert_eq!(cell.state, before.state);
+        assert_eq!(cell.pending_calls, before.pending_calls);
+        // An intent without a call id and with an unreadable payload: the
+        // call id is not read either.
+        env.seq = cell.next_seq;
+        env.kind = Kind::LlmIntent as i32;
+        skip_journal(&mut cell, &env).unwrap();
+        assert_eq!(cell.next_seq, before.next_seq + 2);
+        assert_eq!(cell.pending_calls, before.pending_calls);
+    }
+
+    #[test]
+    fn skip_journal_checks_seq() {
+        let mut cell = busy_cell();
+        let before = cell.clone();
+        for kind in [Kind::Event, Kind::Erased] {
+            let gap = record(before.next_seq + 1, kind, "json", b"");
+            let err = skip_journal(&mut cell, &gap);
+            assert!(
+                matches!(err, Err(ReplayError::SeqGap { expected, found })
+                    if expected == before.next_seq && found == before.next_seq + 1),
+                "{kind:?}: {err:?}"
+            );
+            assert_eq!(cell, before);
+        }
+    }
+
+    #[test]
+    fn skip_journal_applies_erased() {
+        let mut cell = busy_cell();
+        let next_seq = cell.next_seq;
+        skip_journal(&mut cell, &record(next_seq, Kind::Erased, TEXT_CODEC, b"")).unwrap();
+        assert!(cell.erased);
+        assert_eq!(cell.state, TallyState::default());
+        assert!(cell.pending_calls.is_empty());
+        assert_eq!(cell.next_seq, next_seq + 1);
+        let err = skip_journal(&mut cell, &record(next_seq + 1, Kind::Event, "json", b""));
+        assert!(
+            matches!(&err, Err(ReplayError::Unsupported(why)) if why == "record after erase"),
+            "{err:?}"
+        );
+        assert_eq!(cell.next_seq, next_seq + 1);
     }
 }

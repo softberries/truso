@@ -15,7 +15,7 @@
 //! | `m/identity` | JSON `{ "agent_type", "partition", "schema_version" }` |
 //! | `m/applied` | next journal offset to apply, `i64` big-endian |
 //! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
-//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls" }` |
+//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased" }` |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
 //!
 //! `m/applied` and `m/last` are always written in the same batch.
@@ -32,8 +32,9 @@ use crate::RuntimeError;
 
 /// Version of this key layout and its value encodings. Format 2 stores
 /// pending calls as [`PendingCall`] and adds the unknown calls; format 3
-/// stores a pending LLM call's request in its message-based shape.
-const FORMAT: u32 = 3;
+/// stores a pending LLM call's request in its message-based shape; format 4
+/// adds whether the agent was erased.
+const FORMAT: u32 = 4;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
@@ -78,6 +79,7 @@ struct CellRef<'a, S> {
     next_seq: u64,
     pending_calls: &'a BTreeMap<CallId, PendingCall>,
     unknown_calls: &'a BTreeSet<CallId>,
+    erased: bool,
 }
 
 /// A cell as stored, decoded.
@@ -87,6 +89,7 @@ struct StoredCell<S> {
     next_seq: u64,
     pending_calls: BTreeMap<CallId, PendingCall>,
     unknown_calls: BTreeSet<CallId>,
+    erased: bool,
 }
 
 /// Encodes a cell as stored under `c/<agent_id>`.
@@ -99,6 +102,7 @@ fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serde_json::Err
         next_seq: cell.next_seq,
         pending_calls: &cell.pending_calls,
         unknown_calls: &cell.unknown_calls,
+        erased: cell.erased,
     })
 }
 
@@ -110,6 +114,7 @@ fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_json::Error
         next_seq: cell.next_seq,
         pending_calls: cell.pending_calls,
         unknown_calls: cell.unknown_calls,
+        erased: cell.erased,
     })
 }
 
@@ -1004,8 +1009,8 @@ mod tests {
         assert!(reason.starts_with("format"), "{reason}");
         assert!(restored.cells.is_empty());
         assert_eq!(restored.from, 0);
-        // Rebuilt from the journal, in format 3, with the pending request
-        // in its new shape.
+        // Rebuilt from the journal, in the current format, with the pending
+        // request in its new shape.
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_eq!(sim.cells, live);
         assert_eq!(
@@ -1019,7 +1024,61 @@ mod tests {
         assert_eq!(sim.index(), sim.expected_index());
         assert_eq!(
             sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
-            3_u32.to_be_bytes()
+            FORMAT.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn store_of_format_3_is_wiped_and_rebuilt() {
+        let mut sim = Sim::<EchoLlm>::new();
+        sim.step("e", ask("one"), true);
+        let live = sim.cells.clone();
+        // The store as format 3 wrote it: the cell had no `erased`.
+        let mut cell: serde_json::Value =
+            serde_json::from_slice(&encode_cell(&live[&AgentId::from("e")]).unwrap()).unwrap();
+        assert_eq!(
+            cell.as_object_mut().unwrap().remove("erased"),
+            Some(false.into())
+        );
+        sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
+        sim.disk
+            .put(&cell_key("e"), &serde_json::to_vec(&cell).unwrap());
+        let restored = sim
+            .disk
+            .open()
+            .restore::<EchoLlm>(0, sim.next_offset)
+            .unwrap();
+        let reason = restored.wiped.expect("a format-3 store is wiped");
+        assert!(reason.starts_with("format"), "{reason}");
+        assert!(restored.cells.is_empty());
+        assert_eq!(restored.from, 0);
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_eq!(sim.cells, live);
+        assert_eq!(sim.index(), sim.expected_index());
+        assert_eq!(
+            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+            4_u32.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn erased_cell_round_trips_through_the_cell_codec() {
+        let cell = AgentCell::<Counter> {
+            next_seq: 7,
+            erased: true,
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["erased"], true);
+        let decoded = decode_cell::<Counter>(&bytes).unwrap();
+        assert!(decoded.erased);
+        assert_eq!(decoded, cell);
+        let live = AgentCell::<Counter>::default();
+        assert!(
+            !decode_cell::<Counter>(&encode_cell(&live).unwrap())
+                .unwrap()
+                .erased
         );
     }
 
@@ -1095,6 +1154,7 @@ mod tests {
                 next_seq: 3,
                 pending_calls: BTreeMap::new(),
                 unknown_calls: BTreeSet::new(),
+                erased: false,
             };
             let decoded = decode_cell::<Floats>(&encode_cell(&cell).unwrap()).unwrap();
             let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -1104,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn cell_with_tool_calls_round_trips_in_format_3() {
+    fn cell_with_tool_calls_round_trips_in_format_4() {
         let cell = AgentCell::<Floats> {
             state: FloatState { values: vec![] },
             next_seq: 9,
@@ -1125,6 +1185,7 @@ mod tests {
                 ),
             ]),
             unknown_calls: BTreeSet::from([CallId::from("a:7")]),
+            erased: false,
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
@@ -1133,7 +1194,7 @@ mod tests {
                 r#"{"state":{"values":[]},"next_seq":9,"pending_calls":{"#,
                 r#""a:2":{"Llm":{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"p"}]}],"max_tokens":8}},"#,
                 r#""a:5":{"Tool":{"request":{"tool":"refund","args":{"amount":5}},"retries":1}}},"#,
-                r#""unknown_calls":["a:7"]}"#,
+                r#""unknown_calls":["a:7"],"erased":false}"#,
             )
         );
         assert_eq!(decode_cell::<Floats>(&bytes).unwrap(), cell);
@@ -1148,11 +1209,12 @@ mod tests {
             next_seq: 1,
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
+            erased: false,
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
             bytes,
-            br#"{"state":{"values":[null]},"next_seq":1,"pending_calls":{},"unknown_calls":[]}"#
+            br#"{"state":{"values":[null]},"next_seq":1,"pending_calls":{},"unknown_calls":[],"erased":false}"#
         );
         assert!(decode_cell::<Floats>(&bytes).is_err());
     }

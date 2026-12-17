@@ -302,6 +302,45 @@ mod tests {
         }
     }
 
+    /// Wire bytes of [`golden_erased_envelope`]: the record of an erase
+    /// order, kind 17 with an empty payload. Encoded by hand from the
+    /// Protobuf wire format, then checked against this code.
+    const GOLDEN_ERASED_HEX: &str = concat!(
+        "080112076167656e742d31182e20112a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc315204746578745a09636d642d6572617365",
+    );
+
+    fn golden_erased_envelope() -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq: 46,
+            kind: Kind::Erased as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_238,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            payload_codec: "text".into(),
+            command_id: Some("cmd-erase".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn erased_kind_is_17_on_the_wire() {
+        assert_eq!(Kind::Erased as i32, 17);
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_ERASED_HEX)).unwrap();
+        assert_eq!(decoded, golden_erased_envelope());
+        assert_eq!(decoded.kind(), Kind::Erased);
+        assert!(decoded.payload.is_empty() && decoded.encryption.is_none());
+        assert_eq!(
+            to_hex(&golden_erased_envelope().encode_to_vec()),
+            GOLDEN_ERASED_HEX
+        );
+    }
+
     #[test]
     fn kind_wire_values_are_pinned() {
         assert_eq!(Kind::Unspecified as i32, 0);
@@ -321,6 +360,7 @@ mod tests {
         assert_eq!(Kind::ToolRejected as i32, 14);
         assert_eq!(Kind::LateResult as i32, 15);
         assert_eq!(Kind::ToolRetry as i32, 16);
+        assert_eq!(Kind::Erased as i32, 17);
     }
 
     #[test]

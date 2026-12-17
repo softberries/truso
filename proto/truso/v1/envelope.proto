@@ -31,9 +31,9 @@ message Envelope {
   // Id of the effect call this record relates to.
   optional string call_id = 13;
   // Why a record was rejected or a call failed: on `InputRejected`
-  // (`unknown_codec`, `unknown_kind`, `decode_failed`, `agent`), on
-  // `ResultRejected` (`unknown_call`), on `LlmFailed` (the provider's error),
-  // on `ToolFailed`, `ToolUnknown` and `ToolRejected` (why), and on a
+  // (`unknown_codec`, `unknown_kind`, `decode_failed`, `agent`,
+  // `not_encrypted`), on `ResultRejected` (`unknown_call`), on `LlmFailed`
+  // (the provider's error), on `ToolFailed`, `ToolUnknown` and `ToolRejected` (why), and on a
   // `LateResult` that is a failure (the tool's error).
   optional string reason = 14;
   // Where the payload is when it was moved to the blob store (decision 038):
@@ -108,4 +108,6 @@ enum Kind {
   KIND_LATE_RESULT = 15;
   // A tool call is ordered to run again.
   KIND_TOOL_RETRY = 16;
+  // The agent was erased: its key is deleted and it accepts nothing more.
+  KIND_ERASED = 17;
 }

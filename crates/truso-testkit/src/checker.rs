@@ -538,7 +538,10 @@ fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
     let mut any_inputs: BTreeMap<(i32, i64), usize> = BTreeMap::new();
     for env in &history.journal {
         let is_input = match env.kind() {
-            Kind::InputReceived | Kind::DuplicateResultIgnored | Kind::ResultRejected => true,
+            Kind::InputReceived
+            | Kind::DuplicateResultIgnored
+            | Kind::ResultRejected
+            | Kind::Erased => true,
             Kind::InputRejected => !rejects_an_answer(env, &by_seq),
             _ => false,
         };
@@ -1264,6 +1267,29 @@ mod tests {
         let o = b.command(0, "a", "command", None);
         b.record(0, o, "a", Kind::InputRejected, None, b"bad");
         b.record(0, o, "a", Kind::InputRejected, None, b"bad");
+        assert_eq!(
+            b.check().violations,
+            [Violation::CommandWithMultipleInputs {
+                partition: 0,
+                offset: o,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn erased_record_is_the_input_of_its_command() {
+        let erased = |b: &mut Builder| {
+            let o = b.command(0, "a", "command", None);
+            b.record(0, o, "a", Kind::Erased, None, b"");
+            o
+        };
+        let mut b = clean();
+        erased(&mut b);
+        assert_eq!(b.check().violations, []);
+        let mut b = clean();
+        let o = erased(&mut b);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
         assert_eq!(
             b.check().violations,
             [Violation::CommandWithMultipleInputs {

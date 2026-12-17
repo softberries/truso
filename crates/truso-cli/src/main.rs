@@ -528,6 +528,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::ToolRejected => "ToolRejected",
         Kind::LateResult => "LateResult",
         Kind::ToolRetry => "ToolRetry",
+        Kind::Erased => "Erased",
     }
 }
 
@@ -580,6 +581,7 @@ mod tests {
             (Kind::ToolRejected, "ToolRejected"),
             (Kind::LateResult, "LateResult"),
             (Kind::ToolRetry, "ToolRetry"),
+            (Kind::Erased, "Erased"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {

@@ -17,5 +17,6 @@ pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
-    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload, step,
+    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,
+    skip_journal, step,
 };
