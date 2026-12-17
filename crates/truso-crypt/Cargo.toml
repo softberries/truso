@@ -1,0 +1,16 @@
+[package]
+name = "truso-crypt"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Truso per-agent AES-256-GCM keys and sealing"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+base64 = "0.22.1"
+thiserror = "2.0.21"
+zeroize = "1.9.2"
