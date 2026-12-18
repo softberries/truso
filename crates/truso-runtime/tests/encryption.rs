@@ -953,8 +953,13 @@ async fn after_erase_no_reader_yields_the_plaintext() {
             "plaintext header: {rec:?}"
         );
     }
-    // The neighbour still answers.
-    assert_eq!(texts_of(&client, &neighbour, 1).await, ["echo: hello"]);
+    // The neighbour still answers: a question asked after the erase (a
+    // report of two texts is written only after it).
+    client.send_json(&neighbour, &ask("again".into())).await;
+    assert_eq!(
+        texts_of(&client, &neighbour, 2).await,
+        ["echo: hello", "echo: again"]
+    );
     let journal_now = journal(&storage, &name).await;
     assert_eq!(
         records_of(&journal_now, "a").len(),

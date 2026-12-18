@@ -3628,6 +3628,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn too_large_dead_letter_of_an_encrypted_type_falls_back_to_no_payload() {
+        let mut writer = FakeWriter::new([]);
+        writer.max_payload = Some(200);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let mut rec = marked("a", p, 0, 1);
+        rec.payload.extend([b' '; 300]);
+        rec.headers
+            .push((headers::REASON.into(), b"why marker".to_vec()));
+
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.aborted, 2,
+            "the step, then the dead record with its sealed payload"
+        );
+        assert_eq!(log.committed, [1]);
+        assert_eq!(log.dead, [(0, DeadReason::TooLarge, true)]);
+        let dead = &log.dead_records[0];
+        assert!(dead.payload.is_empty(), "payload kept");
+        assert!(dead.truncated.is_some_and(|n| n > 300));
+        assert_eq!(
+            header_of(dead, headers::DEAD_ENC),
+            None,
+            "truso-dead-enc kept"
+        );
+        assert_eq!(header_of(dead, headers::REASON), None, "reason kept");
+        assert!(dead.headers.iter().all(|(_, v)| !holds_marker(v)));
+        // The key the sealing attempt created is committed with the record
+        // (though its payload was dropped) and held.
+        let unit = log.units.last().unwrap();
+        assert!(unit.contains(&"put_key a".to_owned()), "{unit:?}");
+        assert!(unit.contains(&"dead 0".to_owned()), "{unit:?}");
+        drop(log);
+        assert!(runner.parts[&p].keys.contains_key("a"));
+    }
+
+    #[tokio::test]
     async fn unencrypted_types_dead_letters_are_unchanged() {
         let writer = FakeWriter::new([]);
         let log = Arc::clone(&writer.log);
@@ -4551,11 +4589,13 @@ mod tests {
         assert_eq!(dispatched(&lines.all()), 1);
         drop(_guard);
 
-        // A call and the erase in one batch: the call is not handed off.
+        // A call and the erase in one batch: the call is not handed off. A
+        // neighbour's call in the same batch is (the capture sees dispatches).
         let (lines, _guard) = crate::crypt::captured::Lines::capture();
         let writer = FakeWriter::new([]);
         let log = Arc::clone(&writer.log);
         let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        let neighbour = agents_in(p, 2).pop().unwrap();
         let ask = serde_json::to_vec(&echo_llm::Cmd::Ask {
             text: format!("hi {MARKER}"),
         })
@@ -4563,18 +4603,30 @@ mod tests {
         runner
             .process(
                 "t.commands",
-                vec![command("a", p, 0, &ask), erase("a", p, 1)],
+                vec![
+                    command("a", p, 0, &ask),
+                    command(&neighbour, p, 1, &ask),
+                    erase("a", p, 2),
+                ],
             )
             .await
             .unwrap();
+        let intents = log
+            .lock()
+            .unwrap()
+            .journal
+            .iter()
+            .filter(|env| env.kind() == truso_core::Kind::LlmIntent)
+            .count();
+        assert_eq!(intents, 2, "an LLM intent each");
+        let lines = lines.all();
+        assert_eq!(dispatched(&lines), 1, "{lines:?}");
         assert!(
-            log.lock()
-                .unwrap()
-                .journal
+            lines
                 .iter()
-                .any(|env| env.kind() == truso_core::Kind::LlmIntent)
+                .any(|l| l.contains("dispatching effect") && l.contains(neighbour.as_str())),
+            "{lines:?}"
         );
-        assert_eq!(dispatched(&lines.all()), 0, "{:?}", lines.all());
         let cell = &runner.parts[&p].cells[&AgentId::from("a")];
         assert!(cell.erased && cell.pending_calls.is_empty());
     }
@@ -4648,6 +4700,48 @@ mod tests {
         let part = &runner.parts[&p];
         assert!(part.keys.is_empty());
         assert!(part.quarantined.contains(&AgentId::from("a")));
+        assert_eq!(value(&runner, p), Some(5));
+    }
+
+    #[tokio::test]
+    async fn late_result_of_a_quarantined_agent_is_dead_lettered_key_missing() {
+        let (mut runner, p, log) = quarantined_runner(true).await;
+        let journaled = log.lock().unwrap().journal.len();
+        // Results of calls made before the key was lost: one in plaintext,
+        // one claiming to be sealed with the lost key.
+        let mut plain = command("a", p, 1, format!("\"{MARKER}\"").as_bytes());
+        plain.kind = headers::KIND_TOOL_RESULT.into();
+        plain.call_id = Some("a:2".into());
+        let mut failed = command("a", p, 2, MARKER.as_bytes());
+        failed.kind = headers::KIND_LLM_FAILED.into();
+        failed.call_id = Some("a:3".into());
+        failed.reason = Some(format!("why {MARKER}"));
+        failed.headers.extend([
+            (headers::REASON.into(), format!("why {MARKER}").into_bytes()),
+            (
+                headers::ENC.into(),
+                b"0123456789abcdef:aes-256-gcm:AAAA".to_vec(),
+            ),
+        ]);
+        runner
+            .process("t.commands", vec![plain, failed])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead,
+            [
+                (1, DeadReason::KeyMissing, true),
+                (2, DeadReason::KeyMissing, true)
+            ]
+        );
+        for dead in &log.dead_records {
+            assert_key_missing_dead(dead);
+        }
+        assert_eq!(log.journal.len(), journaled, "journaled for a");
+        assert_eq!(log.keys_put.len(), 1, "a key created: {:?}", log.keys_put);
+        drop(log);
+        assert!(runner.parts[&p].quarantined.contains(&AgentId::from("a")));
         assert_eq!(value(&runner, p), Some(5));
     }
 

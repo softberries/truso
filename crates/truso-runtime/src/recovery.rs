@@ -769,6 +769,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tampered_sealed_record_fails_recovery() {
+        let keys = two_keys();
+        let (_, mut journal) = sealed_journal(&keys);
+        // A record replay reads, naming a key the agent holds, altered.
+        let (_, event) = journal
+            .iter_mut()
+            .find(|(_, e)| e.agent_id == "a" && e.kind() == Kind::Event)
+            .expect("an event of a");
+        event.payload[0] ^= 1;
+        let store = memory_store();
+        let result = fold_tail::<Counter>(
+            None,
+            &keys,
+            journal.into_iter(),
+            &store,
+            HashMap::new(),
+            limits(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RuntimeError::Decrypt { .. })),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
     async fn records_of_an_agent_without_its_key_are_skipped_and_reported_keyless() {
         let keys = two_keys();
         let (live, journal) = sealed_journal(&keys);
