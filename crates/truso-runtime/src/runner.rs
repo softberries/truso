@@ -73,8 +73,12 @@ pub(crate) struct RunnerConfig {
     pub blobs: Option<Arc<dyn BlobStore>>,
     /// The threshold of the blob store.
     pub blob_options: BlobOptions,
-    /// Whether the journal payloads and reasons the agent type writes are
-    /// encrypted with a key per agent.
+    /// Whether the agent type is encrypted: its journal payloads and
+    /// reasons are encrypted with a key per agent, and so are the outcomes
+    /// of its calls (result commands); its dead letters are sealed or
+    /// written without payload; its log lines carry no content; erase is
+    /// accepted for any of its agents. See
+    /// [`crate::AgentOptions::encrypted`].
     pub encrypted: bool,
 }
 
@@ -475,7 +479,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// header names, fetched from the blob store first ([`command_blob`]);
     /// one whose payload cannot be fetched is dead-lettered as
     /// [`DeadReason::BlobMissing`] in the same way. A blob store that stays
-    /// unavailable stops the runner with nothing committed.
+    /// unavailable stops the runner with nothing committed. An erase order's
+    /// payload is discarded, so the blob it may name is not fetched.
     ///
     /// With a blob store, every journal payload over its threshold is
     /// stored there before the transaction begins, and the appended record
@@ -563,7 +568,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             let erasable = cfg.encrypted || quarantined || part.keys.contains_key(&rec.agent_id);
             let mut input = incoming(commands_store, rec, erasable);
-            match command_blob(cfg, rec).await? {
+            // An erase order's payload is discarded: the blob it names is
+            // not fetched.
+            let fetched = if matches!(input.kind, IncomingKind::Erase { .. }) {
+                Fetched::Inline
+            } else {
+                command_blob(cfg, rec).await?
+            };
+            match fetched {
                 Fetched::Inline => {}
                 Fetched::Payload(payload) => input.payload = payload,
                 Fetched::Dead(error) => {
@@ -3629,6 +3641,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn erase_order_with_a_blob_header_fetches_nothing() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs).await;
+        runner.config.encrypted = true;
+        runner
+            .process("t.commands", vec![grow_by(p, 0, 1)])
+            .await
+            .unwrap();
+        // Its payload is discarded, so the blob it names is never read: a
+        // missing one does not dead-letter the order.
+        let missing = truso_blob::BlobRef::of(b"never stored", "application/json");
+        let mut order = erase("a", p, 1);
+        order
+            .headers
+            .push((headers::BLOB.into(), missing.to_header().into_bytes()));
+        runner.process("t.commands", vec![order]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert!(log.dead.is_empty(), "{:?}", log.dead);
+        assert_eq!(log.journal.last().unwrap().kind(), truso_core::Kind::Erased);
+        drop(log);
+        assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
+    }
+
+    #[tokio::test]
     async fn too_large_dead_letter_of_an_encrypted_type_falls_back_to_no_payload() {
         let mut writer = FakeWriter::new([]);
         writer.max_payload = Some(200);
@@ -4905,10 +4943,11 @@ mod tests {
 
     #[tokio::test]
     async fn dead_letter_of_a_quarantined_agents_erase_order_in_a_batch_creates_no_key() {
-        // An erase order passes the quarantine guard; one whose blob
-        // header is unusable is dead-lettered with its payload, in a batch
+        // An erase order passes the quarantine guard; one whose
+        // `truso-enc` header does not open is dead-lettered, in a batch
         // with a healthy command, so it is protected in the batch's
-        // transaction, not by `dead_letter`. Whatever the flag.
+        // transaction, not by `dead_letter`. Whatever the flag. (Its blob
+        // header is never read: an erase order fetches no blob.)
         for encrypted in [true, false] {
             let (mut runner, p, log) = quarantined_runner(encrypted).await;
             let b = agents_in(p, 2).pop().unwrap();
@@ -4916,7 +4955,7 @@ mod tests {
             order.payload = format!("payload {MARKER}").into_bytes();
             order
                 .headers
-                .push((headers::BLOB.to_owned(), b"not a reference".to_vec()));
+                .push((headers::ENC.to_owned(), b"forged".to_vec()));
             runner
                 .process("t.commands", vec![order, add_to(&b, p, 2, 3)])
                 .await
