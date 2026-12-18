@@ -95,23 +95,30 @@ const DEAD_CONFIG: &[(&str, &str)] = &[
 /// Configuration of the keys topic `truso.<name>.keys`, which
 /// [`ensure_topics`] creates it with.
 ///
-/// Compacted, so it keeps the last record of each agent, and tuned so that a
-/// deleted key's bytes leave the log soon after the delete's commit (Apache
-/// Kafka topic configuration reference, 4.4):
+/// Compacted, so it keeps the last record of each agent, and tuned to bound
+/// how long a deleted key's bytes stay in the log after the delete's commit
+/// (Apache Kafka topic configuration reference and design notes on the log
+/// cleaner, 4.4):
 ///
 /// - `segment.ms` 1 h: the active segment, which is never compacted, is
 ///   rolled once it is an hour old. The broker rolls a segment only when a
 ///   record is appended to the partition: the bytes of a key deleted by the
 ///   last key write of a partition stay until another key write reaches
-///   that partition an hour or more later; from then, they are gone at the
-///   cleaner's next pass.
-/// - `max.compaction.lag.ms` 12 h: a record is eligible for compaction no
-///   later than 12 h after it was written, whatever the dirty ratio.
-/// - `min.cleanable.dirty.ratio` 0.01: a partition is cleaned as soon as
-///   1% of it is superseded, so in practice at the next cleaner pass.
+///   that partition an hour or more later.
+/// - `min.cleanable.dirty.ratio` 0.01: a partition is cleaned once its
+///   uncleaned part is 1% of its whole log, which one delete in a large
+///   partition may not reach.
+/// - `max.compaction.lag.ms` 12 h: a rolled record is eligible for
+///   compaction no later than 12 h after it was written, whatever the dirty
+///   ratio.
 /// - `delete.retention.ms` 24 h: how long a delete's tombstone is kept
 ///   after the compaction that removed the key's record; the tombstone
 ///   holds no key bytes.
+///
+/// So a deleted key's bytes are gone at the first cleaner pass after the
+/// segment holding the delete has rolled and either the dirty ratio is
+/// reached or the delete is 12 h old: about max(roll, delete + 12 h) plus
+/// the cleaner's scheduling, which Kafka does not guarantee.
 ///
 /// Only `cleanup.policy` is verified on an existing topic.
 pub const KEYS_CONFIG: &[(&str, &str)] = &[
