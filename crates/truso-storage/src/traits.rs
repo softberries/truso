@@ -46,7 +46,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, OutputMessage, Owner, StorageError,
+    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, OutputMessage, Owner, SnapshotRecord,
+    StorageError,
 };
 
 /// A boxed future that can move between threads.
@@ -149,6 +150,9 @@ pub trait Storage: Send + Sync + 'static {
 
     /// A reader of the committed agent keys, of any agent type.
     fn keys(&self) -> Arc<dyn KeyRead>;
+
+    /// A reader of the committed snapshots and watermarks, of any agent type.
+    fn snapshots(&self) -> Arc<dyn SnapshotRead>;
 }
 
 /// One node's membership among the nodes processing an agent type's
@@ -267,6 +271,40 @@ pub trait PartitionWriter: Send + Sync {
     /// the open unit of work, as [`PartitionWriter::put_key`] stores one.
     /// Deleting a key that does not exist is not an error.
     fn delete_key(&self, agent_id: &str) -> Result<(), StorageError>;
+
+    /// Stores `record` as the snapshot of agent `agent_id` on this writer's
+    /// partition, in the open unit of work, replacing the agent's earlier
+    /// snapshot, also one put in the same unit of work. Visible to
+    /// [`SnapshotRead::load`] once the unit of work commits; gone if it is
+    /// aborted or the writer is fenced. There is no delete: an erased agent's
+    /// snapshot is replaced by [`SnapshotRecord::erased_marker`].
+    ///
+    /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000.
+    ///
+    /// The default fails with [`StorageError::Fatal`]: a backend that has not
+    /// implemented snapshots.
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError> {
+        let _ = (agent_id, record);
+        Err(StorageError::Fatal(
+            "snapshots are not implemented by this backend".into(),
+        ))
+    }
+
+    /// Stores `offset` as the watermark of this writer's partition, in the
+    /// open unit of work: the journal offset from which a replay that starts
+    /// from the snapshots must read. Visible to [`SnapshotRead::load`] once
+    /// the unit of work commits; gone if it is aborted or the writer is
+    /// fenced. Accepts any value, a lower one than the last included; the
+    /// last one put in a unit of work wins.
+    ///
+    /// The default fails with [`StorageError::Fatal`]: a backend that has not
+    /// implemented snapshots.
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+        let _ = offset;
+        Err(StorageError::Fatal(
+            "snapshots are not implemented by this backend".into(),
+        ))
+    }
 
     /// In the open unit of work, removes the payload and headers of every
     /// command record of this writer's partition whose key is `agent_id`,
@@ -475,6 +513,35 @@ pub trait KeyRead: Send + Sync {
     ) -> BoxFuture<'a, Result<AgentKeys, StorageError>>;
 }
 
+/// The committed snapshots and watermark of one partition, as
+/// [`SnapshotRead::load`] returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSnapshots {
+    /// The last committed watermark; `None` if none was ever committed.
+    pub watermark: Option<i64>,
+    /// The latest committed snapshot of each agent, by agent id, in no fixed
+    /// order.
+    pub snapshots: Vec<(String, SnapshotRecord)>,
+}
+
+/// Reads the committed snapshots and watermarks, which
+/// [`PartitionWriter::put_snapshot`] and [`PartitionWriter::put_watermark`]
+/// write.
+pub trait SnapshotRead: Send + Sync {
+    /// The latest committed snapshot of each agent of one partition, and the
+    /// partition's last committed watermark. Writes of a unit of work that is
+    /// still open, was aborted or was fenced are not returned.
+    ///
+    /// Open the partition's writer first ([`CommandSource::open_partition`]),
+    /// as for [`KeyRead::load`], so that no unit of work of an earlier writer
+    /// can still commit.
+    fn load<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+    ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>>;
+}
+
 /// Follows an agent type's committed outputs.
 pub trait OutputSource: Send {
     /// Waits for the next committed output. Outputs of one partition come in
@@ -492,6 +559,13 @@ mod tests {
         let source: Option<Box<dyn CommandSource>> = None;
         let writer: Option<Box<dyn PartitionWriter>> = None;
         let keys: Option<Arc<dyn KeyRead>> = None;
-        assert!(storage.is_none() && source.is_none() && writer.is_none() && keys.is_none());
+        let snapshots: Option<Arc<dyn SnapshotRead>> = None;
+        assert!(
+            storage.is_none()
+                && source.is_none()
+                && writer.is_none()
+                && keys.is_none()
+                && snapshots.is_none()
+        );
     }
 }

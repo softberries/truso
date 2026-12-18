@@ -15,6 +15,7 @@ workspace = true
 conformance = ["dep:tokio"]
 
 [dependencies]
+prost = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "time"], optional = true }

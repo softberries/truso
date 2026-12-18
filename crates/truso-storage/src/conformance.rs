@@ -20,7 +20,8 @@ use truso_crypt::AgentKey;
 
 use crate::{
     AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage,
-    Owner, PartitionWriter, Storage, StorageError, StorageFactory, headers, partition_for,
+    Owner, PartitionSnapshots, PartitionWriter, SNAPSHOT_FORMAT, SnapshotRecord, Storage,
+    StorageError, StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
@@ -131,6 +132,36 @@ macro_rules! key_conformance_tests {
             )
             .await;
         }
+    };
+}
+
+/// Expands to one `#[tokio::test]` per snapshot conformance case, as
+/// [`key_conformance_tests!`](crate::key_conformance_tests) does.
+#[macro_export]
+macro_rules! snapshot_conformance_tests {
+    (@cases $make:expr; $($case:ident),* $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $case() {
+                let (make, name) = $make.await;
+                $crate::conformance::$case(make, name).await;
+            }
+        )*
+    };
+    ($make:expr) => {
+        $crate::snapshot_conformance_tests!(@cases $make;
+            snapshot_put_in_a_committed_unit_is_loaded,
+            latest_snapshot_of_an_agent_wins,
+            watermark_round_trips_and_may_move_backwards,
+            aborted_unit_writes_no_snapshot_and_no_watermark,
+            fenced_writers_snapshot_and_watermark_never_appear,
+            load_of_an_empty_partition_is_empty,
+            snapshots_are_per_partition,
+            snapshot_and_journal_commit_together,
+            hostile_agent_ids_round_trip_and_are_not_the_watermark,
+            snapshot_for_an_agent_id_with_nul_is_refused,
+            large_snapshot_payload_round_trips,
+        );
     };
 }
 
@@ -2271,6 +2302,309 @@ pub async fn key_and_journal_commit_together(make: StorageFactory, name: String)
         keys_of(observer.as_ref(), &name, 0).await.get(AGENT),
         Some(&k)
     );
+}
+
+/// Partitions of the agent types of the snapshot cases.
+const SNAPSHOT_PARTITIONS: i32 = 2;
+
+/// A snapshot record at `next_seq` whose payload is `payload`.
+fn snap(next_seq: u64, payload: &[u8]) -> SnapshotRecord {
+    SnapshotRecord {
+        next_seq,
+        schema_version: 1,
+        format: SNAPSHOT_FORMAT,
+        erased: false,
+        key_id: None,
+        encryption: None,
+        payload: payload.to_vec(),
+        blob: None,
+    }
+}
+
+/// The committed snapshots and watermark of partition `partition` of
+/// `name`, read through `storage`, the snapshots sorted by agent id.
+async fn snapshots_of(storage: &dyn Storage, name: &str, partition: i32) -> PartitionSnapshots {
+    let mut loaded = storage
+        .snapshots()
+        .load(name, partition)
+        .await
+        .expect("load snapshots");
+    loaded.snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+    loaded
+}
+
+/// Commits one unit of work that puts the snapshot `record` of `agent_id`.
+async fn commit_snapshot(w: &dyn PartitionWriter, agent_id: &str, record: &SnapshotRecord) {
+    w.begin().expect("begin");
+    w.put_snapshot(agent_id, record).expect("put_snapshot");
+    w.commit(0).await.expect("commit");
+}
+
+/// A snapshot put in a committed unit of work is loaded, through this
+/// storage instance and through another; nothing else is.
+pub async fn snapshot_put_in_a_committed_unit_is_loaded(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    assert!(
+        snapshots_of(storage.as_ref(), &name, 0)
+            .await
+            .snapshots
+            .is_empty()
+    );
+
+    let r = snap(7, b"state-a");
+    commit_snapshot(w.as_ref(), "a", &r).await;
+    let loaded = snapshots_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(loaded.snapshots, [("a".to_string(), r.clone())]);
+    assert_eq!(loaded.watermark, None);
+    let other = make().await;
+    assert_eq!(
+        snapshots_of(other.as_ref(), &name, 0).await.snapshots,
+        [("a".to_string(), r)]
+    );
+}
+
+/// The later snapshot of an agent replaces the earlier, across two units of
+/// work and within one; other agents' snapshots stay.
+pub async fn latest_snapshot_of_an_agent_wins(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let other = snap(1, b"b");
+    commit_snapshot(w.as_ref(), "b", &other).await;
+    commit_snapshot(w.as_ref(), "a", &snap(2, b"first")).await;
+    commit_snapshot(w.as_ref(), "a", &snap(5, b"second")).await;
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(
+        loaded.snapshots,
+        [
+            ("a".to_string(), snap(5, b"second")),
+            ("b".to_string(), other.clone())
+        ]
+    );
+
+    w.begin().unwrap();
+    w.put_snapshot("a", &snap(8, b"third")).unwrap();
+    w.put_snapshot("a", &snap(9, b"fourth")).unwrap();
+    w.commit(0).await.unwrap();
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(
+        loaded.snapshots,
+        [
+            ("a".to_string(), snap(9, b"fourth")),
+            ("b".to_string(), other)
+        ]
+    );
+}
+
+/// The watermark round-trips, and a lower value than the last is accepted
+/// and loaded; the last put of a unit of work wins.
+pub async fn watermark_round_trips_and_may_move_backwards(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    for (put, want) in [(40, 40), (10, 10)] {
+        w.begin().unwrap();
+        w.put_watermark(put).unwrap();
+        w.commit(0).await.unwrap();
+        let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+        assert_eq!(loaded.watermark, Some(want));
+        assert!(loaded.snapshots.is_empty(), "{loaded:?}");
+    }
+
+    w.begin().unwrap();
+    w.put_watermark(70).unwrap();
+    w.put_watermark(20).unwrap();
+    w.commit(0).await.unwrap();
+    assert_eq!(
+        snapshots_of(make().await.as_ref(), &name, 0)
+            .await
+            .watermark,
+        Some(20)
+    );
+}
+
+/// A snapshot and a watermark put in a unit of work that is aborted are not
+/// loaded; the writer then commits as usual.
+pub async fn aborted_unit_writes_no_snapshot_and_no_watermark(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_snapshot(w.as_ref(), "kept", &snap(1, b"kept")).await;
+    w.begin().unwrap();
+    w.put_snapshot("a", &snap(3, b"x")).unwrap();
+    w.put_snapshot("kept", &snap(9, b"replaced")).unwrap();
+    w.put_watermark(99).unwrap();
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    let loaded = snapshots_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, None);
+    assert_eq!(loaded.snapshots, [("kept".to_string(), snap(1, b"kept"))]);
+
+    commit_snapshot(w.as_ref(), "b", &snap(2, b"b")).await;
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(loaded.snapshots.len(), 2, "{loaded:?}");
+}
+
+/// A snapshot and a watermark put by a writer that is fenced before its
+/// commit never appear, to this storage instance or another; the new
+/// writer's do.
+pub async fn fenced_writers_snapshot_and_watermark_never_appear(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w1 = source.open_partition(0).await.unwrap();
+    commit_snapshot(w1.as_ref(), "kept", &snap(1, b"kept")).await;
+    let before = snapshots_of(storage.as_ref(), &name, 0).await;
+
+    w1.begin().unwrap();
+    w1.put_snapshot("a", &snap(4, b"x")).unwrap();
+    w1.put_snapshot("kept", &snap(8, b"replaced")).unwrap();
+    w1.put_watermark(55).unwrap();
+    sleep(SETTLE).await;
+    let w2 = source.open_partition(0).await.unwrap();
+    let res = w1.commit(0).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+    assert_eq!(snapshots_of(storage.as_ref(), &name, 0).await, before);
+    assert_eq!(snapshots_of(make().await.as_ref(), &name, 0).await, before);
+    let res = w1.put_snapshot("a", &snap(4, b"x"));
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+
+    commit_snapshot(w2.as_ref(), "b", &snap(2, b"b")).await;
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, None);
+    assert_eq!(loaded.snapshots.len(), 2, "{loaded:?}");
+}
+
+/// An empty partition has no watermark and no snapshots.
+pub async fn load_of_an_empty_partition_is_empty(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let _w = source.open_partition(0).await.unwrap();
+    let loaded = snapshots_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, None);
+    assert!(loaded.snapshots.is_empty(), "{loaded:?}");
+}
+
+/// Snapshots and watermarks belong to a partition: those put on one are not
+/// loaded from another, and the same agent id has a snapshot of its own on
+/// each.
+pub async fn snapshots_are_per_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w0 = source.open_partition(0).await.unwrap();
+    let w1 = source.open_partition(1).await.unwrap();
+    w0.begin().unwrap();
+    w0.put_snapshot("a", &snap(1, b"zero")).unwrap();
+    w0.put_watermark(10).unwrap();
+    w0.commit(0).await.unwrap();
+    let loaded = snapshots_of(storage.as_ref(), &name, 1).await;
+    assert_eq!(loaded.watermark, None);
+    assert!(loaded.snapshots.is_empty(), "{loaded:?}");
+
+    w1.begin().unwrap();
+    w1.put_snapshot("a", &snap(2, b"one")).unwrap();
+    w1.put_watermark(20).unwrap();
+    w1.commit(0).await.unwrap();
+    let p0 = snapshots_of(storage.as_ref(), &name, 0).await;
+    let p1 = snapshots_of(storage.as_ref(), &name, 1).await;
+    assert_eq!(p0.watermark, Some(10));
+    assert_eq!(p0.snapshots, [("a".to_string(), snap(1, b"zero"))]);
+    assert_eq!(p1.watermark, Some(20));
+    assert_eq!(p1.snapshots, [("a".to_string(), snap(2, b"one"))]);
+}
+
+/// A snapshot, a watermark and a journal record put in one unit of work are
+/// invisible until its commit, and visible together once it returns.
+pub async fn snapshot_and_journal_commit_together(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let observer = make().await;
+    let reader = observer.reader();
+    let r = snap(1, b"state");
+
+    w.begin().unwrap();
+    w.put_snapshot(AGENT, &r).unwrap();
+    w.put_watermark(0).unwrap();
+    w.append_journal(&env(1)).unwrap();
+    sleep(SETTLE).await;
+    assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
+    let loaded = snapshots_of(observer.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, None);
+    assert!(loaded.snapshots.is_empty(), "{loaded:?}");
+
+    w.commit(0).await.unwrap();
+    assert_eq!(
+        seqs(&reader.read_partition(&name, 0, 0).await.unwrap()),
+        [1]
+    );
+    let loaded = snapshots_of(observer.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, Some(0));
+    assert_eq!(loaded.snapshots, [(AGENT.to_string(), r)]);
+}
+
+/// Agent ids holding quotes, SQL, a newline and non-ASCII characters, the
+/// empty id and the id `truso-watermark` round-trip byte-equal and none is
+/// mistaken for the watermark, which is written too.
+pub async fn hostile_agent_ids_round_trip_and_are_not_the_watermark(
+    make: StorageFactory,
+    name: String,
+) {
+    const HOSTILE: &str = "it's \"q\"; DROP TABLE t; -- 100% \\ \n zażółć 日本 _%";
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let ids = [HOSTILE, "", "truso-watermark"];
+    w.begin().unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        w.put_snapshot(id, &snap(i as u64 + 1, id.as_bytes()))
+            .unwrap();
+    }
+    w.put_watermark(33).unwrap();
+    w.commit(0).await.unwrap();
+
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, Some(33));
+    let mut want: Vec<(String, SnapshotRecord)> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.to_string(), snap(i as u64 + 1, id.as_bytes())))
+        .collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(loaded.snapshots, want);
+}
+
+/// An agent id holding U+0000 is refused with [`StorageError::Config`], and
+/// nothing is stored.
+pub async fn snapshot_for_an_agent_id_with_nul_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    let res = w.put_snapshot("a\0b", &snap(1, b"x"));
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let res = w.put_snapshot("\0truso-watermark", &snap(1, b"x"));
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    w.commit(0).await.unwrap();
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, None);
+    assert!(loaded.snapshots.is_empty(), "{loaded:?}");
+}
+
+/// A snapshot with a payload of 1 MiB round-trips byte-equal.
+pub async fn large_snapshot_payload_round_trips(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let r = snap(3, &payload);
+    commit_snapshot(w.as_ref(), "big", &r).await;
+    let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
+    assert_eq!(loaded.snapshots, [("big".to_string(), r)]);
 }
 
 /// Lowercase hex of `bytes`.

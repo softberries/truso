@@ -67,8 +67,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter,
-    Storage, StorageError, check_agent_type,
+    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionSnapshots,
+    PartitionWriter, SnapshotRead, Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
@@ -188,6 +188,27 @@ impl Storage for KafkaStorage {
 
     fn keys(&self) -> Arc<dyn KeyRead> {
         Arc::new(KafkaKeys::new(self.cfg.clone()))
+    }
+
+    fn snapshots(&self) -> Arc<dyn SnapshotRead> {
+        Arc::new(NoSnapshots)
+    }
+}
+
+/// Placeholder reader until this backend implements snapshots.
+struct NoSnapshots;
+
+impl SnapshotRead for NoSnapshots {
+    fn load<'a>(
+        &'a self,
+        _agent_type: &'a str,
+        _partition: i32,
+    ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Fatal(
+                "snapshots are not implemented by this backend".into(),
+            ))
+        })
     }
 }
 

@@ -50,10 +50,17 @@ pub enum Aad<'a> {
         /// The source offset.
         offset: i64,
     },
+    /// An agent's snapshot.
+    Snapshot {
+        /// The agent the snapshot belongs to.
+        agent_id: &'a str,
+        /// The sequence number the snapshot's agent is at: the next event's.
+        next_seq: u64,
+    },
 }
 
 impl Aad<'_> {
-    /// The bytes authenticated with the data: one tag byte (1 to 5 in the order
+    /// The bytes authenticated with the data: one tag byte (1 to 6 in the order
     /// of the variants), then each field. Strings are a big-endian `u32` length
     /// followed by the bytes; integers are big-endian.
     pub fn bytes(&self) -> Vec<u8> {
@@ -98,6 +105,11 @@ impl Aad<'_> {
                 put_str(&mut out, agent_id);
                 out.extend_from_slice(&partition.to_be_bytes());
                 out.extend_from_slice(&offset.to_be_bytes());
+            }
+            Aad::Snapshot { agent_id, next_seq } => {
+                out.push(6);
+                put_str(&mut out, agent_id);
+                out.extend_from_slice(&next_seq.to_be_bytes());
             }
         }
         out
@@ -348,10 +360,60 @@ mod tests {
                 partition: 0,
                 offset: 0,
             },
+            Aad::Snapshot {
+                agent_id: "a",
+                next_seq: 0,
+            },
         ]
         .iter()
         .map(|a| a.bytes()[0])
         .collect();
-        assert_eq!(tags, [1, 2, 3, 4, 5]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn snapshot_aad_differs_by_agent_and_seq() {
+        let base = Aad::Snapshot {
+            agent_id: "a",
+            next_seq: 3,
+        };
+        let other_agent = Aad::Snapshot {
+            agent_id: "b",
+            next_seq: 3,
+        };
+        let other_seq = Aad::Snapshot {
+            agent_id: "a",
+            next_seq: 4,
+        };
+        assert_ne!(base.bytes(), other_agent.bytes());
+        assert_ne!(base.bytes(), other_seq.bytes());
+        let k = AgentKey::generate().unwrap();
+        let s = seal(&k, &base, b"state").unwrap();
+        assert_eq!(open(&k, &base, &s.nonce, &s.ciphertext).unwrap(), b"state");
+        for wrong in [other_agent, other_seq] {
+            assert!(matches!(
+                open(&k, &wrong, &s.nonce, &s.ciphertext),
+                Err(CryptError::Open)
+            ));
+        }
+    }
+
+    #[test]
+    fn sealed_snapshot_does_not_open_as_a_journal_record() {
+        let k = AgentKey::generate().unwrap();
+        let snap = Aad::Snapshot {
+            agent_id: "a",
+            next_seq: 3,
+        };
+        let s = seal(&k, &snap, b"state").unwrap();
+        let as_journal = Aad::Journal {
+            agent_id: "a",
+            seq: 3,
+            kind: 0,
+        };
+        assert!(matches!(
+            open(&k, &as_journal, &s.nonce, &s.ciphertext),
+            Err(CryptError::Open)
+        ));
     }
 }

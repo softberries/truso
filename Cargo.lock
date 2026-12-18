@@ -4518,6 +4518,7 @@ dependencies = [
 name = "truso-storage"
 version = "0.0.0"
 dependencies = [
+ "prost",
  "serde",
  "thiserror",
  "tokio",

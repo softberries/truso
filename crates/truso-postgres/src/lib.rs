@@ -74,8 +74,8 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap, Storage,
-    StorageError, check_agent_type,
+    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
+    PartitionSnapshots, SnapshotRead, Storage, StorageError, check_agent_type,
 };
 
 pub use config::PostgresConfig;
@@ -359,6 +359,10 @@ impl Storage for PostgresStorage {
         })
     }
 
+    fn snapshots(&self) -> Arc<dyn SnapshotRead> {
+        Arc::new(NoSnapshots)
+    }
+
     fn outputs<'a>(
         &'a self,
         agent_type: &'a str,
@@ -374,6 +378,23 @@ impl Storage for PostgresStorage {
     /// [`PostgresConfig::max_record_bytes`].
     fn max_record_bytes(&self) -> usize {
         self.db.max_record_bytes
+    }
+}
+
+/// Placeholder reader until this backend implements snapshots.
+struct NoSnapshots;
+
+impl SnapshotRead for NoSnapshots {
+    fn load<'a>(
+        &'a self,
+        _agent_type: &'a str,
+        _partition: i32,
+    ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Fatal(
+                "snapshots are not implemented by this backend".into(),
+            ))
+        })
     }
 }
 

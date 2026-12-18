@@ -12,6 +12,7 @@ pub mod headers;
 mod names;
 mod partitioner;
 mod records;
+mod snapshot;
 mod traits;
 
 pub use error::StorageError;
@@ -31,9 +32,10 @@ pub use partitioner::partition_for;
 pub use records::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
 };
+pub use snapshot::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
 pub use traits::{
     AgentKeys, BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
-    Owners, PartitionWriter, Storage, StorageFactory,
+    Owners, PartitionSnapshots, PartitionWriter, SnapshotRead, Storage, StorageFactory,
 };
 
 #[cfg(test)]
