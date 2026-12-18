@@ -99,14 +99,24 @@ impl AgentOptions {
         self
     }
 
-    /// Sets whether the agent type's journal is encrypted; off by default.
-    /// When on, the payload and reason of every journal record are
-    /// encrypted (AES-256-GCM) with a key of the record's agent, created
-    /// with the agent's first record and stored with the partition's
-    /// transactions; blobs then hold ciphertext too. Readers go by each
-    /// record, not this flag: turning it on encrypts new records only, and
-    /// turning it off writes plaintext again while the records already
-    /// encrypted stay readable with their keys.
+    /// Sets whether the agent type is encrypted; off by default. When on:
+    ///
+    /// - the payload and reason of every journal record are encrypted
+    ///   (AES-256-GCM) with a key of the record's agent, created with the
+    ///   agent's first record or dead letter and stored with the
+    ///   partition's transactions; blobs then hold ciphertext too;
+    /// - the outcomes of the agent's LLM and tool calls are sent back as
+    ///   result commands sealed with its key;
+    /// - its dead letters are sealed with the agent's key, or written
+    ///   without payload and reason where no key may be used (a misplaced
+    ///   command, whose partition's command rows are then blanked too);
+    /// - its log lines show ids, kinds and sizes, never content;
+    /// - an erase order is accepted for any of its agents (with the flag
+    ///   off, only for an agent that has a key).
+    ///
+    /// Readers go by each record, not this flag: turning it on encrypts new
+    /// records only, and turning it off writes plaintext again while the
+    /// records already encrypted stay readable with their keys.
     pub fn encrypted(mut self, on: bool) -> Self {
         self.encrypted = on;
         self
