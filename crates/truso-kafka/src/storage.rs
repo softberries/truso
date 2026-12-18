@@ -67,8 +67,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionSnapshots,
-    PartitionWriter, SnapshotRead, Storage, StorageError, check_agent_type,
+    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter,
+    SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
@@ -78,6 +78,7 @@ use crate::keys::KafkaKeys;
 use crate::outputs::OutputTail;
 use crate::producer::CommandProducer;
 use crate::reader::JournalReader;
+use crate::snapshots::KafkaSnapshots;
 use crate::topics::{ensure_cluster_topic, ensure_topics, partition_count};
 use crate::writer::TxnWriter;
 
@@ -191,24 +192,7 @@ impl Storage for KafkaStorage {
     }
 
     fn snapshots(&self) -> Arc<dyn SnapshotRead> {
-        Arc::new(NoSnapshots)
-    }
-}
-
-/// Placeholder reader until this backend implements snapshots.
-struct NoSnapshots;
-
-impl SnapshotRead for NoSnapshots {
-    fn load<'a>(
-        &'a self,
-        _agent_type: &'a str,
-        _partition: i32,
-    ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>> {
-        Box::pin(async {
-            Err(StorageError::Fatal(
-                "snapshots are not implemented by this backend".into(),
-            ))
-        })
+        Arc::new(KafkaSnapshots::new(self.cfg.clone()))
     }
 }
 
@@ -276,6 +260,14 @@ impl PartitionWriter for KafkaPartitionWriter {
 
     fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
         self.writer.delete_key(agent_id)
+    }
+
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError> {
+        self.writer.put_snapshot(agent_id, record)
+    }
+
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+        self.writer.put_watermark(offset)
     }
 
     /// Does nothing and returns `Ok`: Kafka cannot rewrite a record. The

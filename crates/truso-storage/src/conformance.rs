@@ -2595,12 +2595,15 @@ pub async fn snapshot_for_an_agent_id_with_nul_is_refused(make: StorageFactory, 
     assert!(loaded.snapshots.is_empty(), "{loaded:?}");
 }
 
-/// A snapshot with a payload of 1 MiB round-trips byte-equal.
+/// A snapshot with a payload of 1 MiB, or of 8 KiB under
+/// [`Storage::max_record_bytes`] if that is smaller (the room for the key
+/// and the record's own fields), round-trips byte-equal.
 pub async fn large_snapshot_payload_round_trips(make: StorageFactory, name: String) {
     let storage = make().await;
+    let len = (1024 * 1024).min(storage.max_record_bytes().saturating_sub(8192));
     let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
     let w = source.open_partition(0).await.unwrap();
-    let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     let r = snap(3, &payload);
     commit_snapshot(w.as_ref(), "big", &r).await;
     let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;

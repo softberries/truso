@@ -24,7 +24,8 @@ pub struct TopicSet {
     pub commands: String,
     /// `truso.<name>.journal`: the source of truth, kept forever.
     pub journal: String,
-    /// `truso.<name>.snapshots`: compacted state snapshots.
+    /// `truso.<name>.snapshots`: compacted state snapshots and the partition
+    /// watermark, created with [`KEYS_CONFIG`].
     pub snapshots: String,
     /// `truso.<name>.outputs`: committed outputs.
     pub outputs: String,
@@ -56,7 +57,7 @@ impl TopicSet {
         vec![
             (&self.commands, COMMANDS_CONFIG),
             (&self.journal, JOURNAL_CONFIG),
-            (&self.snapshots, COMPACTED_CONFIG),
+            (&self.snapshots, KEYS_CONFIG),
             (&self.outputs, OUTPUTS_CONFIG),
             (&self.timers, COMPACTED_CONFIG),
             (&self.dead, DEAD_CONFIG),
@@ -82,7 +83,7 @@ const JOURNAL_CONFIG: &[(&str, &str)] = &[
     ("retention.ms", "-1"),
     ("retention.bytes", "-1"),
 ];
-/// Configuration of the snapshots and timers topics.
+/// Configuration of the timers topic.
 const COMPACTED_CONFIG: &[(&str, &str)] = &[("cleanup.policy", "compact")];
 /// Configuration of the outputs topic.
 const OUTPUTS_CONFIG: &[(&str, &str)] = &[("cleanup.policy", "delete")];
@@ -92,8 +93,8 @@ const DEAD_CONFIG: &[(&str, &str)] = &[
     ("retention.ms", "-1"),
     ("retention.bytes", "-1"),
 ];
-/// Configuration of the keys topic `truso.<name>.keys`, which
-/// [`ensure_topics`] creates it with.
+/// Configuration of the keys topic `truso.<name>.keys` and of the snapshots
+/// topic `truso.<name>.snapshots`, which [`ensure_topics`] creates them with.
 ///
 /// Compacted, so it keeps the last record of each agent, and tuned to bound
 /// how long a deleted key's bytes stay in the log after the delete's commit

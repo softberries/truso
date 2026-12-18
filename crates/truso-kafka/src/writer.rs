@@ -14,13 +14,14 @@ use truso_storage::headers::{
     CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
     DEAD_TRUNCATED as HEADER_DEAD_TRUNCATED, SEQ as HEADER_SEQ,
 };
-use truso_storage::{CommitInfo, DeadRecord, StorageError};
+use truso_storage::{CommitInfo, DeadRecord, SnapshotRecord, StorageError, check_agent_id};
 
 use crate::config::KafkaConfig;
 use crate::consumer::CommandConsumer;
 use crate::dead::dead_source;
 use crate::error::{blocking, kafka};
 use crate::keys::key_record;
+use crate::snapshots::{WATERMARK_KEY, watermark_value};
 use crate::topics::TopicSet;
 
 /// Timeout of `init_transactions`, `send_offsets_to_transaction`, commit and abort.
@@ -235,6 +236,43 @@ impl TxnWriter {
             .partition(self.partition)
             .key(agent_id)
             .payload(&value);
+        let delivery = self
+            .producer
+            .send_result(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
+    }
+
+    /// Adds `record` as the snapshot of `agent_id` to the open transaction,
+    /// on this writer's partition of `truso.<name>.snapshots` (record layout
+    /// in [`crate::KafkaSnapshots`]). A later record of the agent replaces it.
+    ///
+    /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000.
+    pub fn put_snapshot(
+        &self,
+        agent_id: &str,
+        record: &SnapshotRecord,
+    ) -> Result<(), StorageError> {
+        check_agent_id(agent_id)?;
+        self.send_snapshot_record(agent_id.as_bytes(), &record.encode())
+    }
+
+    /// Adds `offset` as the watermark of this writer's partition to the open
+    /// transaction, on its partition of `truso.<name>.snapshots`. A later
+    /// watermark replaces it, whatever its value.
+    pub fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+        self.send_snapshot_record(WATERMARK_KEY, &watermark_value(offset))
+    }
+
+    fn send_snapshot_record(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
+        let record = FutureRecord::to(&self.topics.snapshots)
+            .partition(self.partition)
+            .key(key)
+            .payload(value);
         let delivery = self
             .producer
             .send_result(record)
