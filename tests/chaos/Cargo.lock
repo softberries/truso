@@ -3952,6 +3952,7 @@ dependencies = [
  "truso-effects",
  "truso-kafka",
  "truso-runtime",
+ "truso-state",
  "truso-storage",
  "truso-testkit",
 ]

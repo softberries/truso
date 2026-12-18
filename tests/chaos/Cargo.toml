@@ -34,6 +34,8 @@ rocksdb = ["truso-runtime/rocksdb"]
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 truso-testkit = { path = "../../crates/truso-testkit" }
+# Reads a node's local state store through its own API (erase.rs).
+truso-state = { version = "0.0.0", path = "../../crates/truso-state", default-features = false }
 
 [dependencies]
 anyhow = "1.0.105"

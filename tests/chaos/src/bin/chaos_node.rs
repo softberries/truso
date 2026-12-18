@@ -59,6 +59,10 @@
 //! from the journal reads it back (from the blob store, when it is over the
 //! threshold) and recomputes the digest from it.
 //!
+//! `TRUSO_ENCRYPTED=true` (or `--encrypted`) registers the digest agent
+//! type encrypted: its journal, results and dead letters are sealed under
+//! per-agent keys, and it accepts erase commands.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -152,6 +156,9 @@ struct Args {
     /// Agent type name of the digest agent; not registered if unset.
     #[arg(long, env = "TRUSO_DIGEST_AGENT_NAME")]
     digest_agent_name: Option<String>,
+    /// Registers the digest agent type encrypted, under per-agent keys.
+    #[arg(long, env = "TRUSO_ENCRYPTED")]
+    encrypted: bool,
 }
 
 #[tokio::main]
@@ -225,7 +232,8 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)
-                .tools([DIGEST_TOOL]),
+                .tools([DIGEST_TOOL])
+                .encrypted(args.encrypted),
         );
     }
     if let Some(store) = args.store {
