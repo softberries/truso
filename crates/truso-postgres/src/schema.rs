@@ -325,7 +325,7 @@ const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
 /// agent ids whose key to delete; the two lists name no agent twice, and
 /// none in both. `$27` the keys (agent ids as bytes) whose commands of the
 /// partition to blank: payload and headers emptied, row, offset, key and
-/// timestamp kept.
+/// timestamp kept; a row already blank is not rewritten.
 ///
 /// `p` updates the writer row only if its epoch is still `$3`; it holds the
 /// row lock until the statement commits, so offsets are taken in commit
@@ -378,6 +378,8 @@ WITH p AS (
        SET payload = ''::bytea, header_names = '{}', header_values = '{}'
       FROM p
      WHERE c.agent_type = $1 AND c.partition = $2 AND c.key = ANY($27::bytea[])
+       AND (c.payload <> ''::bytea OR cardinality(c.header_names) > 0
+            OR cardinality(c.header_values) > 0)
 )
 SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('{outputs}', $1) END FROM p
 "#;

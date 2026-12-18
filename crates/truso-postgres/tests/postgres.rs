@@ -1148,6 +1148,65 @@ async fn stale_writer_cannot_block_a_new_owner() {
     );
 }
 
+/// The transaction id that last wrote each command row of `name`, by offset.
+async fn command_row_versions(db: &PgPool, name: &str) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        r#"SELECT "offset", xmin::text FROM truso.commands WHERE agent_type = $1 ORDER BY "offset""#,
+    )
+    .bind(name)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// An erase of an agent's commands rewrites only rows not yet blank: a
+/// client that keeps sending to an erased agent costs one row per command,
+/// not every row of the agent again.
+#[tokio::test]
+async fn erase_commands_leaves_blank_rows_untouched() {
+    let s = storage().await;
+    let name = pg().await.unique_name("reblank");
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let sink = s.command_sink(&name).unwrap();
+    for _ in 0..2 {
+        sink.send_to_partition(0, "a", b"x", &[("h", "v")])
+            .await
+            .unwrap();
+    }
+    let w = s
+        .commands(&name)
+        .await
+        .unwrap()
+        .open_partition(0)
+        .await
+        .unwrap();
+    let erase = |next: i64| {
+        let w = &w;
+        async move {
+            w.begin().unwrap();
+            w.erase_commands("a").unwrap();
+            w.commit(next).await.unwrap();
+        }
+    };
+    erase(2).await;
+    let blanked = command_row_versions(&db, &name).await;
+    assert_eq!(blanked.len(), 2);
+    // A command after the erase, then the erase again (as a dead letter
+    // `erased` does): only the new row is rewritten.
+    sink.send_to_partition(0, "a", b"y", &[("h", "v")])
+        .await
+        .unwrap();
+    erase(3).await;
+    let after = command_row_versions(&db, &name).await;
+    assert_eq!(after[..2], blanked[..], "blank rows rewritten");
+    let rows = s.reader().read_commands(&name, 0).await.unwrap();
+    for row in rows {
+        let row = row.unwrap();
+        assert!(row.payload.is_empty() && row.headers.is_empty(), "{row:?}");
+    }
+}
+
 /// The commit of a fenced writer changes no row: no record is inserted and
 /// the writer row's counters, position and epoch stay as they were.
 #[tokio::test]

@@ -275,6 +275,9 @@ impl PartitionWriter for PgPartitionWriter {
     /// empty arrays, offset, key and timestamp kept. A blanked row is read
     /// and delivered as a command with an empty payload and no headers.
     /// Rows stored after the commit's statement started are not blanked.
+    /// Unlike [`PartitionWriter::put_key`], `agent_id` is not checked for
+    /// U+0000: it is compared with the rows' `bytea` keys, which hold any
+    /// byte, so it cannot make the statement fail.
     fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
         self.check_fenced()?;
         self.unit().erase.insert(agent_id.to_owned());
