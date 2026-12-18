@@ -6,7 +6,9 @@
 //!   whose payload is in the blob store prints `blob=<hash>:<size>` in place
 //!   of it; with `--blob-dir <path>` the payload is read from the local blob
 //!   store in that directory and printed instead.
-//! - `truso dead <type>` prints the records the node dead-lettered.
+//! - `truso dead <type>` prints the records the node dead-lettered: their
+//!   position, reason, key and payload size; the payload itself only of a
+//!   sealed dead letter it can open, as `decrypted="<text>"` (plaintext).
 //! - `truso erase <type> <agent-id>` sends an agent the command that erases
 //!   it; it does not wait for the erase.
 //!
