@@ -489,6 +489,7 @@ impl Scenario {
             assert!(!holds_plaintext(&bytes), "plaintext in {}", file.display());
             blobs += 1;
         }
+        let mut logs = 0;
         for file in files_under(self.cluster.log_dir()) {
             let is_log = file
                 .file_name()
@@ -497,8 +498,15 @@ impl Scenario {
             if is_log {
                 let log = std::fs::read(&file).expect("read a node log");
                 assert!(!holds_plaintext(&log), "plaintext in {}", file.display());
+                logs += 1;
             }
         }
+        // Without a log read, the check above proves nothing.
+        assert!(
+            logs > 0,
+            "no node log under {}",
+            self.cluster.log_dir().display()
+        );
         (journal.len(), blobs)
     }
 

@@ -692,10 +692,11 @@ async fn erase_is_all_or_nothing_under_repeated_kills() {
 /// stopped (held at `after_send_before_commit`, then SIGSTOP) inside the
 /// transaction of the agent's first command, which puts the agent's new
 /// key. Node B takes the partition over and processes the same command,
-/// with a key of its own. When A resumes, its commit is fenced: the agent
-/// has exactly B's key (the key id on every one of its records), every
-/// record opens with it, A left no record and no key, and the checker
-/// finds the history clean.
+/// with a key of its own. When A resumes, its commit is fenced: the stored
+/// key of the agent is the one every record of it names and opens with (so
+/// A's key did not replace B's), no other agent has a key, the agent's
+/// records have no gap or duplicate, and the checker finds the history
+/// clean. Whether A's key bytes were ever written anywhere is not checked.
 #[tokio::test(flavor = "multi_thread")]
 async fn zombie_owner_cannot_write_or_replace_a_key() {
     let _one = ONE_AT_A_TIME.lock().await;
