@@ -4,7 +4,7 @@ use crate::agent::{
     Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, ToolOutcome,
     ToolRequest, ToolResult,
 };
-use crate::codec::{Codec, CodecError, JsonCodec};
+use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
 use crate::ctx::Ctx;
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
@@ -270,6 +270,8 @@ pub enum ReplayError {
     #[error("unsupported journal record: {0}")]
     Unsupported(String),
     /// An event, LLM request or tool request payload could not be decoded.
+    /// The text gives the fault's category and position, never payload
+    /// content ([`crate::codec::json_decode_fault`]).
     #[error("journal payload decode failed: {0}")]
     Decode(#[from] CodecError),
 }
@@ -964,7 +966,9 @@ fn check_next<A: Agent>(cell: &AgentCell<A>, env: &Envelope) -> Result<(), Repla
     Ok(())
 }
 
-/// Decodes the JSON payload of a `what` record.
+/// Decodes the JSON payload of a `what` record. A payload that does not
+/// decode fails with a text naming no byte of it ([`json_decode_fault`]):
+/// the record may have been decrypted for the fold.
 fn decode_json<T: serde::de::DeserializeOwned>(
     env: &Envelope,
     what: &str,
@@ -975,7 +979,8 @@ fn decode_json<T: serde::de::DeserializeOwned>(
             env.payload_codec
         )));
     }
-    Ok(JsonCodec::decode(&env.payload)?)
+    serde_json::from_slice(&env.payload)
+        .map_err(|e| CodecError::Decode(json_decode_fault(&e, env.payload.len())).into())
 }
 
 /// The call id of a record of an LLM or tool call.
@@ -1521,6 +1526,27 @@ mod tests {
             Err(ReplayError::Decode(_))
         ));
         assert_eq!((cell.state.total, cell.next_seq), (0, 1));
+    }
+
+    #[test]
+    fn decode_error_holds_no_payload_content() {
+        // serde quotes the value it could not take; a record of an encrypted
+        // type is decrypted before it is folded.
+        const MARKER: &str = "MARKER-5c1e";
+        let payloads = [
+            format!(r#"{{"Added":"{MARKER}"}}"#),
+            format!(r#""{MARKER}""#),
+            format!(r#"{{"{MARKER}":1}}"#),
+        ];
+        for payload in payloads {
+            let mut cell = AgentCell::<Tally>::default();
+            let rec = record(1, Kind::Event, "json", payload.as_bytes());
+            let err = apply_journal(&mut cell, &rec).unwrap_err();
+            assert!(matches!(err, ReplayError::Decode(_)));
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(MARKER), "payload content in the error");
+            assert!(shown.contains(&format!("{} bytes", payload.len())));
+        }
     }
 
     fn llm_failed(call_id: &str, reason: &str) -> Incoming {

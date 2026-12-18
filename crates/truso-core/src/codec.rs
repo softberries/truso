@@ -40,6 +40,24 @@ impl Codec for JsonCodec {
     }
 }
 
+/// What JSON decode error `e` of a payload of `len` bytes says without any
+/// of the payload's content: the error's category and position, and the
+/// length. serde_json's own text quotes values it could not take, which
+/// for a payload of an encrypted agent type is plaintext.
+pub fn json_decode_fault(e: &serde_json::Error, len: usize) -> String {
+    let category = match e.classify() {
+        serde_json::error::Category::Io => "i/o",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "end of input",
+    };
+    format!(
+        "{category} error at line {} column {} of {len} bytes",
+        e.line(),
+        e.column()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -435,7 +435,9 @@ impl PartitionStore {
             let decoded = std::str::from_utf8(&key[CELL_PREFIX.len()..])
                 .map_err(|e| e.to_string())
                 .and_then(|id| {
-                    let cell = decode_cell::<A>(&value).map_err(|e| e.to_string())?;
+                    // serde's own text would quote the cell's plaintext.
+                    let cell = decode_cell::<A>(&value)
+                        .map_err(|e| truso_core::codec::json_decode_fault(&e, value.len()))?;
                     Ok((AgentId::from(id), cell))
                 });
             match decoded {
@@ -1098,6 +1100,54 @@ mod tests {
             .unwrap();
         assert_eq!(restored.cells, cells);
         assert_eq!(restored.key_ids, key_ids);
+    }
+
+    /// Text a record or cell holds that its decode error must not show.
+    const MARKER: &str = "MARKER-2b9d";
+
+    #[test]
+    fn replay_error_of_a_record_that_does_not_decode_holds_no_content() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), false);
+        // As a decrypted record of a type whose `Event` changed: valid JSON
+        // that serde reports by quoting its value.
+        let records: Vec<(i64, Envelope)> = sim
+            .journal
+            .iter()
+            .cloned()
+            .map(|(o, mut env)| {
+                env.payload = format!(r#""{MARKER}""#).into_bytes();
+                (o, env)
+            })
+            .collect();
+        let err = sim
+            .store
+            .catch_up(
+                &mut HashMap::<AgentId, AgentCell<Counter>>::new(),
+                &records,
+                &HashSet::new(),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::Replay { .. }));
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(MARKER), "record content in the error");
+    }
+
+    #[test]
+    fn wipe_reason_of_a_cell_that_does_not_decode_holds_no_content() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), true);
+        sim.disk
+            .put(&cell_key("a"), format!(r#""{MARKER}""#).as_bytes());
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let reason = restored.wiped.expect("the store wiped");
+        assert!(reason.contains("does not decode"), "{reason}");
+        assert!(!reason.contains(MARKER), "cell content in the wipe reason");
     }
 
     #[test]
