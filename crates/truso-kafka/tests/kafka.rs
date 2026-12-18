@@ -995,7 +995,7 @@ impl std::io::Write for Captured {
     }
 }
 
-/// Writing and committing a key, with the client's debug logging on and
+/// Writing, committing and loading a key, with the client's debug logging on and
 /// every event down to DEBUG captured, logs neither the key bytes (as hex
 /// or as a byte list) nor the record value.
 ///
@@ -1024,6 +1024,9 @@ async fn key_record_value_is_not_logged_at_debug() {
     w.commit(0, &group).await.unwrap();
     drop(w);
     drop(group);
+    // The read path too: the keys consumer gets the same debug overrides.
+    let keys = KafkaKeys::new(cfg.clone()).load(&name, 0).await.unwrap();
+    assert!(keys.get("logged") == Some(&key), "the key did not load");
 
     let text = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
     assert!(
