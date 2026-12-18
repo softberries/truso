@@ -1,8 +1,9 @@
 //! Several nodes sharing an agent type, in one process, on the storage of
 //! `TRUSO_TEST_STORAGE`: partitions spread and move as nodes join and leave, and a
 //! node that loses a partition cancels the partition's running LLM calls, the
-//! cluster topic maps each partition to its node, and a node opens the
-//! partitions of one assignment at once.
+//! cluster topic maps each partition to its node, a node opens the
+//! partitions of one assignment at once, and an encrypted type keeps one key
+//! per agent across a rebalance.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -23,7 +24,7 @@ use truso_core::{Agent, Kind, LlmOutput, LlmRequest};
 use truso_effects::{FakeLlm, LlmError, LlmProvider};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{MemoryStore, StateError, StateStore};
-use truso_storage::{Storage, headers};
+use truso_storage::{Storage, headers, partition_for};
 use truso_testkit::{AgentHarness, CommandClient, JournalChecker, StorageFixture};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
@@ -610,4 +611,129 @@ async fn assigned_partitions_open_concurrently() {
         "store opens in flight at once: {peak} of {PARTITIONS}"
     );
     stopped(Running { stop, handle }.request_stop()).await;
+}
+
+/// Partition count of the encrypted type in the rebalance test.
+const ENC_PARTITIONS: i32 = 4;
+/// Counter agents in the rebalance test.
+const ENC_AGENTS: usize = 40;
+/// Commands sent in each phase of the rebalance test.
+const ENC_PHASE: usize = 80;
+
+/// Starts node `node_id` running the counter as encrypted agent type `name`
+/// with [`ENC_PARTITIONS`] partitions.
+fn start_encrypted(storage: Arc<dyn Storage>, name: &str, node_id: &str) -> Running {
+    let node = Node::builder()
+        .storage(storage)
+        .node_id(node_id)
+        .register::<Counter>(AgentOptions::new(ENC_PARTITIONS).name(name).encrypted(true))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+/// Sends commands `from..from + ENC_PHASE`: command `n` adds `n % 7 + 1` to
+/// agent `n % ENC_AGENTS`, and is applied to that agent's reference harness too.
+async fn send_encrypted_phase(
+    client: &CommandClient,
+    reference: &mut BTreeMap<String, AgentHarness<Counter>>,
+    from: usize,
+) {
+    for n in from..from + ENC_PHASE {
+        let agent = format!("acct-{}", n % ENC_AGENTS);
+        let cmd = Cmd::Add {
+            amount: (n % 7) as i64 + 1,
+        };
+        client.send_json(&agent, &cmd).await;
+        reference
+            .entry(agent.clone())
+            .or_insert_with(|| AgentHarness::new(&agent))
+            .send(cmd);
+    }
+}
+
+/// Partitions of an encrypted type move when a node stops mid-traffic: the
+/// node taking a partition over loads its keys and creates none for an
+/// agent that has one, so every agent keeps exactly one key and every
+/// record of it decrypts with that key.
+#[tokio::test]
+async fn encrypted_type_survives_a_rebalance() {
+    let recoveries = Recoveries::global();
+    let f = fixture().await;
+    let storage = f.storage_with_liveness_timeout(LIVENESS_TIMEOUT);
+    let name = f.unique_name("cluster-enc");
+    storage.ensure(&name, ENC_PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    let mut reference = BTreeMap::new();
+
+    let node1 = start_encrypted(node_storage(), &name, "node-1");
+    let node2 = start_encrypted(node_storage(), &name, "node-2");
+    wait_until("both nodes own partitions", || {
+        !recoveries.of(&name, "node-1").is_empty() && !recoveries.of(&name, "node-2").is_empty()
+    })
+    .await;
+    send_encrypted_phase(&client, &mut reference, 0).await;
+    assert_outputs(&client, ENC_PHASE).await;
+
+    // Node 1 stops while commands arrive: node 2 takes its partitions over.
+    let node1 = node1.request_stop();
+    send_encrypted_phase(&client, &mut reference, ENC_PHASE).await;
+    stopped(node1).await;
+    assert_outputs(&client, 2 * ENC_PHASE).await;
+    wait_until("node 2 has taken over every partition", || {
+        recoveries.of(&name, "node-2").len() == ENC_PARTITIONS as usize
+    })
+    .await;
+    stopped(node2.request_stop()).await;
+
+    JournalChecker::check(storage.as_ref(), &name, ENC_PARTITIONS)
+        .await
+        .unwrap()
+        .assert_clean();
+    // Every command was processed once, and every counter ends where a
+    // single node would have left it.
+    let mut last: BTreeMap<String, (u64, i64)> = BTreeMap::new();
+    let mut count = 0;
+    let mut records = Vec::new();
+    let mut keys = BTreeMap::new();
+    for p in 0..ENC_PARTITIONS {
+        for o in storage.reader().read_outputs(&name, p).await.unwrap() {
+            let out: Output = serde_json::from_slice(&o.payload).unwrap();
+            count += 1;
+            let entry = last.entry(o.agent_id).or_insert((0, 0));
+            if o.seq > entry.0 {
+                *entry = (o.seq, out.value);
+            }
+        }
+        records.extend(storage.reader().read_partition(&name, p, 0).await.unwrap());
+        for (agent, key) in storage.keys().load(&name, p).await.unwrap() {
+            assert_eq!(partition_for(&agent, ENC_PARTITIONS), p, "{agent}");
+            assert!(keys.insert(agent, key).is_none(), "a key in two partitions");
+        }
+    }
+    assert_eq!(count, 2 * ENC_PHASE);
+    let finals: BTreeMap<String, i64> = last.into_iter().map(|(a, (_, v))| (a, v)).collect();
+    let expected: BTreeMap<String, i64> = reference
+        .iter()
+        .map(|(a, h)| (a.clone(), h.state().value))
+        .collect();
+    assert_eq!(finals.len(), ENC_AGENTS);
+    assert_eq!(finals, expected);
+
+    // One key per agent, and every record of the agent is sealed with it.
+    assert_eq!(
+        keys.keys().collect::<BTreeSet<_>>(),
+        reference.keys().collect::<BTreeSet<_>>()
+    );
+    for (_, env) in &records {
+        let key = &keys[&env.agent_id];
+        if !env.payload.is_empty() {
+            let enc = env.encryption.as_ref().expect("an unencrypted record");
+            assert_eq!(enc.key_id, key.id(), "{env:?}");
+        }
+    }
 }

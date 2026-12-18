@@ -3,8 +3,10 @@
 //! what an encrypted type stores holds no plaintext, an unencrypted type is
 //! unchanged, encrypted partitions replay on a fresh node, with or without
 //! the flag, after an erase no reader yields the agent's plaintext and
-//! the agent never runs again, and a lost key quarantines its agent only,
-//! until the key is restored or the agent erased.
+//! the agent never runs again, a lost key quarantines its agent only,
+//! until the key is restored or the agent erased, records written before
+//! the type was encrypted stay plaintext after an erase (a documented
+//! limit), and a 5 MiB event round-trips through a sealed blob.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -47,13 +49,44 @@ const T: Duration = Duration::from_secs(60);
 /// encrypted type.
 const MARKER: &str = "MARKER-7f3a";
 
-/// An agent that keeps the text of each `Put` and emits all of it on `Report`.
+/// An agent that keeps the text of each `Put` and emits all of it on
+/// `Report`; `Fill` puts a text of `bytes` bytes made of [`MARKER`], and
+/// `Digest` emits a [`Digest`] of the texts.
 struct Vault;
 
 #[derive(Serialize, Deserialize)]
 enum Cmd {
     Put { text: String },
     Report,
+    Fill { bytes: usize },
+    Digest,
+}
+
+/// The size and FNV-1a hash of what a [`Vault`] holds.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct Digest {
+    bytes: usize,
+    hash: u64,
+}
+
+impl Digest {
+    /// The digest of `texts`, each followed by a zero byte.
+    fn of(texts: &[String]) -> Digest {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut bytes = 0;
+        for text in texts {
+            for &b in text.as_bytes().iter().chain(&[0]) {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            bytes += text.len();
+        }
+        Digest { bytes, hash }
+    }
+}
+
+/// A text of `bytes` bytes (rounded up to whole markers) made of [`MARKER`].
+fn marker_text(bytes: usize) -> String {
+    MARKER.repeat(bytes.div_ceil(MARKER.len()))
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -85,6 +118,13 @@ impl Agent for Vault {
                 ctx.emit(&Report {
                     texts: state.texts.clone(),
                 });
+                Decision::Accept(vec![])
+            }
+            Input::Command(Cmd::Fill { bytes }) => Decision::Accept(vec![Event::Put {
+                text: marker_text(bytes),
+            }]),
+            Input::Command(Cmd::Digest) => {
+                ctx.emit(&Digest::of(&state.texts));
                 Decision::Accept(vec![])
             }
             _ => Decision::Reject("commands only".into()),
@@ -1343,4 +1383,110 @@ async fn erase_of_a_quarantined_agent_end_to_end() {
             .contains_key("a")
     );
     assert_checked(&storage, &name, None).await;
+}
+
+// ---- Mixed history and large payloads ----------------------------------------
+
+/// Records written before the type was switched to encrypted stay
+/// plaintext and are not erased (a documented limit of M2c, asserted here
+/// so the documentation stays true); the records written after the switch,
+/// and everything after the erase, hold no plaintext.
+#[tokio::test]
+async fn mixed_history_agent_is_erased_as_documented() {
+    let (storage, name, client) = setup("enc-mixed").await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(&name, false, dir.path(), None).await;
+    client.send_json("a", &put(format!("old {MARKER}"))).await;
+    client.send_json("a", &Cmd::Report).await;
+    reports(&client, 1).await;
+    stop(node).await;
+    let before = journal(&storage, &name).await;
+    let old: Vec<Envelope> = records_of(&before, "a").into_iter().cloned().collect();
+    assert!(old.iter().all(|e| e.encryption.is_none()), "{old:?}");
+    assert!(agents_with_keys(&storage, &name).await.is_empty());
+
+    // The flag is turned on, on the same node: a gets its key now.
+    let node = start(&name, true, dir.path(), None).await;
+    client.send_json("a", &put(format!("new {MARKER}"))).await;
+    client.send_json("a", &Cmd::Report).await;
+    let outs = reports(&client, 2).await;
+    assert_eq!(
+        last_of(&outs, "a").texts,
+        [format!("old {MARKER}"), format!("new {MARKER}")]
+    );
+    assert_eq!(
+        agents_with_keys(&storage, &name).await,
+        BTreeSet::from(["a".to_owned()])
+    );
+    client.erase("a").await.unwrap();
+    let after = erased_journal(&storage, &name, "a").await;
+    client.send_json("a", &put(format!("again {MARKER}"))).await;
+    dead_erased(&storage, &name, 1).await;
+    stop(node).await;
+
+    let now = records_of(&after, "a");
+    assert_eq!(now.last().unwrap().kind(), Kind::Erased);
+    assert_eq!(records_of(&journal(&storage, &name).await, "a"), now);
+    // The old records are kept as they were: plaintext, the marker included.
+    let kept: Vec<Envelope> = now[..old.len()].iter().map(|e| (*e).clone()).collect();
+    assert_eq!(kept, old);
+    assert!(old.iter().any(|e| holds_marker(&e.payload)), "{old:?}");
+    // The records written after the switch are sealed under the deleted key.
+    let new = &now[old.len()..];
+    assert!(new.iter().any(|e| e.encryption.is_some()), "{new:?}");
+    for env in new {
+        assert!(!holds_marker(&env.payload), "plaintext payload: {env:?}");
+        if !env.payload.is_empty() || env.reason.is_some() {
+            assert!(env.encryption.is_some(), "unencrypted record: {env:?}");
+        }
+    }
+    assert!(agents_with_keys(&storage, &name).await.is_empty());
+    assert_checked(&storage, &name, None).await;
+}
+
+/// Bytes of the large event: 5 MiB.
+const LARGE_EVENT: usize = 5 * 1024 * 1024;
+
+/// A 5 MiB event of an encrypted type goes to the blob store sealed and
+/// comes back whole on a node that replays the partition from nothing.
+#[tokio::test]
+async fn large_payload_round_trip_encrypted() {
+    let (storage, name, client) = setup("enc-large").await;
+    let blobs = Arc::new(Recording::new());
+    let first_dir = tempfile::tempdir().unwrap();
+    let node = start(&name, true, first_dir.path(), Some(blobs.clone())).await;
+    client
+        .send_json("a", &Cmd::Fill { bytes: LARGE_EVENT })
+        .await;
+    client.send_json("a", &put(format!("small {MARKER}"))).await;
+    client.send_json("a", &Cmd::Digest).await;
+    let first = client.outputs::<Digest>(1, T).await;
+    stop(node).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let expected = Digest::of(&[marker_text(LARGE_EVENT), format!("small {MARKER}")]);
+    assert_eq!(first[0].2, expected);
+    {
+        let puts = blobs.puts.lock().unwrap();
+        assert!(
+            puts.iter().any(|(bytes, _)| bytes.len() >= LARGE_EVENT),
+            "the large event was not offloaded"
+        );
+        for (bytes, media_type) in puts.iter() {
+            assert!(!holds_marker(bytes), "plaintext blob");
+            assert_eq!(media_type, "application/octet-stream");
+        }
+    }
+    for env in journal(&storage, &name).await {
+        assert!(!holds_marker(&env.payload), "plaintext payload: {env:?}");
+    }
+
+    // Another node, with an empty state dir: it fetches and opens the blob.
+    let second_dir = tempfile::tempdir().unwrap();
+    let node = start(&name, true, second_dir.path(), Some(blobs.clone())).await;
+    client.send_json("a", &Cmd::Digest).await;
+    let all = client.outputs::<Digest>(2, T).await;
+    stop(node).await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|(_, _, d)| *d == expected), "{all:?}");
+    assert_checked(&storage, &name, Some(blobs.as_ref())).await;
 }

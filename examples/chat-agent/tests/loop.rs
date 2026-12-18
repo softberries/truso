@@ -48,13 +48,28 @@ struct Running {
 /// and the `lookup` tool served by `tools`. Its state store is a new
 /// in-memory one, so a restarted node rebuilds the state from the journal.
 fn start(name: &str, llm: Arc<dyn LlmProvider>, tools: &ToolServer) -> Running {
+    start_with(name, llm, tools, false)
+}
+
+/// As [`start`], with the agent type encrypted if `encrypted`.
+fn start_with(
+    name: &str,
+    llm: Arc<dyn LlmProvider>,
+    tools: &ToolServer,
+    encrypted: bool,
+) -> Running {
     let storage = STORAGE.get().expect("the fixture is started").storage();
     let tool = http_tool(&tools.url(LOOKUP)).unwrap();
     let node = Node::builder()
         .storage(storage)
         .llm(llm)
         .tool(Arc::new(tool))
-        .register::<ChatAgent>(AgentOptions::new(PARTITIONS).name(name).tools([LOOKUP]))
+        .register::<ChatAgent>(
+            AgentOptions::new(PARTITIONS)
+                .name(name)
+                .tools([LOOKUP])
+                .encrypted(encrypted),
+        )
         .build()
         .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -115,13 +130,26 @@ struct Loop {
     requests: Vec<RecordedRequest>,
 }
 
+/// The question every loop asks.
+const QUESTION: &str = "Where is order 7?";
+
 /// Runs one `Ask` through a node on `llm`, whose server `server` is
 /// scripted with a tool call and then a final text, until the answer.
 async fn run_loop(prefix: &str, llm: Arc<dyn LlmProvider>, server: &ScriptedServer) -> Loop {
+    run_loop_with(prefix, llm, server, false).await
+}
+
+/// As [`run_loop`], with the agent type encrypted if `encrypted`.
+async fn run_loop_with(
+    prefix: &str,
+    llm: Arc<dyn LlmProvider>,
+    server: &ScriptedServer,
+    encrypted: bool,
+) -> Loop {
     let (storage, name, client) = setup(prefix).await;
     let tools = ToolServer::start().await;
-    let node = start(&name, llm, &tools);
-    client.send_json(AGENT, &ask("Where is order 7?")).await;
+    let node = start_with(&name, llm, &tools, encrypted);
+    client.send_json(AGENT, &ask(QUESTION)).await;
     let answer = answers(&client, 1).await.remove(0);
     stop(node).await;
     Loop {
@@ -220,9 +248,8 @@ fn message(content: Value, stop_reason: &str) -> Reply {
     )
 }
 
-#[tokio::test]
-async fn tool_use_loop_against_the_anthropic_wire_format() {
-    let server = ScriptedServer::start().await;
+/// Scripts `server` with a tool call and then the final [`ANSWER`].
+fn script_anthropic_loop(server: &ScriptedServer) {
     server.push(message(
         json!([
             {"type": "text", "text": "Looking."},
@@ -234,6 +261,12 @@ async fn tool_use_loop_against_the_anthropic_wire_format() {
         json!([{"type": "text", "text": ANSWER}]),
         "end_turn",
     ));
+}
+
+#[tokio::test]
+async fn tool_use_loop_against_the_anthropic_wire_format() {
+    let server = ScriptedServer::start().await;
+    script_anthropic_loop(&server);
     let run = run_loop("chat-anthropic", anthropic(&server), &server).await;
     check_loop(&run);
 
@@ -259,6 +292,28 @@ async fn tool_use_loop_against_the_anthropic_wire_format() {
     assert_eq!(results[0]["tool_use_id"], "toolu_01");
     assert_eq!(results[0]["is_error"], false);
     check_tool_result(&results[0]["content"], &run.invocations[0]);
+}
+
+/// The same loop on an encrypted type: it runs as before, and no journal
+/// record (its whole encoding) holds the question or the answer.
+#[tokio::test]
+async fn tool_use_loop_encrypted() {
+    let server = ScriptedServer::start().await;
+    script_anthropic_loop(&server);
+    let run = run_loop_with("chat-encrypted", anthropic(&server), &server, true).await;
+    check_loop(&run);
+    assert_eq!(
+        run.requests[0].body["messages"][0]["content"][0]["text"],
+        QUESTION
+    );
+    for env in &run.journal {
+        let bytes = env.encode_to_vec();
+        for text in [QUESTION, ANSWER] {
+            let found = bytes.windows(text.len()).any(|w| w == text.as_bytes());
+            assert!(!found, "{text:?} in the journal: {env:?}");
+        }
+    }
+    assert!(run.journal.iter().any(|env| env.encryption.is_some()));
 }
 
 #[tokio::test]

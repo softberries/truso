@@ -14,6 +14,8 @@
 //! `TRUSO_STORAGE` (`kafka`, the default, through `TRUSO_KAFKA_BOOTSTRAP`;
 //! or `postgres`, through `TRUSO_POSTGRES_URL`), `TRUSO_PARTITIONS`
 //! (required), `TRUSO_AGENT_NAME`, `TRUSO_STORE` and `TRUSO_STATE_DIR`.
+//! `--encrypted` encrypts the agent type's journal, results and dead
+//! letters under per-agent keys.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,6 +69,10 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Encrypt the agent type's journal, results and dead letters under
+    /// per-agent keys.
+    #[arg(long)]
+    encrypted: bool,
 }
 
 /// The provider and model `args` choose. Keys come from the environment.
@@ -110,7 +116,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let (llm, model) = provider(&args)?;
     anyhow::ensure!(set_model(model), "the model is already set");
-    let mut opts = AgentOptions::new(args.partitions).tools([LOOKUP]);
+    let mut opts = AgentOptions::new(args.partitions)
+        .tools([LOOKUP])
+        .encrypted(args.encrypted);
     if let Some(name) = args.name {
         opts = opts.name(name);
     }
