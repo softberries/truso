@@ -2,14 +2,16 @@
 //! dead letters, and erase (M2c), on the storage of `TRUSO_TEST_STORAGE`:
 //! what an encrypted type stores holds no plaintext, an unencrypted type is
 //! unchanged, encrypted partitions replay on a fresh node, with or without
-//! the flag, and after an erase no reader yields the agent's plaintext and
-//! the agent never runs again.
+//! the flag, after an erase no reader yields the agent's plaintext and
+//! the agent never runs again, and a lost key quarantines its agent only,
+//! until the key is restored or the agent erased.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -17,13 +19,16 @@ use serde_json::json;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use truso_blob::{BlobError, BlobRef, BlobStore, ObjectBlobStore};
 use truso_core::{Agent, Ctx, Decision, Envelope, Input, Kind, LlmRequest, ToolOutcome};
+use truso_crypt::AgentKey;
 use truso_effects::{FakeLlm, HttpTool, Semantics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{RedbStore, StateStore};
 use truso_storage::{DeadReason, DeadRecord, Storage, headers, partition_for};
-use truso_testkit::{Backend, CommandClient, StorageFixture, ToolServer, skip_unless};
+use truso_testkit::{Backend, CommandClient, StorageFixture, ToolServer, change_keys, skip_unless};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -990,4 +995,283 @@ async fn erase_of_an_unencrypted_type_is_refused_end_to_end() {
     assert_eq!(refused.len(), 1, "{of_a:?}");
     assert_eq!(refused[0].reason.as_deref(), Some("not_encrypted"));
     assert!(storage.reader().read_dead(&name).await.unwrap().is_empty());
+}
+
+// ---- Key loss --------------------------------------------------------------
+
+/// The runtime's log lines that name an agent type, captured process-wide:
+/// each line's fields, its message under `message`.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<HashMap<String, String>>>>);
+
+impl Log {
+    /// The process-wide instance, installed as the global subscriber's only
+    /// layer on first use.
+    fn global() -> &'static Log {
+        static GLOBAL: OnceLock<Log> = OnceLock::new();
+        GLOBAL.get_or_init(|| {
+            let log = Log::default();
+            let subscriber = tracing_subscriber::registry().with(log.clone());
+            tracing::subscriber::set_global_default(subscriber).expect("set global subscriber");
+            log
+        })
+    }
+
+    /// The lines of agent type `name` whose message starts with `message`.
+    fn lines(&self, name: &str, message: &str) -> Vec<HashMap<String, String>> {
+        let lines = self.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|l| l.get("agent_type").map(String::as_str) == Some(name))
+            .filter(|l| l["message"].starts_with(message))
+            .cloned()
+            .collect()
+    }
+
+    /// The agents of agent type `name` reported quarantined so far, with
+    /// the key id each report names, in report order.
+    fn quarantined(&self, name: &str) -> Vec<(String, String)> {
+        self.lines(name, "key of an encrypted agent is missing")
+            .into_iter()
+            .map(|l| (l["agent"].clone(), l["key_id"].clone()))
+            .collect()
+    }
+}
+
+/// The fields of one log line, as text.
+#[derive(Default)]
+struct Fields(HashMap<String, String>);
+
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Log {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.0.contains_key("agent_type") && fields.0.contains_key("message") {
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+/// Starts a [`Vault`] node of encrypted type `name` with `state_dir`, puts
+/// a text holding [`MARKER`] in `a` and its neighbour, waits for the
+/// neighbour's report and stops the node; then deletes the key of `a` out
+/// of band, leaving the command position as it is. Returns the neighbour,
+/// the deleted key and the journal then.
+async fn lose_key(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    client: &CommandClient,
+    state_dir: &Path,
+) -> (String, AgentKey, Vec<Envelope>) {
+    Log::global();
+    let node = start(name, true, state_dir, None).await;
+    let neighbour = neighbour_of("a");
+    for agent in ["a", neighbour.as_str()] {
+        client
+            .send_json(agent, &put(format!("{agent} {MARKER}")))
+            .await;
+    }
+    client.send_json(&neighbour, &Cmd::Report).await;
+    reports(client, 1).await;
+    stop(node).await;
+
+    let p = partition_for("a", PARTITIONS);
+    let key = storage.keys().load(name, p).await.unwrap()["a"].clone();
+    change_keys(storage.as_ref(), name, PARTITIONS, p, |w| w.delete_key("a")).await;
+    let keys = storage.keys().load(name, p).await.unwrap();
+    assert!(!keys.contains_key("a"), "the key of a is still stored");
+    assert!(keys.contains_key(&neighbour));
+    (neighbour, key, journal(storage, name).await)
+}
+
+/// Waits until the dead letters of `name` hold `n` records of reason
+/// `key_missing`; returns those.
+async fn dead_key_missing(storage: &Arc<dyn Storage>, name: &str, n: usize) -> Vec<DeadRecord> {
+    timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(name).await.unwrap();
+            let missing: Vec<DeadRecord> = dead
+                .into_iter()
+                .filter(|d| d.reason == DeadReason::KeyMissing)
+                .collect();
+            if missing.len() >= n {
+                return missing;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("no dead letter of reason key_missing")
+}
+
+/// On a node opened after `a` lost `key`: sends `a` a `Put` and the
+/// neighbour a `Report`, `reported` reports having been emitted before;
+/// asserts the put is dead-lettered `key_missing` without content, the
+/// neighbour reports its text, `a` got no new key and no journal record
+/// after `before`, and the node logged `a` as quarantined, with the key's
+/// id, and no other agent.
+async fn assert_quarantined(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    client: &CommandClient,
+    neighbour: &str,
+    key: &AgentKey,
+    before: &[Envelope],
+    reported: usize,
+) {
+    client.send_json("a", &put(format!("again {MARKER}"))).await;
+    client.send_json(neighbour, &Cmd::Report).await;
+    let outs = reports(client, reported + 1).await;
+    assert_eq!(
+        last_of(&outs, neighbour).texts,
+        [format!("{neighbour} {MARKER}")]
+    );
+    let dead = dead_key_missing(storage, name, 1).await;
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
+    assert!(dead[0].payload.is_empty(), "{:?}", dead[0]);
+    assert!(!header_holds_marker(&dead[0].headers), "{:?}", dead[0]);
+    let p = partition_for("a", PARTITIONS);
+    let keys = storage.keys().load(name, p).await.unwrap();
+    assert!(!keys.contains_key("a"), "a new key for a");
+    let now = journal(storage, name).await;
+    assert_eq!(records_of(&now, "a"), records_of(before, "a"));
+    let quarantined = Log::global().quarantined(name);
+    assert!(!quarantined.is_empty(), "no quarantine logged");
+    for (agent, key_id) in &quarantined {
+        assert_eq!((agent.as_str(), key_id.as_str()), ("a", key.id()));
+    }
+}
+
+#[tokio::test]
+async fn lost_key_quarantines_only_that_agent() {
+    let (storage, name, client) = setup("lost-key").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (neighbour, key, before) = lose_key(&storage, &name, &client, dir.path()).await;
+    // The same node again, with its state dir: the cell of a is intact.
+    let node = start(&name, true, dir.path(), None).await;
+    assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn lost_key_on_a_fresh_node_quarantines_too() {
+    let (storage, name, client) = setup("lost-key-fresh").await;
+    let first_dir = tempfile::tempdir().unwrap();
+    let (neighbour, key, before) = lose_key(&storage, &name, &client, first_dir.path()).await;
+    // Another node, with an empty state dir: it replays the partition.
+    let second_dir = tempfile::tempdir().unwrap();
+    let node = start(&name, true, second_dir.path(), None).await;
+    assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
+    stop(node).await;
+}
+
+/// Sends `agent` a `Report`; returns its texts from the report, waiting
+/// for `n` reports in all.
+async fn report_of(client: &CommandClient, agent: &str, n: usize) -> Vec<String> {
+    client.send_json(agent, &Cmd::Report).await;
+    let outs = reports(client, n).await;
+    last_of(&outs, agent).texts
+}
+
+#[tokio::test]
+async fn restoring_the_key_runs_the_agent_again() {
+    let (storage, name, client) = setup("lost-key-restored").await;
+    let intact_dir = tempfile::tempdir().unwrap();
+    let (neighbour, key, before) = lose_key(&storage, &name, &client, intact_dir.path()).await;
+    // A fresh node while the key is missing: it folds a without its
+    // payloads, and keeps the hollow cell in its store.
+    let hollow_dir = tempfile::tempdir().unwrap();
+    let node = start(&name, true, hollow_dir.path(), None).await;
+    assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
+    stop(node).await;
+    let reported = Log::global().quarantined(&name).len();
+
+    // The operator restores the key.
+    let p = partition_for("a", PARTITIONS);
+    change_keys(storage.as_ref(), &name, PARTITIONS, p, |w| {
+        w.put_key("a", &key)
+    })
+    .await;
+    let earlier = format!("a {MARKER}");
+
+    // The node with the intact cell runs a again.
+    let node = start(&name, true, intact_dir.path(), None).await;
+    client.send_json("a", &put("after")).await;
+    assert_eq!(
+        report_of(&client, "a", 3).await,
+        [earlier.clone(), "after".to_owned()]
+    );
+    stop(node).await;
+
+    // The node that holds a hollow cell wipes its store and replays.
+    let node = start(&name, true, hollow_dir.path(), None).await;
+    assert_eq!(
+        report_of(&client, "a", 4).await,
+        [earlier.clone(), "after".to_owned()]
+    );
+    stop(node).await;
+    let wiped = Log::global().lines(&name, "store wiped");
+    assert_eq!(wiped.len(), 1, "{wiped:?}");
+    assert_eq!(
+        wiped[0]["reason"],
+        "key of quarantined agent a is present again"
+    );
+    assert_eq!(
+        Log::global().quarantined(&name).len(),
+        reported,
+        "a quarantined again"
+    );
+
+    // The key was not replaced, and every record of a names it.
+    let keys = storage.keys().load(&name, p).await.unwrap();
+    assert_eq!(keys["a"].id(), key.id());
+    let records = journal(&storage, &name).await;
+    let of_a = records_of(&records, "a");
+    assert!(of_a.len() > before.iter().filter(|e| e.agent_id == "a").count());
+    for env in of_a {
+        if let Some(enc) = &env.encryption {
+            assert_eq!(enc.key_id, key.id(), "{env:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn erase_of_a_quarantined_agent_end_to_end() {
+    let (storage, name, client) = setup("lost-key-erase").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (neighbour, _key, before) = lose_key(&storage, &name, &client, dir.path()).await;
+    let node = start(&name, true, dir.path(), None).await;
+    client.erase("a").await.unwrap();
+    let erased = erased_journal(&storage, &name, "a").await;
+    let (old, now) = (records_of(&before, "a"), records_of(&erased, "a"));
+    assert_eq!(now.len(), old.len() + 1);
+    assert_eq!(now[..old.len()], old[..]);
+    assert_eq!(now.last().unwrap().seq, old.len() as u64 + 1);
+    assert_still_erased(&storage, &name, &client, &neighbour, &erased).await;
+    stop(node).await;
+    let dead = storage.reader().read_dead(&name).await.unwrap();
+    assert!(
+        dead.iter().all(|d| d.reason != DeadReason::KeyMissing),
+        "{dead:?}"
+    );
+    let p = partition_for("a", PARTITIONS);
+    assert!(
+        !storage
+            .keys()
+            .load(&name, p)
+            .await
+            .unwrap()
+            .contains_key("a")
+    );
 }

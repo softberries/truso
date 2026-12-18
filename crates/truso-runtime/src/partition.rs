@@ -1,6 +1,6 @@
 //! The state a node holds for one owned partition.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
@@ -24,6 +24,10 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The key of each agent of the partition, as of the last committed
     /// transaction.
     pub keys: AgentKeys,
+    /// The agents whose key is missing and that are not erased
+    /// ([`quarantine`]), as of the open and the erases committed since.
+    /// They process nothing but an erase order.
+    pub quarantined: HashSet<AgentId>,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -33,7 +37,8 @@ impl<A: Agent> PartitionState<A> {
     /// the journal's tail, read with `reader`, with the payloads replay
     /// reads fetched from `cfg.blobs` and decrypted with the partition's
     /// keys, loaded from `cfg.storage` once the writer is open. Returns the
-    /// state and the effects found pending.
+    /// state and the effects found pending
+    /// ([`PartitionState::from_recovered`]).
     pub async fn open(
         source: &dyn CommandSource,
         reader: &dyn JournalRead,
@@ -61,15 +66,9 @@ impl<A: Agent> PartitionState<A> {
             partition,
             A::SCHEMA_VERSION,
         ));
-        let Recovered {
-            cells,
-            pending,
-            replayed,
-            wiped,
-            keyless,
-            key_ids,
-        } = recover::<A>(reader, cfg.blobs.as_deref(), &keys, name, partition, &store).await?;
-        if let Some(reason) = &wiped {
+        let recovered =
+            recover::<A>(reader, cfg.blobs.as_deref(), &keys, name, partition, &store).await?;
+        if let Some(reason) = &recovered.wiped {
             tracing::warn!(
                 node_id,
                 agent_type = name,
@@ -82,22 +81,156 @@ impl<A: Agent> PartitionState<A> {
             node_id,
             agent_type = name,
             partition,
-            agents = cells.len(),
-            pending = pending.len(),
-            replayed,
-            wiped = wiped.is_some(),
+            agents = recovered.cells.len(),
+            pending = recovered.pending.len(),
+            replayed = recovered.replayed,
+            wiped = recovered.wiped.is_some(),
             keys = keys.len(),
-            key_ids = key_ids.len(),
-            keyless = keyless.len(),
+            key_ids = recovered.key_ids.len(),
+            keyless = recovered.keyless.len(),
+            hollow = recovered.hollow.len(),
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );
+        Ok(PartitionState::from_recovered(
+            writer, store, keys, recovered, cfg, partition,
+        ))
+    }
+}
+
+impl<A: Agent, W> PartitionState<A, W> {
+    /// The state of `partition` with `writer`, `store` and the loaded
+    /// `keys`, from what recovery found, and the effects found pending that
+    /// may be dispatched.
+    ///
+    /// Its quarantined agents are computed from `recovered` and `keys`
+    /// ([`quarantine`]); each is reported once, with an error log line that
+    /// names it by ids only and the metric `truso_key_missing_total`. Their
+    /// pending effects are not returned.
+    pub fn from_recovered(
+        writer: W,
+        store: BlockingStore,
+        keys: AgentKeys,
+        recovered: Recovered<A>,
+        cfg: &RunnerConfig,
+        partition: i32,
+    ) -> (Self, Vec<(AgentId, EffectRequest)>) {
+        let Recovered {
+            cells,
+            pending,
+            keyless,
+            key_ids,
+            hollow,
+            ..
+        } = recovered;
+        let quarantined = quarantine(&cells, &key_ids, &hollow, &keyless, &keys);
+        let mut sorted: Vec<&AgentId> = quarantined.iter().collect();
+        sorted.sort();
+        for agent_id in sorted {
+            tracing::error!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition,
+                agent = %agent_id,
+                key_id = key_ids.get(agent_id).map(String::as_str),
+                "key of an encrypted agent is missing and no erase is recorded; the agent is \
+                 quarantined until the key is restored or the agent is erased"
+            );
+            metrics::counter!("truso_key_missing_total", "agent_type" => cfg.name.clone())
+                .increment(1);
+        }
+        let pending = pending
+            .into_iter()
+            .filter(|(agent_id, _)| !quarantined.contains(agent_id))
+            .collect();
         let state = PartitionState {
             writer,
             cells,
             store,
             keys,
+            quarantined,
         };
-        Ok((state, pending))
+        (state, pending)
+    }
+}
+
+/// The agents of a partition that are quarantined: every agent not erased
+/// in `cells` that is in `keyless` (a record replay read names a key it
+/// lacks), or in `hollow` (folded without its payloads by an earlier
+/// open), or whose key id in `key_ids` is not the id of its key in `keys`
+/// (its key is absent, or another one).
+pub(crate) fn quarantine<A: Agent>(
+    cells: &HashMap<AgentId, AgentCell<A>>,
+    key_ids: &HashMap<AgentId, String>,
+    hollow: &HashSet<AgentId>,
+    keyless: &HashSet<AgentId>,
+    keys: &AgentKeys,
+) -> HashSet<AgentId> {
+    let lost = key_ids
+        .iter()
+        .filter(|(agent_id, key_id)| {
+            keys.get(agent_id.as_str())
+                .is_none_or(|key| key.id() != key_id.as_str())
+        })
+        .map(|(agent_id, _)| agent_id);
+    keyless
+        .iter()
+        .chain(hollow)
+        .chain(lost)
+        .filter(|agent_id| !cells.get(*agent_id).is_some_and(|cell| cell.erased))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use counter::Counter;
+    use truso_crypt::AgentKey;
+
+    use super::*;
+
+    fn ids(agents: &[&str]) -> HashSet<AgentId> {
+        agents.iter().map(|a| AgentId::from(*a)).collect()
+    }
+
+    fn cells(agents: &[&str]) -> HashMap<AgentId, AgentCell<Counter>> {
+        agents
+            .iter()
+            .map(|a| (AgentId::from(*a), AgentCell::default()))
+            .collect()
+    }
+
+    #[test]
+    fn intact_cell_with_a_key_id_the_key_map_lacks_is_reported() {
+        let (kept, other) = (AgentKey::generate().unwrap(), AgentKey::generate().unwrap());
+        // `ok` holds its key; `gone` has none; `swapped` holds another key
+        // than the one its records name.
+        let key_ids = HashMap::from([
+            (AgentId::from("ok"), kept.id().to_owned()),
+            (AgentId::from("gone"), "0123456789abcdef".to_owned()),
+            (AgentId::from("swapped"), "fedcba9876543210".to_owned()),
+        ]);
+        let keys = AgentKeys::from([("ok".to_owned(), kept), ("swapped".to_owned(), other)]);
+        let none = HashSet::new();
+        let quarantined = quarantine(
+            &cells(&["ok", "gone", "swapped"]),
+            &key_ids,
+            &none,
+            &none,
+            &keys,
+        );
+        assert_eq!(quarantined, ids(&["gone", "swapped"]));
+    }
+
+    #[test]
+    fn quarantine_ignores_erased_agents_and_agents_that_never_had_a_key() {
+        let mut cells = cells(&["never", "erased", "hollow", "keyless"]);
+        cells.get_mut(&AgentId::from("erased")).unwrap().erased = true;
+        // The erased agent is listed everywhere a lost key shows.
+        let key_ids = HashMap::from([(AgentId::from("erased"), "0123456789abcdef".to_owned())]);
+        let hollow = ids(&["erased", "hollow"]);
+        let keyless = ids(&["erased", "keyless"]);
+        let quarantined = quarantine(&cells, &key_ids, &hollow, &keyless, &AgentKeys::new());
+        assert_eq!(quarantined, ids(&["hollow", "keyless"]));
     }
 }

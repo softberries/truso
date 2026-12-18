@@ -18,6 +18,7 @@
 //! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased" }` |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
 //! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none, and for an erased agent |
+//! | `q/<agent_id>` | empty; present for an agent whose records were folded without their payloads (its key was missing): its cell is hollow. Removed when the agent is erased |
 //!
 //! `m/applied` and `m/last` are always written in the same batch.
 
@@ -44,7 +45,8 @@ const KEY_APPLIED: &[u8] = b"m/applied";
 const KEY_LAST: &[u8] = b"m/last";
 const CELL_PREFIX: &str = "c/";
 const KEY_ID_PREFIX: &str = "k/";
-/// Prefix of an agent's quarantine entry; an erase removes it.
+/// Prefix of an agent's quarantine entry: its cell is hollow (folded
+/// without payloads). An erase removes it.
 const QUARANTINE_PREFIX: &str = "q/";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
@@ -134,6 +136,11 @@ fn key_id_key(agent_id: &str) -> Vec<u8> {
     format!("{KEY_ID_PREFIX}{agent_id}").into_bytes()
 }
 
+/// The key of an agent's quarantine entry.
+fn quarantine_key(agent_id: &str) -> Vec<u8> {
+    format!("{QUARANTINE_PREFIX}{agent_id}").into_bytes()
+}
+
 /// The deletes of an erased agent's key id and quarantine entry; its cell
 /// stays, as the erased marker.
 fn erased_ops(agent_id: &str) -> [WriteOp; 2] {
@@ -142,7 +149,7 @@ fn erased_ops(agent_id: &str) -> [WriteOp; 2] {
             key: key_id_key(agent_id),
         },
         WriteOp::Delete {
-            key: format!("{QUARANTINE_PREFIX}{agent_id}").into_bytes(),
+            key: quarantine_key(agent_id),
         },
     ]
 }
@@ -176,6 +183,9 @@ pub(crate) struct Restored<A: Agent> {
     /// The key id the store holds for each agent with encrypted records,
     /// as of `from`.
     pub key_ids: HashMap<AgentId, String>,
+    /// The agents whose cells were folded without their payloads, their key
+    /// being missing (`q/`): their state is not what the journal holds.
+    pub hollow: HashSet<AgentId>,
     /// The journal offset to fold from.
     pub from: i64,
     /// The last journal record the cells hold, to be checked against the
@@ -193,8 +203,12 @@ impl<A: Agent> Restored<A> {
     }
 }
 
-/// The cells and key ids a store holds.
-type Loaded<A> = (HashMap<AgentId, AgentCell<A>>, HashMap<AgentId, String>);
+/// The cells, key ids and hollow agents a store holds.
+type Loaded<A> = (
+    HashMap<AgentId, AgentCell<A>>,
+    HashMap<AgentId, String>,
+    HashSet<AgentId>,
+);
 
 /// What the store's metadata says about it.
 enum Verdict {
@@ -262,23 +276,36 @@ impl PartitionStore {
     /// decode, is wiped and then replays from offset 0. The caller still
     /// checks [`Restored::last`] against the journal with
     /// [`PartitionStore::check_tail`].
-    pub fn restore<A: Agent>(&mut self, start: i64, end: i64) -> Result<Restored<A>, RuntimeError> {
-        let reason = match self.verdict(start, end)? {
+    ///
+    /// `present` holds the agents that have a key in the partition's key
+    /// map. A store with a hollow agent ([`Restored::hollow`]) whose key is
+    /// present again cannot be trusted: its cell was folded without the
+    /// payloads that key now opens, so the store is wiped and the journal
+    /// replayed in full.
+    pub fn restore<A: Agent>(
+        &mut self,
+        start: i64,
+        end: i64,
+        present: &HashSet<String>,
+    ) -> Result<Restored<A>, RuntimeError> {
+        let reason = match self.verdict(start, end, present)? {
             Verdict::Empty => {
                 self.write_meta()?;
                 return Ok(Restored {
                     cells: HashMap::new(),
                     key_ids: HashMap::new(),
+                    hollow: HashSet::new(),
                     from: 0,
                     last: None,
                     wiped: None,
                 });
             }
             Verdict::Trusted { applied, last } => match self.load_cells::<A>()? {
-                Ok((cells, key_ids)) => {
+                Ok((cells, key_ids, hollow)) => {
                     return Ok(Restored {
                         cells,
                         key_ids,
+                        hollow,
                         from: applied,
                         last,
                         wiped: None,
@@ -323,14 +350,21 @@ impl PartitionStore {
         Ok(Restored {
             cells: HashMap::new(),
             key_ids: HashMap::new(),
+            hollow: HashSet::new(),
             from: 0,
             last: None,
             wiped: Some(reason),
         })
     }
 
-    /// Reads the store's metadata.
-    fn verdict(&self, start: i64, end: i64) -> Result<Verdict, RuntimeError> {
+    /// Reads the store's metadata and its quarantine entries, the latter
+    /// against `present` ([`PartitionStore::restore`]).
+    fn verdict(
+        &self,
+        start: i64,
+        end: i64,
+        present: &HashSet<String>,
+    ) -> Result<Verdict, RuntimeError> {
         let Some(format) = self.get(KEY_FORMAT)? else {
             return Ok(if self.scan_prefix(b"")?.is_empty() {
                 Verdict::Empty
@@ -382,10 +416,19 @@ impl PartitionStore {
                 }
             },
         };
+        for (key, _) in self.scan_prefix(QUARANTINE_PREFIX.as_bytes())? {
+            let agent = String::from_utf8_lossy(&key[QUARANTINE_PREFIX.len()..]);
+            if present.contains(agent.as_ref()) {
+                return Ok(Verdict::Untrusted(format!(
+                    "key of quarantined agent {agent} is present again"
+                )));
+            }
+        }
         Ok(Verdict::Trusted { applied, last })
     }
 
-    /// The stored cells and key ids, or why one of them does not decode.
+    /// The stored cells, key ids and hollow agents, or why one of them does
+    /// not decode.
     fn load_cells<A: Agent>(&self) -> Result<Result<Loaded<A>, String>, RuntimeError> {
         let mut cells = HashMap::new();
         for (key, value) in self.scan_prefix(CELL_PREFIX.as_bytes())? {
@@ -408,7 +451,14 @@ impl PartitionStore {
                 _ => return Ok(Err(format!("key id {key:?} does not decode"))),
             };
         }
-        Ok(Ok((cells, key_ids)))
+        let mut hollow = HashSet::new();
+        for (key, _) in self.scan_prefix(QUARANTINE_PREFIX.as_bytes())? {
+            match std::str::from_utf8(&key[QUARANTINE_PREFIX.len()..]) {
+                Ok(id) => hollow.insert(AgentId::from(id)),
+                Err(_) => return Ok(Err(format!("quarantine entry {key:?} does not decode"))),
+            };
+        }
+        Ok(Ok((cells, key_ids, hollow)))
     }
 
     /// Writes this store's format and identity, with nothing applied.
@@ -427,10 +477,11 @@ impl PartitionStore {
     /// [`CATCH_UP_BATCH`] records.
     ///
     /// The records of the agents in `opaque` are folded without their
-    /// payloads ([`skip_journal`]): their key is missing. The key id in
-    /// `key_ids` of each agent a batch folds is written with its cell; an
-    /// agent erased by then has its key id and quarantine entry removed
-    /// instead, as [`commit_ops`] does.
+    /// payloads ([`skip_journal`]): their key is missing. Each such agent a
+    /// batch folds gets a quarantine entry (`q/`), which makes it hollow
+    /// ([`Restored::hollow`]). The key id in `key_ids` of each agent a batch
+    /// folds is written with its cell; an agent erased by then has its key
+    /// id and quarantine entry removed instead, as [`commit_ops`] does.
     pub fn catch_up<A: Agent>(
         &mut self,
         cells: &mut HashMap<AgentId, AgentCell<A>>,
@@ -463,7 +514,12 @@ impl PartitionStore {
                 batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
                 if cell.erased {
                     batch.extend(erased_ops(agent_id.as_str()));
-                } else if let Some(key_id) = key_ids.get(agent_id) {
+                    continue;
+                }
+                if opaque.contains(agent_id) {
+                    batch.push(put(quarantine_key(agent_id.as_str()), Vec::new()));
+                }
+                if let Some(key_id) = key_ids.get(agent_id) {
                     batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
                 }
             }
@@ -736,7 +792,10 @@ mod tests {
         /// number of records replayed and whether the store was wiped.
         fn restart(&mut self) -> (usize, bool) {
             self.store = self.disk.open();
-            let mut restored = self.store.restore::<A>(0, self.next_offset).unwrap();
+            let mut restored = self
+                .store
+                .restore::<A>(0, self.next_offset, &HashSet::new())
+                .unwrap();
             let read = |from: i64| -> Vec<(i64, Envelope)> {
                 let records = self.journal.iter().filter(|(o, _)| *o >= from);
                 records.cloned().collect()
@@ -905,7 +964,10 @@ mod tests {
     async fn blocking_store_runs_on_a_current_thread_runtime() {
         let disk = Shared::default();
         let store = BlockingStore::new(disk.open());
-        let restored = store.run(|s| s.restore::<Counter>(0, 0)).await.unwrap();
+        let restored = store
+            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
         assert!(restored.wiped.is_none());
         let caller = std::thread::current().id();
         let ran_on = store
@@ -941,7 +1003,10 @@ mod tests {
         assert!(key_at > cell_at, "the key id is written with the cell");
         sim.store.write(ops).unwrap();
 
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(
             restored.key_ids,
@@ -951,7 +1016,10 @@ mod tests {
         // Catch-up records the key ids it is given with the cells it writes.
         sim.step("b", add(2), false);
         let (offset, env) = sim.journal.last().unwrap().clone();
-        let mut restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let mut restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         let b = AgentId::from("b");
         let key_ids = HashMap::from([(b.clone(), "fedcba9876543210".to_owned())]);
         let records: Vec<(i64, Envelope)> = sim
@@ -964,13 +1032,19 @@ mod tests {
         sim.store
             .catch_up(&mut restored.cells, &records, &HashSet::new(), &key_ids)
             .unwrap();
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert_eq!(restored.key_ids.len(), 2);
         assert_eq!(restored.key_ids[&b], "fedcba9876543210");
 
         // A wipe drops them with the cells.
         sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert!(restored.wiped.is_some());
         assert!(restored.key_ids.is_empty());
     }
@@ -1018,7 +1092,10 @@ mod tests {
         assert_eq!(cells[&b].state.value, 2);
         assert_eq!(cells[&b], sim.cells[&b]);
         assert_eq!(sim.index(), sim.expected_index());
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert_eq!(restored.cells, cells);
         assert_eq!(restored.key_ids, key_ids);
     }
@@ -1141,7 +1218,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset)
+            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-1 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
@@ -1183,7 +1260,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset)
+            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-2 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
@@ -1226,7 +1303,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset)
+            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-3 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
@@ -1293,7 +1370,9 @@ mod tests {
             sim.journal.len() as u64 + 1,
             "every record, the erase last"
         );
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset);
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new());
         let restored = restored.unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
@@ -1321,7 +1400,10 @@ mod tests {
         // id of the agent's earlier records known: the agent is erased, and
         // its key id and quarantine entry are not kept.
         sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
-        let mut restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let mut restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert!(restored.wiped.is_some());
         sim.disk.put(b"q/a", b"x");
         let a = AgentId::from("a");
@@ -1333,7 +1415,10 @@ mod tests {
         let cell = &restored.cells[&a];
         assert!(cell.erased);
         assert_eq!(cell.next_seq, next_seq);
-        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
         assert!(restored.cells[&a].erased);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
         assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
@@ -1373,7 +1458,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset)
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("store is wiped");
         assert!(reason.contains("not the record just before"), "{reason}");
@@ -1384,7 +1469,7 @@ mod tests {
         let mut sim = Sim::<Counter>::new();
         sim.step("a", add(1), true);
         let mut store = sim.disk.open();
-        let restored = store.restore::<Counter>(5, 10).unwrap();
+        let restored = store.restore::<Counter>(5, 10, &HashSet::new()).unwrap();
         assert!(restored.wiped.unwrap().contains("below journal start"));
         assert_eq!(restored.from, 0);
         assert!(restored.cells.is_empty());
@@ -1774,5 +1859,114 @@ mod tests {
         let live = sim.cells.clone();
         assert_eq!(sim.restart(), (0, false));
         assert_eq!(sim.cells, live);
+    }
+
+    // ---- Key loss ----------------------------------------------------------
+
+    const KEY_ID: &str = "0123456789abcdef";
+
+    /// A sim whose agents `a` and `b` each took a step, nothing written to
+    /// the store, then caught up as a fresh node without `a`'s key does:
+    /// `a` folded opaque. Returns the sim.
+    fn opaque_a() -> Sim<Counter> {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), false);
+        sim.step("b", add(2), false);
+        let mut restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let a = AgentId::from("a");
+        let opaque = HashSet::from([a.clone()]);
+        let key_ids = HashMap::from([(a, KEY_ID.to_owned())]);
+        sim.store
+            .catch_up(&mut restored.cells, &sim.journal, &opaque, &key_ids)
+            .unwrap();
+        sim
+    }
+
+    #[test]
+    fn opaque_fold_marks_the_agent_hollow_and_restore_reports_it() {
+        let mut sim = opaque_a();
+        assert_eq!(sim.disk.get(b"q/a").unwrap().as_deref(), Some(&b""[..]));
+        assert_eq!(sim.disk.get(b"q/b").unwrap(), None);
+        // Still without the key: the store is trusted, `a` reported hollow.
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(restored.hollow, HashSet::from([AgentId::from("a")]));
+        assert_eq!(restored.from, sim.next_offset - 1, "all applied");
+        assert_eq!(restored.key_ids[&AgentId::from("a")], KEY_ID);
+    }
+
+    #[test]
+    fn hollow_agent_whose_key_is_back_wipes_the_store() {
+        let mut sim = opaque_a();
+        // Another agent's key changes nothing.
+        let present = HashSet::from(["b".to_owned()]);
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &present)
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        // The hollow agent's key is back: wiped, to replay in full.
+        let present = HashSet::from(["a".to_owned(), "b".to_owned()]);
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &present)
+            .unwrap();
+        assert_eq!(
+            restored.wiped.as_deref(),
+            Some("key of quarantined agent a is present again")
+        );
+        assert!(restored.cells.is_empty() && restored.hollow.is_empty());
+        assert_eq!(restored.from, 0);
+        assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
+    }
+
+    #[test]
+    fn erased_agent_is_not_hollow_after_catch_up() {
+        let mut sim = opaque_a();
+        assert!(sim.disk.get(b"q/a").unwrap().is_some());
+        // The erase is folded by a later catch-up, `a` still opaque.
+        let before = sim.journal.len();
+        sim.step(
+            "a",
+            incoming(IncomingKind::Erase { allowed: true }, b"", None),
+            false,
+        );
+        let mut restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        let a = AgentId::from("a");
+        let opaque = HashSet::from([a.clone()]);
+        let key_ids = HashMap::from([(a.clone(), KEY_ID.to_owned())]);
+        sim.store
+            .catch_up(
+                &mut restored.cells,
+                &sim.journal[before..],
+                &opaque,
+                &key_ids,
+            )
+            .unwrap();
+        assert!(restored.cells[&a].erased);
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        assert!(restored.hollow.is_empty(), "{:?}", restored.hollow);
+        assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
+        assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
+        // And its key being present (it is not) would not wipe the store.
+        let present = HashSet::from(["a".to_owned()]);
+        let restored = sim
+            .store
+            .restore::<Counter>(0, sim.next_offset, &present)
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
     }
 }

@@ -34,6 +34,10 @@ pub(crate) struct Recovered<A: Agent> {
     /// The id of the key each agent's encrypted records name, as the store
     /// holds them after the replay.
     pub key_ids: HashMap<AgentId, String>,
+    /// The agents the store held as hollow before the replay
+    /// ([`Restored::hollow`]): folded without their payloads by an earlier
+    /// open, their key missing then and still.
+    pub hollow: HashSet<AgentId>,
 }
 
 /// Loads partition `partition`'s cells from `store`, then reads the journal
@@ -58,8 +62,13 @@ pub(crate) struct Recovered<A: Agent> {
 /// not fetched. A record that names the agent's key and does not open fails
 /// recovery with [`RuntimeError::Decrypt`].
 ///
+/// A store holding a hollow agent whose key `keys` holds again is wiped
+/// first ([`PartitionStore::restore`]).
+///
 /// Open the partition's writer first: it aborts any unit of work a previous
 /// owner left open, which could otherwise still commit below the end read.
+///
+/// [`PartitionStore::restore`]: crate::store::PartitionStore::restore
 pub(crate) async fn recover<A: Agent>(
     reader: &dyn JournalRead,
     blobs: Option<&dyn BlobStore>,
@@ -69,7 +78,10 @@ pub(crate) async fn recover<A: Agent>(
     store: &BlockingStore,
 ) -> Result<Recovered<A>, RuntimeError> {
     let (start, end) = reader.offsets(name, partition).await?;
-    let restored = store.run(move |s| s.restore::<A>(start, end)).await?;
+    let present: HashSet<String> = keys.keys().cloned().collect();
+    let restored = store
+        .run(move |s| s.restore::<A>(start, end, &present))
+        .await?;
     let records = reader
         .read_partition(name, partition, restored.read_from())
         .await?;
@@ -93,6 +105,7 @@ pub(crate) async fn recover<A: Agent>(
     let Restored {
         cells,
         key_ids,
+        hollow,
         wiped,
         ..
     } = restored;
@@ -113,6 +126,7 @@ pub(crate) async fn recover<A: Agent>(
         wiped,
         keyless: folded.keyless,
         key_ids: all_key_ids,
+        hollow,
     })
 }
 
@@ -329,6 +343,7 @@ pub(crate) fn fold<A: Agent>(
         wiped: None,
         keyless: HashSet::new(),
         key_ids: HashMap::new(),
+        hollow: HashSet::new(),
     })
 }
 
@@ -722,7 +737,10 @@ mod tests {
         let end = journal.len() as i64;
         let store = memory_store();
         // An empty store, as a first takeover finds it.
-        store.run(|s| s.restore::<Counter>(0, 0)).await.unwrap();
+        store
+            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
         let folded = fold_tail::<Counter>(
             None,
             &keys,
@@ -742,7 +760,7 @@ mod tests {
         assert_eq!(folded.key_ids, ids);
         // The store holds the decrypted state and the key ids.
         let restored = store
-            .run(move |s| s.restore::<Counter>(0, end))
+            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
