@@ -10,7 +10,10 @@
 //! The fail points: `after_blob_put_before_commit` (with a blob store,
 //! after a transaction's journal payloads were stored as blobs and before
 //! the transaction begins), `before_txn_begin`, `after_send_before_commit`
-//! and `after_commit_before_apply` in the processing loop; `before_tool_call`
+//! and `after_commit_before_apply` in the processing loop; `erase_before_commit`
+//! (just before the commit of a transaction that erases an agent) and
+//! `erase_after_commit` (right after that commit succeeded), hit only by
+//! such a transaction; `before_tool_call`
 //! (before each call of a tool, and for a `Queryable` tool before its start
 //! window is checked) and `after_tool_call_before_outcome_send` (before a
 //! tool call's outcome is sent, rejections excepted: after the call ended,

@@ -1,8 +1,9 @@
 //! Per-agent encryption of the journal and its blobs, result commands and
-//! dead letters (M2c), on the storage of `TRUSO_TEST_STORAGE`: what an
-//! encrypted type stores holds no plaintext, an unencrypted type is
-//! unchanged, and encrypted partitions replay on a fresh node, with or
-//! without the flag.
+//! dead letters, and erase (M2c), on the storage of `TRUSO_TEST_STORAGE`:
+//! what an encrypted type stores holds no plaintext, an unencrypted type is
+//! unchanged, encrypted partitions replay on a fresh node, with or without
+//! the flag, and after an erase no reader yields the agent's plaintext and
+//! the agent never runs again.
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -17,11 +18,11 @@ use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_blob::{BlobError, BlobRef, BlobStore, ObjectBlobStore};
-use truso_core::{Agent, Ctx, Decision, Envelope, Input, LlmRequest, ToolOutcome};
+use truso_core::{Agent, Ctx, Decision, Envelope, Input, Kind, LlmRequest, ToolOutcome};
 use truso_effects::{FakeLlm, HttpTool, Semantics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
-use truso_storage::{DeadReason, Storage, headers, partition_for};
-use truso_testkit::{CommandClient, StorageFixture, ToolServer};
+use truso_storage::{DeadReason, DeadRecord, Storage, headers, partition_for};
+use truso_testkit::{Backend, CommandClient, StorageFixture, ToolServer, skip_unless};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -675,4 +676,319 @@ async fn result_commands_and_dead_letters_hold_no_plaintext() {
         .filter(|rec| rec.reason.as_deref().is_some_and(|r| r.starts_with("enc:")))
         .count();
     assert_eq!(sealed_reason, 1, "{results:?}");
+}
+
+// ---- Erase -----------------------------------------------------------------
+
+/// Waits until the journal of `name` holds the `Erased` record of `agent`;
+/// returns the journal then.
+async fn erased_journal(storage: &Arc<dyn Storage>, name: &str, agent: &str) -> Vec<Envelope> {
+    timeout(T, async {
+        loop {
+            let records = journal(storage, name).await;
+            if records
+                .iter()
+                .any(|e| e.agent_id == agent && e.kind() == Kind::Erased)
+            {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("no Erased record")
+}
+
+/// Waits until the dead letters of `name` hold `n` records of reason
+/// `erased`; returns every dead letter then.
+async fn dead_erased(storage: &Arc<dyn Storage>, name: &str, n: usize) -> Vec<DeadRecord> {
+    timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(name).await.unwrap();
+            if dead
+                .iter()
+                .filter(|d| d.reason == DeadReason::Erased)
+                .count()
+                >= n
+            {
+                return dead;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("no dead letter of reason erased")
+}
+
+/// The records of `agent` among `records`, in seq order.
+fn records_of<'a>(records: &'a [Envelope], agent: &str) -> Vec<&'a Envelope> {
+    let mut of: Vec<&Envelope> = records.iter().filter(|e| e.agent_id == agent).collect();
+    of.sort_by_key(|e| e.seq);
+    of
+}
+
+/// An agent id other than `agent` of `agent`'s partition.
+fn neighbour_of(agent: &str) -> String {
+    let p = partition_for(agent, PARTITIONS);
+    (0..)
+        .map(|i| format!("n{i}"))
+        .find(|id| partition_for(id, PARTITIONS) == p)
+        .unwrap()
+}
+
+/// Every file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn after_erase_no_reader_yields_the_plaintext() {
+    let f = fixture().await;
+    let (storage, name, client) = setup("erase-readers").await;
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(Recording::new());
+    let server = ToolServer::start().await;
+    let tool = HttpTool::new(LOOKUP, server.url(LOOKUP), Semantics::Idempotent, json!({})).unwrap();
+    let node = Node::builder()
+        .storage(f.storage())
+        .state_dir(dir.path())
+        .llm(Arc::new(FakeLlm::new()))
+        .tool(Arc::new(tool))
+        .blob_store(blobs.clone())
+        .register::<Researcher>(
+            AgentOptions::new(PARTITIONS)
+                .name(&name)
+                .tools([LOOKUP])
+                .encrypted(true),
+        )
+        .build()
+        .unwrap();
+    let (stop_tx, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    let node = Running {
+        stop: stop_tx,
+        handle,
+    };
+
+    // The marker in a command and its event, an LLM response (one over the
+    // blob threshold), a tool result, a failure reason and a dead-lettered
+    // (panicking) command.
+    let neighbour = neighbour_of("a");
+    let p = partition_for("a", PARTITIONS);
+    let ask = |text: String| Query::Ask { text };
+    client.send_json("a", &ask(format!("ask {MARKER}"))).await;
+    client.send_json("a", &ask(large_text())).await;
+    let lookup = |tool: &str| Query::Lookup {
+        tool: tool.into(),
+        text: format!("find {MARKER}"),
+    };
+    client.send_json("a", &lookup(LOOKUP)).await;
+    client
+        .send_json("a", &lookup(&format!("lookup-{MARKER}")))
+        .await;
+    let boom = Query::Boom {
+        text: format!("boom {MARKER}"),
+    };
+    client.send_json("a", &boom).await;
+    client.send_json(&neighbour, &ask("hello".into())).await;
+    let texts = texts_of(&client, "a", 4).await;
+    assert!(texts.iter().all(|t| t.contains(MARKER)), "{texts:?}");
+    assert_eq!(texts_of(&client, &neighbour, 1).await, ["echo: hello"]);
+    let before = timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(&name).await.unwrap();
+            if !dead.is_empty() {
+                return journal(&storage, &name).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the panicking command was not dead-lettered");
+    assert!(!blobs.puts.lock().unwrap().is_empty(), "nothing offloaded");
+
+    client.erase("a").await.unwrap();
+    let after = erased_journal(&storage, &name, "a").await;
+
+    // The key is gone; the neighbour keeps its own.
+    let keys = storage.keys().load(&name, p).await.unwrap();
+    assert!(!keys.contains_key("a"), "the key of a is still stored");
+    assert!(keys.contains_key(&neighbour));
+
+    // The journal keeps the records, their kinds, seqs and timestamps, and
+    // holds no plaintext; the last record of a is the Erased one.
+    let (old, now) = (records_of(&before, "a"), records_of(&after, "a"));
+    assert_eq!(now.len(), old.len() + 1);
+    assert_eq!(now[..old.len()], old[..]);
+    assert!(now.iter().enumerate().all(|(i, e)| e.seq == i as u64 + 1));
+    assert_eq!(now.last().unwrap().kind(), Kind::Erased);
+    for env in &now {
+        assert!(!holds_marker(&env.payload), "plaintext payload: {env:?}");
+        assert!(
+            !env.reason.as_deref().is_some_and(|r| r.contains(MARKER)),
+            "plaintext reason: {env:?}"
+        );
+    }
+    for (bytes, _) in blobs.puts.lock().unwrap().iter() {
+        assert!(!holds_marker(bytes), "plaintext blob");
+    }
+
+    // A command sent now is dead-lettered, and no dead letter holds plaintext.
+    client.send_json("a", &ask(format!("again {MARKER}"))).await;
+    let dead = dead_erased(&storage, &name, 1).await;
+    for rec in &dead {
+        assert!(
+            !holds_marker(&rec.payload),
+            "plaintext dead letter: {rec:?}"
+        );
+        assert!(
+            !header_holds_marker(&rec.headers),
+            "plaintext header: {rec:?}"
+        );
+    }
+    // The neighbour still answers.
+    assert_eq!(texts_of(&client, &neighbour, 1).await, ["echo: hello"]);
+    let journal_now = journal(&storage, &name).await;
+    assert_eq!(
+        records_of(&journal_now, "a").len(),
+        now.len(),
+        "a ran again"
+    );
+
+    // PostgreSQL blanks the agent's command rows; Kafka cannot rewrite a
+    // record (its commands age out with the topic's retention).
+    if !skip_unless(f, Backend::Postgres, "only PostgreSQL blanks command rows") {
+        let commands = storage.reader().read_commands(&name, p).await.unwrap();
+        let of_a: Vec<_> = commands
+            .iter()
+            .flatten()
+            .filter(|rec| rec.agent_id == "a")
+            .collect();
+        assert!(of_a.len() >= 9, "{of_a:?}");
+        for rec in of_a {
+            assert!(rec.payload.is_empty(), "payload kept: {rec:?}");
+            assert!(rec.headers.is_empty(), "headers kept: {rec:?}");
+        }
+    }
+    stop(node).await;
+
+    // The owner's state dir.
+    let files = files_under(dir.path());
+    assert!(!files.is_empty());
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(!holds_marker(&bytes), "plaintext in {}", file.display());
+    }
+}
+
+/// Starts a [`Vault`] node of encrypted type `name` with `state_dir`, puts
+/// texts holding [`MARKER`] in `a` and its neighbour, erases `a` and waits
+/// for its `Erased` record and the neighbour's report. Returns the node,
+/// the neighbour and the journal after the erase.
+async fn erase_with_vault(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    client: &CommandClient,
+    state_dir: &Path,
+) -> (Running, String, Vec<Envelope>) {
+    let node = start(name, true, state_dir, None).await;
+    let neighbour = neighbour_of("a");
+    for agent in ["a", neighbour.as_str()] {
+        client
+            .send_json(agent, &put(format!("{agent} {MARKER}")))
+            .await;
+    }
+    client.send_json(&neighbour, &Cmd::Report).await;
+    reports(client, 1).await;
+    client.erase("a").await.unwrap();
+    let journal = erased_journal(storage, name, "a").await;
+    (node, neighbour, journal)
+}
+
+/// Sends `a` a `Put` and the neighbour a `Report` on a node opened after
+/// the erase; asserts the put is dead-lettered `erased`, the neighbour
+/// reports its text and the journal of `a` is as `erased` left it.
+async fn assert_still_erased(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    client: &CommandClient,
+    neighbour: &str,
+    erased: &[Envelope],
+) {
+    client.send_json("a", &put(format!("again {MARKER}"))).await;
+    client.send_json(neighbour, &Cmd::Report).await;
+    let outs = reports(client, 2).await;
+    assert_eq!(
+        last_of(&outs, neighbour).texts,
+        [format!("{neighbour} {MARKER}")]
+    );
+    let dead = dead_erased(storage, name, 1).await;
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0].key.as_deref(), Some(&b"a"[..]));
+    assert!(dead[0].payload.is_empty());
+    let now = journal(storage, name).await;
+    assert_eq!(records_of(&now, "a"), records_of(erased, "a"));
+}
+
+#[tokio::test]
+async fn fresh_node_sees_the_agent_as_erased() {
+    let (storage, name, client) = setup("erase-fresh").await;
+    let first_dir = tempfile::tempdir().unwrap();
+    let (node, neighbour, erased) =
+        erase_with_vault(&storage, &name, &client, first_dir.path()).await;
+    stop(node).await;
+
+    // Another node, with an empty state dir: it replays the partition.
+    let second_dir = tempfile::tempdir().unwrap();
+    let node = start(&name, true, second_dir.path(), None).await;
+    assert_still_erased(&storage, &name, &client, &neighbour, &erased).await;
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn erase_survives_a_restart_of_the_owner() {
+    let (storage, name, client) = setup("erase-restart").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (node, neighbour, erased) = erase_with_vault(&storage, &name, &client, dir.path()).await;
+    stop(node).await;
+
+    // The same node again, with its state dir: the cell is restored erased.
+    let node = start(&name, true, dir.path(), None).await;
+    assert_still_erased(&storage, &name, &client, &neighbour, &erased).await;
+    stop(node).await;
+}
+
+#[tokio::test]
+async fn erase_of_an_unencrypted_type_is_refused_end_to_end() {
+    let (storage, name, client) = setup("erase-refused").await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(&name, false, dir.path(), None).await;
+    client.send_json("a", &put("one")).await;
+    client.erase("a").await.unwrap();
+    client.send_json("a", &put("two")).await;
+    client.send_json("a", &Cmd::Report).await;
+    let outs = reports(&client, 1).await;
+    stop(node).await;
+    assert_eq!(last_of(&outs, "a").texts, ["one", "two"]);
+    let records = journal(&storage, &name).await;
+    let of_a = records_of(&records, "a");
+    assert!(of_a.iter().all(|e| e.kind() != Kind::Erased));
+    let refused: Vec<_> = of_a
+        .iter()
+        .filter(|e| e.kind() == Kind::InputRejected)
+        .collect();
+    assert_eq!(refused.len(), 1, "{of_a:?}");
+    assert_eq!(refused[0].reason.as_deref(), Some("not_encrypted"));
+    assert!(storage.reader().read_dead(&name).await.unwrap().is_empty());
 }

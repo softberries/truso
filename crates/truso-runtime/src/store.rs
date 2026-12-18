@@ -17,7 +17,7 @@
 //! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
 //! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased" }` |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
-//! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none |
+//! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none, and for an erased agent |
 //!
 //! `m/applied` and `m/last` are always written in the same batch.
 
@@ -44,6 +44,8 @@ const KEY_APPLIED: &[u8] = b"m/applied";
 const KEY_LAST: &[u8] = b"m/last";
 const CELL_PREFIX: &str = "c/";
 const KEY_ID_PREFIX: &str = "k/";
+/// Prefix of an agent's quarantine entry; an erase removes it.
+const QUARANTINE_PREFIX: &str = "q/";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
 
@@ -130,6 +132,19 @@ fn cell_key(agent_id: &str) -> Vec<u8> {
 /// The key of an agent's key id.
 fn key_id_key(agent_id: &str) -> Vec<u8> {
     format!("{KEY_ID_PREFIX}{agent_id}").into_bytes()
+}
+
+/// The deletes of an erased agent's key id and quarantine entry; its cell
+/// stays, as the erased marker.
+fn erased_ops(agent_id: &str) -> [WriteOp; 2] {
+    [
+        WriteOp::Delete {
+            key: key_id_key(agent_id),
+        },
+        WriteOp::Delete {
+            key: format!("{QUARANTINE_PREFIX}{agent_id}").into_bytes(),
+        },
+    ]
 }
 
 /// The index key of journal record `seq` of an agent.
@@ -413,7 +428,9 @@ impl PartitionStore {
     ///
     /// The records of the agents in `opaque` are folded without their
     /// payloads ([`skip_journal`]): their key is missing. The key id in
-    /// `key_ids` of each agent a batch folds is written with its cell.
+    /// `key_ids` of each agent a batch folds is written with its cell; an
+    /// agent erased by then has its key id and quarantine entry removed
+    /// instead, as [`commit_ops`] does.
     pub fn catch_up<A: Agent>(
         &mut self,
         cells: &mut HashMap<AgentId, AgentCell<A>>,
@@ -442,12 +459,11 @@ impl PartitionStore {
             }
             let mut batch = Vec::with_capacity(touched.len() + index.len() + 2);
             for agent_id in &touched {
-                batch.push(cell_op(
-                    &self.identity.agent_type,
-                    agent_id,
-                    &cells[agent_id],
-                )?);
-                if let Some(key_id) = key_ids.get(agent_id) {
+                let cell = &cells[agent_id];
+                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                if cell.erased {
+                    batch.extend(erased_ops(agent_id.as_str()));
+                } else if let Some(key_id) = key_ids.get(agent_id) {
                     batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
                 }
             }
@@ -480,15 +496,19 @@ fn cell_op<A: Agent>(
 /// (as of the commit), the index entries of the transaction's `journal`
 /// records, in append order, written at `offsets`, the last of them as
 /// the last record applied, and the key id of each agent in `new_keys`, the
-/// keys the transaction stored. A transaction with no journal records
-/// (only dead letters) changes no cell and applies no record: only the key
-/// ids of its new keys are written, if any.
+/// keys the transaction stored. For each agent in `erased`, the agents the
+/// transaction erased, its key id (`k/`) and quarantine entry (`q/`) are
+/// deleted, after any key id written; its cell, erased, is written as the
+/// others are. A transaction with no journal records (only dead letters)
+/// changes no cell and applies no record: only the key ids of its new keys
+/// are written, if any.
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
     cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
     journal: &[&Envelope],
     offsets: &[i64],
     new_keys: &[(&AgentId, &str)],
+    erased: &[&AgentId],
 ) -> Result<Vec<WriteOp>, RuntimeError> {
     if journal.len() != offsets.len() {
         return Err(RuntimeError::Storage(StorageError::Fatal(format!(
@@ -499,7 +519,12 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     }
     let key_ids = new_keys
         .iter()
-        .map(|(agent_id, key_id)| put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
+        .map(|(agent_id, key_id)| put(key_id_key(agent_id.as_str()), key_id.as_bytes()))
+        .chain(
+            erased
+                .iter()
+                .flat_map(|agent_id| erased_ops(agent_id.as_str())),
+        );
     let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
         return Ok(key_ids.collect());
     };
@@ -699,7 +724,8 @@ mod tests {
             self.next_offset += 1;
             if persist {
                 let journal: Vec<&Envelope> = out.journal.iter().collect();
-                let ops = commit_ops::<A>("t", [(&agent_id, &working)], &journal, &offsets, &[]);
+                let ops =
+                    commit_ops::<A>("t", [(&agent_id, &working)], &journal, &offsets, &[], &[]);
                 self.store.write(ops.unwrap()).unwrap();
             }
             self.cells.insert(agent_id, working);
@@ -822,7 +848,7 @@ mod tests {
         let refs: Vec<&Envelope> = journal.iter().collect();
         let offsets: Vec<i64> = (10..10 + journal.len() as i64).collect();
         let touched = [(&a, &cells[&a]), (&b, &cells[&b])];
-        let ops = commit_ops::<Counter>("t", touched, &refs, &offsets, &[]).unwrap();
+        let ops = commit_ops::<Counter>("t", touched, &refs, &offsets, &[], &[]).unwrap();
 
         let keys: Vec<&[u8]> = ops.iter().map(|op| op.key()).collect();
         let cell_keys: Vec<&[u8]> = keys
@@ -857,7 +883,7 @@ mod tests {
 
     #[test]
     fn commit_without_journal_records_writes_nothing() {
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[]).unwrap();
+        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[]).unwrap();
         assert!(ops.is_empty());
     }
 
@@ -867,7 +893,8 @@ mod tests {
         let out = step(&agent_id, &AgentCell::<Counter>::default(), add(1));
         let refs: Vec<&Envelope> = out.journal.iter().collect();
         let cell = AgentCell::<Counter>::default();
-        let err = commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7], &[]).unwrap_err();
+        let err =
+            commit_ops::<Counter>("t", [(&agent_id, &cell)], &refs, &[7], &[], &[]).unwrap_err();
         assert!(
             matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
             "{err:?}"
@@ -906,6 +933,7 @@ mod tests {
             &journal,
             &offsets,
             &[(&a, "0123456789abcdef")],
+            &[],
         )
         .unwrap();
         let cell_at = ops.iter().position(|op| op.key() == b"c/a").unwrap();
@@ -1211,6 +1239,104 @@ mod tests {
             sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
             4_u32.to_be_bytes()
         );
+    }
+
+    /// Steps `a` once and commits it with key id `KEY_ID`, then commits an
+    /// erase of `a` with `erased` as the erased agents. Returns the sim
+    /// and `a`'s next seq after the erase.
+    fn erase_sim(erased: bool) -> (Sim<Counter>, u64) {
+        const KEY_ID: &str = "0123456789abcdef";
+        let mut sim = Sim::<Counter>::new();
+        let a = AgentId::from("a");
+        sim.step("a", add(4), false);
+        let journal: Vec<&Envelope> = sim.journal.iter().map(|(_, e)| e).collect();
+        let offsets: Vec<i64> = sim.journal.iter().map(|(o, _)| *o).collect();
+        let ops = commit_ops::<Counter>(
+            "t",
+            [(&a, &sim.cells[&a])],
+            &journal,
+            &offsets,
+            &[(&a, KEY_ID)],
+            &[],
+        )
+        .unwrap();
+        sim.store.write(ops).unwrap();
+        sim.disk.put(b"q/a", b"x");
+        let before = sim.journal.len();
+        sim.step(
+            "a",
+            incoming(IncomingKind::Erase { allowed: true }, b"", None),
+            false,
+        );
+        let journal: Vec<&Envelope> = sim.journal[before..].iter().map(|(_, e)| e).collect();
+        let offsets: Vec<i64> = sim.journal[before..].iter().map(|(o, _)| *o).collect();
+        let erased_ids = if erased { vec![&a] } else { Vec::new() };
+        let ops = commit_ops::<Counter>(
+            "t",
+            [(&a, &sim.cells[&a])],
+            &journal,
+            &offsets,
+            &[],
+            &erased_ids,
+        )
+        .unwrap();
+        sim.store.write(ops).unwrap();
+        let next_seq = sim.cells[&a].next_seq;
+        (sim, next_seq)
+    }
+
+    #[test]
+    fn erase_removes_the_key_id_and_keeps_an_erased_marker_cell() {
+        let (mut sim, next_seq) = erase_sim(true);
+        assert_eq!(
+            next_seq,
+            sim.journal.len() as u64 + 1,
+            "every record, the erase last"
+        );
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset);
+        let restored = restored.unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
+        assert_eq!(sim.disk.get(b"k/a").unwrap(), None);
+        assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
+        let cell = &restored.cells[&AgentId::from("a")];
+        assert!(cell.erased);
+        assert_eq!(cell.next_seq, next_seq);
+        assert_eq!(cell.state.value, 0);
+        // Without the erased agents, the key id stays: the deletion is
+        // commit_ops' doing.
+        let (sim, _) = erase_sim(false);
+        assert!(sim.disk.get(b"k/a").unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_of_an_erased_cell_keeps_it_erased() {
+        let (mut sim, next_seq) = erase_sim(true);
+        let live = sim.cells.clone();
+        assert_eq!(sim.restart(), (0, false));
+        assert_eq!(sim.cells, live);
+        assert!(sim.cells[&AgentId::from("a")].erased);
+
+        // Rebuilt from the journal (a node with an empty store), with the key
+        // id of the agent's earlier records known: the agent is erased, and
+        // its key id and quarantine entry are not kept.
+        sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
+        let mut restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert!(restored.wiped.is_some());
+        sim.disk.put(b"q/a", b"x");
+        let a = AgentId::from("a");
+        let key_ids = HashMap::from([(a.clone(), "0123456789abcdef".to_owned())]);
+        let opaque = HashSet::from([a.clone()]);
+        sim.store
+            .catch_up(&mut restored.cells, &sim.journal, &opaque, &key_ids)
+            .unwrap();
+        let cell = &restored.cells[&a];
+        assert!(cell.erased);
+        assert_eq!(cell.next_seq, next_seq);
+        let restored = sim.store.restore::<Counter>(0, sim.next_offset).unwrap();
+        assert!(restored.cells[&a].erased);
+        assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
+        assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
     }
 
     #[test]

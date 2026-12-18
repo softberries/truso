@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use truso_storage::{CommandSink, Storage};
+use truso_storage::{CommandSink, Storage, StorageError, headers};
 
 /// Sends commands to an agent type and reads its committed outputs.
 pub struct CommandClient {
@@ -49,6 +49,14 @@ impl CommandClient {
             .send(agent_id, payload, &[])
             .await
             .expect("send command");
+    }
+
+    /// Orders the erasure of `agent_id`: sends it an empty command with the
+    /// header `truso-control: erase`. Returns the partition and offset of
+    /// the command.
+    pub async fn erase(&self, agent_id: &str) -> Result<(i32, i64), StorageError> {
+        let control = [(headers::CONTROL, headers::CONTROL_ERASE)];
+        self.sink.send(agent_id, &[], &control).await
     }
 
     /// Reads committed outputs from the first, decoded from JSON, as

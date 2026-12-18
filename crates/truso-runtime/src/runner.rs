@@ -1,5 +1,6 @@
 //! The processing loop of one agent type.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -95,6 +96,14 @@ pub(crate) trait TxnWrite: Send + Sync {
     /// Stores `key` as the key of `agent_id` in the open transaction.
     fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError>;
 
+    /// Deletes the key of `agent_id` in the open transaction
+    /// ([`PartitionWriter::delete_key`]).
+    fn delete_key(&self, agent_id: &str) -> Result<(), StorageError>;
+
+    /// Blanks the command records of `agent_id` in this partition in the
+    /// open transaction ([`PartitionWriter::erase_commands`]).
+    fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError>;
+
     /// Commits the open transaction together with the command position
     /// `next_offset`. Returns the offsets of the transaction's journal records.
     fn commit(
@@ -131,6 +140,14 @@ impl TxnWrite for Writer {
 
     fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {
         self.0.put_key(agent_id, key)
+    }
+
+    fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+        self.0.delete_key(agent_id)
+    }
+
+    fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
+        self.0.erase_commands(agent_id)
     }
 
     fn commit(
@@ -436,7 +453,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// Each command is stepped against a working copy of its agent's state,
     /// taken from the live state on the agent's first command in the batch.
-    /// A command in another partition than its key's, and one whose step
+    /// A command in another partition than its key's (for an encrypted
+    /// type, its row blanked: [`blanks_commands`]), and one whose step
     /// panics while folded into a copy, are dead-lettered in the same
     /// transaction; the others are unaffected. A batch of only such a
     /// command is dead-lettered as [`Runner::dead_letter`] does.
@@ -462,6 +480,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// A type that is not encrypted writes plaintext, also for an agent that
     /// has a key; the key is kept for reading.
     ///
+    /// An allowed erase order steps to the agent's `Erased` record
+    /// ([`Item::Step::erase`]): the transaction appends it, unencrypted,
+    /// then deletes the agent's key and blanks its commands. Once it
+    /// commits, the partition drops the key, the erased cell replaces the
+    /// live one and is written to the store with the key id removed, and
+    /// no call of the agent from this transaction is handed on. A command
+    /// for an agent erased (live, or earlier in the batch) is dead-lettered
+    /// before anything reads it ([`erased_dead`]), its agent's commands
+    /// blanked again; nothing is journaled for it.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
     /// holds a record over the size limit, or before beginning it if a
     /// payload is over the blob store's limit; nothing changed then.
@@ -486,10 +514,27 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let mut items = Vec::with_capacity(commands.len());
         for rec in commands {
             if partition_for(&rec.agent_id, cfg.partitions) != p {
-                items.push(Item::dead(rec.clone().into_dead(DeadReason::Misplaced)));
+                items.push(Item::dead(
+                    cfg,
+                    rec.clone().into_dead(DeadReason::Misplaced),
+                ));
                 continue;
             }
-            let mut input = incoming(commands_store, rec);
+            let agent_id = AgentId::from(rec.agent_id.as_str());
+            let erased = working
+                .get(&agent_id)
+                .or_else(|| part.cells.get(&agent_id))
+                .is_some_and(|cell| cell.erased);
+            if erased {
+                // Before anything reads the command: nothing is journaled
+                // for an erased agent, no key is used or created, no blob
+                // fetched.
+                let dead = erased_dead(rec.clone().into_dead(DeadReason::Erased));
+                items.push(Item::dead(cfg, dead));
+                continue;
+            }
+            let erasable = cfg.encrypted || part.keys.contains_key(&rec.agent_id);
+            let mut input = incoming(commands_store, rec, erasable);
             match command_blob(cfg, rec).await? {
                 Fetched::Inline => {}
                 Fetched::Payload(payload) => input.payload = payload,
@@ -502,7 +547,10 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         %error,
                         "the payload a command names in the blob store cannot be fetched; dead-lettering the command"
                     );
-                    items.push(Item::dead(rec.clone().into_dead(DeadReason::BlobMissing)));
+                    items.push(Item::dead(
+                        cfg,
+                        rec.clone().into_dead(DeadReason::BlobMissing),
+                    ));
                     continue;
                 }
             }
@@ -522,11 +570,10 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                     );
                     let mut dead = rec.clone().into_dead(DeadReason::BadEncryption);
                     dead.headers.retain(|(name, _)| name != headers::REASON);
-                    items.push(Item::dead(dead.without_payload()));
+                    items.push(Item::dead(cfg, dead.without_payload()));
                     continue;
                 }
             }
-            let agent_id = AgentId::from(rec.agent_id.as_str());
             let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
             let clock = cfg.clock.as_ref();
             // Agent code runs here: `apply` and the state's `Clone` and
@@ -546,11 +593,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             match folded {
                 Ok(Ok((out, cell, took))) => {
                     observe_step(cfg, &agent_id, took);
+                    // Only an allowed erase order folds an `Erased` record.
+                    let erase = cell.erased;
                     working.insert(agent_id.clone(), cell);
                     items.push(Item::Step {
                         agent_id,
                         out,
                         new_key: None,
+                        erase,
                     });
                 }
                 Ok(Err(source)) => {
@@ -560,7 +610,10 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         source,
                     });
                 }
-                Err(_) => items.push(Item::dead(rec.clone().into_dead(DeadReason::AgentPanic))),
+                Err(_) => items.push(Item::dead(
+                    cfg,
+                    rec.clone().into_dead(DeadReason::AgentPanic),
+                )),
             }
         }
         let mut items = match <[Item; 1]>::try_from(items) {
@@ -584,8 +637,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         agent_id,
                         out,
                         new_key,
+                        erase,
                     } => {
-                        if out.journal.is_empty() {
+                        // The `Erased` record is not encrypted (it has no
+                        // payload), and an erase creates no key.
+                        if out.journal.is_empty() || *erase {
                             continue;
                         }
                         let (key, created) = key_of(&part.keys, &mut new_keys, agent_id)?;
@@ -594,7 +650,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                         }
                         crypt::encrypt_records(&key, &mut out.journal)?;
                     }
-                    Item::Dead { rec, new_key } => {
+                    Item::Dead { rec, new_key, .. } => {
                         *new_key = protect_dead(cfg, &part.keys, &mut new_keys, rec)?;
                     }
                 }
@@ -656,16 +712,32 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             })
             .flatten()
             .collect();
+        // The agents this transaction erased: their keys were deleted after
+        // any it stored, so none is held or recorded.
+        let erased: Vec<AgentId> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Step {
+                    agent_id,
+                    erase: true,
+                    ..
+                } => Some(agent_id.clone()),
+                _ => None,
+            })
+            .collect();
+        new_keys.retain(|agent_id, _| !erased.contains(agent_id));
         let key_ids: Vec<(&AgentId, &str)> = new_keys
             .iter()
             .map(|(agent_id, key)| (agent_id, key.id()))
             .collect();
+        let erased_ids: Vec<&AgentId> = erased.iter().collect();
         let ops = commit_ops::<A>(
             &cfg.name,
             &working,
             &journal,
             &info.journal_offsets,
             &key_ids,
+            &erased_ids,
         )?;
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
@@ -676,8 +748,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 .into_iter()
                 .map(|(agent_id, key)| (agent_id.as_str().to_owned(), key)),
         );
+        for agent_id in &erased {
+            part.keys.remove(agent_id.as_str());
+        }
         for item in items {
             if let Item::Step { agent_id, out, .. } = item {
+                // A call of an agent erased later in this transaction is
+                // not started.
+                if erased.contains(&agent_id) {
+                    continue;
+                }
                 for effect in out.effects {
                     let origin = Origin::Committed { at: ordered_at };
                     self.hand_off(&agent_id, p, effect, origin);
@@ -695,6 +775,10 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// commits and its id written to the partition's store. The transaction
     /// has no journal records and changes no agent, so the store is not
     /// written otherwise.
+    ///
+    /// A record whose key names an erased agent of the partition is written
+    /// as [`erased_dead`] makes it, whatever its reason, and the agent's
+    /// commands are blanked in the same transaction ([`blanks_commands`]).
     async fn dead_letter(
         &mut self,
         commands_store: &str,
@@ -708,11 +792,22 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let next_offset = rec.offset + 1;
         // Rare path: the record is copied into each attempt's transaction.
         let mut rec = rec;
+        let of_erased = rec
+            .key
+            .as_deref()
+            .and_then(|key| std::str::from_utf8(key).ok())
+            .and_then(|agent| part.cells.get(&AgentId::from(agent)))
+            .is_some_and(|cell| cell.erased);
+        if of_erased {
+            rec = erased_dead(rec);
+        }
         let mut new_keys = HashMap::new();
         let new_key = protect_dead(cfg, &part.keys, &mut new_keys, &mut rec)?;
+        let erase_commands = blanks_commands(cfg, &rec);
         let item = |rec: &DeadRecord| Item::Dead {
             rec: rec.clone(),
             new_key: new_key.clone(),
+            erase_commands,
         };
         let mut result = commit(cfg, &part.writer, p, &[item(&rec)], next_offset).await;
         if matches!(result, Err(StorageError::RecordTooLarge)) {
@@ -728,7 +823,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 if !new_keys.is_empty() {
                     let key_ids: Vec<(&AgentId, &str)> =
                         new_keys.iter().map(|(a, k)| (a, k.id())).collect();
-                    let ops = commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids)?;
+                    let ops = commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids, &[])?;
                     part.store.run(move |store| store.write(ops)).await?;
                     part.keys.extend(
                         new_keys
@@ -970,6 +1065,10 @@ enum Item {
         /// The agent's key, new in this transaction: stored before the
         /// step's records.
         new_key: Option<AgentKey>,
+        /// Whether the step erases its agent (its journal is the `Erased`
+        /// record): the transaction also deletes the agent's key and blanks
+        /// its commands.
+        erase: bool,
     },
     /// A dead-lettered record.
     Dead {
@@ -978,14 +1077,50 @@ enum Item {
         /// The key of the agent its key names, new in this transaction
         /// (it sealed the record): stored before the record.
         new_key: Option<AgentKey>,
+        /// Whether the transaction also blanks the command records of the
+        /// agent the record's key names, in this partition
+        /// ([`TxnWrite::erase_commands`]); see [`blanks_commands`].
+        erase_commands: bool,
     },
 }
 
 impl Item {
-    /// Dead letter `rec`, with no new key.
-    fn dead(rec: DeadRecord) -> Item {
-        Item::Dead { rec, new_key: None }
+    /// Dead letter `rec` of agent type `cfg`, with no new key, blanking the
+    /// commands of its agent if [`blanks_commands`] says so.
+    fn dead(cfg: &RunnerConfig, rec: DeadRecord) -> Item {
+        Item::Dead {
+            erase_commands: blanks_commands(cfg, &rec),
+            rec,
+            new_key: None,
+        }
     }
+}
+
+/// Whether dead-lettering `rec` also blanks, in the same transaction, the
+/// command records of the agent its key names in this partition: for a
+/// command of an erased agent, so later sends do not keep plaintext; and
+/// for a misplaced command of an encrypted type, so the partition it
+/// landed in keeps no client payload that erase in the agent's home
+/// partition cannot reach. A no-op on Kafka.
+fn blanks_commands(cfg: &RunnerConfig, rec: &DeadRecord) -> bool {
+    match rec.reason {
+        DeadReason::Erased => true,
+        DeadReason::Misplaced => cfg.encrypted,
+        _ => false,
+    }
+}
+
+/// `rec`, a command for an erased agent, as it is dead-lettered: reason
+/// [`DeadReason::Erased`], without its payload and its `truso-reason`
+/// header.
+fn erased_dead(rec: DeadRecord) -> DeadRecord {
+    let mut rec = DeadRecord {
+        reason: DeadReason::Erased,
+        ..rec
+    }
+    .without_payload();
+    rec.headers.retain(|(name, _)| name != headers::REASON);
+    rec
 }
 
 /// The key `agent_id` encrypts with: the one `keys` holds, else one created
@@ -1182,6 +1317,7 @@ async fn transaction<W: TxnWrite>(
                 agent_id,
                 out,
                 new_key,
+                erase,
             } => {
                 if let Some(key) = new_key {
                     writer.put_key(agent_id.as_str(), key)?;
@@ -1192,25 +1328,46 @@ async fn transaction<W: TxnWrite>(
                 for output in &out.outputs {
                     writer.append_output(agent_id.as_str(), output)?;
                 }
+                if *erase {
+                    writer.delete_key(agent_id.as_str())?;
+                    writer.erase_commands(agent_id.as_str())?;
+                }
             }
-            Item::Dead { rec, new_key } => {
-                if let Some(key) = new_key {
-                    // `protect_dead` creates a key only for a UTF-8 record key.
-                    let agent_id = rec
-                        .key
+            Item::Dead {
+                rec,
+                new_key,
+                erase_commands,
+            } => {
+                // `protect_dead` creates a key only for a UTF-8 record key,
+                // and `blanks_commands` holds only for a decoded command.
+                let agent_id = || {
+                    rec.key
                         .as_deref()
                         .and_then(|k| std::str::from_utf8(k).ok())
-                        .ok_or_else(|| {
-                            StorageError::Fatal("a dead letter's new key names no agent".into())
-                        })?;
-                    writer.put_key(agent_id, key)?;
+                        .ok_or_else(|| StorageError::Fatal("a dead letter names no agent".into()))
+                };
+                if let Some(key) = new_key {
+                    writer.put_key(agent_id()?, key)?;
                 }
                 writer.append_dead(rec)?;
+                if *erase_commands {
+                    writer.erase_commands(agent_id()?)?;
+                }
             }
         }
     }
     failpoint::hit("after_send_before_commit");
-    writer.commit(next_offset).await
+    let erasing = items
+        .iter()
+        .any(|item| matches!(item, Item::Step { erase: true, .. }));
+    if erasing {
+        failpoint::hit("erase_before_commit");
+    }
+    let committed = writer.commit(next_offset).await;
+    if erasing && committed.is_ok() {
+        failpoint::hit("erase_after_commit");
+    }
+    committed
 }
 
 /// What [`command_blob`] found.
@@ -1267,7 +1424,12 @@ async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched
 /// (their payload is empty), whatever the codec header says. Any other kind
 /// than these and `command` becomes [`IncomingKind::Unknown`], which `step`
 /// journals as rejected.
-fn incoming(commands_store: &str, rec: &CommandRecord) -> Incoming {
+///
+/// The last [`headers::CONTROL`] header, if any, decides over the kind:
+/// value `erase` becomes [`IncomingKind::Erase`], allowed if `erasable`,
+/// with an empty payload whatever the record holds; any other value
+/// [`IncomingKind::Unknown`] `control:<value>`.
+fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incoming {
     let text = || TEXT_CODEC.to_owned();
     let (kind, codec) = match rec.kind.as_str() {
         headers::KIND_COMMAND => (IncomingKind::Command, rec.codec.clone()),
@@ -1285,9 +1447,17 @@ fn incoming(commands_store: &str, rec: &CommandRecord) -> Incoming {
         ),
         other => (IncomingKind::Unknown(other.to_owned()), rec.codec.clone()),
     };
+    let (kind, payload) = match control(rec).as_deref() {
+        None => (kind, rec.payload.clone()),
+        Some(headers::CONTROL_ERASE) => (IncomingKind::Erase { allowed: erasable }, Vec::new()),
+        Some(other) => (
+            IncomingKind::Unknown(format!("control:{other}")),
+            rec.payload.clone(),
+        ),
+    };
     Incoming {
         kind,
-        payload: rec.payload.clone(),
+        payload,
         codec,
         call_id: rec.call_id.as_deref().map(CallId::from),
         command_id: rec.command_id.clone(),
@@ -1299,6 +1469,18 @@ fn incoming(commands_store: &str, rec: &CommandRecord) -> Incoming {
         },
         timestamp: Timestamp::from_millis(rec.timestamp_ms),
     }
+}
+
+/// The value of `rec`'s last [`headers::CONTROL`] header, if it has one;
+/// one that is not UTF-8 with its invalid bytes replaced (U+FFFD), so it
+/// is an unknown control value, never a plain command.
+fn control(rec: &CommandRecord) -> Option<Cow<'_, str>> {
+    let (_, value) = rec
+        .headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k == headers::CONTROL)?;
+    Some(String::from_utf8_lossy(value))
 }
 
 /// The retry a `tool_retry` command orders: its last [`headers::RETRY`]
@@ -1356,6 +1538,15 @@ mod tests {
         /// Key puts, journal appends and dead records in call order:
         /// `put_key <agent>`, `journal <agent> <seq>` and `dead <offset>`.
         order: Vec<String>,
+        /// Every key deleted, by agent id, as deleted.
+        keys_deleted: Vec<String>,
+        /// Every agent whose commands were erased, as erased.
+        commands_erased: Vec<String>,
+        /// The calls of the open transaction, in order: as `order`, plus
+        /// `delete_key <agent>` and `erase_commands <agent>`.
+        txn_calls: Vec<String>,
+        /// The calls of each committed transaction, as `txn_calls`.
+        units: Vec<Vec<String>>,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -1397,6 +1588,7 @@ mod tests {
             log.txn_journal = 0;
             log.txn_dead.clear();
             log.txn_dead_records.clear();
+            log.txn_calls.clear();
             Ok(())
         }
 
@@ -1406,8 +1598,9 @@ mod tests {
             log.appended += 1;
             log.txn_journal += 1;
             log.journal.push(env.clone());
-            log.order
-                .push(format!("journal {} {}", env.agent_id, env.seq));
+            let call = format!("journal {} {}", env.agent_id, env.seq);
+            log.order.push(call.clone());
+            log.txn_calls.push(call);
             Ok(())
         }
 
@@ -1416,6 +1609,21 @@ mod tests {
             log.keys_put
                 .push((agent_id.to_owned(), key.id().to_owned()));
             log.order.push(format!("put_key {agent_id}"));
+            log.txn_calls.push(format!("put_key {agent_id}"));
+            Ok(())
+        }
+
+        fn delete_key(&self, agent_id: &str) -> Result<(), StorageError> {
+            let mut log = self.log.lock().unwrap();
+            log.keys_deleted.push(agent_id.to_owned());
+            log.txn_calls.push(format!("delete_key {agent_id}"));
+            Ok(())
+        }
+
+        fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
+            let mut log = self.log.lock().unwrap();
+            log.commands_erased.push(agent_id.to_owned());
+            log.txn_calls.push(format!("erase_commands {agent_id}"));
             Ok(())
         }
 
@@ -1432,6 +1640,7 @@ mod tests {
                 .push((rec.offset, rec.reason, rec.truncated.is_some()));
             log.txn_dead_records.push(rec.clone());
             log.order.push(format!("dead {}", rec.offset));
+            log.txn_calls.push(format!("dead {}", rec.offset));
             Ok(())
         }
 
@@ -1447,6 +1656,8 @@ mod tests {
             log.dead.extend(dead);
             let dead = std::mem::take(&mut log.txn_dead_records);
             log.dead_records.extend(dead);
+            let unit = std::mem::take(&mut log.txn_calls);
+            log.units.push(unit);
             let first = log.next_journal_offset;
             let journal_offsets = (first..first + log.txn_journal).collect();
             log.next_journal_offset = first + log.txn_journal + 1;
@@ -1991,7 +2202,7 @@ mod tests {
 
     #[test]
     fn command_record_maps_to_incoming() {
-        let i = incoming("truso.t.commands", &record("command", "json"));
+        let i = incoming("truso.t.commands", &record("command", "json"), false);
         assert_eq!(i.kind, IncomingKind::Command);
         assert_eq!(i.codec, "json");
         assert_eq!(i.payload, b"p");
@@ -2011,7 +2222,7 @@ mod tests {
     #[test]
     fn llm_result_is_json_whatever_the_codec_header() {
         for codec in ["text", "json", "cbor"] {
-            let i = incoming("t", &record("llm_result", codec));
+            let i = incoming("t", &record("llm_result", codec), false);
             assert_eq!(i.kind, IncomingKind::LlmResult);
             assert_eq!(i.codec, "json", "{codec}");
         }
@@ -2021,7 +2232,7 @@ mod tests {
     fn llm_failed_carries_its_reason() {
         let mut rec = record("llm_failed", "json");
         rec.reason = Some("down".into());
-        let i = incoming("t", &rec);
+        let i = incoming("t", &rec, false);
         assert_eq!(i.kind, IncomingKind::LlmFailed);
         assert_eq!(i.codec, "text");
         assert_eq!(i.reason.as_deref(), Some("down"));
@@ -2042,7 +2253,7 @@ mod tests {
         ] {
             let mut rec = record(kind, "cbor");
             rec.reason = Some("why".into());
-            let i = incoming("t", &rec);
+            let i = incoming("t", &rec, false);
             assert_eq!(i.kind, expected, "{kind}");
             assert_eq!(i.codec, codec, "{kind}");
             assert_eq!(i.call_id, Some(CallId::from("a:2")), "{kind}");
@@ -2057,7 +2268,7 @@ mod tests {
             for v in values {
                 rec.headers.push((headers::RETRY.to_owned(), v.to_vec()));
             }
-            incoming("t", &rec).kind
+            incoming("t", &rec, false).kind
         };
         let retry = |ordinal| IncomingKind::ToolRetry { ordinal };
         assert_eq!(ordinal(&[b"2"]), retry(Some(2)));
@@ -2074,7 +2285,7 @@ mod tests {
         let mut rec = record("timer", "json");
         rec.payload = br#"{"Add":{"amount":1}}"#.to_vec();
         let cell = truso_core::AgentCell::<counter::Counter>::default();
-        let out = step(&AgentId::from("a"), &cell, incoming("t", &rec));
+        let out = step(&AgentId::from("a"), &cell, incoming("t", &rec, false));
         let kinds: Vec<_> = out.journal.iter().map(|e| e.kind()).collect();
         assert_eq!(kinds, [truso_core::Kind::InputRejected]);
         assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
@@ -2663,7 +2874,7 @@ mod tests {
         let mut cell = AgentCell::<Counter>::default();
         let mut golden = Vec::new();
         for rec in &commands {
-            let out = step(&id, &cell, incoming("t.commands", rec));
+            let out = step(&id, &cell, incoming("t.commands", rec, false));
             for env in &out.journal {
                 apply_journal(&mut cell, env).unwrap();
             }
@@ -3497,5 +3708,681 @@ mod tests {
         for line in &lines {
             assert!(!line.contains(MARKER), "content logged: {line}");
         }
+    }
+
+    // ---- Erase -------------------------------------------------------------
+
+    /// An erase order for `agent` at `offset` of commands partition `p`:
+    /// an empty command with `truso-control: <value>`.
+    fn control(agent: &str, p: i32, offset: i64, value: &str) -> CommandRecord {
+        let mut rec = command(agent, p, offset, b"");
+        rec.command_id = None;
+        rec.headers
+            .push((headers::CONTROL.into(), value.as_bytes().to_vec()));
+        rec
+    }
+
+    fn erase(agent: &str, p: i32, offset: i64) -> CommandRecord {
+        control(agent, p, offset, headers::CONTROL_ERASE)
+    }
+
+    /// The kinds of the journal records of `agent` in `log`, in append order.
+    fn kinds_of(log: &WriterLog, agent: &str) -> Vec<truso_core::Kind> {
+        log.journal
+            .iter()
+            .filter(|env| env.agent_id == agent)
+            .map(|env| env.kind())
+            .collect()
+    }
+
+    /// Asserts that `dead` is the dead letter of a command for an erased
+    /// agent: reason `erased`, no payload, no reason header, no marker.
+    fn assert_erased_dead(dead: &DeadRecord) {
+        assert_eq!(dead.reason, DeadReason::Erased, "{dead:?}");
+        assert!(dead.payload.is_empty(), "{dead:?}");
+        assert!(dead.truncated.is_some(), "{dead:?}");
+        assert_eq!(header_of(dead, headers::REASON), None, "{dead:?}");
+        assert!(dead.headers.iter().all(|(_, v)| !holds(v)), "{dead:?}");
+    }
+
+    /// An encrypted counter runner whose agent `a` took `Add 5` at offset 0
+    /// (so it has a key) and was erased at offset 1.
+    async fn erased_runner() -> (Runner<Counter, FakeWriter>, i32, Arc<Mutex<WriterLog>>) {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5)])
+            .await
+            .unwrap();
+        assert!(runner.parts[&p].keys.contains_key("a"));
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        (runner, p, log)
+    }
+
+    #[tokio::test]
+    async fn erase_appends_erased_deletes_the_key_and_erases_commands_in_one_transaction() {
+        let (_runner, _p, log) = erased_runner().await;
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [1, 2]);
+        let erased = log.journal.last().unwrap();
+        assert_eq!(erased.kind(), truso_core::Kind::Erased);
+        assert!(erased.payload.is_empty(), "{erased:?}");
+        assert_eq!(erased.encryption, None, "{erased:?}");
+        assert_eq!(erased.reason, None, "{erased:?}");
+        assert_eq!(
+            log.units.last().unwrap(),
+            &[
+                format!("journal a {}", erased.seq),
+                "delete_key a".to_owned(),
+                "erase_commands a".to_owned()
+            ]
+        );
+        assert_eq!(log.keys_deleted, ["a"]);
+    }
+
+    #[tokio::test]
+    async fn erase_removes_the_key_and_marks_the_cell() {
+        let (runner, p, log) = erased_runner().await;
+        let part = &runner.parts[&p];
+        assert!(!part.keys.contains_key("a"), "key kept in memory");
+        let cell = &part.cells[&AgentId::from("a")];
+        assert!(cell.erased);
+        assert_eq!(cell.state, <Counter as Agent>::State::default());
+        assert!(cell.pending_calls.is_empty());
+        let erased_seq = log.lock().unwrap().journal.last().unwrap().seq;
+        assert_eq!(cell.next_seq, erased_seq + 1);
+        assert_store_matches(&runner, p).await;
+        // The store keeps the erased marker cell and no key id.
+        let end = log_end(&runner, p);
+        let restored = part
+            .store
+            .run(move |s| s.restore::<Counter>(0, end))
+            .await
+            .unwrap();
+        assert!(restored.cells[&AgentId::from("a")].erased);
+        assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
+    }
+
+    #[tokio::test]
+    async fn commands_after_erase_in_the_same_batch_are_dead_lettered_erased() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let batch = vec![
+            marked("a", p, 0, 1),
+            erase("a", p, 1),
+            marked("a", p, 2, 2),
+            marked("a", p, 3, 3),
+        ];
+        runner.process("t.commands", batch).await.unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [4], "one transaction");
+            use truso_core::Kind;
+            let kinds = kinds_of(&log, "a");
+            assert_eq!(
+                kinds.last(),
+                Some(&Kind::Erased),
+                "a record after the erase"
+            );
+            assert_eq!(
+                kinds.iter().filter(|k| **k == Kind::InputReceived).count(),
+                1,
+                "{kinds:?}"
+            );
+            assert_eq!(
+                log.dead,
+                [(2, DeadReason::Erased, true), (3, DeadReason::Erased, true)]
+            );
+            for dead in &log.dead_records {
+                assert_erased_dead(dead);
+            }
+            let unit = &log.units[0];
+            let erase_at = unit.iter().position(|c| c == "delete_key a").unwrap();
+            assert!(unit[erase_at..].contains(&"dead 2".to_owned()), "{unit:?}");
+            assert_eq!(
+                unit.iter().filter(|c| *c == "erase_commands a").count(),
+                3,
+                "{unit:?}"
+            );
+        }
+        // The key created for the first command is not held after the erase.
+        assert!(!runner.parts[&p].keys.contains_key("a"));
+        assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
+        assert_store_matches(&runner, p).await;
+        let end = log_end(&runner, p);
+        let restored = runner.parts[&p]
+            .store
+            .run(move |s| s.restore::<Counter>(0, end))
+            .await
+            .unwrap();
+        assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
+    }
+
+    #[tokio::test]
+    async fn command_after_erase_is_dead_lettered_without_payload_and_blanked() {
+        let (mut runner, p, log) = erased_runner().await;
+        let journaled = log.lock().unwrap().journal.len();
+        let other = agents_in(p, 2)[1].clone();
+        // Alone (the single dead letter path), then in a batch.
+        runner
+            .process("t.commands", vec![marked("a", p, 2, 1)])
+            .await
+            .unwrap();
+        runner
+            .process(
+                "t.commands",
+                vec![marked("a", p, 3, 1), add_to(&other, p, 4, 7)],
+            )
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead,
+            [(2, DeadReason::Erased, true), (3, DeadReason::Erased, true)]
+        );
+        for dead in &log.dead_records {
+            assert_erased_dead(dead);
+        }
+        let units = &log.units[log.units.len() - 2..];
+        assert_eq!(units[0], ["dead 2", "erase_commands a"]);
+        assert!(
+            units[1].contains(&"erase_commands a".to_owned()),
+            "{units:?}"
+        );
+        let after: Vec<&Envelope> = log.journal[journaled..].iter().collect();
+        assert!(after.iter().all(|env| env.agent_id == other), "{after:?}");
+        assert_eq!(log.keys_deleted, ["a"], "deleted again");
+        let puts: Vec<&str> = log.keys_put.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(puts, ["a", other.as_str()], "a key created again");
+        drop(log);
+        assert_eq!(value_of(&runner, p, &other), Some(7));
+        assert!(!runner.parts[&p].keys.contains_key("a"));
+    }
+
+    #[tokio::test]
+    async fn late_result_after_erase_is_dead_lettered() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        let call_id = ask(&mut runner, p).await;
+        // The call captured the key before the erase.
+        let key = runner.parts[&p].keys["a"].clone();
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        let output = serde_json::to_vec(&truso_core::LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text {
+                    text: format!("echo {MARKER}"),
+                }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage::default(),
+            model: "fake".into(),
+            latency_ms: 3,
+        })
+        .unwrap();
+        let late = outcome(
+            p,
+            2,
+            headers::KIND_LLM_RESULT,
+            &call_id,
+            &output,
+            None,
+            &key,
+        );
+        let why = format!("refused {MARKER}");
+        let failed = outcome(
+            p,
+            3,
+            headers::KIND_LLM_FAILED,
+            &call_id,
+            b"",
+            Some(&why),
+            &key,
+        );
+        // Alone (the single dead letter path), then in a batch with
+        // another agent's command.
+        runner.process("t.commands", vec![late]).await.unwrap();
+        let other = agents_in(p, 2)[1].clone();
+        let hello = serde_json::to_vec(&echo_llm::Cmd::Ask {
+            text: "hello".into(),
+        })
+        .unwrap();
+        runner
+            .process("t.commands", vec![failed, command(&other, p, 4, &hello)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead,
+            [(2, DeadReason::Erased, true), (3, DeadReason::Erased, true)]
+        );
+        for dead in &log.dead_records {
+            assert_erased_dead(dead);
+        }
+        let of_a: Vec<truso_core::Kind> = kinds_of(&log, "a");
+        assert_eq!(
+            of_a.last(),
+            Some(&truso_core::Kind::Erased),
+            "a record after the erase"
+        );
+        assert!(log.journal.iter().any(|env| env.agent_id == other));
+    }
+
+    #[tokio::test]
+    async fn second_erase_is_dead_lettered() {
+        let (mut runner, p, log) = erased_runner().await;
+        runner
+            .process("t.commands", vec![erase("a", p, 2)])
+            .await
+            .unwrap();
+        // In a batch too.
+        runner
+            .process("t.commands", vec![erase("a", p, 3), erase("a", p, 4)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        let erased = log
+            .journal
+            .iter()
+            .filter(|env| env.kind() == truso_core::Kind::Erased)
+            .count();
+        assert_eq!(erased, 1);
+        assert_eq!(log.journal.last().unwrap().kind(), truso_core::Kind::Erased);
+        assert_eq!(
+            log.dead,
+            [
+                (2, DeadReason::Erased, true),
+                (3, DeadReason::Erased, true),
+                (4, DeadReason::Erased, true)
+            ]
+        );
+        assert_eq!(log.keys_deleted, ["a"]);
+    }
+
+    #[tokio::test]
+    async fn erase_of_an_agent_without_records_writes_erased_at_seq_1() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![erase("a", p, 0)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            let [erased] = &log.journal[..] else {
+                panic!("{:?}", log.journal);
+            };
+            assert_eq!((erased.kind(), erased.seq), (truso_core::Kind::Erased, 1));
+            assert_eq!(erased.encryption, None);
+            assert!(log.keys_put.is_empty(), "a key created: {:?}", log.keys_put);
+            assert_eq!(
+                log.units[0],
+                ["journal a 1", "delete_key a", "erase_commands a"]
+            );
+        }
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert!(cell.erased);
+        assert_eq!(cell.next_seq, 2);
+        assert!(runner.parts[&p].keys.is_empty());
+        // The id is unusable.
+        runner
+            .process("t.commands", vec![add_one(p, 1)])
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap().dead, [(1, DeadReason::Erased, true)]);
+    }
+
+    #[tokio::test]
+    async fn erase_is_refused_for_an_unencrypted_agent() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        runner
+            .process("t.commands", vec![erase("a", p, 0), add_one(p, 1)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        let rejected = &log.journal[0];
+        assert_eq!(rejected.kind(), truso_core::Kind::InputRejected);
+        assert_eq!(rejected.reason.as_deref(), Some("not_encrypted"));
+        assert!(log.keys_deleted.is_empty());
+        assert!(log.commands_erased.is_empty());
+        assert!(log.dead.is_empty());
+        drop(log);
+        assert_eq!(
+            value(&runner, p),
+            Some(1),
+            "the next command was not processed"
+        );
+        assert!(!runner.parts[&p].cells[&AgentId::from("a")].erased);
+    }
+
+    #[tokio::test]
+    async fn erase_is_accepted_after_the_flag_was_turned_off() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 1)])
+            .await
+            .unwrap();
+        runner.config.encrypted = false;
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.journal.last().unwrap().kind(), truso_core::Kind::Erased);
+        assert_eq!(log.keys_deleted, ["a"]);
+        assert_eq!(log.commands_erased, ["a"]);
+        drop(log);
+        assert!(runner.parts[&p].keys.is_empty());
+        assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
+    }
+
+    #[tokio::test]
+    async fn unknown_control_value_is_rejected_as_unknown_kind() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        // Unencrypted, so the journaled reason reads as it is.
+        let (mut runner, p) = fake_runner(writer).await;
+        runner
+            .process("t.commands", vec![control("a", p, 0, "purge")])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        let [rejected] = &log.journal[..] else {
+            panic!("{:?}", log.journal);
+        };
+        assert_eq!(rejected.kind(), truso_core::Kind::InputRejected);
+        assert_eq!(rejected.reason.as_deref(), Some("unknown_kind"));
+        assert!(log.keys_deleted.is_empty());
+        drop(log);
+        // The last truso-control header decides.
+        let mut twice = control("a", p, 1, "purge");
+        twice
+            .headers
+            .push((headers::CONTROL.into(), headers::CONTROL_ERASE.into()));
+        assert_eq!(
+            incoming("t", &twice, true).kind,
+            IncomingKind::Erase { allowed: true }
+        );
+        let mut rec = erase("a", p, 1);
+        rec.payload = MARKER.into();
+        let input = incoming("t", &rec, false);
+        assert_eq!(input.kind, IncomingKind::Erase { allowed: false });
+        assert!(
+            input.payload.is_empty(),
+            "the payload of an erase is ignored"
+        );
+        rec.headers
+            .push((headers::CONTROL.into(), b"purge".to_vec()));
+        assert_eq!(
+            incoming("t", &rec, true).kind,
+            IncomingKind::Unknown("control:purge".into())
+        );
+        // A value that is not UTF-8 (no backend refuses it) is unknown too.
+        rec.headers
+            .push((headers::CONTROL.into(), b"\xff".to_vec()));
+        assert_eq!(
+            incoming("t", &rec, true).kind,
+            IncomingKind::Unknown("control:\u{fffd}".into())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_erase_changes_nothing_and_the_retry_erases() {
+        let abortable = || Err(StorageError::Abortable("busy".into()));
+        // The first command commits; the erase is aborted five times (the
+        // runner stops), then once more and committed.
+        let writer = FakeWriter::new(std::iter::once(Ok(())).chain((0..6).map(|_| abortable())));
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5)])
+            .await
+            .unwrap();
+        let key_id = runner.parts[&p].keys["a"].id().to_owned();
+        let err = runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
+            "{err:?}"
+        );
+        let part = &runner.parts[&p];
+        assert_eq!(part.keys["a"].id(), key_id, "key dropped by an abort");
+        let cell = &part.cells[&AgentId::from("a")];
+        assert!(!cell.erased, "cell erased by an abort");
+        assert_eq!(cell.state.value, 5);
+        assert_store_matches(&runner, p).await;
+        let end = log_end(&runner, p);
+        let restored = runner.parts[&p]
+            .store
+            .run(move |s| s.restore::<Counter>(0, end))
+            .await
+            .unwrap();
+        assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
+
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!((log.begun, log.aborted), (1 + 5 + 2, 6));
+            assert_eq!(log.committed, [1, 2]);
+            assert_eq!(log.units[1][1..], ["delete_key a", "erase_commands a"]);
+        }
+        assert!(!runner.parts[&p].keys.contains_key("a"));
+        assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
+    }
+
+    /// A memory store shared with the test, as a disk outlives a runner.
+    #[derive(Clone, Default)]
+    struct SharedStore(Arc<Mutex<MemoryStore>>);
+
+    impl StateStore for SharedStore {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+            self.0.lock().unwrap().get(key)
+        }
+        fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), StateError> {
+            self.0.lock().unwrap().write(batch)
+        }
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+            self.0.lock().unwrap().scan_prefix(prefix)
+        }
+        fn clear(&mut self) -> Result<(), StateError> {
+            self.0.lock().unwrap().clear()
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_erase_leaves_the_key_in_memory_untouched_and_marks_the_partition_fenced() {
+        let writer = FakeWriter::new([Ok(()), Err(StorageError::Fenced)]);
+        let log = Arc::clone(&writer.log);
+        let disk = SharedStore::default();
+        let (mut runner, p) = fake_runner_with_store(writer, Box::new(disk.clone()));
+        runner.config.encrypted = true;
+        let store = &runner.parts[&p].store;
+        store.run(|s| s.restore::<Counter>(0, 0)).await.unwrap();
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5)])
+            .await
+            .unwrap();
+        let key_id = runner.parts[&p].keys["a"].id().to_owned();
+        let end = log_end(&runner, p);
+        // The writer is the fake's: keep its log readable after the drop.
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        assert!(runner.fenced.contains_key(&p));
+        assert!(!runner.parts.contains_key(&p), "fenced writer kept");
+        assert_eq!(log.lock().unwrap().committed, [1]);
+        // What the partition's store holds is as before the erase.
+        let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
+        let restored = reopened.restore::<Counter>(0, end).unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        let cell = &restored.cells[&AgentId::from("a")];
+        assert!(!cell.erased);
+        assert_eq!(cell.state.value, 5);
+        assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
+    }
+
+    #[tokio::test]
+    async fn misplaced_erase_command_does_not_erase() {
+        for encrypted in [true, false] {
+            let writer = FakeWriter::new([]);
+            let log = Arc::clone(&writer.log);
+            let (mut runner, p) = fake_runner(writer).await;
+            runner.config.encrypted = encrypted;
+            let elsewhere = (0..)
+                .map(|i| format!("y{i}"))
+                .find(|id| partition_for(id, PARTS) != p)
+                .unwrap();
+            // Alone, then in a batch.
+            runner
+                .process("t.commands", vec![erase(&elsewhere, p, 0)])
+                .await
+                .unwrap();
+            runner
+                .process("t.commands", vec![add_one(p, 1), erase(&elsewhere, p, 2)])
+                .await
+                .unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.dead,
+                [
+                    (0, DeadReason::Misplaced, encrypted),
+                    (2, DeadReason::Misplaced, encrypted)
+                ]
+            );
+            assert!(log.keys_deleted.is_empty());
+            assert!(log.journal.iter().all(|env| env.agent_id == "a"));
+            // An encrypted type blanks the misplaced command's row here.
+            let blanked: Vec<String> = if encrypted {
+                vec![elsewhere.clone(), elsewhere.clone()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(log.commands_erased, blanked, "encrypted: {encrypted}");
+            drop(log);
+            assert!(
+                !runner.parts[&p]
+                    .cells
+                    .contains_key(&AgentId::from(elsewhere.as_str()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn misplaced_command_of_an_encrypted_type_is_blanked_in_its_transaction() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        let elsewhere = (0..)
+            .map(|i| format!("y{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        runner
+            .process(
+                "t.commands",
+                vec![marked("a", p, 0, 1), marked(&elsewhere, p, 1, 2)],
+            )
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.units.len(), 1);
+        let unit = &log.units[0];
+        let dead = unit.iter().position(|c| c == "dead 1").unwrap();
+        assert_eq!(
+            unit[dead + 1],
+            format!("erase_commands {elsewhere}"),
+            "{unit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_letter_of_an_erased_agent_creates_no_key() {
+        let (mut runner, p, log) = erased_runner().await;
+        // A record the source could not decode, of the erased agent.
+        let bad_header = DeadRecord {
+            partition: p,
+            offset: 2,
+            key: Some(b"a".to_vec()),
+            payload: MARKER.into(),
+            headers: vec![(headers::REASON.into(), MARKER.into())],
+            reason: DeadReason::BadHeader,
+            truncated: None,
+        };
+        runner.dead_letter("t.commands", bad_header).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.keys_put.len(), 1, "a key created: {:?}", log.keys_put);
+        assert_eq!(log.dead, [(2, DeadReason::Erased, true)]);
+        assert_erased_dead(&log.dead_records[0]);
+        assert_eq!(log.units.last().unwrap(), &["dead 2", "erase_commands a"]);
+        drop(log);
+        assert!(runner.parts[&p].keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn erased_agent_dispatches_nothing() {
+        let dispatched = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|l| l.contains("dispatching effect"))
+                .count()
+        };
+        // A call pending before the erase: nothing handed off after it.
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        ask(&mut runner, p).await;
+        assert_eq!(dispatched(&lines.all()), 1);
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        assert_eq!(dispatched(&lines.all()), 1);
+        drop(_guard);
+
+        // A call and the erase in one batch: the call is not handed off.
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, true).await;
+        let ask = serde_json::to_vec(&echo_llm::Cmd::Ask {
+            text: format!("hi {MARKER}"),
+        })
+        .unwrap();
+        runner
+            .process(
+                "t.commands",
+                vec![command("a", p, 0, &ask), erase("a", p, 1)],
+            )
+            .await
+            .unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .journal
+                .iter()
+                .any(|env| env.kind() == truso_core::Kind::LlmIntent)
+        );
+        assert_eq!(dispatched(&lines.all()), 0, "{:?}", lines.all());
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert!(cell.erased && cell.pending_calls.is_empty());
     }
 }
