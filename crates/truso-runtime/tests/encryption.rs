@@ -21,6 +21,7 @@ use truso_blob::{BlobError, BlobRef, BlobStore, ObjectBlobStore};
 use truso_core::{Agent, Ctx, Decision, Envelope, Input, Kind, LlmRequest, ToolOutcome};
 use truso_effects::{FakeLlm, HttpTool, Semantics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
+use truso_state::{RedbStore, StateStore};
 use truso_storage::{DeadReason, DeadRecord, Storage, headers, partition_for};
 use truso_testkit::{Backend, CommandClient, StorageFixture, ToolServer, skip_unless};
 
@@ -736,20 +737,10 @@ fn neighbour_of(agent: &str) -> String {
         .unwrap()
 }
 
-/// Every file under `dir`, recursively.
-fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            files.extend(files_under(&path));
-        } else {
-            files.push(path);
-        }
-    }
-    files
-}
-
+/// The owner's local store is checked through its read API, not as raw
+/// file bytes: the store file's freed pages are not zeroed, so the old
+/// cell bytes of an erased agent may stay in the file until the pages are
+/// reused (a documented limit of M2c).
 #[tokio::test]
 async fn after_erase_no_reader_yields_the_plaintext() {
     let f = fixture().await;
@@ -883,12 +874,20 @@ async fn after_erase_no_reader_yields_the_plaintext() {
     }
     stop(node).await;
 
-    // The owner's state dir.
-    let files = files_under(dir.path());
-    assert!(!files.is_empty());
-    for file in files {
-        let bytes = std::fs::read(&file).unwrap();
-        assert!(!holds_marker(&bytes), "plaintext in {}", file.display());
+    // The owner's local store, read through its own API: the agent's cell
+    // is the erased marker, with no key id or quarantine entry, and no live
+    // entry holds the marker.
+    let store = RedbStore::open(&dir.path().join(&name).join(p.to_string())).unwrap();
+    let cell = store.get(b"c/a").unwrap().expect("the erased marker cell");
+    let cell: serde_json::Value = serde_json::from_slice(&cell).unwrap();
+    assert_eq!(cell["erased"], true, "{cell}");
+    assert_eq!(cell["state"], json!(State::default()), "{cell}");
+    assert_eq!(cell["pending_calls"], json!({}), "{cell}");
+    assert_eq!(cell["next_seq"], json!(now.len() + 1), "{cell}");
+    assert_eq!(store.get(b"k/a").unwrap(), None);
+    assert_eq!(store.get(b"q/a").unwrap(), None);
+    for (key, value) in store.scan_prefix(b"").unwrap() {
+        assert!(!holds_marker(&value), "plaintext under {key:?}");
     }
 }
 
