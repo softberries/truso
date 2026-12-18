@@ -1,7 +1,7 @@
 //! The processing loop of one agent type.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -658,29 +658,28 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         // transaction leaves `part.keys` unchanged, and its retries reuse
         // these items, so the same key.
         let mut new_keys: HashMap<AgentId, AgentKey> = HashMap::new();
-        if cfg.encrypted {
-            for item in &mut items {
-                match item {
-                    Item::Step {
-                        agent_id,
-                        out,
-                        new_key,
-                        erase,
-                    } => {
-                        // The `Erased` record is not encrypted (it has no
-                        // payload), and an erase creates no key.
-                        if out.journal.is_empty() || *erase {
-                            continue;
-                        }
-                        let (key, created) = key_of(&part.keys, &mut new_keys, agent_id)?;
-                        if created {
-                            *new_key = Some(key.clone());
-                        }
-                        crypt::encrypt_records(&key, &mut out.journal)?;
+        for item in &mut items {
+            match item {
+                Item::Step {
+                    agent_id,
+                    out,
+                    new_key,
+                    erase,
+                } => {
+                    // The `Erased` record is not encrypted (it has no
+                    // payload), and an erase creates no key.
+                    if !cfg.encrypted || out.journal.is_empty() || *erase {
+                        continue;
                     }
-                    Item::Dead { rec, new_key, .. } => {
-                        *new_key = protect_dead(cfg, &part.keys, &mut new_keys, rec)?;
+                    let (key, created) = key_of(&part.keys, &mut new_keys, agent_id)?;
+                    if created {
+                        *new_key = Some(key.clone());
                     }
+                    crypt::encrypt_records(&key, &mut out.journal)?;
+                }
+                Item::Dead { rec, new_key, .. } => {
+                    *new_key =
+                        protect_dead(cfg, &part.keys, &part.quarantined, &mut new_keys, rec)?;
                 }
             }
         }
@@ -809,8 +808,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// as [`erased_dead`] makes it, whatever its reason, and the agent's
     /// commands are blanked in the same transaction ([`blanks_commands`]).
     /// One whose key names a quarantined agent is written as
-    /// [`key_missing_dead`] makes it, whatever its reason: no key is created
-    /// for it.
+    /// [`key_missing_dead`] makes it, whatever its reason
+    /// ([`protect_dead`]): no key is created for it.
     async fn dead_letter(
         &mut self,
         commands_store: &str,
@@ -829,15 +828,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .as_deref()
             .and_then(|key| std::str::from_utf8(key).ok())
             .map(AgentId::from);
-        if let Some(agent) = agent {
-            if part.cells.get(&agent).is_some_and(|cell| cell.erased) {
-                rec = erased_dead(rec);
-            } else if part.quarantined.contains(&agent) {
-                rec = key_missing_dead(rec);
-            }
+        if agent.is_some_and(|agent| part.cells.get(&agent).is_some_and(|cell| cell.erased)) {
+            rec = erased_dead(rec);
         }
         let mut new_keys = HashMap::new();
-        let new_key = protect_dead(cfg, &part.keys, &mut new_keys, &mut rec)?;
+        let new_key = protect_dead(cfg, &part.keys, &part.quarantined, &mut new_keys, &mut rec)?;
         let erase_commands = blanks_commands(cfg, &rec);
         let item = |rec: &DeadRecord| Item::Dead {
             rec: rec.clone(),
@@ -1184,11 +1179,19 @@ fn key_of(
     Ok((key, true))
 }
 
-/// Protects dead letter `rec` of an encrypted type (`cfg.encrypted`; of any
-/// other type it is left as it is), in this partition, whose agents' keys
-/// are `keys` and the keys created earlier in this transaction `new_keys`.
-/// Returns the key created for it, if any, which is also added to
-/// `new_keys`.
+/// Protects dead letter `rec` in this partition, whose agents' keys are
+/// `keys`, whose quarantined agents are `quarantined` and the keys created
+/// earlier in this transaction `new_keys`. Returns the key created for it,
+/// if any, which is also added to `new_keys`. Every dead letter of a
+/// partition passes here before it is written, and this is the only place
+/// a dead letter gets a key.
+///
+/// A record whose key names a quarantined agent becomes what
+/// [`key_missing_dead`] makes of it, whatever its reason (but
+/// [`DeadReason::Erased`], which needs no key) and whatever
+/// `cfg.encrypted`: its agent never gets a new key. Otherwise, a dead
+/// letter of a type that is not encrypted is left as it is; of an
+/// encrypted type (`cfg.encrypted`):
 ///
 /// - [`DeadReason::Misplaced`], [`DeadReason::NoKey`] and
 ///   [`DeadReason::BadKey`]: written without its payload and its
@@ -1206,9 +1209,23 @@ fn key_of(
 fn protect_dead(
     cfg: &RunnerConfig,
     keys: &AgentKeys,
+    quarantined: &HashSet<AgentId>,
     new_keys: &mut HashMap<AgentId, AgentKey>,
     rec: &mut DeadRecord,
 ) -> Result<Option<AgentKey>, RuntimeError> {
+    // A command after the agent's erase in the same transaction stays
+    // `erased`: the agent leaves the quarantine once that commits.
+    let of_quarantined = rec.reason != DeadReason::Erased
+        && rec
+            .key
+            .as_deref()
+            .and_then(|key| std::str::from_utf8(key).ok())
+            .is_some_and(|agent| quarantined.contains(&AgentId::from(agent)));
+    if of_quarantined {
+        // Rare path: a copy, as `dead_letter` makes per attempt anyway.
+        *rec = key_missing_dead(rec.clone());
+        return Ok(None);
+    }
     if !cfg.encrypted {
         return Ok(None);
     }
@@ -1541,7 +1558,7 @@ fn retry_ordinal(rec: &CommandRecord) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     use counter::Counter;
@@ -4672,5 +4689,47 @@ mod tests {
             "{}",
             reported[0]
         );
+    }
+
+    #[tokio::test]
+    async fn dead_letter_of_a_quarantined_agents_erase_order_in_a_batch_creates_no_key() {
+        // An erase order passes the quarantine guard; one whose blob
+        // header is unusable is dead-lettered with its payload, in a batch
+        // with a healthy command, so it is protected in the batch's
+        // transaction, not by `dead_letter`. Whatever the flag.
+        for encrypted in [true, false] {
+            let (mut runner, p, log) = quarantined_runner(encrypted).await;
+            let b = agents_in(p, 2).pop().unwrap();
+            let mut order = erase("a", p, 1);
+            order.payload = format!("payload {MARKER}").into_bytes();
+            order
+                .headers
+                .push((headers::BLOB.to_owned(), b"not a reference".to_vec()));
+            runner
+                .process("t.commands", vec![order, add_to(&b, p, 2, 3)])
+                .await
+                .unwrap();
+            let lost = {
+                let log = log.lock().unwrap();
+                let put: Vec<&str> = log.keys_put.iter().map(|(a, _)| a.as_str()).collect();
+                let expected: &[&str] = if encrypted { &["a", &b] } else { &["a"] };
+                assert_eq!(put, expected, "a second key for a ({encrypted})");
+                assert_eq!(log.dead, [(1, DeadReason::KeyMissing, true)], "{encrypted}");
+                assert_key_missing_dead(&log.dead_records[0]);
+                log.keys_put[0].1.clone()
+            };
+            let part = &runner.parts[&p];
+            assert!(!part.keys.contains_key("a"), "a key held for a");
+            assert!(part.quarantined.contains(&AgentId::from("a")));
+            assert_eq!(value_of(&runner, p, &b), Some(3));
+            // The store records no key id for a but the lost one's.
+            let end = log_end(&runner, p);
+            let restored = runner.parts[&p]
+                .store
+                .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+                .await
+                .unwrap();
+            assert_eq!(restored.key_ids[&AgentId::from("a")], lost);
+        }
     }
 }
