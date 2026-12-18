@@ -178,8 +178,10 @@ pub(crate) fn seal_outcome(
 }
 
 /// A command's payload and reason as `step` reads them: opened if they were
-/// sealed ([`open_command`]).
-#[derive(Debug, PartialEq, Eq)]
+/// sealed ([`open_command`]). It holds plaintext, so it has no `Debug`
+/// outside tests.
+#[cfg_attr(test, derive(Debug))]
+#[derive(PartialEq, Eq)]
 pub(crate) struct OpenedCommand {
     /// The payload, in plaintext.
     pub payload: Vec<u8>,

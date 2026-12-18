@@ -1005,7 +1005,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 ?origin,
                 "dispatching effect"
             );
-        } else {
+        } else if tracing::enabled!(tracing::Level::DEBUG) {
+            // Measuring the request encodes it: only for a line written.
             let (kind, call_id, request_bytes) = match &effect {
                 EffectRequest::Llm { call_id, request } => {
                     ("llm", call_id, JsonCodec::encode(request).map(|r| r.len()))
