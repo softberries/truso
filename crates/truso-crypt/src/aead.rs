@@ -139,7 +139,9 @@ pub fn seal(key: &AgentKey, aad: &Aad<'_>, plaintext: &[u8]) -> Result<Sealed, C
             aead::Aad::from(aad.bytes()),
             &mut ciphertext,
         )
-        .map_err(|_| CryptError::Random)?;
+        // Not the random source (used above): aws-lc-rs fails here, for
+        // example, on a plaintext over its per-nonce limit.
+        .map_err(|_| CryptError::Format("plaintext could not be sealed".into()))?;
     Ok(Sealed { nonce, ciphertext })
 }
 
