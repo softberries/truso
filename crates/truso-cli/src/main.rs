@@ -7,6 +7,17 @@
 //!   of it; with `--blob-dir <path>` the payload is read from the local blob
 //!   store in that directory and printed instead.
 //! - `truso dead <type>` prints the records the node dead-lettered.
+//! - `truso erase <type> <agent-id>` sends an agent the command that erases
+//!   it; it does not wait for the erase.
+//!
+//! For an encrypted agent type `journal` and `dead` open sealed payloads
+//! and reasons with the agent's key, read from the key store. One that
+//! cannot be opened prints as `<erased>` if the agent's journal holds an
+//! `Erased` record, else as `<encrypted>`; ciphertext is never printed.
+//! A record is sealed only if it carries its encryption marker (a journal
+//! record's `encryption`, a dead letter's `truso-enc` or `truso-dead-enc`
+//! header): a reason of an unmarked record is printed as it is, whatever
+//! its prefix.
 //!
 //! Storage is chosen by `--storage` or `TRUSO_STORAGE` (through
 //! `truso-backends`): `kafka`, the default, reached through `--bootstrap` or
@@ -22,6 +33,7 @@
 //! storage setting such as no bootstrap address or database URL, invalid
 //! JSON). No message names the database URL.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,9 +47,17 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_blob::{BlobRef, BlobStore, ObjectBlobStore};
 use truso_core::{Envelope, Kind};
+use truso_crypt::{Aad, AgentKey, EncHeader, open, open_text};
 use truso_storage::{
-    DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
+    AgentKeys, DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
 };
+
+/// Printed in place of a sealed payload or reason of an erased agent.
+const ERASED: &str = "<erased>";
+/// Printed in place of a sealed payload or reason that cannot be opened, of
+/// an agent that is not erased: its key is missing, has another id, or the
+/// value does not authenticate.
+const ENCRYPTED: &str = "<encrypted>";
 
 /// Variable naming the storage backend (`--storage`).
 const STORAGE_ENV: &str = "TRUSO_STORAGE";
@@ -127,6 +147,22 @@ enum Command {
     Dead {
         /// Agent type.
         r#type: String,
+    },
+    /// Erase an agent: send it the command that erases it.
+    ///
+    /// Sends the agent a command with an empty payload and the header
+    /// `truso-control: erase`, and prints the partition and offset it was
+    /// written to. It does not wait for the erase: the agent is erased when
+    /// the node that owns its partition processes the command, in order
+    /// with the agent's other commands. Check with `truso journal <type>
+    /// <agent-id>`: its last record is then `Erased`. An agent of a type
+    /// that is not encrypted, and that has no key, is not erased: its
+    /// journal then ends with `InputRejected` (reason `not_encrypted`).
+    Erase {
+        /// Agent type.
+        r#type: String,
+        /// Agent id.
+        agent_id: String,
     },
     /// Print which node owns each partition of an agent type, as the nodes
     /// published it: one `partition  node_id  address` line per partition,
@@ -218,6 +254,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             json,
         } => journal(s, blobs.as_ref(), &r#type, &agent_id, json).await,
         Command::Dead { r#type } => dead(s, &r#type).await,
+        Command::Erase { r#type, agent_id } => erase(s, &r#type, &agent_id).await,
         Command::Owners { r#type } => owners(s, &r#type).await,
     }
 }
@@ -249,6 +286,19 @@ async fn send(
     }
     let (partition, offset) = sink.send(agent_id, payload.as_bytes(), &extra).await?;
     println!("sent partition={partition} offset={offset}");
+    Ok(())
+}
+
+/// Sends `agent_id` of type `name` an erase order; does not wait for it.
+async fn erase(storage: &dyn Storage, name: &str, agent_id: &str) -> anyhow::Result<()> {
+    storage
+        .partition_count(name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let sink = storage.command_sink(name)?;
+    let control = [(headers::CONTROL, headers::CONTROL_ERASE)];
+    let (partition, offset) = sink.send(agent_id, &[], &control).await?;
+    println!("erase command sent to {name}/{agent_id} (partition {partition}, offset {offset})");
     Ok(())
 }
 
@@ -344,15 +394,78 @@ async fn journal(
                 .with_context(|| format!("payload of seq {}", env.seq))?;
         }
     }
+    let erased = records.iter().any(|env| env.kind() == Kind::Erased);
+    let keys = if !erased && records.iter().any(|env| env.encryption.is_some()) {
+        storage
+            .keys()
+            .load(name, partition)
+            .await
+            .with_context(|| format!("keys of agent type {name}"))?
+    } else {
+        AgentKeys::new()
+    };
     let mut out = io::stdout().lock();
-    for env in &records {
+    for env in &mut records {
+        let hidden = reveal(&keys, erased, env);
         if as_json {
-            writeln!(out, "{}", journal_json(env)?)?;
+            writeln!(out, "{}", journal_json(env, hidden)?)?;
         } else {
-            writeln!(out, "{}", journal_line(env)?)?;
+            writeln!(out, "{}", journal_line(env, hidden)?)?;
         }
     }
     Ok(())
+}
+
+/// Opens the sealed payload and reason of journal record `env` in place,
+/// with its agent's key in `keys`, and clears its `encryption`. Returns the
+/// placeholder to print in place of both instead, `env` unchanged:
+/// [`ERASED`] if its agent is `erased`, else [`ENCRYPTED`] if the agent has
+/// no key or a value does not open with it (another key sealed it, or it
+/// was altered).
+///
+/// Only the marker says a record is sealed: a record without `encryption`
+/// is left as it is, whatever its reason's prefix. A payload still in the
+/// blob store is left as it is (its reference is printed).
+fn reveal(keys: &AgentKeys, erased: bool, env: &mut Envelope) -> Option<&'static str> {
+    let enc = env.encryption.as_ref()?;
+    if erased {
+        return Some(ERASED);
+    }
+    let opened = keys.get(&env.agent_id).and_then(|key| {
+        let (agent_id, seq, kind) = (env.agent_id.as_str(), env.seq, env.kind);
+        let payload = match &env.blob {
+            Some(_) => None,
+            None => {
+                let aad = Aad::Journal {
+                    agent_id,
+                    seq,
+                    kind,
+                };
+                Some(open(key, &aad, &enc.nonce, &env.payload).ok()?)
+            }
+        };
+        let reason = match env.reason.as_deref() {
+            None => None,
+            Some(sealed) => {
+                let aad = Aad::Reason {
+                    agent_id,
+                    seq,
+                    kind,
+                };
+                Some(open_text(key, &aad, sealed).ok()?)
+            }
+        };
+        Some((payload, reason))
+    });
+    let Some((payload, reason)) = opened else {
+        return Some(ENCRYPTED);
+    };
+    if let Some(payload) = payload {
+        env.payload = payload;
+    }
+    env.reason = reason;
+    env.encryption = None;
+    None
 }
 
 async fn dead(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
@@ -361,11 +474,137 @@ async fn dead(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
         .read_dead(name)
         .await
         .with_context(|| format!("agent type {name}"))?;
+    let mut homes = Homes::default();
     let mut out = io::stdout().lock();
     for rec in &records {
-        writeln!(out, "{}", dead_line(rec))?;
+        let shown = match sealed_dead(rec) {
+            Some(seal) => Some(open_dead(storage, name, &mut homes, rec, &seal).await?),
+            None => None,
+        };
+        writeln!(out, "{}", dead_line(rec, shown.as_deref()))?;
     }
     Ok(())
+}
+
+/// How a dead letter's payload is sealed, by the header that marks it.
+enum DeadSeal {
+    /// As an effect outcome ([`headers::ENC`]): bound to its agent and call id.
+    Outcome(EncHeader),
+    /// As a dead letter ([`headers::DEAD_ENC`]): bound to its agent and
+    /// source position.
+    Dead(EncHeader),
+    /// A marker header that does not parse.
+    Unreadable,
+}
+
+/// The last value of header `name` of `rec`.
+fn header<'a>(rec: &'a DeadRecord, name: &str) -> Option<&'a [u8]> {
+    rec.headers
+        .iter()
+        .rev()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_slice())
+}
+
+/// How the payload of `rec` is sealed; `None` if it has no payload or no
+/// marker header ([`headers::ENC`], else [`headers::DEAD_ENC`]).
+fn sealed_dead(rec: &DeadRecord) -> Option<DeadSeal> {
+    if rec.payload.is_empty() {
+        return None;
+    }
+    let parse = |value: &[u8]| {
+        std::str::from_utf8(value)
+            .ok()
+            .and_then(|v| EncHeader::parse(v).ok())
+    };
+    if let Some(value) = header(rec, headers::ENC) {
+        return Some(parse(value).map_or(DeadSeal::Unreadable, DeadSeal::Outcome));
+    }
+    let value = header(rec, headers::DEAD_ENC)?;
+    Some(parse(value).map_or(DeadSeal::Unreadable, DeadSeal::Dead))
+}
+
+/// What `dead` read of the home partitions of dead letters' agents: per
+/// partition, the keys and the agents with an `Erased` record.
+#[derive(Default)]
+struct Homes(HashMap<i32, (AgentKeys, HashSet<String>)>);
+
+/// What `truso dead` prints of sealed dead letter `rec`: its payload,
+/// opened with the key its agent holds in its home partition, as
+/// `decrypted="<text>"`; else [`ERASED`] if the agent's journal holds an
+/// `Erased` record, or [`ENCRYPTED`].
+async fn open_dead(
+    storage: &dyn Storage,
+    name: &str,
+    homes: &mut Homes,
+    rec: &DeadRecord,
+    seal: &DeadSeal,
+) -> anyhow::Result<String> {
+    let Some(agent) = rec.key.as_deref().and_then(|k| std::str::from_utf8(k).ok()) else {
+        return Ok(ENCRYPTED.to_owned());
+    };
+    let partitions = storage
+        .partition_count(name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let home = partition_for(agent, partitions);
+    if let std::collections::hash_map::Entry::Vacant(slot) = homes.0.entry(home) {
+        let keys = storage
+            .keys()
+            .load(name, home)
+            .await
+            .with_context(|| format!("keys of agent type {name}"))?;
+        let erased = storage
+            .reader()
+            .read_partition(name, home, 0)
+            .await?
+            .into_iter()
+            .filter(|(_, env)| env.kind() == Kind::Erased)
+            .map(|(_, env)| env.agent_id)
+            .collect();
+        slot.insert((keys, erased));
+    }
+    let (keys, erased) = &homes.0[&home];
+    if erased.contains(agent) {
+        return Ok(ERASED.to_owned());
+    }
+    let opened = keys
+        .get(agent)
+        .and_then(|key| open_dead_payload(key, agent, rec, seal));
+    Ok(opened.map_or_else(
+        || ENCRYPTED.to_owned(),
+        |plain| format!("decrypted={:?}", String::from_utf8_lossy(&plain)),
+    ))
+}
+
+/// The payload of dead letter `rec` of `agent`, opened with `key`; `None`
+/// if the marker does not parse or the payload does not open (another key
+/// sealed it, or it was altered).
+fn open_dead_payload(
+    key: &AgentKey,
+    agent: &str,
+    rec: &DeadRecord,
+    seal: &DeadSeal,
+) -> Option<Vec<u8>> {
+    match seal {
+        DeadSeal::Outcome(enc) => {
+            let call_id = std::str::from_utf8(header(rec, headers::CALL_ID)?).ok()?;
+            let aad = Aad::Outcome {
+                agent_id: agent,
+                call_id,
+            };
+            open(key, &aad, &enc.nonce, &rec.payload).ok()
+        }
+        DeadSeal::Dead(enc) => {
+            let aad = Aad::Dead {
+                agent_id: agent,
+                partition: rec.partition,
+                offset: rec.offset,
+            };
+            open(key, &aad, &enc.nonce, &rec.payload).ok()
+        }
+        DeadSeal::Unreadable => None,
+    }
 }
 
 async fn owners(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
@@ -399,8 +638,9 @@ fn owner_line(partition: i32, owner: &Owner) -> String {
 
 /// `partition=<p> offset=<o> reason=<reason> key=<"key"|none> payload=<n> bytes`,
 /// then ` truncated=<original length>` if the record was written without its
-/// payload; the key as UTF-8 with invalid bytes replaced, Debug-quoted.
-fn dead_line(rec: &DeadRecord) -> String {
+/// payload, then ` <shown>` for a sealed payload ([`open_dead`]); the key
+/// as UTF-8 with invalid bytes replaced, Debug-quoted.
+fn dead_line(rec: &DeadRecord, shown: Option<&str>) -> String {
     let key = rec.key.as_deref().map_or_else(
         || "none".to_owned(),
         |k| format!("{:?}", String::from_utf8_lossy(k)),
@@ -408,8 +648,9 @@ fn dead_line(rec: &DeadRecord) -> String {
     let truncated = rec
         .truncated
         .map_or_else(String::new, |n| format!(" truncated={n}"));
+    let shown = shown.map_or_else(String::new, |s| format!(" {s}"));
     format!(
-        "partition={} offset={} reason={} key={key} payload={} bytes{truncated}",
+        "partition={} offset={} reason={} key={key} payload={} bytes{truncated}{shown}",
         rec.partition,
         rec.offset,
         rec.reason,
@@ -449,8 +690,9 @@ async fn resolve(blobs: &ObjectBlobStore, env: &mut Envelope) -> anyhow::Result<
 }
 
 /// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] [reason="<reason>"] <payload>`,
-/// with `blob=<hash>:<size>` in place of a payload in the blob store.
-fn journal_line(env: &Envelope) -> anyhow::Result<String> {
+/// with `blob=<hash>:<size>` in place of a payload in the blob store, and
+/// `hidden` ([`reveal`]), if set, in place of the payload and as the reason.
+fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> {
     let cause = env.cause.as_ref().map_or_else(
         || "none".to_owned(),
         |c| format!("{}:{}", c.partition, c.offset),
@@ -459,18 +701,20 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
         .call_id
         .as_deref()
         .map_or_else(String::new, |id| format!(" call={id}"));
-    let reason = env
-        .reason
-        .as_deref()
-        .map_or_else(String::new, |r| format!(" reason={r:?}"));
+    let reason = match (env.reason.as_deref(), hidden) {
+        (None, _) => String::new(),
+        (Some(_), Some(hidden)) => format!(" reason={hidden}"),
+        (Some(r), None) => format!(" reason={r:?}"),
+    };
     Ok(format!(
         "{} {} {} cause={cause}{call}{reason} {}",
         env.seq,
         kind_name(env.kind()),
         rfc3339(env.timestamp_ms)?,
-        match &env.blob {
-            Some(blob) => format!("blob={}:{}", hex(&blob.hash), blob.size),
-            None => render_payload(&env.payload, &env.payload_codec),
+        match (&env.blob, hidden) {
+            (Some(blob), _) => format!("blob={}:{}", hex(&blob.hash), blob.size),
+            (None, Some(hidden)) => hidden.to_owned(),
+            (None, None) => render_payload(&env.payload, &env.payload_codec),
         }
     ))
 }
@@ -478,25 +722,29 @@ fn journal_line(env: &Envelope) -> anyhow::Result<String> {
 /// The same fields as [`journal_line`], as one JSON object; `cause`, `call`
 /// and `reason` are null if absent. A payload in the blob store gives
 /// `"payload": null` and `"blob": {"hash", "size", "media_type"}`; `blob` is
-/// null otherwise.
-fn journal_json(env: &Envelope) -> anyhow::Result<Value> {
+/// null otherwise. `hidden`, if set, is the payload and the reason.
+fn journal_json(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<Value> {
     let (payload, blob) = match &env.blob {
         Some(blob) => (
             Value::Null,
             json!({"hash": hex(&blob.hash), "size": blob.size, "media_type": blob.media_type}),
         ),
         None => (
-            Value::String(render_payload(&env.payload, &env.payload_codec)),
+            Value::String(hidden.map_or_else(
+                || render_payload(&env.payload, &env.payload_codec),
+                str::to_owned,
+            )),
             Value::Null,
         ),
     };
+    let reason = env.reason.as_deref().map(|r| hidden.unwrap_or(r));
     Ok(json!({
         "seq": env.seq,
         "kind": kind_name(env.kind()),
         "time": rfc3339(env.timestamp_ms)?,
         "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
         "call": env.call_id,
-        "reason": env.reason,
+        "reason": reason,
         "payload": payload,
         "blob": blob,
     }))
@@ -551,6 +799,7 @@ fn rfc3339(unix_ms: i64) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use truso_crypt::ALGORITHM;
 
     #[test]
     fn payloads_render_by_codec() {
@@ -606,17 +855,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            journal_line(&env).unwrap(),
+            journal_line(&env, None).unwrap(),
             "4 LlmFailed 2023-11-14T22:13:20.123Z cause=1:9 call=a:2 \
              reason=\"permanent LLM error: bad\" "
         );
         assert_eq!(
-            journal_json(&env).unwrap()["reason"],
+            journal_json(&env, None).unwrap()["reason"],
             "permanent LLM error: bad"
         );
         env.reason = None;
-        assert!(!journal_line(&env).unwrap().contains("reason"));
-        assert!(journal_json(&env).unwrap()["reason"].is_null());
+        assert!(!journal_line(&env, None).unwrap().contains("reason"));
+        assert!(journal_json(&env, None).unwrap()["reason"].is_null());
     }
 
     #[test]
@@ -635,13 +884,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            journal_line(&env).unwrap(),
+            journal_line(&env, None).unwrap(),
             format!(
                 "2 Event 2023-11-14T22:13:20.123Z cause=none blob={}:7",
                 blob.hex()
             )
         );
-        let v = journal_json(&env).unwrap();
+        let v = journal_json(&env, None).unwrap();
         assert!(v["payload"].is_null());
         assert_eq!(
             v["blob"],
@@ -673,24 +922,24 @@ mod tests {
             truncated: None,
         };
         assert_eq!(
-            dead_line(&rec),
+            dead_line(&rec, None),
             r#"partition=2 offset=7 reason=misplaced key="acct-1" payload=2 bytes"#
         );
         rec.key = Some(vec![b'a', 0xff]);
         assert!(
-            dead_line(&rec).contains("key=\"a\u{fffd}\""),
+            dead_line(&rec, None).contains("key=\"a\u{fffd}\""),
             "{}",
-            dead_line(&rec)
+            dead_line(&rec, None)
         );
         rec.key = None;
         rec.reason = truso_storage::DeadReason::NoKey;
         assert_eq!(
-            dead_line(&rec),
+            dead_line(&rec, None),
             "partition=2 offset=7 reason=no_key key=none payload=2 bytes"
         );
         let rec = rec.without_payload();
         assert_eq!(
-            dead_line(&rec),
+            dead_line(&rec, None),
             "partition=2 offset=7 reason=no_key key=none payload=0 bytes truncated=2"
         );
     }
@@ -701,5 +950,187 @@ mod tests {
             rfc3339(1_700_000_000_123).unwrap(),
             "2023-11-14T22:13:20.123Z"
         );
+    }
+
+    /// A journal record of agent `a` sealed with `key` as the runtime seals
+    /// one: the payload with the marker, the reason as sealed text.
+    fn sealed(key: &AgentKey, payload: &[u8], reason: Option<&str>) -> Envelope {
+        let mut env = Envelope {
+            agent_id: "a".into(),
+            seq: 3,
+            kind: Kind::LlmFailed as i32,
+            payload_codec: "json".into(),
+            ..Default::default()
+        };
+        let (agent_id, seq, kind) = ("a", env.seq, env.kind);
+        env.reason = reason.map(|r| {
+            let aad = Aad::Reason {
+                agent_id,
+                seq,
+                kind,
+            };
+            truso_crypt::seal_text(key, &aad, r).unwrap()
+        });
+        let aad = Aad::Journal {
+            agent_id,
+            seq,
+            kind,
+        };
+        let sealed = truso_crypt::seal(key, &aad, payload).unwrap();
+        env.payload = sealed.ciphertext;
+        env.encryption = Some(truso_core::Encryption {
+            key_id: key.id().to_owned(),
+            algorithm: ALGORITHM.to_owned(),
+            nonce: sealed.nonce.to_vec(),
+        });
+        env
+    }
+
+    fn keys_of(key: &AgentKey) -> AgentKeys {
+        AgentKeys::from([("a".to_owned(), key.clone())])
+    }
+
+    #[test]
+    fn reveal_opens_a_sealed_payload_and_reason() {
+        let key = AgentKey::generate().unwrap();
+        let mut env = sealed(&key, b"{\"m\":1}", Some("down"));
+        assert_eq!(reveal(&keys_of(&key), false, &mut env), None);
+        assert!(env.encryption.is_none());
+        let line = journal_line(&env, None).unwrap();
+        assert!(line.ends_with(" reason=\"down\" {\"m\":1}"), "{line}");
+        // An empty payload sealed with its reason.
+        let mut env = sealed(&key, b"", Some("down"));
+        assert_eq!(reveal(&keys_of(&key), false, &mut env), None);
+        assert!(env.payload.is_empty());
+        assert_eq!(env.reason.as_deref(), Some("down"));
+    }
+
+    #[test]
+    fn reveal_leaves_an_unmarked_enc_reason_as_it_is() {
+        let key = AgentKey::generate().unwrap();
+        let mut env = Envelope {
+            agent_id: "a".into(),
+            seq: 1,
+            kind: Kind::LlmFailed as i32,
+            reason: Some("enc: not sealed".into()),
+            payload_codec: "text".into(),
+            ..Default::default()
+        };
+        for erased in [false, true] {
+            assert_eq!(reveal(&keys_of(&key), erased, &mut env), None);
+        }
+        let line = journal_line(&env, None).unwrap();
+        assert!(line.contains(" reason=\"enc: not sealed\""), "{line}");
+    }
+
+    #[test]
+    fn reveal_hides_what_it_cannot_open() {
+        let key = AgentKey::generate().unwrap();
+        let other = AgentKey::generate().unwrap();
+        let original = sealed(&key, b"{\"m\":1}", Some("down"));
+        let mut tampered = original.clone();
+        tampered.payload[0] ^= 1;
+        let mut bad_reason = original.clone();
+        bad_reason.reason = Some(format!("{}AAAA", original.reason.clone().unwrap()));
+        let cases = [
+            (AgentKeys::new(), false, original.clone(), ENCRYPTED),
+            (keys_of(&other), false, original.clone(), ENCRYPTED),
+            (keys_of(&key), false, tampered, ENCRYPTED),
+            (keys_of(&key), false, bad_reason, ENCRYPTED),
+            // Erased: whatever keys there are.
+            (keys_of(&key), true, original.clone(), ERASED),
+        ];
+        for (keys, erased, mut env, expected) in cases {
+            let before = env.clone();
+            assert_eq!(reveal(&keys, erased, &mut env), Some(expected));
+            assert_eq!(env, before, "the record changed");
+            let line = journal_line(&env, Some(expected)).unwrap();
+            assert!(
+                line.ends_with(&format!(" reason={expected} {expected}")),
+                "{line}"
+            );
+            assert!(!line.contains(&hex(&env.payload)), "{line}");
+            assert!(!line.contains(env.reason.as_deref().unwrap()), "{line}");
+            let v = journal_json(&env, Some(expected)).unwrap();
+            assert_eq!(
+                (&v["payload"], &v["reason"]),
+                (&json!(expected), &json!(expected))
+            );
+        }
+    }
+
+    /// A dead letter of agent `a` at 1:7 with `payload`, sealed with `key`
+    /// as an outcome of call `a:2` or, if `as_dead`, as a dead letter.
+    fn dead_sealed(key: &AgentKey, payload: &[u8], as_dead: bool) -> DeadRecord {
+        let mut rec = DeadRecord {
+            partition: 1,
+            offset: 7,
+            key: Some(b"a".to_vec()),
+            payload: Vec::new(),
+            headers: vec![(headers::CALL_ID.into(), b"a:2".to_vec())],
+            reason: truso_storage::DeadReason::AgentPanic,
+            truncated: None,
+        };
+        let (aad, name) = if as_dead {
+            let aad = Aad::Dead {
+                agent_id: "a",
+                partition: 1,
+                offset: 7,
+            };
+            (aad, headers::DEAD_ENC)
+        } else {
+            let aad = Aad::Outcome {
+                agent_id: "a",
+                call_id: "a:2",
+            };
+            (aad, headers::ENC)
+        };
+        let sealed = truso_crypt::seal(key, &aad, payload).unwrap();
+        let header = EncHeader {
+            key_id: key.id().to_owned(),
+            nonce: sealed.nonce,
+        };
+        rec.payload = sealed.ciphertext;
+        rec.headers
+            .push((name.to_owned(), header.to_value().into_bytes()));
+        rec
+    }
+
+    #[test]
+    fn dead_payloads_open_by_their_marker() {
+        let key = AgentKey::generate().unwrap();
+        let other = AgentKey::generate().unwrap();
+        for as_dead in [false, true] {
+            let rec = dead_sealed(&key, b"{\"m\":1}", as_dead);
+            let seal = sealed_dead(&rec).expect("a marker");
+            assert_eq!(
+                open_dead_payload(&key, "a", &rec, &seal).as_deref(),
+                Some(&b"{\"m\":1}"[..])
+            );
+            assert_eq!(open_dead_payload(&other, "a", &rec, &seal), None);
+            assert_eq!(open_dead_payload(&key, "b", &rec, &seal), None);
+        }
+        // No marker, or no payload: not sealed.
+        let mut rec = dead_sealed(&key, b"{}", true);
+        rec.headers.retain(|(k, _)| k != headers::DEAD_ENC);
+        assert!(sealed_dead(&rec).is_none());
+        let rec = dead_sealed(&key, b"{}", true).without_payload();
+        assert!(sealed_dead(&rec).is_none());
+        // A marker that does not parse.
+        let mut rec = dead_sealed(&key, b"{}", false);
+        rec.headers
+            .push((headers::ENC.into(), b"enc:nonsense".to_vec()));
+        let seal = sealed_dead(&rec).unwrap();
+        assert!(matches!(seal, DeadSeal::Unreadable));
+        assert_eq!(open_dead_payload(&key, "a", &rec, &seal), None);
+    }
+
+    #[test]
+    fn dead_line_appends_what_is_shown_of_a_sealed_payload() {
+        let key = AgentKey::generate().unwrap();
+        let rec = dead_sealed(&key, b"{}", true);
+        let line = dead_line(&rec, Some(ERASED));
+        assert!(line.ends_with(" payload=18 bytes <erased>"), "{line}");
+        assert!(!line.contains(&hex(&rec.payload)), "{line}");
     }
 }

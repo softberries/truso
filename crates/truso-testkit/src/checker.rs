@@ -40,6 +40,16 @@
 //! history is checked with the blob store
 //! ([`JournalChecker::check_with_blobs`], [`JournalChecker::resolve`]).
 //!
+//! Encryption and erase (M2c): the checker reads every partition's keys and
+//! opens each record that carries `encryption` (after resolving its blob)
+//! before the checks that read payloads; one that does not open, of an
+//! agent that is not erased, is [`Violation::Undecryptable`] and its
+//! payload is not checked. Only that marker says a record is sealed. For
+//! an agent with an `Erased` record only the structure is checked (C1, C2,
+//! C3 and C4 without payloads, and no record after `Erased`:
+//! [`Violation::RecordAfterErased`]); its payloads and unresolved blobs are
+//! not, and its outputs only have to exist once each.
+//!
 //! That the state equals the fold of the journal is checked by tests against
 //! a model.
 
@@ -47,7 +57,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
-use truso_storage::{CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
+use truso_storage::{AgentKeys, CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
 use crate::tool_server::Invocation;
 
@@ -248,6 +258,24 @@ pub enum Violation {
         /// The seq of the output.
         seq: u64,
     },
+    /// The agent's journal has a record after its `Erased` record (another
+    /// `Erased` record included): nothing may follow an erase.
+    RecordAfterErased {
+        /// The agent.
+        agent_id: String,
+        /// The seq of the record.
+        seq: u64,
+    },
+    /// A record that carries `encryption`, of an agent that is not erased,
+    /// does not open: the agent has no key, a key with another id, or the
+    /// payload or reason does not authenticate. The checks that read its
+    /// payload skip it.
+    Undecryptable {
+        /// The agent.
+        agent_id: String,
+        /// The seq of the record.
+        seq: u64,
+    },
 }
 
 /// What [`JournalChecker::check`] found.
@@ -278,8 +306,9 @@ impl CheckReport {
 pub struct JournalChecker;
 
 impl JournalChecker {
-    /// Reads commands, journal, outputs and dead-letter records for `name` and
-    /// checks C1, C2, C3, C4, C6.
+    /// Reads commands, journal, outputs, dead-letter records and keys for
+    /// `name` and checks C1, C2, C3, C4, C6, sealed records opened first
+    /// (see the module documentation for encryption and erase).
     ///
     /// Reads committed records only. Run it once the history is quiet:
     /// commands that arrive while it reads are checked only if their offset
@@ -326,6 +355,33 @@ impl JournalChecker {
             resolve_one(blobs, env).await?;
         }
         Ok(())
+    }
+
+    /// Opens every record of `journal` that carries `encryption` and holds
+    /// its payload (resolve blobs first, [`JournalChecker::resolve`]) with
+    /// its agent's key in `keys`, for callers of
+    /// [`JournalChecker::check_tools`]. Records of an agent with an `Erased`
+    /// record in `journal` are left sealed. Returns a
+    /// [`Violation::Undecryptable`] for each record of another agent that
+    /// does not open; it is left as it was.
+    pub fn decrypt(keys: &AgentKeys, journal: &mut [Envelope]) -> Vec<Violation> {
+        let erased: BTreeSet<String> = erased_agents(journal)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut violations = Vec::new();
+        for env in journal
+            .iter_mut()
+            .filter(|e| !erased.contains(e.agent_id.as_str()))
+        {
+            if !open_record(keys, env) {
+                violations.push(Violation::Undecryptable {
+                    agent_id: env.agent_id.clone(),
+                    seq: env.seq,
+                });
+            }
+        }
+        violations
     }
 
     /// Checks C5: the tool calls of `journal` (journal records of one or
@@ -432,6 +488,8 @@ struct History {
     outputs: Vec<OutputMessage>,
     /// Every committed dead-letter record, with its commands position.
     dead: Vec<DeadRecord>,
+    /// The committed key of each agent, of every partition.
+    keys: AgentKeys,
 }
 
 /// Reads the committed history of agent type `name`, of `partitions`
@@ -462,6 +520,7 @@ async fn read_history(
                 .map(|(_, env)| env),
         );
         history.outputs.extend(reader.read_outputs(name, p).await?);
+        history.keys.extend(storage.keys().load(name, p).await?);
     }
     history.dead = reader.read_dead(name).await?;
     Ok(history)
@@ -488,8 +547,11 @@ async fn resolve_one(blobs: &dyn BlobStore, env: &mut Envelope) -> Result<(), Bl
 }
 
 /// Journal records that still hold a blob reference.
-fn check_blobs(journal: &[Envelope], violations: &mut Vec<Violation>) {
-    violations.extend(journal.iter().filter(|e| e.blob.is_some()).map(|e| {
+fn check_blobs<'a>(
+    journal: impl IntoIterator<Item = &'a Envelope>,
+    violations: &mut Vec<Violation>,
+) {
+    violations.extend(journal.into_iter().filter(|e| e.blob.is_some()).map(|e| {
         Violation::UnresolvedBlob {
             agent: e.agent_id.clone(),
             seq: e.seq,
@@ -497,16 +559,117 @@ fn check_blobs(journal: &[Envelope], violations: &mut Vec<Violation>) {
     }));
 }
 
+/// The agents with an `Erased` record in `journal`.
+fn erased_agents(journal: &[Envelope]) -> BTreeSet<&str> {
+    journal
+        .iter()
+        .filter(|e| e.kind() == Kind::Erased)
+        .map(|e| e.agent_id.as_str())
+        .collect()
+}
+
+/// Opens `env` with its agent's key in `keys` if it carries `encryption`
+/// and holds its payload (not a blob reference): its payload, and its
+/// reason if it has one, are replaced by their plaintext and `encryption`
+/// cleared. Only the marker says a record is sealed: a reason of a record
+/// without it is plain text, whatever its prefix. Returns `false`, and
+/// leaves `env` as it was, if the agent has no key, or payload or reason
+/// does not open with it (another key sealed it, or it was altered).
+fn open_record(keys: &AgentKeys, env: &mut Envelope) -> bool {
+    let Some(enc) = &env.encryption else {
+        return true;
+    };
+    if env.blob.is_some() {
+        return true;
+    }
+    let Some(key) = keys.get(&env.agent_id) else {
+        return false;
+    };
+    let (agent_id, seq, kind) = (env.agent_id.as_str(), env.seq, env.kind);
+    let aad = truso_crypt::Aad::Journal {
+        agent_id,
+        seq,
+        kind,
+    };
+    let Ok(payload) = truso_crypt::open(key, &aad, &enc.nonce, &env.payload) else {
+        return false;
+    };
+    let reason = match env.reason.as_deref() {
+        None => None,
+        Some(sealed) => {
+            let aad = truso_crypt::Aad::Reason {
+                agent_id,
+                seq,
+                kind,
+            };
+            match truso_crypt::open_text(key, &aad, sealed) {
+                Ok(text) => Some(text),
+                Err(_) => return false,
+            }
+        }
+    };
+    env.payload = payload;
+    env.reason = reason;
+    env.encryption = None;
+    true
+}
+
+/// The records whose payload the checks cannot read, by (agent, seq):
+/// every record of an erased agent, and every record that did not open.
+type Opaque<'a> = BTreeSet<(&'a str, u64)>;
+
 /// Checks `history`; pure, so it is tested on hand-built histories.
+///
+/// Sealed records are opened first ([`JournalChecker::decrypt`]). For an
+/// erased agent only the structure is checked (C1, C2, C3 and C4 without
+/// payloads, and nothing after its `Erased` record): its payloads and
+/// unresolved blobs are not.
 fn check_history(history: &History) -> CheckReport {
     let mut violations = Vec::new();
-    check_blobs(&history.journal, &mut violations);
-    check_seqs(&history.journal, &mut violations);
-    check_inputs(history, &mut violations);
-    check_llm_results(&history.journal, &mut violations);
-    check_tool_calls(&history.journal, &mut violations);
-    check_outputs(history, &mut violations);
+    let mut journal = history.journal.clone();
+    violations.extend(JournalChecker::decrypt(&history.keys, &mut journal));
+    let erased = erased_agents(&journal);
+    // A record still marked and holding its payload did not open.
+    let opaque: Opaque<'_> = journal
+        .iter()
+        .filter(|e| {
+            erased.contains(e.agent_id.as_str()) || (e.encryption.is_some() && e.blob.is_none())
+        })
+        .map(|e| (e.agent_id.as_str(), e.seq))
+        .collect();
+    let live = journal
+        .iter()
+        .filter(|e| !erased.contains(e.agent_id.as_str()));
+    check_blobs(live, &mut violations);
+    check_seqs(&journal, &mut violations);
+    check_after_erased(&journal, &mut violations);
+    check_inputs(history, &journal, &mut violations);
+    check_llm_results(&journal, &opaque, &mut violations);
+    check_tool_calls(&journal, &mut violations);
+    check_outputs(history, &journal, &opaque, &mut violations);
     CheckReport { violations }
+}
+
+/// Nothing follows an agent's first `Erased` record.
+fn check_after_erased(journal: &[Envelope], violations: &mut Vec<Violation>) {
+    let mut erased_at: BTreeMap<&str, u64> = BTreeMap::new();
+    for env in journal.iter().filter(|e| e.kind() == Kind::Erased) {
+        let at = erased_at.entry(env.agent_id.as_str()).or_insert(env.seq);
+        *at = (*at).min(env.seq);
+    }
+    violations.extend(
+        journal
+            .iter()
+            .filter(|e| {
+                erased_at
+                    .get(e.agent_id.as_str())
+                    .is_some_and(|&at| e.seq > at)
+            })
+            .map(|e| Violation::RecordAfterErased {
+                agent_id: e.agent_id.clone(),
+                seq: e.seq,
+            }),
+    );
 }
 
 /// C1: per agent, seqs in journal order are 1, 2, 3, ...
@@ -528,15 +691,14 @@ fn check_seqs(journal: &[Envelope], violations: &mut Vec<Violation>) {
 
 /// C2: each committed command has exactly one input record of its agent, or
 /// is dead-lettered and has no input record of any agent.
-fn check_inputs(history: &History, violations: &mut Vec<Violation>) {
-    let by_seq: BTreeMap<(&str, u64), &Envelope> = history
-        .journal
+fn check_inputs(history: &History, journal: &[Envelope], violations: &mut Vec<Violation>) {
+    let by_seq: BTreeMap<(&str, u64), &Envelope> = journal
         .iter()
         .map(|env| ((env.agent_id.as_str(), env.seq), env))
         .collect();
     let mut inputs: BTreeMap<(i32, i64, &str), usize> = BTreeMap::new();
     let mut any_inputs: BTreeMap<(i32, i64), usize> = BTreeMap::new();
-    for env in &history.journal {
+    for env in journal {
         let is_input = match env.kind() {
             Kind::InputReceived
             | Kind::DuplicateResultIgnored
@@ -633,7 +795,7 @@ fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelo
 
 /// C3: every `LlmResult` or `LlmFailed` has an intent, no intent has two of
 /// them, and result inputs carry no payload.
-fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
+fn check_llm_results(journal: &[Envelope], opaque: &Opaque<'_>, violations: &mut Vec<Violation>) {
     let call = |env: &Envelope| {
         (
             env.agent_id.clone(),
@@ -667,7 +829,10 @@ fn check_llm_results(journal: &[Envelope], violations: &mut Vec<Violation>) {
         journal
             .iter()
             .filter(|e| {
-                e.kind() == Kind::InputReceived && e.call_id.is_some() && !e.payload.is_empty()
+                e.kind() == Kind::InputReceived
+                    && e.call_id.is_some()
+                    && !e.payload.is_empty()
+                    && !opaque.contains(&(e.agent_id.as_str(), e.seq))
             })
             .map(|e| Violation::ResultInputWithPayload {
                 agent: e.agent_id.clone(),
@@ -795,9 +960,16 @@ fn check_tool_calls(journal: &[Envelope], violations: &mut Vec<Violation>) {
 }
 
 /// C6: `OutputEmitted` records and output records match one to one.
-fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
-    let emitted: BTreeMap<(&str, u64), &[u8]> = history
-        .journal
+///
+/// The payload of an opaque record is not compared: its output only has to
+/// exist, once.
+fn check_outputs(
+    history: &History,
+    journal: &[Envelope],
+    opaque: &Opaque<'_>,
+    violations: &mut Vec<Violation>,
+) {
+    let emitted: BTreeMap<(&str, u64), &[u8]> = journal
         .iter()
         .filter(|e| e.kind() == Kind::OutputEmitted)
         .map(|e| ((e.agent_id.as_str(), e.seq), e.payload.as_slice()))
@@ -811,7 +983,13 @@ fn check_outputs(history: &History, violations: &mut Vec<Violation>) {
     }
     let mut mismatched = BTreeSet::new();
     for (key, payload) in &emitted {
-        if published.get(key).map(Vec::as_slice) != Some(&[*payload][..]) {
+        let found = published.get(key).map(Vec::as_slice);
+        let matches = if opaque.contains(key) {
+            found.is_some_and(|f| f.len() == 1)
+        } else {
+            found == Some(&[*payload][..])
+        };
+        if !matches {
             mismatched.insert(*key);
         }
     }
@@ -831,7 +1009,8 @@ mod tests {
     use super::*;
     use truso_blob::ObjectBlobStore;
     use truso_core::envelope::BlobRef as WireRef;
-    use truso_core::{Cause, MAX_TOOL_RETRIES, ToolRequest};
+    use truso_core::{Cause, Encryption, MAX_TOOL_RETRIES, ToolRequest};
+    use truso_crypt::{ALGORITHM, Aad, AgentKey, seal, seal_text};
     use truso_storage::DeadReason;
 
     const COMMANDS: &str = "truso.t.commands";
@@ -1289,14 +1468,21 @@ mod tests {
         assert_eq!(b.check().violations, []);
         let mut b = clean();
         let o = erased(&mut b);
-        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let seq = b.record(0, o, "a", Kind::InputReceived, None, b"{}");
         assert_eq!(
             b.check().violations,
-            [Violation::CommandWithMultipleInputs {
-                partition: 0,
-                offset: o,
-                count: 2
-            }]
+            [
+                // Nothing may follow `Erased`, either.
+                Violation::RecordAfterErased {
+                    agent_id: "a".into(),
+                    seq
+                },
+                Violation::CommandWithMultipleInputs {
+                    partition: 0,
+                    offset: o,
+                    count: 2
+                }
+            ]
         );
     }
 
@@ -2018,6 +2204,237 @@ mod tests {
                 agent: "t".into(),
                 call_id,
                 count: MAX_TOOL_RETRIES as usize + 1
+            }]
+        );
+    }
+
+    // ---- Encryption and erase ----------------------------------------------
+
+    /// Seals `env` with `key` as the runtime writes a record of an
+    /// encrypted agent: a reason as sealed text, and then, or for a
+    /// non-empty payload, the payload with the marker.
+    fn seal_record(key: &AgentKey, env: &mut Envelope) {
+        if env.payload.is_empty() && env.reason.is_none() {
+            return;
+        }
+        let (agent_id, seq, kind) = (env.agent_id.as_str(), env.seq, env.kind);
+        if let Some(reason) = &env.reason {
+            let aad = Aad::Reason {
+                agent_id,
+                seq,
+                kind,
+            };
+            env.reason = Some(seal_text(key, &aad, reason).unwrap());
+        }
+        let aad = Aad::Journal {
+            agent_id,
+            seq,
+            kind,
+        };
+        let sealed = seal(key, &aad, &env.payload).unwrap();
+        env.payload = sealed.ciphertext;
+        env.encryption = Some(Encryption {
+            key_id: key.id().to_owned(),
+            algorithm: ALGORITHM.to_owned(),
+            nonce: sealed.nonce.to_vec(),
+        });
+    }
+
+    /// Seals every record of `agent` in `b` with `key`.
+    fn seal_agent(b: &mut Builder, agent: &str, key: &AgentKey) {
+        for env in b.h.journal.iter_mut().filter(|e| e.agent_id == agent) {
+            seal_record(key, env);
+        }
+    }
+
+    /// An erase command of `agent` to `partition`, journaled as `Erased`;
+    /// returns the command's offset.
+    fn erase(b: &mut Builder, partition: i32, agent: &str) -> i64 {
+        let o = b.command(partition, agent, "command", None);
+        b.record(partition, o, agent, Kind::Erased, None, b"");
+        o
+    }
+
+    /// The seqs of `agent`'s records in `b` that carry the marker.
+    fn marked(b: &Builder, agent: &str) -> Vec<u64> {
+        b.h.journal
+            .iter()
+            .filter(|e| e.agent_id == agent && e.encryption.is_some())
+            .map(|e| e.seq)
+            .collect()
+    }
+
+    /// `clean()` plus, for agent `a`, a tool call with its result and an
+    /// LLM call that failed with a reason, its result input holding the
+    /// reason too (an empty payload sealed with it).
+    fn with_calls() -> (Builder, String) {
+        let mut b = clean();
+        let call = call_of(&mut b, "a", "idem");
+        tool_answer(&mut b, "a", &call, "tool_result", Kind::ToolResult);
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let llm = format!("a:{}", b.next_seq["a"]);
+        b.record(0, o, "a", Kind::LlmIntent, Some(&llm), b"{}");
+        let r = b.command(0, "a", "llm_failed", Some(&llm));
+        b.record(0, r, "a", Kind::InputReceived, Some(&llm), b"");
+        b.record(0, r, "a", Kind::LlmFailed, Some(&llm), b"");
+        let n = b.h.journal.len();
+        b.h.journal[n - 2].reason = Some("down".into());
+        b.h.journal[n - 1].reason = Some("down".into());
+        (b, call)
+    }
+
+    #[test]
+    fn checker_passes_an_encrypted_journal() {
+        let key = AgentKey::generate().unwrap();
+        let (mut b, call) = with_calls();
+        // A plain record of `b` whose reason only looks sealed.
+        let plain = b.h.journal.iter().position(|e| e.agent_id == "b").unwrap();
+        b.h.journal[plain].reason = Some("enc: not sealed".into());
+        seal_agent(&mut b, "a", &key);
+        assert!(marked(&b, "a").len() > 5);
+        b.h.keys.insert("a".into(), key.clone());
+        let keys = b.h.keys.clone();
+        let mut journal = b.h.journal.clone();
+        let output = b.h.outputs.iter().position(|o| o.agent_id == "a").unwrap();
+        let seq = b.h.outputs[output].seq;
+        let mut changed = Builder {
+            h: b.h.clone(),
+            next_seq: b.next_seq.clone(),
+        };
+        // C3 (result inputs) and C6 (outputs) compare decrypted payloads.
+        b.check().assert_clean();
+        // So an output that differs from its sealed record is found.
+        changed.h.outputs[output].payload = b"{\"value\":99}".to_vec();
+        assert_eq!(
+            changed.check().violations,
+            [Violation::OutputMismatch {
+                agent: "a".into(),
+                seq
+            }]
+        );
+        // C5 reads the tool intents once decrypted.
+        assert_eq!(JournalChecker::decrypt(&keys, &mut journal), []);
+        assert!(journal.iter().all(|e| e.encryption.is_none()));
+        let invocations = [invocation("idem", &call)];
+        assert_eq!(
+            JournalChecker::check_tools(&journal, &invocations, &idempotent()),
+            []
+        );
+    }
+
+    #[test]
+    fn checker_passes_an_erased_agent_structurally() {
+        let key = AgentKey::generate().unwrap();
+        let (mut b, _) = with_calls();
+        seal_agent(&mut b, "a", &key);
+        erase(&mut b, 0, "a");
+        // The key is deleted: `a`'s payloads cannot be read, and its
+        // outputs (never erased) differ from its sealed `OutputEmitted`.
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn checker_reports_a_record_after_erased() {
+        let mut b = clean();
+        let o = erase(&mut b, 0, "a");
+        let seq = b.record(0, o, "a", Kind::Event, None, b"{}");
+        assert_eq!(
+            b.check().violations,
+            [Violation::RecordAfterErased {
+                agent_id: "a".into(),
+                seq
+            }]
+        );
+        // A second `Erased` record is one too.
+        let mut b = clean();
+        erase(&mut b, 0, "a");
+        erase(&mut b, 0, "a");
+        let seq = b.next_seq["a"] - 1;
+        assert_eq!(
+            b.check().violations,
+            [Violation::RecordAfterErased {
+                agent_id: "a".into(),
+                seq
+            }]
+        );
+    }
+
+    #[test]
+    fn checker_reports_an_undecryptable_record_of_a_live_agent() {
+        let key = AgentKey::generate().unwrap();
+        let (mut b, _) = with_calls();
+        seal_agent(&mut b, "a", &key);
+        let sealed = marked(&b, "a");
+        let undecryptable = |seqs: &[u64]| -> Vec<Violation> {
+            seqs.iter()
+                .map(|&seq| Violation::Undecryptable {
+                    agent_id: "a".into(),
+                    seq,
+                })
+                .collect()
+        };
+        // No key; then another key of `a`: every sealed record, and no
+        // payload check of them.
+        let other = AgentKey::generate().unwrap();
+        for keys in [AgentKeys::new(), AgentKeys::from([("a".to_owned(), other)])] {
+            let mut missing = Builder {
+                h: b.h.clone(),
+                next_seq: b.next_seq.clone(),
+            };
+            missing.h.keys = keys;
+            assert_eq!(missing.check().violations, undecryptable(&sealed));
+        }
+        // The key, and one payload and one reason altered.
+        let mut tampered = Builder {
+            h: b.h.clone(),
+            next_seq: b.next_seq.clone(),
+        };
+        tampered.h.keys.insert("a".into(), key);
+        let first = tampered
+            .h
+            .journal
+            .iter()
+            .position(|e| e.agent_id == "a" && e.encryption.is_some())
+            .unwrap();
+        tampered.h.journal[first].payload[0] ^= 1;
+        let with_reason = tampered
+            .h
+            .journal
+            .iter()
+            .position(|e| e.agent_id == "a" && e.reason.is_some())
+            .unwrap();
+        let reason = tampered.h.journal[with_reason].reason.take().unwrap();
+        tampered.h.journal[with_reason].reason = Some(format!("{reason}AAAA"));
+        let seqs = [
+            tampered.h.journal[first].seq,
+            tampered.h.journal[with_reason].seq,
+        ];
+        assert_eq!(tampered.check().violations, undecryptable(&seqs));
+    }
+
+    #[tokio::test]
+    async fn checker_ignores_unresolved_blobs_of_an_erased_agent() {
+        let store = ObjectBlobStore::memory();
+        let key = AgentKey::generate().unwrap();
+        let mut b = clean();
+        seal_agent(&mut b, "a", &key);
+        let of_a: Vec<usize> = (0..b.h.journal.len())
+            .filter(|&i| b.h.journal[i].agent_id == "a" && !b.h.journal[i].payload.is_empty())
+            .collect();
+        for &i in &of_a[..2] {
+            offloaded(&store, &mut b.h.journal[i]).await;
+        }
+        // A blob of the live agent `b` is still reported.
+        let of_b = b.h.journal.iter().position(|e| e.agent_id == "b").unwrap();
+        offloaded(&store, &mut b.h.journal[of_b]).await;
+        let b_seq = b.h.journal[of_b].seq;
+        erase(&mut b, 0, "a");
+        assert_eq!(
+            b.check().violations,
+            [Violation::UnresolvedBlob {
+                agent: "b".into(),
+                seq: b_seq
             }]
         );
     }

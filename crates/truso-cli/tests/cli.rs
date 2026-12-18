@@ -10,9 +10,10 @@ use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_blob::{BlobRef, ObjectBlobStore};
+use truso_core::{Envelope, Kind};
 use truso_runtime::{AgentOptions, BlobOptions, Node, RuntimeError};
-use truso_storage::partition_for;
-use truso_testkit::StorageFixture;
+use truso_storage::{DeadReason, headers, partition_for};
+use truso_testkit::{StorageFixture, change_keys};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -541,4 +542,291 @@ async fn owners_for_unknown_agent_type_is_a_runtime_error() {
     let out = truso(f, &["owners", &f.unique_name("cli-no-such")]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("agent type"), "{}", stderr(&out));
+}
+
+// ---- Encryption and erase ----------------------------------------------------
+
+/// An `Add` command whose amount is [`MARK`]: it is in the input record's
+/// payload, the event's and the output's.
+const ADD_MARKED: &str = r#"{"Add":{"amount":731953}}"#;
+/// What [`ADD_MARKED`] holds that must not be printed for an agent whose
+/// records cannot be opened.
+const MARK: &str = "731953";
+
+/// An encrypted counter agent type with its storage set up and a node
+/// processing it.
+async fn encrypted_counter_node(prefix: &str) -> (&'static StorageFixture, String, Running) {
+    let f = fixture().await;
+    let name = f.unique_name(prefix);
+    let storage = f.storage();
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let node = Node::builder()
+        .storage(storage)
+        .node_id("cli-node")
+        .register::<Counter>(AgentOptions::new(PARTITIONS).name(&name).encrypted(true))
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    (f, name, Running { stop, handle })
+}
+
+/// Sends `payload` to the agent through the CLI and waits for its output.
+async fn send_and_wait(f: &StorageFixture, name: &str, agent: &str, payload: &str) {
+    let out = truso(f, &["send", name, agent, payload]).await;
+    assert!(out.status.success(), "send failed: {}", stderr(&out));
+    let out = truso(
+        f,
+        &[
+            "outputs",
+            name,
+            "--agent",
+            agent,
+            "--max",
+            "1",
+            "--timeout",
+            "90",
+        ],
+    )
+    .await;
+    assert_eq!(stdout(&out).lines().count(), 1, "stderr: {}", stderr(&out));
+}
+
+/// The journal records of `agent`, as stored, in seq order.
+async fn stored(f: &StorageFixture, name: &str, agent: &str) -> Vec<Envelope> {
+    let p = partition_for(agent, PARTITIONS);
+    let records = timeout(T, f.storage().reader().read_partition(name, p, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut of: Vec<Envelope> = records
+        .into_iter()
+        .map(|(_, env)| env)
+        .filter(|env| env.agent_id == agent)
+        .collect();
+    of.sort_by_key(|env| env.seq);
+    of
+}
+
+/// Waits until the journal of `agent` holds its `Erased` record.
+async fn wait_erased(f: &StorageFixture, name: &str, agent: &str) {
+    timeout(T, async {
+        while !stored(f, name, agent)
+            .await
+            .iter()
+            .any(|env| env.kind() == Kind::Erased)
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the agent was not erased");
+}
+
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Asserts that `printed` holds no ciphertext of `records` as text: the
+/// hex of any sealed payload, or a sealed payload read as text.
+fn assert_no_ciphertext(printed: &str, records: &[Envelope]) {
+    for env in records.iter().filter(|env| env.encryption.is_some()) {
+        assert!(!printed.contains(&hex(&env.payload)), "{printed}");
+        let lossy = String::from_utf8_lossy(&env.payload);
+        assert!(!printed.contains(lossy.as_ref()), "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn erase_command_erases_the_agent() {
+    let (f, name, node) = encrypted_counter_node("cli-erase").await;
+    send_and_wait(f, &name, "acct-1", ADD_MARKED).await;
+    let out = truso(f, &["erase", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    // The add was the partition's first command, the erase its second.
+    let p = partition_for("acct-1", PARTITIONS);
+    assert_eq!(
+        stdout(&out),
+        format!("erase command sent to {name}/acct-1 (partition {p}, offset 1)\n")
+    );
+    wait_erased(f, &name, "acct-1").await;
+    let records = stored(f, &name, "acct-1").await;
+    let last = records.last().unwrap();
+    assert_eq!((last.seq, last.kind()), (4, Kind::Erased));
+    // Caused by the command the CLI sent (its payload and headers are
+    // blanked by the erase on PostgreSQL, so they are not read back).
+    let cause = last.cause.as_ref().expect("a cause");
+    assert_eq!((cause.partition, cause.offset), (p, 1));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn erase_help_says_it_is_asynchronous() {
+    let out = run(&[], &["erase", "--help"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let help = stdout(&out);
+    assert!(help.contains("does not wait"), "{help}");
+    assert!(help.contains("truso journal"), "{help}");
+}
+
+#[tokio::test]
+async fn journal_prints_decrypted_payloads_of_a_live_encrypted_agent() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-live").await;
+    send_and_wait(f, &name, "acct-1", ADD_MARKED).await;
+    node.stop().await;
+    // Stored sealed.
+    let records = stored(f, &name, "acct-1").await;
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|env| env.encryption.is_some()));
+    assert!(
+        records
+            .iter()
+            .all(|env| !String::from_utf8_lossy(&env.payload).contains(MARK))
+    );
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let lines: Vec<_> = stdout(&out).lines().map(str::to_owned).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].starts_with("1 InputReceived ") && lines[0].ends_with(ADD_MARKED),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[2].ends_with(r#"{"value":731953}"#), "{}", lines[2]);
+    assert_no_ciphertext(&stdout(&out), &records);
+
+    let out = truso(f, &["journal", &name, "acct-1", "--json"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let first: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(first["payload"], ADD_MARKED);
+}
+
+#[tokio::test]
+async fn journal_prints_erased_for_an_erased_agent() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-erased").await;
+    send_and_wait(f, &name, "acct-1", ADD_MARKED).await;
+    let sealed = stored(f, &name, "acct-1").await;
+    let out = truso(f, &["erase", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    wait_erased(f, &name, "acct-1").await;
+    node.stop().await;
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    // Every record before `Erased` too.
+    for line in &lines[..3] {
+        assert!(line.ends_with(" <erased>"), "{line}");
+    }
+    assert!(lines[3].starts_with("4 Erased "), "{}", lines[3]);
+    assert!(!printed.contains(MARK), "{printed}");
+    assert!(!printed.contains("<encrypted>"), "{printed}");
+    assert_no_ciphertext(&printed, &sealed);
+
+    let out = truso(f, &["journal", &name, "acct-1", "--json"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let first: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(first["payload"], "<erased>");
+}
+
+#[tokio::test]
+async fn journal_prints_encrypted_when_the_key_is_missing_without_erase() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-lost").await;
+    send_and_wait(f, &name, "acct-1", ADD_MARKED).await;
+    node.stop().await;
+    let sealed = stored(f, &name, "acct-1").await;
+    let p = partition_for("acct-1", PARTITIONS);
+    change_keys(f.storage().as_ref(), &name, PARTITIONS, p, |w| {
+        w.delete_key("acct-1")
+    })
+    .await;
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for line in &lines {
+        assert!(line.ends_with(" <encrypted>"), "{line}");
+    }
+    assert!(!printed.contains(MARK), "{printed}");
+    assert!(!printed.contains("<erased>"), "{printed}");
+    assert_no_ciphertext(&printed, &sealed);
+}
+
+#[tokio::test]
+async fn dead_prints_decrypted_or_placeholder() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-dead").await;
+    let storage = f.storage();
+    let sink = storage.command_sink(&name).unwrap();
+    // A command naming a blob by an invalid reference is dead-lettered
+    // `blob_missing`, its payload sealed with its agent's key.
+    let (live, erased, lost) = ("live-1", "erased-1", "lost-1");
+    for agent in [live, erased, lost] {
+        sink.send(
+            agent,
+            ADD_MARKED.as_bytes(),
+            &[(headers::BLOB, "not-a-ref")],
+        )
+        .await
+        .unwrap();
+    }
+    let dead = timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(&name).await.unwrap();
+            if dead.len() >= 3 {
+                return dead;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("three dead letters");
+    for rec in &dead {
+        assert_eq!(rec.reason, DeadReason::BlobMissing);
+        assert!(rec.headers.iter().any(|(k, _)| k == headers::DEAD_ENC));
+        assert!(!String::from_utf8_lossy(&rec.payload).contains(MARK));
+    }
+    let out = truso(f, &["erase", &name, erased]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    wait_erased(f, &name, erased).await;
+    node.stop().await;
+    let p = partition_for(lost, PARTITIONS);
+    change_keys(storage.as_ref(), &name, PARTITIONS, p, |w| {
+        w.delete_key(lost)
+    })
+    .await;
+
+    let out = truso(f, &["dead", &name]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let line_of = |agent: &str| {
+        let key = format!("key=\"{agent}\"");
+        printed
+            .lines()
+            .find(|l| l.contains(&key))
+            .unwrap_or_else(|| panic!("no line of {agent}: {printed}"))
+            .to_owned()
+    };
+    let shown = line_of(live);
+    assert!(
+        shown.ends_with(&format!(" decrypted={ADD_MARKED:?}")),
+        "{shown}"
+    );
+    assert!(line_of(erased).ends_with(" <erased>"), "{printed}");
+    assert!(line_of(lost).ends_with(" <encrypted>"), "{printed}");
+    assert_eq!(printed.matches(MARK).count(), 1, "{printed}");
+    for rec in &dead {
+        assert!(!printed.contains(&hex(&rec.payload)), "{printed}");
+        let lossy = String::from_utf8_lossy(&rec.payload);
+        assert!(!printed.contains(lossy.as_ref()), "{printed}");
+    }
 }

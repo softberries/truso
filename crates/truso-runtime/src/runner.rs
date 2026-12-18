@@ -1572,6 +1572,22 @@ mod tests {
     /// Partition count of the runner under test.
     const PARTS: i32 = 4;
 
+    /// The reason of journal record `env`, opened with `key`. Its
+    /// encryption marker, never the reason's prefix, says it is sealed.
+    fn open_reason(key: &AgentKey, env: &Envelope) -> String {
+        assert!(
+            env.encryption.is_some(),
+            "a sealed reason without the marker"
+        );
+        let aad = truso_crypt::Aad::Reason {
+            agent_id: &env.agent_id,
+            seq: env.seq,
+            kind: env.kind,
+        };
+        truso_crypt::open_text(key, &aad, env.reason.as_deref().expect("a reason"))
+            .expect("the reason opens")
+    }
+
     /// What a [`FakeWriter`] was asked to do.
     #[derive(Debug, Default)]
     struct WriterLog {
@@ -3175,7 +3191,7 @@ mod tests {
         let reason = failed.reason.as_deref().expect("a reason");
         assert!(reason.starts_with("enc:"), "{reason}");
         assert_ne!(reason, sent_reason, "the outcome's sealed bytes journaled");
-        assert_eq!(crypt::decrypt_reason(&key, failed).as_deref(), Some(&*why));
+        assert_eq!(open_reason(&key, failed), why);
     }
 
     /// Processes, in one batch, a client command of agent `a` at offset 1
@@ -3584,7 +3600,7 @@ mod tests {
             .find(|env| env.kind() == truso_core::Kind::ToolFailed)
             .expect("a ToolFailed record");
         match key {
-            Some(key) => crypt::decrypt_reason(key, failed).expect("the reason opens"),
+            Some(key) => open_reason(key, failed),
             None => failed.reason.clone().expect("a reason"),
         }
     }

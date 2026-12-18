@@ -34,6 +34,8 @@ tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 tokio-util = "0.7.20"
 truso-blob = { version = "0.0.0", path = "../truso-blob" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
+# Opens sealed journal records for the checker.
+truso-crypt = { version = "0.0.0", path = "../truso-crypt" }
 truso-kafka = { version = "0.0.0", path = "../truso-kafka" }
 truso-postgres = { version = "0.0.0", path = "../truso-postgres" }
 truso-runtime = { version = "0.0.0", path = "../truso-runtime", default-features = false }

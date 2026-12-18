@@ -28,7 +28,10 @@ use truso_effects::{FakeLlm, HttpTool, Semantics};
 use truso_runtime::{AgentOptions, Node, RuntimeError};
 use truso_state::{RedbStore, StateStore};
 use truso_storage::{DeadReason, DeadRecord, Storage, headers, partition_for};
-use truso_testkit::{Backend, CommandClient, StorageFixture, ToolServer, change_keys, skip_unless};
+use truso_testkit::{
+    Backend, CommandClient, JournalChecker, StorageFixture, ToolServer, Violation, change_keys,
+    skip_unless,
+};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -228,6 +231,52 @@ async fn agents_with_keys(storage: &Arc<dyn Storage>, name: &str) -> BTreeSet<St
     agents
 }
 
+/// What the journal checker finds in the history of `name`, with the
+/// payloads in `blobs` fetched first if given.
+async fn violations(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    blobs: Option<&dyn BlobStore>,
+) -> Vec<Violation> {
+    let storage = storage.as_ref();
+    let report = match blobs {
+        Some(blobs) => {
+            let check = JournalChecker::check_with_blobs(storage, name, PARTITIONS, blobs);
+            timeout(T, check).await
+        }
+        None => timeout(T, JournalChecker::check(storage, name, PARTITIONS)).await,
+    };
+    report.expect("the check did not end").unwrap().violations
+}
+
+/// Asserts that the journal checker finds the history of `name` clean.
+async fn assert_checked(storage: &Arc<dyn Storage>, name: &str, blobs: Option<&dyn BlobStore>) {
+    let found = violations(storage, name, blobs).await;
+    assert!(found.is_empty(), "journal invariant violations: {found:#?}");
+}
+
+/// Asserts that the journal checker finds in the history of `name`
+/// exactly one [`Violation::Undecryptable`] for each sealed record of
+/// `agent`, whose key is absent, and nothing else.
+async fn assert_checked_without_key_of(storage: &Arc<dyn Storage>, name: &str, agent: &str) {
+    let records = journal(storage, name).await;
+    let expected: Vec<Violation> = records_of(&records, agent)
+        .into_iter()
+        .filter(|env| env.encryption.is_some())
+        .map(|env| Violation::Undecryptable {
+            agent_id: agent.to_owned(),
+            seq: env.seq,
+        })
+        .collect();
+    assert!(!expected.is_empty(), "no sealed record of {agent}");
+    let mut found = violations(storage, name, None).await;
+    found.sort_by_key(|v| match v {
+        Violation::Undecryptable { seq, .. } => *seq,
+        _ => 0,
+    });
+    assert_eq!(found, expected);
+}
+
 /// 200 KB of text holding [`MARKER`]: over the blob threshold.
 fn large_text() -> String {
     let mut text = MARKER.repeat(200_000 / MARKER.len());
@@ -257,18 +306,22 @@ async fn journal_and_blobs_of_an_encrypted_type_hold_no_plaintext() {
         if let Some(reason) = &env.reason {
             assert!(!reason.contains(MARKER), "plaintext reason: {env:?}");
         }
-        if !env.payload.is_empty() || env.blob.is_some() {
+        // A sealed reason is marked too, with an empty payload.
+        if !env.payload.is_empty() || env.blob.is_some() || env.reason.is_some() {
             assert!(env.encryption.is_some(), "unencrypted record: {env:?}");
         }
     }
     // The undecodable command was journaled as rejected, with a reason.
     assert!(records.iter().any(|e| e.reason.is_some()));
-    let puts = blobs.puts.lock().unwrap();
-    assert!(!puts.is_empty(), "the large event was not offloaded");
-    for (bytes, media_type) in puts.iter() {
-        assert!(!holds_marker(bytes), "plaintext blob");
-        assert_eq!(media_type, "application/octet-stream");
+    {
+        let puts = blobs.puts.lock().unwrap();
+        assert!(!puts.is_empty(), "the large event was not offloaded");
+        for (bytes, media_type) in puts.iter() {
+            assert!(!holds_marker(bytes), "plaintext blob");
+            assert_eq!(media_type, "application/octet-stream");
+        }
     }
+    assert_checked(&storage, &name, Some(blobs.as_ref())).await;
 }
 
 #[tokio::test]
@@ -287,17 +340,20 @@ async fn unencrypted_type_is_unaffected() {
     assert!(records.iter().all(|env| env.encryption.is_none()));
     assert!(records.iter().any(|env| holds_marker(&env.payload)));
     assert!(agents_with_keys(&storage, &name).await.is_empty());
-    let puts = blobs.puts.lock().unwrap();
-    assert!(!puts.is_empty());
-    for (bytes, media_type) in puts.iter() {
-        assert!(holds_marker(bytes));
-        assert_eq!(media_type, "application/json");
+    {
+        let puts = blobs.puts.lock().unwrap();
+        assert!(!puts.is_empty());
+        for (bytes, media_type) in puts.iter() {
+            assert!(holds_marker(bytes));
+            assert_eq!(media_type, "application/json");
+        }
     }
+    assert_checked(&storage, &name, Some(blobs.as_ref())).await;
 }
 
 #[tokio::test]
 async fn fresh_node_replays_an_encrypted_partition() {
-    let (_, name, client) = setup("enc-replay").await;
+    let (storage, name, client) = setup("enc-replay").await;
     let first_dir = tempfile::tempdir().unwrap();
     let node = start(&name, true, first_dir.path(), None).await;
     for agent in ["a", "b", "c"] {
@@ -324,6 +380,7 @@ async fn fresh_node_replays_an_encrypted_partition() {
         assert_eq!(before.texts.len(), 3);
         assert_eq!(last_of(&all, agent), before, "{agent}");
     }
+    assert_checked(&storage, &name, None).await;
 }
 
 #[tokio::test]
@@ -367,6 +424,7 @@ async fn key_exists_once_per_agent_after_many_commands() {
             assert_eq!(ids, HashSet::from([key.id()]), "{agent}");
         }
     }
+    assert_checked(&storage, &name, None).await;
 }
 
 #[tokio::test]
@@ -424,6 +482,7 @@ async fn node_without_the_flag_replays_and_runs_encrypted_agents() {
     assert!(c.iter().any(|e| holds_marker(&e.payload)));
     let with_keys = agents_with_keys(&storage, &name).await;
     assert_eq!(with_keys, BTreeSet::from(["a".to_owned()]));
+    assert_checked(&storage, &name, None).await;
 }
 
 /// An agent that asks the LLM and calls tools with the text of its
@@ -682,6 +741,7 @@ async fn result_commands_and_dead_letters_hold_no_plaintext() {
         .filter(|rec| rec.reason.as_deref().is_some_and(|r| r.starts_with("enc:")))
         .count();
     assert_eq!(sealed_reason, 1, "{results:?}");
+    assert_checked(&storage, &name, None).await;
 }
 
 // ---- Erase -----------------------------------------------------------------
@@ -894,6 +954,7 @@ async fn after_erase_no_reader_yields_the_plaintext() {
     for (key, value) in store.scan_prefix(b"").unwrap() {
         assert!(!holds_marker(&value), "plaintext under {key:?}");
     }
+    assert_checked(&storage, &name, Some(blobs.as_ref())).await;
 }
 
 /// Starts a [`Vault`] node of encrypted type `name` with `state_dir`, puts
@@ -958,6 +1019,7 @@ async fn fresh_node_sees_the_agent_as_erased() {
     let node = start(&name, true, second_dir.path(), None).await;
     assert_still_erased(&storage, &name, &client, &neighbour, &erased).await;
     stop(node).await;
+    assert_checked(&storage, &name, None).await;
 }
 
 #[tokio::test]
@@ -971,6 +1033,7 @@ async fn erase_survives_a_restart_of_the_owner() {
     let node = start(&name, true, dir.path(), None).await;
     assert_still_erased(&storage, &name, &client, &neighbour, &erased).await;
     stop(node).await;
+    assert_checked(&storage, &name, None).await;
 }
 
 #[tokio::test]
@@ -995,6 +1058,7 @@ async fn erase_of_an_unencrypted_type_is_refused_end_to_end() {
     assert_eq!(refused.len(), 1, "{of_a:?}");
     assert_eq!(refused[0].reason.as_deref(), Some("not_encrypted"));
     assert!(storage.reader().read_dead(&name).await.unwrap().is_empty());
+    assert_checked(&storage, &name, None).await;
 }
 
 // ---- Key loss --------------------------------------------------------------
@@ -1162,6 +1226,7 @@ async fn lost_key_quarantines_only_that_agent() {
     let node = start(&name, true, dir.path(), None).await;
     assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
     stop(node).await;
+    assert_checked_without_key_of(&storage, &name, "a").await;
 }
 
 #[tokio::test]
@@ -1174,6 +1239,7 @@ async fn lost_key_on_a_fresh_node_quarantines_too() {
     let node = start(&name, true, second_dir.path(), None).await;
     assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
     stop(node).await;
+    assert_checked_without_key_of(&storage, &name, "a").await;
 }
 
 /// Sends `agent` a `Report`; returns its texts from the report, waiting
@@ -1195,6 +1261,7 @@ async fn restoring_the_key_runs_the_agent_again() {
     let node = start(&name, true, hollow_dir.path(), None).await;
     assert_quarantined(&storage, &name, &client, &neighbour, &key, &before, 1).await;
     stop(node).await;
+    assert_checked_without_key_of(&storage, &name, "a").await;
     let reported = Log::global().quarantined(&name).len();
 
     // The operator restores the key.
@@ -1244,6 +1311,7 @@ async fn restoring_the_key_runs_the_agent_again() {
             assert_eq!(enc.key_id, key.id(), "{env:?}");
         }
     }
+    assert_checked(&storage, &name, None).await;
 }
 
 #[tokio::test]
@@ -1274,4 +1342,5 @@ async fn erase_of_a_quarantined_agent_end_to_end() {
             .unwrap()
             .contains_key("a")
     );
+    assert_checked(&storage, &name, None).await;
 }

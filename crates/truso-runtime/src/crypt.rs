@@ -25,8 +25,14 @@ use crate::RuntimeError;
 /// Seals each record of `journal` with `key`: a non-empty payload becomes
 /// ciphertext bound to the record's agent, seq and kind ([`Aad::Journal`])
 /// and the record carries [`Encryption`]; a reason becomes sealed text
-/// ([`Aad::Reason`]). An empty payload stays empty and carries no
-/// `encryption`.
+/// ([`Aad::Reason`]).
+///
+/// [`Encryption`] is the only mark of a sealed record: a reader decides
+/// whether payload and reason are sealed from it, never from the reason's
+/// `enc:` prefix. So a record with a reason carries it whatever its
+/// payload, and an empty payload is then sealed too (its tag only), as an
+/// outcome's is ([`seal_outcome`]). An empty payload without a reason stays
+/// empty and carries no `encryption`.
 ///
 /// A record that already carries `encryption` or a blob reference is
 /// refused with [`RuntimeError::Runner`]: sealing comes before offload, once.
@@ -59,7 +65,9 @@ pub(crate) fn encrypt_records(
             }
             None => None,
         };
-        let sealed = if env.payload.is_empty() {
+        // A sealed reason needs the marker, and the marker names a nonce of
+        // a sealed payload: an empty payload is sealed too then.
+        let sealed = if env.payload.is_empty() && reason.is_none() {
             None
         } else {
             let aad = Aad::Journal {
@@ -94,7 +102,8 @@ pub(crate) enum Opened {
 }
 
 /// Opens the payload of `env` with its agent's key in `keys`. A record
-/// without `encryption` is [`Opened::Plain`]. If the agent has no key, or a
+/// without `encryption` is [`Opened::Plain`], whatever its reason's prefix
+/// ([`encrypt_records`]). If the agent has no key, or a
 /// key with another id than the record names, the record is left as it is
 /// and [`Opened::KeyMissing`] returned. Otherwise the payload is replaced by
 /// its plaintext and `encryption` cleared; the reason stays sealed (replay
@@ -319,22 +328,6 @@ impl fmt::Display for Shown<'_> {
             f.write_str(self.text)
         }
     }
-}
-
-/// The reason of `env` as text: opened with `key` if it is sealed, as it is
-/// otherwise; `None` if the record has none or it does not open.
-#[cfg(test)]
-pub(crate) fn decrypt_reason(key: &AgentKey, env: &Envelope) -> Option<String> {
-    let reason = env.reason.as_deref()?;
-    if !truso_crypt::is_sealed_text(reason) {
-        return Some(reason.to_owned());
-    }
-    let aad = Aad::Reason {
-        agent_id: &env.agent_id,
-        seq: env.seq,
-        kind: env.kind,
-    };
-    truso_crypt::open_text(key, &aad, reason).ok()
 }
 
 /// Captures every log line and span of the current thread, at every level,
@@ -562,10 +555,7 @@ mod tests {
         let reason = journal[1].reason.as_deref().unwrap();
         assert!(reason.starts_with(TEXT_PREFIX) && reason.starts_with("enc:"));
         assert!(!reason.contains("marker"));
-        assert_eq!(
-            decrypt_reason(&key, &journal[1]).as_deref(),
-            Some("marker reason")
-        );
+        assert_eq!(open_reason(&key, &journal[1]), "marker reason");
         // A fresh nonce per record.
         assert_ne!(
             journal[0].encryption.as_ref().unwrap().nonce,
@@ -574,17 +564,85 @@ mod tests {
     }
 
     #[test]
-    fn empty_payload_stays_empty_without_encryption() {
+    fn empty_payload_without_a_reason_stays_empty_without_encryption() {
         let key = AgentKey::generate().unwrap();
         let mut journal = vec![record("a", 1, Kind::LlmFailed, b"", None)];
         encrypt_records(&key, &mut journal).unwrap();
         assert!(journal[0].payload.is_empty());
         assert!(journal[0].encryption.is_none());
-        // A reason is sealed even when the payload is empty.
+    }
+
+    /// The reason's sealed text and the record's marker, opened as a reader
+    /// opens them: by the marker, never by the reason's prefix.
+    fn open_reason(key: &AgentKey, env: &Envelope) -> String {
+        assert!(
+            env.encryption.is_some(),
+            "a sealed reason without the marker"
+        );
+        let aad = Aad::Reason {
+            agent_id: &env.agent_id,
+            seq: env.seq,
+            kind: env.kind,
+        };
+        open_text(key, &aad, env.reason.as_deref().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn empty_payload_with_a_sealed_reason_carries_the_marker_and_round_trips() {
+        let key = AgentKey::generate().unwrap();
         let mut journal = vec![record("a", 1, Kind::LlmFailed, b"", Some("down"))];
         encrypt_records(&key, &mut journal).unwrap();
-        assert!(journal[0].encryption.is_none());
-        assert!(journal[0].reason.as_deref().unwrap().starts_with("enc:"));
+        let mut env = journal.remove(0);
+        let enc = env.encryption.as_ref().expect("the marker");
+        assert_eq!(enc.key_id, key.id());
+        assert_eq!(enc.nonce.len(), NONCE_BYTES);
+        // The empty payload is sealed (its tag only), as an outcome's is.
+        assert_eq!(env.payload.len(), truso_crypt::TAG_BYTES);
+        assert_ne!(env.reason.as_deref(), Some("down"));
+        assert_eq!(open_reason(&key, &env), "down");
+        let opened = decrypt_record(&keys_of("a", &key), &mut env).unwrap();
+        assert_eq!(opened, Opened::Decrypted);
+        assert!(env.payload.is_empty());
+    }
+
+    #[test]
+    fn unmarked_record_with_an_enc_prefixed_reason_is_plain() {
+        let key = AgentKey::generate().unwrap();
+        let plain = record("a", 1, Kind::LlmFailed, b"", Some("enc: unsupported"));
+        let mut env = plain.clone();
+        let opened = decrypt_record(&keys_of("a", &key), &mut env).unwrap();
+        assert_eq!(opened, Opened::Plain);
+        assert_eq!(env, plain, "the plain reason was changed");
+    }
+
+    #[test]
+    fn record_sealed_in_the_earlier_form_still_opens() {
+        // The form written before the marker rule: a sealed payload with
+        // the marker, a reason sealed under `Aad::Reason`.
+        let key = AgentKey::generate().unwrap();
+        let mut env = record("a", 4, Kind::ToolFailed, b"{\"n\":1}", None);
+        let aad = Aad::Journal {
+            agent_id: "a",
+            seq: 4,
+            kind: env.kind,
+        };
+        let sealed = seal(&key, &aad, &env.payload).unwrap();
+        let reason_aad = Aad::Reason {
+            agent_id: "a",
+            seq: 4,
+            kind: env.kind,
+        };
+        env.reason = Some(seal_text(&key, &reason_aad, "why").unwrap());
+        env.payload = sealed.ciphertext;
+        env.encryption = Some(Encryption {
+            key_id: key.id().to_owned(),
+            algorithm: ALGORITHM.to_owned(),
+            nonce: sealed.nonce.to_vec(),
+        });
+        assert_eq!(open_reason(&key, &env), "why");
+        let opened = decrypt_record(&keys_of("a", &key), &mut env).unwrap();
+        assert_eq!(opened, Opened::Decrypted);
+        assert_eq!(env.payload, b"{\"n\":1}");
     }
 
     #[test]
