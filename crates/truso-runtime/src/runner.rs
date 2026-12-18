@@ -1200,11 +1200,16 @@ fn key_of(
 /// - [`DeadReason::BadHeader`], [`DeadReason::TooLarge`],
 ///   [`DeadReason::AgentPanic`] and [`DeadReason::BlobMissing`]: the payload
 ///   is sealed with the key of the agent its key names
-///   ([`crypt::seal_dead`]), created if the agent has none. One whose agent
-///   is of another partition (a record that did not decode, read before its
-///   placement was checked) is treated as misplaced. An empty payload, and
-///   a payload already sealed as an outcome, need no key and are left as
-///   they are.
+///   ([`crypt::seal_dead`]), created if the agent has none, and its
+///   `truso-reason` headers (the sender's plaintext) are dropped. One whose
+///   agent is of another partition (a record that did not decode, read
+///   before its placement was checked) is treated as misplaced. An empty
+///   payload needs no key. A record with a [`headers::ENC`] header is
+///   sealed as an outcome only if [`crypt::open_command`] checked that
+///   header: for [`DeadReason::AgentPanic`] and [`DeadReason::TooLarge`] it
+///   is left as it is (but a reason header that is not sealed text); for
+///   [`DeadReason::BadHeader`] and [`DeadReason::BlobMissing`] (read before
+///   the check) it is written without its payload and reason headers.
 /// - Any other reason: left as it is (already without payload).
 fn protect_dead(
     cfg: &RunnerConfig,
@@ -1253,8 +1258,27 @@ fn protect_dead(
                 strip(rec);
                 return Ok(None);
             };
-            let sealed_already = rec.headers.iter().any(|(name, _)| name == headers::ENC);
-            if rec.payload.is_empty() || sealed_already {
+            let enc = rec.headers.iter().any(|(name, _)| name == headers::ENC);
+            // `open_command` checked the `truso-enc` header of a command that
+            // panicked or was too large; the source (bad header) and the
+            // blob fetch (blob missing) come before it.
+            let verified = matches!(rec.reason, DeadReason::AgentPanic | DeadReason::TooLarge);
+            if enc && verified {
+                // Sealed as an outcome; its reason is sealed text.
+                rec.headers.retain(|(name, value)| {
+                    name != headers::REASON
+                        || std::str::from_utf8(value).is_ok_and(truso_crypt::is_sealed_text)
+                });
+                return Ok(None);
+            }
+            // Any reason header is the sender's plaintext.
+            rec.headers.retain(|(name, _)| name != headers::REASON);
+            if rec.payload.is_empty() {
+                return Ok(None);
+            }
+            if enc {
+                // An unchecked claim of being sealed: nothing to seal with.
+                strip(rec);
                 return Ok(None);
             }
             let (key, created) = key_of(keys, new_keys, &agent)?;
@@ -3521,9 +3545,86 @@ mod tests {
             assert_eq!(header_of(stripped, headers::REASON), None);
         }
         assert_sealed_dead(sealed, "a", &key, MARKER.as_bytes());
+        // The client's plaintext reason is not kept beside the sealed payload.
+        assert_eq!(header_of(sealed, headers::REASON), None);
+        assert!(sealed.headers.iter().all(|(_, v)| !holds(v)));
         assert_eq!(log.keys_put, [("a".to_owned(), key.id().to_owned())]);
         drop(log);
         assert!(!runner.parts[&p].keys.contains_key(&elsewhere));
+    }
+
+    /// Asserts that `dead` holds no payload, no reason header and no
+    /// [`MARKER`], and says how long its payload was.
+    fn assert_stripped_dead(dead: &DeadRecord, len: usize) {
+        assert!(dead.payload.is_empty(), "plaintext payload kept");
+        assert_eq!(dead.truncated, Some(len));
+        assert_eq!(header_of(dead, headers::REASON), None, "reason kept");
+        assert!(dead.headers.iter().all(|(_, v)| !holds(v)), "marker kept");
+    }
+
+    #[tokio::test]
+    async fn bad_header_dead_letter_with_an_unverified_enc_header_is_stripped() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        // A `truso-enc` header no one checked: the source could not decode
+        // another header of the record.
+        let forged = DeadRecord {
+            partition: p,
+            offset: 0,
+            key: Some(b"a".to_vec()),
+            payload: MARKER.into(),
+            headers: vec![
+                (headers::REASON.into(), MARKER.into()),
+                (headers::ENC.into(), b"forged".to_vec()),
+            ],
+            reason: DeadReason::BadHeader,
+            truncated: None,
+        };
+        runner.dead_letter("t.commands", forged).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead, [(0, DeadReason::BadHeader, true)]);
+        assert_stripped_dead(&log.dead_records[0], MARKER.len());
+        assert!(log.keys_put.is_empty(), "a key created");
+    }
+
+    #[tokio::test]
+    async fn blob_missing_dead_letter_with_an_unverified_enc_header_is_stripped() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (mut runner, p) = big_runner(writer, blobs).await;
+        runner.config.encrypted = true;
+        // The blob is fetched before `open_command` checks `truso-enc`.
+        let missing = truso_blob::BlobRef::of(b"never stored", "application/json");
+        let mut rec = grow_by_ref(p, 0, missing.to_header().as_bytes());
+        rec.payload = MARKER.into();
+        rec.reason = Some(MARKER.into());
+        rec.headers.extend([
+            (headers::REASON.into(), MARKER.into()),
+            (headers::ENC.into(), b"forged".to_vec()),
+        ]);
+        // Alone (the single dead letter path), then in a batch.
+        runner
+            .process("t.commands", vec![rec.clone()])
+            .await
+            .unwrap();
+        rec.offset = 1;
+        runner
+            .process("t.commands", vec![rec, grow_by(p, 2, 1)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.dead,
+            [
+                (0, DeadReason::BlobMissing, true),
+                (1, DeadReason::BlobMissing, true)
+            ]
+        );
+        for dead in &log.dead_records {
+            assert_stripped_dead(dead, MARKER.len());
+        }
     }
 
     #[tokio::test]
