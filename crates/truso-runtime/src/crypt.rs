@@ -356,6 +356,7 @@ pub(crate) mod captured {
     impl Lines {
         /// Starts capturing on this thread until the guard is dropped.
         pub(crate) fn capture() -> (Lines, tracing::subscriber::DefaultGuard) {
+            install_global_fallback();
             let lines = Lines::default();
             let subscriber = tracing_subscriber::registry().with(lines.clone());
             (lines, tracing::subscriber::set_default(subscriber))
@@ -369,6 +370,28 @@ pub(crate) mod captured {
         fn push(&self, line: String) {
             self.0.lock().unwrap().push(line);
         }
+    }
+
+    /// Installs, once per process, a global default subscriber that is
+    /// interested in every callsite and records nothing.
+    ///
+    /// A callsite caches its interest process-wide the first time any thread
+    /// reaches it. While only one dispatcher exists, tracing-core computes
+    /// that interest from the registering thread's own default alone. A
+    /// callsite first reached by a test that has no capture (the no-op
+    /// default says "never") would then stay disabled for a capturing test on
+    /// another thread, which loses its events (span callsites too, on the
+    /// other side of the same race). With this fallback every such thread
+    /// sees "always", so the cache never hides a callsite; the scoped capture
+    /// still receives the events of its own thread only.
+    fn install_global_fallback() {
+        static FALLBACK: std::sync::Once = std::sync::Once::new();
+        FALLBACK.call_once(|| {
+            // The lib test binary sets no other global default; if one ever
+            // did, this would fail loudly instead of silently losing lines.
+            tracing::subscriber::set_global_default(tracing_subscriber::registry())
+                .expect("global default already set in the lib test binary");
+        });
     }
 
     /// Writes each field as ` name=value`.
