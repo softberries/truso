@@ -937,18 +937,26 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 
 /// Folds one journal record into the cell without reading its payload or
 /// call id: an `Erased` record folds as in [`apply_journal`]; a record of
-/// any other kind only advances `next_seq`. For records whose payload
+/// any other known kind only advances `next_seq`. For records whose payload
 /// cannot be read.
 ///
-/// Fails as [`apply_journal`] on a seq gap or on a cell already erased. On
-/// error the cell is left unchanged.
+/// Fails as [`apply_journal`] on a seq gap, on a cell already erased and on
+/// an unknown or unspecified kind (the kind is not encrypted). On error the
+/// cell is left unchanged.
 pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
-    if env.kind() == Kind::Erased {
-        return apply_journal(cell, env);
-    }
     check_next(cell, env)?;
-    cell.next_seq += 1;
-    Ok(())
+    match Kind::try_from(env.kind) {
+        Ok(Kind::Erased) => apply_journal(cell, env),
+        Ok(Kind::Unspecified) => Err(ReplayError::Unsupported("unspecified kind".to_owned())),
+        Ok(_) => {
+            cell.next_seq += 1;
+            Ok(())
+        }
+        Err(_) => Err(ReplayError::Unsupported(format!(
+            "unknown kind {}",
+            env.kind
+        ))),
+    }
 }
 
 /// Checks that the cell can fold `env`: it is not erased and `env` has the
@@ -2632,5 +2640,21 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(cell.next_seq, next_seq + 1);
+    }
+
+    #[test]
+    fn skip_journal_refuses_unknown_and_unspecified_kinds() {
+        // The kind is cleartext: a record of a kind this version does not
+        // know (from a newer writer) stops the fold, as in `apply_journal`.
+        let mut cell = busy_cell();
+        let before = cell.clone();
+        let mut unknown = record(before.next_seq, Kind::Event, "json", b"");
+        unknown.kind = 99;
+        let unspecified = record(before.next_seq, Kind::Unspecified, "json", b"");
+        for env in [unknown, unspecified] {
+            let err = skip_journal(&mut cell, &env);
+            assert!(matches!(err, Err(ReplayError::Unsupported(_))), "{err:?}");
+            assert_eq!(cell, before);
+        }
     }
 }
