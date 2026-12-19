@@ -826,6 +826,72 @@ async fn outputs_source_starts_from_the_first_output() {
     ));
 }
 
+/// The journal's start is the first offset still stored: rows deleted
+/// from the front of a partition (by an operator; the backend never
+/// deletes them) move it, so recovery that needs them fails closed
+/// instead of reading past the gap. With no row left, it is the end.
+#[tokio::test]
+async fn offsets_start_at_the_first_stored_journal_row() {
+    let s = storage().await;
+    let name = pg().await.unique_name("journal_start");
+    s.ensure(&name, 2).await.unwrap();
+    let r = s.reader();
+    let db = admin().await;
+    for seq in 1..=5_u64 {
+        let env = Envelope {
+            schema_version: 1,
+            agent_id: "agent".into(),
+            seq,
+            kind: Kind::Event as i32,
+            payload: b"{}".to_vec(),
+            payload_codec: "json".into(),
+            ..Default::default()
+        };
+        sqlx::query(
+            r#"INSERT INTO truso.journal (agent_type, partition, "offset", agent_id, envelope)
+               VALUES ($1, 1, $2, 'agent', $3)"#,
+        )
+        .bind(&name)
+        .bind(i64::try_from(seq).unwrap() - 1)
+        .bind(env.encode_to_vec())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE truso.partitions SET journal_next = 5 WHERE agent_type = $1 AND partition = 1",
+    )
+    .bind(&name)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(r.offsets(&name, 1).await.unwrap(), (0, 5));
+    // The other partition holds no row: its start is its end.
+    assert_eq!(r.offsets(&name, 0).await.unwrap(), (0, 0));
+
+    let delete_below = |offset: i64| {
+        let (db, name) = (db.clone(), name.clone());
+        async move {
+            sqlx::query(
+                r#"DELETE FROM truso.journal WHERE agent_type = $1 AND partition = 1 AND "offset" < $2"#,
+            )
+            .bind(&name)
+            .bind(offset)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    delete_below(2).await;
+    assert_eq!(r.offsets(&name, 1).await.unwrap(), (2, 5));
+    delete_below(5).await;
+    assert_eq!(r.offsets(&name, 1).await.unwrap(), (5, 5));
+    assert!(matches!(
+        r.offsets("never-set-up", 0).await,
+        Err(StorageError::Config(_))
+    ));
+}
+
 #[tokio::test]
 async fn reader_reads_rows_a_writer_stored() {
     let s = storage().await;

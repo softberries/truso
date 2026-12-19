@@ -1566,6 +1566,66 @@ async fn no_snapshot_content_in_debug_logs_of_an_encrypted_type() {
     assert!(leaks.is_empty(), "log lines hold the marker: {leaks:?}");
 }
 
+/// Runs a node of a new agent type past `max_lag` and stops it; returns
+/// the storage, the name, and a partition that holds journal records at or
+/// above its watermark, with the watermark and those records' offsets.
+async fn truncation_setup(prefix: &str) -> (Arc<dyn Storage>, String, i32, i64, Vec<i64>) {
+    let (storage, name, mut d) = setup(prefix).await;
+    let node = start(&name, "a", &Setup::default()).await;
+    churn(&mut d, "busy", None, 20).await;
+    stop(node).await;
+    for p in 0..PARTITIONS {
+        let records = partition_journal(&storage, &name, p).await;
+        let snaps = load(&storage, &name, p).await;
+        let w = assert_covered(p, &records, &snaps).expect("a watermark");
+        let tail: Vec<i64> = records
+            .iter()
+            .map(|(offset, _)| *offset)
+            .filter(|offset| *offset >= w)
+            .collect();
+        if !tail.is_empty() {
+            return (storage, name, p, w, tail);
+        }
+    }
+    panic!("no partition has a record at or above its watermark");
+}
+
+/// Deletes the journal rows of partition `p` of `name` with offsets up to
+/// and including `last`, by SQL: as an operator truncating the journal.
+fn delete_journal_through(f: &StorageFixture, name: &str, p: i32, last: i64) {
+    f.postgres().unwrap().psql(
+        r#"DELETE FROM truso.journal
+           WHERE agent_type = :'t' AND partition = :'p' AND "offset" <= :'o'"#,
+        &[("t", name), ("p", &p.to_string()), ("o", &last.to_string())],
+    );
+}
+
+/// Starts a node of `name` and asserts that its run ends with
+/// [`RuntimeError::Truncated`] for partition `p`, naming `needed` and
+/// `start`.
+async fn assert_truncated(name: &str, p: i32, needed: i64, start_at: i64) {
+    let node = start(name, "b", &Setup::default()).await;
+    let err = ended(node)
+        .await
+        .expect_err("the node opened a truncated partition");
+    match &err {
+        RuntimeError::Truncated {
+            agent_type,
+            partition,
+            needed: n,
+            start: s,
+        } => assert_eq!(
+            (agent_type.as_str(), *partition, *n, *s),
+            (name, p, needed, start_at),
+            "{err}"
+        ),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// The rows below the watermark + 1 are deleted: the journal now starts
+/// above the watermark, recovery's read offset, and the partition is not
+/// opened, whether or not the record at the watermark was covered.
 #[tokio::test]
 async fn truncated_journal_fails_recovery() {
     let f = fixture().await;
@@ -1577,62 +1637,37 @@ async fn truncated_journal_fails_recovery() {
     ) {
         return;
     }
-    let (storage, name, mut d) = setup("snap-truncated").await;
-    let node = start(&name, "a", &Setup::default()).await;
-    churn(&mut d, "busy", None, 20).await;
-    stop(node).await;
+    let (storage, name, p, w, tail) = truncation_setup("snap-truncated").await;
+    delete_journal_through(f, &name, p, w);
+    let first_left = tail.iter().copied().find(|offset| *offset > w);
+    let (_, end) = storage.reader().offsets(&name, p).await.unwrap();
+    // With no record left above the watermark the start is the end.
+    let start_at = first_left.unwrap_or(end);
+    assert!(start_at > w, "nothing above the watermark: {start_at}, {w}");
+    assert_truncated(&name, p, w, start_at).await;
+}
 
-    // The first record at or above the watermark that no snapshot covers:
-    // recovery needs it. The record at the watermark itself may be covered
-    // (the watermark is written only once it moved by `max_lag / 4`), and
-    // deleting covered records loses nothing; so the rows are deleted up to
-    // and including this one.
-    let mut found = None;
-    for p in 0..PARTITIONS {
-        let records = partition_journal(&storage, &name, p).await;
-        let snaps = load(&storage, &name, p).await;
-        let w = assert_covered(p, &records, &snaps).expect("a watermark");
-        let needed = records.iter().find(|(offset, env)| {
-            *offset >= w && snapshot(&snaps, &env.agent_id).is_none_or(|r| env.seq >= r.next_seq)
-        });
-        if let Some((offset, env)) = needed {
-            found = Some((p, *offset, env.agent_id.clone(), env.seq));
-        }
+/// Every row is deleted, through the last record of the journal: the agents
+/// with records at or above the watermark have none left, so nothing can
+/// show them missing record by record; the journal start (its end now) is
+/// above the watermark, and the partition is not opened at snapshot state.
+#[tokio::test]
+async fn journal_truncated_through_its_last_record_fails_recovery() {
+    let f = fixture().await;
+    if skip_unless(
+        f,
+        Backend::Postgres,
+        "Kafka has no supported way to truncate a journal from a test",
+    ) {
+        return;
     }
-    let (p, needed, agent, seq) = found.expect("no partition has a record recovery needs");
-    f.postgres().unwrap().psql(
-        r#"DELETE FROM truso.journal
-           WHERE agent_type = :'t' AND partition = :'p' AND "offset" <= :'o'"#,
-        &[
-            ("t", &name),
-            ("p", &p.to_string()),
-            ("o", &needed.to_string()),
-        ],
-    );
-
-    // PostgreSQL reports its journal as starting at 0 whatever rows are
-    // gone (`offsets`), so the start check cannot see this; the seq check
-    // does: the agent of the deleted record continues one seq above the
-    // seq its cell expects. The partition is not opened.
-    let node = start(&name, "b", &Setup::default()).await;
-    let err = ended(node)
-        .await
-        .expect_err("the node opened a truncated partition");
-    match &err {
-        RuntimeError::Replay {
-            agent_type,
-            partition,
-            agent: failed,
-            source: truso_core::ReplayError::SeqGap { expected, found },
-        } => {
-            assert_eq!(
-                (agent_type.as_str(), *partition, failed.as_str()),
-                (name.as_str(), p, agent.as_str())
-            );
-            assert_eq!((*expected, *found), (seq, seq + 1), "{err}");
-        }
-        other => panic!("unexpected error: {other}"),
-    }
+    let (storage, name, p, w, tail) = truncation_setup("snap-truncated-all").await;
+    let last = *tail.last().unwrap();
+    delete_journal_through(f, &name, p, last);
+    assert!(partition_journal(&storage, &name, p).await.is_empty());
+    let (start, end) = storage.reader().offsets(&name, p).await.unwrap();
+    assert_eq!((start, end), (last + 1, last + 1));
+    assert_truncated(&name, p, w, end).await;
 }
 
 #[tokio::test]

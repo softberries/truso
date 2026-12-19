@@ -69,14 +69,18 @@ impl JournalRead for PgReader {
         })
     }
 
-    /// `(0, journal_next)` of the partition's writer row.
+    /// The lowest offset of the partition's journal rows still stored, and
+    /// `journal_next` of its writer row; `(journal_next, journal_next)` if
+    /// no row is stored. The backend never deletes journal rows, so the
+    /// start is above 0 only after rows were deleted out of band: recovery
+    /// that needs them then fails instead of reading past the gap.
     fn offsets<'a>(
         &'a self,
         agent_type: &'a str,
         partition: i32,
     ) -> BoxFuture<'a, Result<(i64, i64), StorageError>> {
         Box::pin(async move {
-            let row = sqlx::query(self.db.stmts.select_journal_next.sql())
+            let row = sqlx::query(self.db.stmts.select_journal_bounds.sql())
                 .bind(agent_type)
                 .bind(partition)
                 .fetch_optional(&self.db.pool)
@@ -87,7 +91,9 @@ impl JournalRead for PgReader {
                         "agent type {agent_type} has no partition {partition}: not set up"
                     ))
                 })?;
-            Ok((0, row.try_get(0).map_err(sql)?))
+            let end: i64 = row.try_get(0).map_err(sql)?;
+            let start: Option<i64> = row.try_get(1).map_err(sql)?;
+            Ok((start.unwrap_or(end), end))
         })
     }
 

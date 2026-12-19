@@ -251,6 +251,16 @@ const SELECT_JOURNAL: &str = r#"SELECT "offset", envelope FROM {s}.journal
 const SELECT_JOURNAL_NEXT: &str =
     "SELECT journal_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
 
+/// A partition's journal bounds: `journal_next`, and the lowest offset of
+/// the journal rows still stored (NULL if none), read in one snapshot. The
+/// subquery walks the journal's primary key `(agent_type, partition,
+/// "offset")` from its low end. `$1` agent type, `$2` partition.
+const SELECT_JOURNAL_BOUNDS: &str = r#"SELECT p.journal_next,
+        (SELECT j."offset" FROM {s}.journal j
+          WHERE j.agent_type = $1 AND j.partition = $2
+          ORDER BY j."offset" LIMIT 1)
+     FROM {s}.partitions p WHERE p.agent_type = $1 AND p.partition = $2"#;
+
 /// One page of a partition's commands: those with offsets in `$3..$4`, at
 /// most `$5`. `$1` agent type, `$2` partition.
 const SELECT_COMMANDS: &str = r#"SELECT "offset", key, payload, header_names, header_values, timestamp_ms
@@ -577,6 +587,7 @@ pub(crate) struct Statements {
     pub(crate) send: Stmt,
     pub(crate) select_journal: Stmt,
     pub(crate) select_journal_next: Stmt,
+    pub(crate) select_journal_bounds: Stmt,
     pub(crate) select_commands: Stmt,
     pub(crate) select_commands_next: Stmt,
     pub(crate) select_dead: Stmt,
@@ -615,6 +626,7 @@ impl Statements {
             send: s(SEND),
             select_journal: s(SELECT_JOURNAL),
             select_journal_next: s(SELECT_JOURNAL_NEXT),
+            select_journal_bounds: s(SELECT_JOURNAL_BOUNDS),
             select_commands: s(SELECT_COMMANDS),
             select_commands_next: s(SELECT_COMMANDS_NEXT),
             select_dead: s(SELECT_DEAD),
