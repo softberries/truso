@@ -6,14 +6,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use truso_blob::BlobStore;
+use truso_blob::{BlobRef, BlobStore};
+use truso_core::codec::json_decode_fault;
 use truso_core::{Agent, AgentCell, AgentId};
 use truso_crypt::{Aad, AgentKey};
-use truso_storage::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
+use truso_storage::{AgentKeys, SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
 
 use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
-use crate::store::encode_cell;
+use crate::store::{decode_cell, encode_cell};
 
 /// The most snapshots one unit of work puts for the forced pass: more
 /// stragglers are committed first in extra units of at most this many.
@@ -281,27 +282,157 @@ pub(crate) async fn offload(
     Ok(())
 }
 
-/// The cell `record`, a snapshot of `agent_id` that holds its payload,
-/// holds: opened with `key` if it is sealed. Panics if it does not open
-/// or decode.
+/// What [`open`] made of a snapshot record. Not `Debug`: a cell holds
+/// the agent's state.
+pub(crate) enum Opened<A: Agent> {
+    /// The agent's cell, as of the record's `next_seq`.
+    Cell(AgentCell<A>),
+    /// Erased marker: the cell a full replay gives for an erased agent at this seq.
+    Erased(AgentCell<A>),
+    /// The record names a key the agent does not hold: not opened, its blob not fetched.
+    KeyMissing {
+        /// The record's `next_seq`.
+        next_seq: u64,
+        /// The id of the key the record names.
+        key_id: String,
+    },
+}
+
+/// Whether `record`, a snapshot of `agent_id`, names a key the agent does
+/// not hold in `keys`: it has no key, or another one.
+pub(crate) fn key_missing(keys: &AgentKeys, agent_id: &str, record: &SnapshotRecord) -> bool {
+    record
+        .key_id
+        .as_ref()
+        .is_some_and(|key_id| keys.get(agent_id).is_none_or(|key| key.id() != key_id))
+}
+
+/// Opens `record`, the snapshot of agent `agent_id` of partition
+/// `partition` of agent type `agent_type`. Fetches the blob if any, opens the seal, decodes the cell. Does not check versions.
+///
+/// An erased marker gives the cell a full replay gives for an erased agent
+/// at the marker's `next_seq` ([`Opened::Erased`]). A record naming a key
+/// the agent does not hold in `keys` is not opened and its blob is not
+/// fetched ([`Opened::KeyMissing`]).
+///
+/// A seal that does not open under the agent's key is
+/// [`RuntimeError::Decrypt`], its seq the record's `next_seq`. A payload
+/// that does not decode, a decoded `next_seq` that differs from the
+/// record's, a sealed record without a key id, a record naming a key and
+/// not sealed, a blob that cannot be fetched or a blob reference without a
+/// blob store is [`RuntimeError::Snapshot`]. No error holds the payload.
+pub(crate) async fn open<A: Agent>(
+    blobs: Option<&dyn BlobStore>,
+    keys: &AgentKeys,
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    record: SnapshotRecord,
+) -> Result<Opened<A>, RuntimeError> {
+    let next_seq = record.next_seq;
+    if record.erased {
+        return Ok(Opened::Erased(AgentCell {
+            next_seq,
+            erased: true,
+            ..AgentCell::default()
+        }));
+    }
+    if key_missing(keys, agent_id.as_str(), &record) {
+        let key_id = record.key_id.unwrap_or_default();
+        return Ok(Opened::KeyMissing { next_seq, key_id });
+    }
+    let failed = |reason: String| RuntimeError::Snapshot {
+        agent_type: agent_type.to_owned(),
+        partition,
+        agent: agent_id.to_string(),
+        reason,
+    };
+    // Not missing: a key id names the key the agent holds.
+    let key = record
+        .key_id
+        .as_ref()
+        .and_then(|_| keys.get(agent_id.as_str()));
+    let seal = match (key, record.encryption) {
+        (Some(key), Some(seal)) => Some((key, seal)),
+        (None, None) => None,
+        (None, Some(_)) => return Err(failed("a sealed snapshot names no key".to_owned())),
+        (Some(_), None) => {
+            return Err(failed(
+                "a snapshot names a key and is not sealed".to_owned(),
+            ));
+        }
+    };
+    let mut payload = record.payload;
+    if let Some(blob) = record.blob {
+        let Some(store) = blobs else {
+            return Err(failed(
+                "the snapshot holds a blob reference and no blob store is configured".to_owned(),
+            ));
+        };
+        let hash: [u8; 32] = blob.hash.as_slice().try_into().map_err(|_| {
+            failed(format!(
+                "its blob reference has a hash of {} bytes, expected 32",
+                blob.hash.len()
+            ))
+        })?;
+        let blob = BlobRef {
+            hash,
+            size: blob.size,
+            media_type: blob.media_type,
+        };
+        let stalled = format!("snapshot of agent {agent_id}");
+        payload = blobs::fetch(store, &blob, &stalled)
+            .await
+            .map_err(|e| failed(format!("its blob cannot be fetched: {e}")))?;
+    }
+    if let Some((key, seal)) = seal {
+        let decrypt = || RuntimeError::Decrypt {
+            agent_id: agent_id.to_string(),
+            seq: next_seq,
+        };
+        if seal.algorithm != truso_crypt::ALGORITHM {
+            return Err(decrypt());
+        }
+        let aad = Aad::Snapshot {
+            agent_id: agent_id.as_str(),
+            next_seq,
+        };
+        payload = truso_crypt::open(key, &aad, &seal.nonce, &payload).map_err(|_| decrypt())?;
+    }
+    // serde's own text would quote the cell's plaintext.
+    let cell = decode_cell::<A>(&payload).map_err(|e| {
+        failed(format!(
+            "the payload does not decode: {}",
+            json_decode_fault(&e, payload.len())
+        ))
+    })?;
+    if cell.next_seq != next_seq {
+        return Err(failed(format!(
+            "the payload is at seq {} and the record at seq {next_seq}",
+            cell.next_seq
+        )));
+    }
+    Ok(Opened::Cell(cell))
+}
+
+/// The cell [`open`] gives for `record`, a snapshot of `agent_id` in
+/// partition 2 of agent type `t`, sealed with `key` if it is sealed; no blob
+/// store. Panics unless it opens as [`Opened::Cell`].
 #[cfg(test)]
-pub(crate) fn opened<A: Agent>(
+pub(crate) async fn open_cell<A: Agent>(
     agent_id: &AgentId,
     record: &SnapshotRecord,
     key: Option<&AgentKey>,
 ) -> AgentCell<A> {
-    let plain = match (&record.encryption, key) {
-        (None, _) => record.payload.clone(),
-        (Some(seal), Some(key)) => {
-            let aad = Aad::Snapshot {
-                agent_id: agent_id.as_str(),
-                next_seq: record.next_seq,
-            };
-            truso_crypt::open(key, &aad, &seal.nonce, &record.payload).expect("the snapshot opens")
-        }
-        (Some(_), None) => panic!("a sealed snapshot and no key"),
-    };
-    crate::store::decode_cell::<A>(&plain).expect("the snapshot decodes")
+    let keys: AgentKeys = key
+        .map(|key| (agent_id.to_string(), key.clone()))
+        .into_iter()
+        .collect();
+    match open::<A>(None, &keys, "t", 2, agent_id, record.clone()).await {
+        Ok(Opened::Cell(cell)) => cell,
+        Ok(_) => panic!("the snapshot is not a cell"),
+        Err(e) => panic!("the snapshot does not open: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -437,8 +568,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plain_cell_builds_its_encoded_cell() {
+    #[tokio::test]
+    async fn plain_cell_builds_its_encoded_cell() {
         let cell = counter_cell();
         let record = build::<Counter>("t", 2, &id("a"), &cell, None).unwrap();
         assert_eq!(
@@ -454,11 +585,11 @@ mod tests {
                 blob: None,
             }
         );
-        assert_eq!(opened::<Counter>(&id("a"), &record, None), cell);
+        assert_eq!(open_cell::<Counter>(&id("a"), &record, None).await, cell);
     }
 
-    #[test]
-    fn cell_of_an_agent_with_a_key_is_sealed() {
+    #[tokio::test]
+    async fn cell_of_an_agent_with_a_key_is_sealed() {
         let cell = counter_cell();
         let key = AgentKey::generate().unwrap();
         let record = build::<Counter>("t", 2, &id("a"), &cell, Some(&key)).unwrap();
@@ -473,7 +604,10 @@ mod tests {
         assert!(record.blob.is_none());
         assert!(holds_marker(&encode_cell(&cell).unwrap()));
         assert!(!holds_marker(&record.payload), "plaintext in the snapshot");
-        assert_eq!(opened::<Counter>(&id("a"), &record, Some(&key)), cell);
+        assert_eq!(
+            open_cell::<Counter>(&id("a"), &record, Some(&key)).await,
+            cell
+        );
     }
 
     #[test]
@@ -599,6 +733,278 @@ mod tests {
         assert!(holds_marker(&record.payload));
         let debug = format!("{record:?}");
         assert!(!debug.contains("marker"), "{debug}");
+    }
+
+    // ---- Opening snapshots -------------------------------------------------
+
+    /// The key map holding `key` for agent `agent`.
+    fn holding(agent: &str, key: &AgentKey) -> AgentKeys {
+        AgentKeys::from([(agent.to_owned(), key.clone())])
+    }
+
+    /// Opens `record` as agent `agent` of partition 2 of type `t`.
+    async fn open_as(
+        blobs: Option<&dyn BlobStore>,
+        keys: &AgentKeys,
+        agent: &str,
+        record: SnapshotRecord,
+    ) -> Result<Opened<Counter>, RuntimeError> {
+        open::<Counter>(blobs, keys, "t", 2, &id(agent), record).await
+    }
+
+    /// The error `opened` holds; panics if it holds none.
+    fn error_of(opened: Result<Opened<Counter>, RuntimeError>) -> RuntimeError {
+        match opened {
+            Ok(_) => panic!("the snapshot opened"),
+            Err(e) => e,
+        }
+    }
+
+    /// Whether `err` is a [`RuntimeError::Snapshot`] of agent `agent` whose
+    /// text and `Debug` hold no `marker`.
+    fn is_snapshot_error_of(err: &RuntimeError, agent: &str) -> bool {
+        let clean = !format!("{err}").contains("marker") && !format!("{err:?}").contains("marker");
+        clean
+            && matches!(err, RuntimeError::Snapshot { agent_type, partition: 2, agent: a, .. }
+                if agent_type == "t" && a == agent)
+    }
+
+    #[tokio::test]
+    async fn plain_and_sealed_snapshots_round_trip_through_build_and_open() {
+        let cell = counter_cell();
+        let key = AgentKey::generate().unwrap();
+        let plain = build::<Counter>("t", 2, &id("a"), &cell, None).unwrap();
+        let sealed = build::<Counter>("t", 2, &id("a"), &cell, Some(&key)).unwrap();
+        // A plain snapshot opens with or without a key.
+        for keys in [AgentKeys::new(), holding("a", &key)] {
+            match open_as(None, &keys, "a", plain.clone()).await {
+                Ok(Opened::Cell(opened)) => assert_eq!(opened, cell),
+                _ => panic!("the plain snapshot did not open as a cell"),
+            }
+        }
+        match open_as(None, &holding("a", &key), "a", sealed).await {
+            Ok(Opened::Cell(opened)) => assert_eq!(opened, cell),
+            _ => panic!("the sealed snapshot did not open as a cell"),
+        }
+    }
+
+    #[tokio::test]
+    async fn erased_marker_opens_as_what_replay_gives() {
+        use truso_core::{Cause, Incoming, IncomingKind, Timestamp, apply_journal, step};
+        let a = id("a");
+        let incoming = |kind: IncomingKind, payload: &[u8]| Incoming {
+            codec: if kind == IncomingKind::Command {
+                "json".into()
+            } else {
+                truso_core::TEXT_CODEC.into()
+            },
+            kind,
+            payload: payload.to_vec(),
+            reason: None,
+            call_id: None,
+            command_id: None,
+            cause: Cause {
+                topic: "truso.t.commands".into(),
+                partition: 2,
+                offset: 0,
+            },
+            timestamp: Timestamp::from_millis(1),
+        };
+        // Records ending in `Erased`, folded as a full replay folds them.
+        let mut live = AgentCell::<Counter>::default();
+        let mut journal = Vec::new();
+        for input in [
+            incoming(IncomingKind::Command, br#"{"Add":{"amount":4}}"#),
+            incoming(IncomingKind::Erase { allowed: true }, b""),
+        ] {
+            let out = step(&a, &live, input);
+            for env in &out.journal {
+                apply_journal(&mut live, env).unwrap();
+            }
+            journal.extend(out.journal);
+        }
+        assert_eq!(
+            journal.last().map(|e| e.kind()),
+            Some(truso_core::Kind::Erased)
+        );
+        let mut replayed = AgentCell::<Counter>::default();
+        for env in &journal {
+            apply_journal(&mut replayed, env).unwrap();
+        }
+        assert!(replayed.erased);
+        let key = AgentKey::generate().unwrap();
+        let marker = build::<Counter>("t", 2, &a, &live, Some(&key)).unwrap();
+        assert!(marker.erased);
+        // Opened without a key and with one: the marker names none.
+        for keys in [AgentKeys::new(), holding("a", &key)] {
+            match open_as(None, &keys, "a", marker.clone()).await {
+                Ok(Opened::Erased(cell)) => assert_eq!(cell, replayed),
+                _ => panic!("the marker did not open as erased"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sealed_snapshot_without_the_key_is_key_missing_and_fetches_no_blob() {
+        let key = AgentKey::generate().unwrap();
+        let memory = ObjectBlobStore::memory();
+        let a = id("a");
+        let mut record = build::<Counter>("t", 2, &a, &counter_cell(), Some(&key)).unwrap();
+        offload(&memory, &BlobOptions { threshold: 0 }, &a, &mut record)
+            .await
+            .unwrap();
+        assert!(record.blob.is_some());
+        let failing =
+            blobs::FailingStore::new(|| truso_blob::BlobError::Unavailable("down".into()));
+        let opened = open_as(Some(&failing), &AgentKeys::new(), "a", record).await;
+        match opened {
+            Ok(Opened::KeyMissing { next_seq, key_id }) => {
+                assert_eq!((next_seq, key_id.as_str()), (12, key.id()));
+            }
+            _ => panic!("not key missing"),
+        }
+        assert_eq!(
+            failing.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a blob was fetched"
+        );
+        assert!(key_missing(
+            &AgentKeys::new(),
+            "a",
+            &build::<Counter>("t", 2, &a, &counter_cell(), Some(&key)).unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn sealed_snapshot_with_another_key_id_is_key_missing() {
+        let (key, other) = (AgentKey::generate().unwrap(), AgentKey::generate().unwrap());
+        let record = build::<Counter>("t", 2, &id("a"), &counter_cell(), Some(&key)).unwrap();
+        match open_as(None, &holding("a", &other), "a", record).await {
+            Ok(Opened::KeyMissing { next_seq, key_id }) => {
+                assert_eq!((next_seq, key_id.as_str()), (12, key.id()));
+            }
+            _ => panic!("not key missing"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tampered_sealed_snapshot_is_a_decrypt_error() {
+        let key = AgentKey::generate().unwrap();
+        let mut record = build::<Counter>("t", 2, &id("a"), &counter_cell(), Some(&key)).unwrap();
+        record.payload[0] ^= 1;
+        let err = error_of(open_as(None, &holding("a", &key), "a", record.clone()).await);
+        assert!(
+            matches!(&err, RuntimeError::Decrypt { agent_id, seq: 12 } if agent_id == "a"),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "record 12 of agent a does not decrypt");
+        // Another algorithm name does not open either.
+        let mut renamed = build::<Counter>("t", 2, &id("a"), &counter_cell(), Some(&key)).unwrap();
+        renamed.encryption.as_mut().unwrap().algorithm = "rot13".into();
+        let err = error_of(open_as(None, &holding("a", &key), "a", renamed).await);
+        assert!(
+            matches!(err, RuntimeError::Decrypt { seq: 12, .. }),
+            "{err:?}"
+        );
+        // A sealed record that names no key.
+        let mut nameless = build::<Counter>("t", 2, &id("a"), &counter_cell(), Some(&key)).unwrap();
+        nameless.key_id = None;
+        let err = error_of(open_as(None, &holding("a", &key), "a", nameless).await);
+        assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+        // A record that names the key and is not sealed.
+        let mut unsealed = build::<Counter>("t", 2, &id("a"), &counter_cell(), None).unwrap();
+        unsealed.key_id = Some(key.id().to_owned());
+        let err = error_of(open_as(None, &holding("a", &key), "a", unsealed).await);
+        assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_moved_to_another_agent_or_seq_does_not_open() {
+        let key = AgentKey::generate().unwrap();
+        let record = build::<Counter>("t", 2, &id("a"), &counter_cell(), Some(&key)).unwrap();
+        // Another agent holding the same key.
+        let err = error_of(open_as(None, &holding("b", &key), "b", record.clone()).await);
+        assert!(
+            matches!(&err, RuntimeError::Decrypt { agent_id, seq: 12 } if agent_id == "b"),
+            "{err:?}"
+        );
+        // Another seq.
+        let moved = SnapshotRecord {
+            next_seq: 13,
+            ..record
+        };
+        let err = error_of(open_as(None, &holding("a", &key), "a", moved).await);
+        assert!(
+            matches!(err, RuntimeError::Decrypt { seq: 13, .. }),
+            "{err:?}"
+        );
+        // A plain snapshot at another seq than its payload's.
+        let plain = build::<Counter>("t", 2, &id("a"), &counter_cell(), None).unwrap();
+        let moved = SnapshotRecord {
+            next_seq: 13,
+            ..plain
+        };
+        let err = error_of(open_as(None, &AgentKeys::new(), "a", moved).await);
+        assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+        assert!(err.to_string().contains("seq 12") && err.to_string().contains("seq 13"));
+    }
+
+    #[tokio::test]
+    async fn offloaded_snapshot_is_fetched_and_one_without_a_blob_store_fails() {
+        let key = AgentKey::generate().unwrap();
+        let memory = ObjectBlobStore::memory();
+        let a = id("a");
+        let cell = counter_cell();
+        for sealing in [None, Some(&key)] {
+            let mut record = build::<Counter>("t", 2, &a, &cell, sealing).unwrap();
+            offload(&memory, &BlobOptions { threshold: 0 }, &a, &mut record)
+                .await
+                .unwrap();
+            assert!(record.blob.is_some() && record.payload.is_empty());
+            let keys = holding("a", &key);
+            match open_as(Some(&memory), &keys, "a", record.clone()).await {
+                Ok(Opened::Cell(opened)) => assert_eq!(opened, cell),
+                _ => panic!("the offloaded snapshot did not open"),
+            }
+            let err = error_of(open_as(None, &keys, "a", record.clone()).await);
+            assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+            // A store without the blob.
+            let empty = ObjectBlobStore::memory();
+            let err = error_of(open_as(Some(&empty), &keys, "a", record).await);
+            assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_payload_is_a_snapshot_error_without_the_bytes() {
+        let key = AgentKey::generate().unwrap();
+        let plain = SnapshotRecord {
+            payload: br#"{"state":{"value":"marker"},"next_seq":12}"#.to_vec(),
+            ..build::<Counter>("t", 2, &id("a"), &counter_cell(), None).unwrap()
+        };
+        let err = error_of(open_as(None, &AgentKeys::new(), "a", plain.clone()).await);
+        assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
+        // The same bytes sealed: the error holds no plaintext either.
+        let sealed = truso_crypt::seal(
+            &key,
+            &Aad::Snapshot {
+                agent_id: "a",
+                next_seq: 12,
+            },
+            &plain.payload,
+        )
+        .unwrap();
+        let record = SnapshotRecord {
+            key_id: Some(key.id().to_owned()),
+            encryption: Some(SnapshotSeal {
+                algorithm: truso_crypt::ALGORITHM.to_owned(),
+                nonce: sealed.nonce.to_vec(),
+            }),
+            payload: sealed.ciphertext,
+            ..plain
+        };
+        let err = error_of(open_as(None, &holding("a", &key), "a", record).await);
+        assert!(is_snapshot_error_of(&err, "a"), "{err:?}");
     }
 
     #[test]

@@ -579,6 +579,7 @@ impl PartitionStore {
                 folded.map_err(|source| RuntimeError::Replay {
                     agent_type: self.identity.agent_type.clone(),
                     partition: self.identity.partition,
+                    agent: agent_id.to_string(),
                     source,
                 })?;
                 index.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
@@ -611,6 +612,64 @@ impl PartitionStore {
             self.write(batch)?;
         }
         Ok(())
+    }
+
+    /// Starts a recovery from snapshots in a store with nothing applied:
+    /// marks the store untrusted until [`PartitionStore::seeded`] (its
+    /// format entry is removed, so a store left by a crash in between is
+    /// wiped), writes `watermark`, then writes `cells`, the cells built
+    /// from the snapshots, in batches of at most [`CATCH_UP_BATCH`] cells,
+    /// each with the key id in `key_ids` and, if it is in `hollow`, a
+    /// quarantine entry; an erased cell with neither.
+    ///
+    /// The mark matters because a record the snapshots cover is skipped
+    /// only by that recovery: a store that took the cells and part of the
+    /// tail must not be resumed by a later open, which would fold the
+    /// covered records again.
+    pub fn seed<A: Agent>(
+        &mut self,
+        cells: &HashMap<AgentId, AgentCell<A>>,
+        key_ids: &HashMap<AgentId, String>,
+        hollow: &HashSet<AgentId>,
+        watermark: Option<i64>,
+    ) -> Result<(), RuntimeError> {
+        let mut first = vec![WriteOp::Delete {
+            key: KEY_FORMAT.to_vec(),
+        }];
+        first.extend(watermark.map(|w| put(KEY_WATERMARK, w.to_be_bytes())));
+        self.write(first)?;
+        let mut sorted: Vec<(&AgentId, &AgentCell<A>)> = cells.iter().collect();
+        sorted.sort_unstable_by_key(|(agent_id, _)| *agent_id);
+        for chunk in sorted.chunks(CATCH_UP_BATCH) {
+            let mut batch = Vec::with_capacity(3 * chunk.len());
+            for (agent_id, cell) in chunk {
+                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                if cell.erased {
+                    continue;
+                }
+                if hollow.contains(*agent_id) {
+                    batch.push(put(quarantine_key(agent_id.as_str()), Vec::new()));
+                }
+                if let Some(key_id) = key_ids.get(*agent_id) {
+                    batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
+                }
+            }
+            self.write(batch)?;
+        }
+        Ok(())
+    }
+
+    /// Ends a recovery from snapshots ([`PartitionStore::seed`]) once the
+    /// journal tail is folded: the store is trusted again. `applied` is
+    /// the offset the tail was read from if the tail was empty: written as
+    /// the applied offset, with no last applied record, so a later open
+    /// does not read the journal below it; such a store is trusted only
+    /// once a commit writes a last applied record, until then a later open
+    /// wipes it.
+    pub fn seeded(&mut self, applied: Option<i64>) -> Result<(), RuntimeError> {
+        let mut batch = vec![put(KEY_FORMAT, FORMAT.to_be_bytes())];
+        batch.extend(applied.map(|a| put(KEY_APPLIED, a.to_be_bytes())));
+        self.write(batch)
     }
 }
 

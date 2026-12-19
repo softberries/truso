@@ -42,7 +42,8 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
 impl<A: Agent> PartitionState<A> {
     /// Takes over `partition`: opens its writer from `source` first, which
     /// fences any older owner and aborts its open unit of work, then opens
-    /// the partition's store with `cfg.store` and rebuilds state from it and
+    /// the partition's store with `cfg.store` and rebuilds state from it (or,
+    /// without a usable store, from the snapshots in `cfg.storage`) and
     /// the journal's tail, read with `reader`, with the payloads replay
     /// reads fetched from `cfg.blobs` and decrypted with the partition's
     /// keys, loaded from `cfg.storage` once the writer is open. Returns the
@@ -75,8 +76,26 @@ impl<A: Agent> PartitionState<A> {
             partition,
             A::SCHEMA_VERSION,
         ));
-        let recovered =
-            recover::<A>(reader, cfg.blobs.as_deref(), &keys, name, partition, &store).await?;
+        let snapshots = cfg.storage.snapshots();
+        let recovered = recover::<A>(
+            reader,
+            snapshots.as_ref(),
+            cfg.blobs.as_deref(),
+            &keys,
+            name,
+            partition,
+            &store,
+        )
+        .await?;
+        if let Some(reason) = &recovered.ignored {
+            tracing::warn!(
+                node_id,
+                agent_type = name,
+                partition,
+                %reason,
+                "snapshots ignored; the whole journal was replayed"
+            );
+        }
         if let Some(reason) = &recovered.wiped {
             tracing::warn!(
                 node_id,
@@ -98,6 +117,8 @@ impl<A: Agent> PartitionState<A> {
             key_ids = recovered.key_ids.len(),
             keyless = recovered.keyless.len(),
             hollow = recovered.hollow.len(),
+            from_snapshots = recovered.from_snapshots,
+            watermark = recovered.watermark,
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );

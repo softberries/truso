@@ -695,6 +695,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                     return Err(RuntimeError::Replay {
                         agent_type: cfg.name.clone(),
                         partition: p,
+                        agent: agent_id.to_string(),
                         source,
                     });
                 }
@@ -2118,7 +2119,7 @@ mod tests {
     use truso_storage::ConsumerEvent;
 
     use crate::clock::{SystemClock, TestClock};
-    use crate::snapshots::{Tracker, opened};
+    use crate::snapshots::{Tracker, open_cell};
     use crate::store::{BlockingStore, PartitionStore, Restored};
 
     /// Partition count of the runner under test.
@@ -5674,7 +5675,7 @@ mod tests {
         assert_eq!(agent, "a");
         assert_eq!(value(&runner, p), Some(3));
         assert_eq!(
-            opened::<Counter>(&a, &record, None),
+            open_cell::<Counter>(&a, &record, None).await,
             runner.parts[&p].cells[&a]
         );
     }
@@ -5876,15 +5877,18 @@ mod tests {
         let a = AgentId::from("a");
         let key = runner.parts[&p].keys["a"].clone();
         let cell = &runner.parts[&p].cells[&a];
-        let log = log.lock().unwrap();
-        // The second command's records are plaintext; its snapshot is not.
-        assert!(log.journal.iter().any(|env| holds_marker(&env.payload)));
-        let (agent, record) = &log.snapshots[0];
-        assert_eq!(agent, "a");
-        assert_eq!(record.key_id.as_deref(), Some(key.id()));
-        assert!(record.encryption.is_some());
-        assert_ne!(record.payload, crate::store::encode_cell(cell).unwrap());
-        assert_eq!(opened::<Counter>(&a, record, Some(&key)), *cell);
+        let record = {
+            let log = log.lock().unwrap();
+            // The second command's records are plaintext; its snapshot is not.
+            assert!(log.journal.iter().any(|env| holds_marker(&env.payload)));
+            let (agent, record) = &log.snapshots[0];
+            assert_eq!(agent, "a");
+            assert_eq!(record.key_id.as_deref(), Some(key.id()));
+            assert!(record.encryption.is_some());
+            assert_ne!(record.payload, crate::store::encode_cell(cell).unwrap());
+            record.clone()
+        };
+        assert_eq!(open_cell::<Counter>(&a, &record, Some(&key)).await, *cell);
     }
 
     #[tokio::test]
@@ -6093,6 +6097,21 @@ mod tests {
         }
     }
 
+    /// Snapshots no test reads: a recovery that resumes its store does
+    /// not load them.
+    struct UnreadSnapshots;
+
+    impl truso_storage::SnapshotRead for UnreadSnapshots {
+        fn load<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<truso_storage::PartitionSnapshots, StorageError>>
+        {
+            panic!("a recovery that resumes its store loaded the snapshots")
+        }
+    }
+
     /// Reopens partition `p` of `runner` from its store and the journal
     /// its writer committed, as a takeover does: the cells and the tracker
     /// are those recovery finds. The writer is kept.
@@ -6105,10 +6124,17 @@ mod tests {
             }
         };
         let part = runner.parts.get_mut(&p).unwrap();
-        let recovered =
-            crate::recovery::recover::<Counter>(&journal, None, &part.keys, "t", p, &part.store)
-                .await
-                .unwrap();
+        let recovered = crate::recovery::recover::<Counter>(
+            &journal,
+            &UnreadSnapshots,
+            None,
+            &part.keys,
+            "t",
+            p,
+            &part.store,
+        )
+        .await
+        .unwrap();
         assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
         part.cells = recovered.cells;
         part.tracker = Tracker::new(recovered.dirty, recovered.end, recovered.watermark);
@@ -6478,7 +6504,7 @@ mod tests {
                 .unwrap();
         }
         let a = AgentId::from("a");
-        {
+        let record = {
             let log = log.lock().unwrap();
             assert_eq!(log.units.len(), 4);
             let of_a: Vec<usize> = (0..4)
@@ -6492,13 +6518,14 @@ mod tests {
             );
             assert_eq!(snapshotted(&log.units[2]), [b.as_str()]);
             let (_, record) = log.snapshots.iter().find(|(s, _)| s == "a").unwrap();
-            assert_eq!(
-                opened::<Counter>(&a, record, None),
-                runner.parts[&p].cells[&a]
-            );
             // a held the watermark at 0 until then.
             assert_eq!(log.watermarks, [11]);
-        }
+            record.clone()
+        };
+        assert_eq!(
+            open_cell::<Counter>(&a, &record, None).await,
+            runner.parts[&p].cells[&a]
+        );
         assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
         assert!(!stored(&runner, p).await.dirty.contains_key(&a));
     }
@@ -6603,17 +6630,18 @@ mod tests {
             .unwrap();
         let cell = &runner.parts[&p].cells[&a];
         assert_eq!(cell.state.value, 2);
-        let log = log.lock().unwrap();
-        assert_eq!(log.snapshots_put.len(), 1, "{:?}", log.snapshots_put);
-        let snapshot = format!("snapshot a {}", cell.next_seq);
-        // The head after a's first records.
-        assert_eq!(
-            snapshot_calls(&log.units[1]),
-            [snapshot.as_str(), "watermark 3"]
-        );
-        let (_, record) = &log.snapshots[0];
-        assert_eq!(opened::<Counter>(&a, record, None), *cell);
-        drop(log);
+        let record = {
+            let log = log.lock().unwrap();
+            assert_eq!(log.snapshots_put.len(), 1, "{:?}", log.snapshots_put);
+            let snapshot = format!("snapshot a {}", cell.next_seq);
+            // The head after a's first records.
+            assert_eq!(
+                snapshot_calls(&log.units[1]),
+                [snapshot.as_str(), "watermark 3"]
+            );
+            log.snapshots[0].1.clone()
+        };
+        assert_eq!(open_cell::<Counter>(&a, &record, None).await, *cell);
         assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
     }
 
@@ -6970,24 +6998,27 @@ mod tests {
             .await
             .unwrap();
         let key = runner.parts[&p].keys["a"].clone();
-        let log = log.lock().unwrap();
-        assert_eq!(log.dead, [(1, DeadReason::BlobMissing, false)]);
-        assert!(
-            log.units[1].contains(&"put_key a".to_owned()),
-            "{:?}",
-            log.units[1]
-        );
-        let of_a: Vec<&SnapshotRecord> = log
-            .snapshots
-            .iter()
-            .filter(|(agent, _)| agent == "a")
-            .map(|(_, record)| record)
-            .collect();
-        assert_eq!(of_a.len(), 1, "{:?}", log.snapshots);
-        assert_eq!(of_a[0].key_id.as_deref(), Some(key.id()));
-        assert!(of_a[0].encryption.is_some());
+        let record = {
+            let log = log.lock().unwrap();
+            assert_eq!(log.dead, [(1, DeadReason::BlobMissing, false)]);
+            assert!(
+                log.units[1].contains(&"put_key a".to_owned()),
+                "{:?}",
+                log.units[1]
+            );
+            let of_a: Vec<&SnapshotRecord> = log
+                .snapshots
+                .iter()
+                .filter(|(agent, _)| agent == "a")
+                .map(|(_, record)| record)
+                .collect();
+            assert_eq!(of_a.len(), 1, "{:?}", log.snapshots);
+            assert_eq!(of_a[0].key_id.as_deref(), Some(key.id()));
+            assert!(of_a[0].encryption.is_some());
+            of_a[0].clone()
+        };
         assert_eq!(
-            opened::<Counter>(&a, of_a[0], Some(&key)),
+            open_cell::<Counter>(&a, &record, Some(&key)).await,
             runner.parts[&p].cells[&a]
         );
     }

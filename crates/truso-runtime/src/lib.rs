@@ -73,12 +73,14 @@ pub enum RuntimeError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// A journal record could not be folded into agent state.
-    #[error("replay of {agent_type} partition {partition} failed: {source}")]
+    #[error("replay of {agent_type} partition {partition} agent {agent} failed: {source}")]
     Replay {
         /// Agent type name.
         agent_type: String,
         /// Journal partition.
         partition: i32,
+        /// Id of the agent the record belongs to.
+        agent: String,
         /// What went wrong.
         source: ReplayError,
     },
@@ -158,8 +160,10 @@ pub enum RuntimeError {
         /// The record's seq.
         seq: u64,
     },
-    /// An agent's snapshot could not be built: its cell does not encode or
-    /// could not be sealed. Nothing of the unit of work was committed. The
+    /// An agent's snapshot could not be built (its cell does not encode or
+    /// could not be sealed; nothing of the unit of work was committed) or,
+    /// on recovery, read (its payload does not decode or does not match the
+    /// record, its blob cannot be fetched; the partition is not opened). The
     /// reason never holds the agent's state.
     #[error("snapshot of {agent_type} partition {partition} agent {agent} failed: {reason}")]
     Snapshot {
@@ -171,6 +175,48 @@ pub enum RuntimeError {
         agent: String,
         /// What went wrong.
         reason: String,
+    },
+    /// A snapshot of a partition being recovered has a schema version or
+    /// format newer than this node's: the partition is not opened
+    /// (decision 007, nodes refuse newer versions). Names the first such
+    /// agent in id order.
+    #[error(
+        "snapshot of {agent_type} partition {partition} agent {agent} has schema version \
+         {found_schema} and format {found_format}, newer than this node's schema version \
+         {node_schema} and format {node_format}"
+    )]
+    SnapshotVersion {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition being recovered.
+        partition: i32,
+        /// Id of the agent whose snapshot is newer.
+        agent: String,
+        /// The snapshot's schema version.
+        found_schema: u32,
+        /// The snapshot's format.
+        found_format: u32,
+        /// The agent type's schema version on this node.
+        node_schema: u32,
+        /// The snapshot format this node reads and writes.
+        node_format: u32,
+    },
+    /// The journal of a partition being recovered starts above the offset
+    /// recovery must read from (the watermark, or 0 without one): records
+    /// recovery needs are gone. The partition is not opened.
+    #[error(
+        "journal of {agent_type} partition {partition} starts at offset {start}, above offset \
+         {needed} recovery needs"
+    )]
+    Truncated {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition being recovered.
+        partition: i32,
+        /// The offset recovery must read the journal from.
+        needed: i64,
+        /// The first offset the journal still holds.
+        start: i64,
     },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]
