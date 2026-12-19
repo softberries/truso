@@ -14,6 +14,7 @@ use truso_storage::{AgentKeys, JournalRead};
 use crate::RuntimeError;
 use crate::blobs;
 use crate::crypt::decrypt_record;
+use crate::snapshots::Dirty;
 use crate::store::{BlockingStore, CATCH_UP_BATCH, Restored};
 
 /// The state of one partition, as of the end of its journal.
@@ -38,6 +39,14 @@ pub(crate) struct Recovered<A: Agent> {
     /// ([`Restored::hollow`]): folded without their payloads by an earlier
     /// open, their key missing then and still.
     pub hollow: HashSet<AgentId>,
+    /// The dirty agents: those the store held as dirty, and those with a
+    /// record folded by the replay.
+    pub dirty: HashMap<AgentId, Dirty>,
+    /// The last watermark written to storage, as the store held it; `None`
+    /// if the store was wiped.
+    pub watermark: Option<i64>,
+    /// The journal end offset recovery read to.
+    pub end: i64,
 }
 
 /// Loads partition `partition`'s cells from `store`, then reads the journal
@@ -106,6 +115,8 @@ pub(crate) async fn recover<A: Agent>(
         cells,
         key_ids,
         hollow,
+        dirty,
+        watermark,
         wiped,
         ..
     } = restored;
@@ -115,7 +126,7 @@ pub(crate) async fn recover<A: Agent>(
         records: CATCH_UP_BATCH,
         bytes: MAX_BLOB_BYTES as u64,
     };
-    let folded = fold_tail(blobs, keys, tail, store, cells, limits).await?;
+    let folded = fold_tail(blobs, keys, tail, store, cells, dirty, limits).await?;
     let pending = pending_calls(&folded.cells);
     let mut all_key_ids = key_ids;
     all_key_ids.extend(folded.key_ids);
@@ -127,6 +138,9 @@ pub(crate) async fn recover<A: Agent>(
         keyless: folded.keyless,
         key_ids: all_key_ids,
         hollow,
+        dirty: folded.dirty,
+        watermark,
+        end,
     })
 }
 
@@ -148,10 +162,12 @@ struct Folded<A: Agent> {
     keyless: HashSet<AgentId>,
     /// The key id of each agent with an encrypted record in the tail.
     key_ids: HashMap<AgentId, String>,
+    /// The dirty agents, with the tail's records counted.
+    dirty: HashMap<AgentId, Dirty>,
 }
 
 /// Resolves, decrypts and folds `tail`, in offset order, into `cells`
-/// chunk by chunk ([`next_chunk`]), writing each chunk's result to `store`
+/// (counting each record in `dirty`) chunk by chunk ([`next_chunk`]), writing each chunk's result to `store`
 /// before the next chunk's payloads are fetched. Folding is the same as for
 /// one chunk of every record: only where the store writes are cut depends
 /// on `limits`.
@@ -168,6 +184,7 @@ async fn fold_tail<A: Agent>(
     tail: impl Iterator<Item = (i64, Envelope)>,
     store: &BlockingStore,
     cells: HashMap<AgentId, AgentCell<A>>,
+    dirty: HashMap<AgentId, Dirty>,
     limits: ChunkLimits,
 ) -> Result<Folded<A>, RuntimeError> {
     let mut tail = tail.peekable();
@@ -175,6 +192,7 @@ async fn fold_tail<A: Agent>(
         cells,
         keyless: HashSet::new(),
         key_ids: HashMap::new(),
+        dirty,
     };
     loop {
         let chunk = next_chunk(&mut tail, limits);
@@ -216,7 +234,8 @@ fn key_missing(keys: &AgentKeys, env: &Envelope) -> bool {
 }
 
 /// Folds `records` into `folded.cells` through the store's catch-up, the
-/// keyless agents opaque. Does nothing for no records.
+/// keyless agents opaque, counting them in `folded.dirty`; no record is
+/// covered by a snapshot. Does nothing for no records.
 async fn fold_chunk<A: Agent>(
     store: &BlockingStore,
     folded: &mut Folded<A>,
@@ -225,13 +244,20 @@ async fn fold_chunk<A: Agent>(
     if records.is_empty() {
         return Ok(());
     }
-    let cells = mem::take(&mut folded.cells);
+    let (cells, dirty) = (mem::take(&mut folded.cells), mem::take(&mut folded.dirty));
     let (opaque, key_ids) = (folded.keyless.clone(), folded.key_ids.clone());
-    folded.cells = store
+    (folded.cells, folded.dirty) = store
         .run(move |s| {
-            let mut cells = cells;
-            s.catch_up(&mut cells, &records, &opaque, &key_ids)?;
-            Ok(cells)
+            let (mut cells, mut dirty) = (cells, dirty);
+            s.catch_up(
+                &mut cells,
+                &records,
+                &opaque,
+                &key_ids,
+                &HashMap::new(),
+                &mut dirty,
+            )?;
+            Ok((cells, dirty))
         })
         .await?;
     Ok(())
@@ -344,6 +370,9 @@ pub(crate) fn fold<A: Agent>(
         keyless: HashSet::new(),
         key_ids: HashMap::new(),
         hollow: HashSet::new(),
+        dirty: HashMap::new(),
+        watermark: None,
+        end: 0,
     })
 }
 
@@ -667,6 +696,7 @@ mod tests {
             records.into_iter(),
             &store,
             HashMap::new(),
+            HashMap::new(),
             limits,
         )
         .await
@@ -747,6 +777,7 @@ mod tests {
             journal.into_iter(),
             &store,
             HashMap::new(),
+            HashMap::new(),
             limits(),
         )
         .await
@@ -785,6 +816,7 @@ mod tests {
             journal.into_iter(),
             &store,
             HashMap::new(),
+            HashMap::new(),
             limits(),
         )
         .await;
@@ -807,6 +839,7 @@ mod tests {
             &held,
             journal.into_iter(),
             &store,
+            HashMap::new(),
             HashMap::new(),
             limits(),
         )
@@ -843,6 +876,7 @@ mod tests {
             tail,
             &memory_store(),
             HashMap::new(),
+            HashMap::new(),
             limits(),
         )
         .await
@@ -877,6 +911,7 @@ mod tests {
             &truso_storage::AgentKeys::new(),
             tail,
             &memory_store(),
+            HashMap::new(),
             HashMap::new(),
             limits(),
         )
@@ -913,6 +948,7 @@ mod tests {
             &keys,
             tail,
             &memory_store(),
+            HashMap::new(),
             HashMap::new(),
             limits(),
         )

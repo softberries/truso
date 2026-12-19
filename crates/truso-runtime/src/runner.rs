@@ -1,7 +1,7 @@
 //! The processing loop of one agent type.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
 use crate::partition::PartitionState;
+use crate::snapshots::Dirty;
 use crate::store::commit_ops;
 use crate::tools::{self, Origin};
 
@@ -770,6 +771,27 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .map(|(agent_id, key)| (agent_id, key.id()))
             .collect();
         let erased_ids: Vec<&AgentId> = erased.iter().collect();
+        // The transaction's records as the tracker counts them: agent and
+        // offset, in append order. Offsets that do not match the records
+        // fail `commit_ops` below, which stops the runner.
+        let records: Vec<(&AgentId, i64)> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Step { agent_id, out, .. } => {
+                    Some(std::iter::repeat_n(agent_id, out.journal.len()))
+                }
+                Item::Dead { .. } => None,
+            })
+            .flatten()
+            .zip(info.journal_offsets.iter().copied())
+            .collect();
+        // No snapshot is written yet: every agent with records stays dirty.
+        part.tracker.committed(&records, &HashSet::new(), None);
+        let touched: BTreeSet<&AgentId> = records.iter().map(|(agent_id, _)| *agent_id).collect();
+        let dirty: Vec<(&AgentId, Dirty)> = touched
+            .into_iter()
+            .filter_map(|agent_id| Some((agent_id, part.tracker.dirty(agent_id)?)))
+            .collect();
         let ops = commit_ops::<A>(
             &cfg.name,
             &working,
@@ -777,6 +799,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &info.journal_offsets,
             &key_ids,
             &erased_ids,
+            &dirty,
+            &[],
+            None,
         )?;
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
@@ -865,7 +890,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 if !new_keys.is_empty() {
                     let key_ids: Vec<(&AgentId, &str)> =
                         new_keys.iter().map(|(a, k)| (a, k.id())).collect();
-                    let ops = commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids, &[])?;
+                    let ops =
+                        commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids, &[], &[], &[], None)?;
                     part.store.run(move |store| store.write(ops)).await?;
                     part.keys.extend(
                         new_keys
@@ -1854,6 +1880,7 @@ mod tests {
                 store: BlockingStore::new(PartitionStore::new(store, "t", p, A::SCHEMA_VERSION)),
                 keys: Default::default(),
                 quarantined: HashSet::new(),
+                tracker: crate::snapshots::Tracker::default(),
             },
         );
         (runner, p)
@@ -2962,6 +2989,44 @@ mod tests {
         assert!(ids.iter().all(|id| *id == log.keys_put[0].1), "{ids:?}");
         drop(log);
         assert_eq!(value(&runner, p), Some(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn committed_batch_marks_its_agents_dirty_and_a_failed_one_does_not() {
+        // An aborted attempt, its retry committed, then a commit that fails.
+        let writer = FakeWriter::new([
+            Err(StorageError::Abortable("busy".into())),
+            Ok(()),
+            Err(StorageError::Fatal("down".into())),
+        ]);
+        let (mut runner, p) = fake_runner(writer).await;
+        runner
+            .process("t.commands", vec![add_one(p, 0), add_one(p, 1)])
+            .await
+            .unwrap();
+        let a = AgentId::from("a");
+        let part = &runner.parts[&p];
+        // Counted once, from the first record's offset: the aborted
+        // attempt left the tracker as it was.
+        let records = part.cells[&a].next_seq - 1;
+        let expected = Dirty {
+            offset: 0,
+            count: records as u32,
+        };
+        assert_eq!(part.tracker.dirty(&a), Some(expected));
+        // The store holds the tracker's value.
+        let restored = part
+            .store
+            .run(|s| s.restore::<Counter>(0, i64::MAX, &HashSet::new()))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(restored.dirty, HashMap::from([(a.clone(), expected)]));
+
+        // A failed commit leaves the tracker unchanged.
+        let result = runner.process("t.commands", vec![add_one(p, 2)]).await;
+        assert!(result.is_err());
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), Some(expected));
     }
 
     #[tokio::test(start_paused = true)]

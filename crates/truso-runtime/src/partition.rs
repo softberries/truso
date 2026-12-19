@@ -9,6 +9,7 @@ use truso_storage::{AgentKeys, CommandSource, JournalRead};
 use crate::RuntimeError;
 use crate::recovery::{Recovered, recover};
 use crate::runner::{RunnerConfig, Writer};
+use crate::snapshots::Tracker;
 use crate::store::{BlockingStore, PartitionStore};
 
 /// An owned partition: its writer, the agents it holds and its local state
@@ -28,6 +29,9 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// ([`quarantine`]), as of the open and the erases committed since.
     /// They process nothing but an erase order.
     pub quarantined: HashSet<AgentId>,
+    /// The partition's dirty agents, journal head and last written
+    /// watermark, as of the last committed transaction.
+    pub tracker: Tracker,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -101,7 +105,8 @@ impl<A: Agent> PartitionState<A> {
 impl<A: Agent, W> PartitionState<A, W> {
     /// The state of `partition` with `writer`, `store` and the loaded
     /// `keys`, from what recovery found, and the effects found pending that
-    /// may be dispatched.
+    /// may be dispatched. Its tracker holds the dirty agents and watermark
+    /// recovery found, its head the journal end recovery read to.
     ///
     /// Its quarantined agents are computed from `recovered` and `keys`
     /// ([`quarantine`]); each is reported once, with an error log line that
@@ -121,6 +126,9 @@ impl<A: Agent, W> PartitionState<A, W> {
             keyless,
             key_ids,
             hollow,
+            dirty,
+            watermark,
+            end,
             ..
         } = recovered;
         let quarantined = quarantine(&cells, &key_ids, &hollow, &keyless, &keys);
@@ -149,6 +157,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             store,
             keys,
             quarantined,
+            tracker: Tracker::new(dirty, end, watermark),
         };
         (state, pending)
     }

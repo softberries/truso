@@ -48,6 +48,7 @@ mod partition;
 mod recovery;
 mod runner;
 mod signal;
+mod snapshots;
 mod store;
 mod tools;
 
