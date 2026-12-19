@@ -1664,9 +1664,18 @@ async fn journal_truncated_through_its_last_record_fails_recovery() {
     let (storage, name, p, w, tail) = truncation_setup("snap-truncated-all").await;
     let last = *tail.last().unwrap();
     delete_journal_through(f, &name, p, last);
-    assert!(partition_journal(&storage, &name, p).await.is_empty());
     let (start, end) = storage.reader().offsets(&name, p).await.unwrap();
     assert_eq!((start, end), (last + 1, last + 1));
+    // Nothing is left to read, and a read from below the start fails.
+    let reader = storage.reader();
+    assert!(
+        reader
+            .read_partition(&name, p, start)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reader.read_partition(&name, p, 0).await.is_err());
     assert_truncated(&name, p, w, end).await;
 }
 
