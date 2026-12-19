@@ -1805,3 +1805,331 @@ async fn restart_with_nothing_above_the_watermark_recovers_and_then_processes() 
     }
     assert_checked(&storage, &name, None).await;
 }
+
+// ---- Measurement -----------------------------------------------------------
+
+/// Agents the measurement spreads its commands over.
+const MEASURE_AGENTS: usize = 1000;
+/// Commands in flight at once while a backlog is sent.
+const SEND_CONCURRENCY: usize = 512;
+/// Upper bound on sending or processing one backlog, or on one takeover,
+/// in the measurement.
+const LONG: Duration = Duration::from_secs(3 * 3600);
+
+/// The comma-separated numbers of environment variable `var`, or `default`
+/// if it is unset.
+fn env_numbers(var: &str, default: &[usize]) -> Vec<usize> {
+    match std::env::var(var) {
+        Ok(v) => v
+            .split(',')
+            .map(|n| {
+                n.trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{var}={v}: expected numbers"))
+            })
+            .collect(),
+        Err(_) => default.to_vec(),
+    }
+}
+
+/// The median of `values`, which must not be empty.
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[sorted.len() / 2]
+}
+
+/// Sends `puts` `Put`s to each of `agents`, `SEND_CONCURRENCY` at a time (an
+/// agent's `Put`s may be stored in any order), then, once all are stored,
+/// a `Report` to each. Each input appends two journal records (input and
+/// event or output), so a node that processes the backlog appends
+/// `2 × agents × (puts + 1)` records.
+async fn send_backlog(client: &CommandClient, agents: &[String], puts: usize) {
+    use futures::stream::{self, StreamExt};
+    let sends = (0..puts).flat_map(|i| agents.iter().map(move |a| (a, i)));
+    stream::iter(sends)
+        .map(|(a, i)| async move { client.send_json(a, &put(format!("{a} {i}"))).await })
+        .buffer_unordered(SEND_CONCURRENCY)
+        .collect::<Vec<()>>()
+        .await;
+    stream::iter(agents)
+        .map(|a| client.send_json(a, &Cmd::Report))
+        .buffer_unordered(SEND_CONCURRENCY)
+        .collect::<Vec<()>>()
+        .await;
+}
+
+/// Waits until `client` reads one output of each of `agents`: the backlog
+/// of [`send_backlog`] is processed.
+async fn backlog_processed(client: &CommandClient, agents: &[String]) {
+    let outs = client.outputs::<Report>(agents.len(), LONG).await;
+    assert_eq!(outs.len(), agents.len(), "reports");
+}
+
+/// Waits until node `label` of `name` logged "partition recovered" for each
+/// partition; returns those lines.
+async fn recovery_lines(name: &str, label: &str) -> Vec<HashMap<String, String>> {
+    let node = node_id(name, label);
+    timeout(LONG, async {
+        loop {
+            let lines: Vec<_> = Log::global()
+                .lines(name, "partition recovered")
+                .into_iter()
+                .filter(|l| l.get("node_id") == Some(&node))
+                .collect();
+            if lines.len() == PARTITIONS as usize {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the partitions were not recovered")
+}
+
+/// One takeover of a whole agent type by a node without a store.
+struct Takeover {
+    /// From starting the node to both "partition recovered" lines seen.
+    wall_ms: f64,
+    /// The largest `took_ms` of the partitions' recovery lines.
+    took_ms: f64,
+    /// Journal records folded, both partitions.
+    replayed: usize,
+    /// Snapshots recovery started from, both partitions.
+    from_snapshots: usize,
+}
+
+/// Starts node `label` of `name` with `setup` and the memory store, waits
+/// until it recovered both partitions, and stops it.
+async fn takeover(name: &str, label: &str, setup: &Setup) -> Takeover {
+    let started = Instant::now();
+    let node = start(name, label, setup).await;
+    let lines = recovery_lines(name, label).await;
+    let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    stop(node).await;
+    let field = |l: &HashMap<String, String>, f: &str| -> f64 {
+        l[f].parse()
+            .unwrap_or_else(|_| panic!("{f} is not a number in {l:?}"))
+    };
+    Takeover {
+        wall_ms,
+        took_ms: lines
+            .iter()
+            .map(|l| field(l, "took_ms"))
+            .fold(0.0, f64::max),
+        replayed: lines.iter().map(|l| field(l, "replayed") as usize).sum(),
+        from_snapshots: lines
+            .iter()
+            .map(|l| field(l, "from_snapshots") as usize)
+            .sum(),
+    }
+}
+
+/// The records stored for the snapshots of `name`, both partitions: on
+/// Kafka the committed records of its snapshots topic (every snapshot and
+/// watermark ever written, as long as compaction has not removed them),
+/// counted by the broker's console consumer; on PostgreSQL the rows of its
+/// `snapshots` table (one per agent; the watermark is a column of the
+/// partition's row). `None` on Redpanda.
+fn stored_snapshot_records(f: &StorageFixture, name: &str) -> Option<u64> {
+    use std::process::Command;
+    if let Some(pg) = f.postgres() {
+        let n = pg.psql(
+            "SELECT count(*) FROM truso.snapshots WHERE agent_type = :'t'",
+            &[("t", name)],
+        );
+        return Some(n.parse().expect("a count"));
+    }
+    let bootstrap = f.kafka()?.config().bootstrap_servers;
+    let port = bootstrap.rsplit(':').next().expect("a port");
+    let ps = Command::new("docker")
+        .args([
+            "ps",
+            "--filter",
+            "label=truso.testkit.attempt",
+            "--format",
+            "{{.ID}} {{.Ports}}",
+        ])
+        .output()
+        .expect("run docker ps");
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    let container = ps
+        .lines()
+        .find(|l| l.contains(&format!(":{port}->")))?
+        .split(' ')
+        .next()?
+        .to_owned();
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            &container,
+            "/opt/kafka/bin/kafka-console-consumer.sh",
+            "--bootstrap-server",
+            "localhost:9093",
+            "--topic",
+            &format!("truso.{name}.snapshots"),
+            "--from-beginning",
+            "--isolation-level",
+            "read_committed",
+            "--timeout-ms",
+            "10000",
+            "--formatter-property",
+            "print.value=false",
+        ])
+        .output()
+        .expect("run the console consumer");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let total = err
+        .lines()
+        .find_map(|l| l.strip_prefix("Processed a total of "))
+        .unwrap_or_else(|| panic!("no total from the console consumer: {err}"));
+    Some(
+        total
+            .trim_end_matches(" messages")
+            .parse()
+            .expect("a message count"),
+    )
+}
+
+/// What a node without a store pays to take over a journal of each length
+/// of `TRUSO_MEASURE_RECORDS` (default 10 000, 100 000, 1 000 000 records)
+/// with snapshots off and on (the default policy), and how many commands a
+/// second one node processes with `every` = 1, 100 and snapshots off. Each
+/// takeover is repeated `TRUSO_MEASURE_RUNS` times (default 3) on the same
+/// journal; each throughput run (`TRUSO_MEASURE_COMMANDS` commands, default
+/// 20 000, plus one `Report` per agent) uses a new agent type. Prints two
+/// tables; asserts only that a full replay folds the records expected.
+///
+/// Run with `--ignored --nocapture`, on each backend.
+#[tokio::test]
+#[ignore = "measurement: minutes to hours; run by hand with --ignored --nocapture"]
+async fn measure_takeover_and_throughput() {
+    let records = env_numbers("TRUSO_MEASURE_RECORDS", &[10_000, 100_000, 1_000_000]);
+    let runs = env_numbers("TRUSO_MEASURE_RUNS", &[3])[0];
+    let commands = env_numbers("TRUSO_MEASURE_COMMANDS", &[20_000])[0];
+    let f = fixture().await;
+    let all = agents("m", None, MEASURE_AGENTS);
+    let mut takeovers = Vec::new();
+    for &n in &records {
+        // Two records per input: `puts` Puts and one Report per agent.
+        let puts = (n / 2 / MEASURE_AGENTS)
+            .checked_sub(1)
+            .expect("too few records");
+        for (mode, policy) in [("off", None), ("on", Some(SnapshotPolicy::default()))] {
+            let (storage, name, d) = setup(&format!("measure-{mode}")).await;
+            let setup = Setup {
+                policy,
+                ..Setup::default()
+            };
+            let fill_started = Instant::now();
+            timeout(LONG, send_backlog(&d.client, &all, puts))
+                .await
+                .expect("the backlog was not sent");
+            let sent_s = fill_started.elapsed().as_secs_f64();
+            let node = start(&name, "fill", &setup).await;
+            backlog_processed(&d.client, &all).await;
+            stop(node).await;
+            let fill_s = fill_started.elapsed().as_secs_f64();
+            let mut kept = 0;
+            let load_started = Instant::now();
+            for p in 0..PARTITIONS {
+                kept += load(&storage, &name, p).await.snapshots.len();
+            }
+            let load_ms = load_started.elapsed().as_secs_f64() * 1_000.0;
+            let stored = stored_snapshot_records(f, &name);
+            let mut results = Vec::new();
+            for run in 0..runs {
+                let t = takeover(&name, &format!("t{run}"), &setup).await;
+                if policy.is_none() {
+                    assert_eq!(
+                        t.replayed,
+                        2 * MEASURE_AGENTS * (puts + 1),
+                        "journal records"
+                    );
+                }
+                results.push(t);
+            }
+            eprintln!(
+                "filled {name}: {n} records, sent in {sent_s:.1} s, processed by {fill_s:.1} s"
+            );
+            takeovers.push((n, mode, kept, stored, load_ms, results));
+        }
+    }
+
+    let mut throughput = Vec::new();
+    for (label, policy) in [
+        (
+            "1",
+            Some(SnapshotPolicy {
+                every: 1,
+                ..SnapshotPolicy::default()
+            }),
+        ),
+        ("100", Some(SnapshotPolicy::default())),
+        ("off", None),
+    ] {
+        let mut rates = Vec::new();
+        for _ in 0..runs {
+            let (_, name, d) = setup(&format!("measure-rate-{label}")).await;
+            let puts = commands / MEASURE_AGENTS;
+            timeout(LONG, send_backlog(&d.client, &all, puts))
+                .await
+                .expect("the backlog was not sent");
+            let setup = Setup {
+                policy,
+                ..Setup::default()
+            };
+            let node = start(&name, "rate", &setup).await;
+            recovery_lines(&name, "rate").await;
+            let started = Instant::now();
+            backlog_processed(&d.client, &all).await;
+            let secs = started.elapsed().as_secs_f64();
+            stop(node).await;
+            rates.push((MEASURE_AGENTS * (puts + 1)) as f64 / secs);
+        }
+        throughput.push((label, rates));
+    }
+
+    println!(
+        "\nTakeover of a node without a store ({}, {MEASURE_AGENTS} agents, {PARTITIONS} \
+         partitions, {runs} runs per row; times in ms, median [min-max])",
+        f.backend().name()
+    );
+    println!(
+        "| journal records | snapshots | stored snapshot records | snapshots kept | \
+         snapshot load ms | records replayed | from snapshots | took_ms | wall ms to recovered |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for (n, mode, kept, stored, load_ms, results) in &takeovers {
+        let took: Vec<f64> = results.iter().map(|t| t.took_ms).collect();
+        let wall: Vec<f64> = results.iter().map(|t| t.wall_ms).collect();
+        let range = |v: &[f64]| {
+            let (lo, hi) = (
+                v.iter().copied().fold(f64::MAX, f64::min),
+                v.iter().copied().fold(0.0, f64::max),
+            );
+            format!("{:.0} [{lo:.0}-{hi:.0}]", median(v))
+        };
+        let stored = stored.map_or_else(|| "n/a".to_owned(), |s| s.to_string());
+        println!(
+            "| {n} | {mode} | {stored} | {kept} | {load_ms:.0} | {} | {} | {} | {} |",
+            results[0].replayed,
+            results[0].from_snapshots,
+            range(&took),
+            range(&wall)
+        );
+    }
+    println!(
+        "\nCommands per second, one node ({}, {MEASURE_AGENTS} agents, {} commands per run, \
+         default batches, {runs} runs; median [min-max])",
+        f.backend().name(),
+        MEASURE_AGENTS * (commands / MEASURE_AGENTS + 1)
+    );
+    println!("| every | commands/s |");
+    println!("|---|---|");
+    for (label, rates) in &throughput {
+        let lo = rates.iter().copied().fold(f64::MAX, f64::min);
+        let hi = rates.iter().copied().fold(0.0, f64::max);
+        println!("| {label} | {:.0} [{lo:.0}-{hi:.0}] |", median(rates));
+    }
+}
