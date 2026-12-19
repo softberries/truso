@@ -19,6 +19,8 @@
 //! directory of its own. Without `TRUSO_STORE` the library default applies:
 //! redb with a state directory, memory without. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
 //! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
+//! `TRUSO_SNAPSHOTS=<every>:<max_lag>` sets the snapshot policy of every
+//! agent type (default the library's, `100:10000`).
 //!
 //! `TRUSO_LIVENESS_TIMEOUT_MS` sets how long a node that stopped
 //! heartbeating keeps its partitions: on Kafka the consumer group session
@@ -81,7 +83,7 @@ use tracing_subscriber::EnvFilter;
 use truso_blob::ObjectBlobStore;
 use truso_effects::{AnthropicProvider, FakeLlm, McpOptions, McpServer, Semantics};
 use truso_kafka::{KafkaConfig, KafkaStorage};
-use truso_runtime::{AgentOptions, BatchOptions, Node, StoreKind};
+use truso_runtime::{AgentOptions, BatchOptions, Node, SnapshotPolicy, StoreKind};
 use truso_storage::Storage;
 
 /// The Kafka backend's name in `TRUSO_STORAGE`, and the default.
@@ -131,6 +133,10 @@ struct Args {
     /// library default `64:5` if unset, `1:0` for one command per transaction.
     #[arg(long, env = "TRUSO_BATCH")]
     batch: Option<BatchOptions>,
+    /// Snapshot policy of every agent type, `<every>:<max_lag>`; the library
+    /// default (`100:10000`) if unset.
+    #[arg(long, env = "TRUSO_SNAPSHOTS", value_parser = snapshot_policy)]
+    snapshots: Option<SnapshotPolicy>,
     /// Base URL of the HTTP tools; without one, no tool and no tool agent.
     #[arg(long, env = "TRUSO_TOOL_URL")]
     tool_url: Option<String>,
@@ -177,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let storage = storage(&args).await?;
     let batch = args.batch.unwrap_or_default();
+    let snapshots = Some(args.snapshots.unwrap_or_default());
     let mut builder = Node::builder().storage(storage);
     builder = match &args.llm_url {
         Some(url) => builder.llm(Arc::new(
@@ -191,12 +198,14 @@ async fn main() -> anyhow::Result<()> {
         .register::<Counter>(
             AgentOptions::new(args.partitions)
                 .name(args.counter_name)
-                .batch(batch),
+                .batch(batch)
+                .snapshots(snapshots),
         )
         .register::<EchoLlm>(
             AgentOptions::new(args.partitions)
                 .name(args.echo_llm_name)
-                .batch(batch),
+                .batch(batch)
+                .snapshots(snapshots),
         );
     let tool_timeout = Duration::from_millis(args.tool_timeout_ms);
     if let Some(url) = &args.tool_url {
@@ -215,6 +224,7 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(args.tool_agent_name)
                 .batch(batch)
+                .snapshots(snapshots)
                 .tools(allowed),
         );
     }
@@ -232,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)
+                .snapshots(snapshots)
                 .tools([DIGEST_TOOL])
                 .encrypted(args.encrypted),
         );
@@ -247,6 +258,17 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("node failed")?;
     Ok(())
+}
+
+/// Parses a snapshot policy, `<every>:<max_lag>`, for example `5:40`. The
+/// node refuses `every` = 0 when it is built.
+fn snapshot_policy(s: &str) -> Result<SnapshotPolicy, String> {
+    let expected = || format!("snapshots {s:?}: expected <every>:<max_lag>, e.g. 5:40");
+    let (every, max_lag) = s.split_once(':').ok_or_else(expected)?;
+    Ok(SnapshotPolicy {
+        every: every.trim().parse().map_err(|_| expected())?,
+        max_lag: max_lag.trim().parse().map_err(|_| expected())?,
+    })
 }
 
 /// The storage `TRUSO_STORAGE` selects, with the timeouts `args` set.

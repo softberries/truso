@@ -39,7 +39,8 @@ jobs:
   # with the `rocksdb` feature), on Kafka 4.4.0 with the memory store and
   # batching off (TRUSO_BATCH=1:0), so kill9.rs's one-output-per-transaction
   # assertion runs, and the tool tests (tools.rs), the 5 MiB payload test
-  # (blobs.rs) and the erase tests (erase.rs) run unbatched too, and on
+  # (blobs.rs), the erase tests (erase.rs) and the snapshot tests
+  # (snapshots.rs) run unbatched too, and on
   # PostgreSQL 17 with the redb store (the cluster test's default).
   chaos:
     runs-on: ubuntu-latest
@@ -51,7 +52,7 @@ jobs:
         include:
           - { storage: kafka, broker: redpanda, kafka_tag: "4.4.0", store: memory, features: "", batch: "", tests: "" }
           - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "", tests: "" }
-          - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie --test tools --test blobs --test erase" }
+          - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie --test tools --test blobs --test erase --test snapshots" }
           - { storage: postgres, broker: "", kafka_tag: "", store: redb, features: "", batch: "", tests: "" }
     env:
       TRUSO_TEST_STORAGE: ${{ matrix.storage }}
