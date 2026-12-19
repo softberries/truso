@@ -30,8 +30,11 @@ pub(crate) struct PgReader {
 }
 
 impl JournalRead for PgReader {
-    /// Fails with [`StorageError::Config`] if `from_offset` is negative: the
-    /// first offset is 0, and nothing below it was ever stored.
+    /// Fails with [`StorageError::Config`] if `from_offset` is below the
+    /// journal's start as [`JournalRead::offsets`] gives it: negative, or
+    /// below the first row still stored after rows were deleted out of band
+    /// (with no row left, the start is the end). A journal never truncated
+    /// starts at 0. A partition that is not set up reads as empty.
     fn read_partition<'a>(
         &'a self,
         agent_type: &'a str,
@@ -45,11 +48,15 @@ impl JournalRead for PgReader {
                 )));
             }
             let stmts = &self.db.stmts;
-            let Some(end) =
-                next_of(&self.db, &stmts.select_journal_next, agent_type, partition).await?
-            else {
+            let Some((start, end)) = bounds(&self.db, agent_type, partition).await? else {
                 return Ok(Vec::new());
             };
+            if from_offset < start {
+                return Err(StorageError::Config(format!(
+                    "journal {agent_type}/{partition}: offset {from_offset} is below the first \
+                     offset still stored, {start}"
+                )));
+            }
             read_range(
                 &self.db,
                 &stmts.select_journal,
@@ -80,20 +87,13 @@ impl JournalRead for PgReader {
         partition: i32,
     ) -> BoxFuture<'a, Result<(i64, i64), StorageError>> {
         Box::pin(async move {
-            let row = sqlx::query(self.db.stmts.select_journal_bounds.sql())
-                .bind(agent_type)
-                .bind(partition)
-                .fetch_optional(&self.db.pool)
-                .await
-                .map_err(sql)?
+            bounds(&self.db, agent_type, partition)
+                .await?
                 .ok_or_else(|| {
                     StorageError::Config(format!(
                         "agent type {agent_type} has no partition {partition}: not set up"
                     ))
-                })?;
-            let end: i64 = row.try_get(0).map_err(sql)?;
-            let start: Option<i64> = row.try_get(1).map_err(sql)?;
-            Ok((start.unwrap_or(end), end))
+                })
         })
     }
 
@@ -231,6 +231,28 @@ async fn next_of(
         .await
         .map_err(sql)?;
     row.map(|row| row.try_get(0).map_err(sql)).transpose()
+}
+
+/// The (start, end) offsets of a journal partition, as
+/// [`JournalRead::offsets`] gives them, read in one statement; `None` if
+/// the partition is not set up.
+async fn bounds(
+    db: &Db,
+    agent_type: &str,
+    partition: i32,
+) -> Result<Option<(i64, i64)>, StorageError> {
+    let Some(row) = sqlx::query(db.stmts.select_journal_bounds.sql())
+        .bind(agent_type)
+        .bind(partition)
+        .fetch_optional(&db.pool)
+        .await
+        .map_err(sql)?
+    else {
+        return Ok(None);
+    };
+    let end: i64 = row.try_get(0).map_err(sql)?;
+    let start: Option<i64> = row.try_get(1).map_err(sql)?;
+    Ok(Some((start.unwrap_or(end), end)))
 }
 
 /// The records of one partition with offsets in `range`, in offset order,

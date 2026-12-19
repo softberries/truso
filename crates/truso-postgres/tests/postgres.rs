@@ -868,6 +868,9 @@ async fn offsets_start_at_the_first_stored_journal_row() {
     assert_eq!(r.offsets(&name, 1).await.unwrap(), (0, 5));
     // The other partition holds no row: its start is its end.
     assert_eq!(r.offsets(&name, 0).await.unwrap(), (0, 0));
+    // A journal never truncated reads from 0, also an empty one.
+    assert_eq!(r.read_partition(&name, 1, 0).await.unwrap().len(), 5);
+    assert!(r.read_partition(&name, 0, 0).await.unwrap().is_empty());
 
     let delete_below = |offset: i64| {
         let (db, name) = (db.clone(), name.clone());
@@ -882,10 +885,34 @@ async fn offsets_start_at_the_first_stored_journal_row() {
             .unwrap();
         }
     };
+    // `read_partition` fails below the start, as on Kafka, and reads from
+    // the start on.
+    let offsets_from = |from: i64| {
+        let r = &r;
+        let name = name.clone();
+        async move {
+            r.read_partition(&name, 1, from)
+                .await
+                .map(|records| records.iter().map(|(o, _)| *o).collect::<Vec<_>>())
+        }
+    };
     delete_below(2).await;
     assert_eq!(r.offsets(&name, 1).await.unwrap(), (2, 5));
+    for below in [0, 1] {
+        match offsets_from(below).await {
+            Err(StorageError::Config(msg)) => assert!(msg.contains("below"), "{msg}"),
+            other => panic!("read from {below} below the start 2: {other:?}"),
+        }
+    }
+    assert_eq!(offsets_from(2).await.unwrap(), [2, 3, 4]);
+    assert_eq!(offsets_from(3).await.unwrap(), [3, 4]);
     delete_below(5).await;
     assert_eq!(r.offsets(&name, 1).await.unwrap(), (5, 5));
+    assert!(matches!(
+        offsets_from(0).await,
+        Err(StorageError::Config(_))
+    ));
+    assert!(offsets_from(5).await.unwrap().is_empty());
     assert!(matches!(
         r.offsets("never-set-up", 0).await,
         Err(StorageError::Config(_))
