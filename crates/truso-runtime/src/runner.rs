@@ -561,9 +561,17 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// snapshotted again sealed with it; each agent has one snapshot in the
     /// transaction.
     ///
+    /// If storage refuses the transaction as holding a record over the size
+    /// limit while it puts snapshots other than erased markers, or a
+    /// watermark, it is tried once more without them (the erased markers
+    /// stay): those agents stay dirty and are reported as
+    /// [`Blocked::TooLarge`] ([`report_blocked`]), and the watermark is not
+    /// written.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
-    /// holds a record over the size limit, or before beginning it if a
-    /// payload is over the blob store's limit; nothing changed then.
+    /// holds a record over the size limit (without snapshots), or before
+    /// beginning it if a payload is over the blob store's limit; nothing
+    /// changed then.
     async fn process_batch(
         &mut self,
         commands_store: &str,
@@ -793,13 +801,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         let mut snapshots = fit_snapshots(cfg, p, snapshots).await;
         snapshots.extend(kept);
-        let covered: HashSet<AgentId> = snapshots
+        let mut covered: HashSet<AgentId> = snapshots
             .iter()
             .map(|(agent_id, _)| agent_id.clone())
             .collect();
         // Without a policy the stored watermark stays valid: every record
         // written since is above it.
-        let watermark = cfg.snapshots.and_then(|policy| {
+        let mut watermark = cfg.snapshots.and_then(|policy| {
             let candidate = part.tracker.candidate(&covered);
             part.tracker
                 .writes(candidate, policy.max_lag)
@@ -813,8 +821,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         // open is only known to follow the commit in storage, so a reading
         // taken after the commit returned could open a window that a slow
         // commit has already outlasted.
-        let ordered_at = cfg.clock.monotonic();
-        let info = match commit(
+        let mut ordered_at = cfg.clock.monotonic();
+        let mut result = commit(
             cfg,
             &part.writer,
             p,
@@ -823,8 +831,32 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             watermark,
             next_offset,
         )
-        .await
+        .await;
+        let snapshotting = snapshots.iter().any(|(_, record)| !record.erased);
+        if matches!(result, Err(StorageError::RecordTooLarge))
+            && (snapshotting || watermark.is_some())
         {
+            // Storage may refuse a snapshot under a lower limit than the
+            // one `fit` sees (a Kafka topic's own `max.message.bytes`): the
+            // unit is tried once more without its snapshots and watermark,
+            // before its commands are taken as too large. Erased markers
+            // stay, the erase's unit writing its marker; they hold no state.
+            let refused: Vec<(AgentId, Blocked)> = snapshots
+                .iter()
+                .filter(|(_, record)| !record.erased)
+                .map(|(agent_id, _)| (agent_id.clone(), Blocked::TooLarge))
+                .collect();
+            report_blocked(cfg, p, part, &refused);
+            snapshots.retain(|(_, record)| record.erased);
+            covered = snapshots
+                .iter()
+                .map(|(agent_id, _)| agent_id.clone())
+                .collect();
+            watermark = None;
+            ordered_at = cfg.clock.monotonic();
+            result = commit(cfg, &part.writer, p, &items, &snapshots, None, next_offset).await;
+        }
+        let info = match result {
             Ok(info) => info,
             Err(StorageError::Fenced) => {
                 self.mark_fenced(p).await;
@@ -951,7 +983,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// it consumes no command; after each commit the tracker, then the
     /// partition's store, record it. Returns the rest, for the batch's
     /// unit. A fenced extra unit marks the partition fenced and returns
-    /// nothing.
+    /// nothing. An extra unit storage refuses as too large leaves its
+    /// agents dirty, reported as [`Blocked::TooLarge`], and ends the pass:
+    /// nothing more is committed or returned for this batch.
     async fn snapshot_stragglers(
         &mut self,
         p: i32,
@@ -1000,6 +1034,17 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 Ok(_) => {}
                 Err(StorageError::Fenced) => {
                     self.mark_fenced(p).await;
+                    return Ok(Vec::new());
+                }
+                Err(StorageError::RecordTooLarge) => {
+                    // Storage refused a snapshot `fit` let through (see
+                    // `process_batch`): this unit's agents stay dirty, and
+                    // the rest of the pass waits for the next batch.
+                    let refused: Vec<(AgentId, Blocked)> = unit
+                        .iter()
+                        .map(|(agent_id, _)| (agent_id.clone(), Blocked::TooLarge))
+                        .collect();
+                    report_blocked(cfg, p, part, &refused);
                     return Ok(Vec::new());
                 }
                 Err(e) => return Err(e.into()),
@@ -1912,12 +1957,13 @@ async fn fit_snapshots(
     fitted
 }
 
-/// Why the forced pass did not write a straggler's snapshot.
+/// Why a straggler's snapshot, or one storage refused, was not written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Blocked {
     /// The agent is quarantined: its key is missing.
     KeyMissing,
-    /// The snapshot is over the record size limit.
+    /// The snapshot is over the record size limit, or storage refused it
+    /// as too large.
     TooLarge,
     /// The blob store failed.
     BlobUnavailable,
@@ -1934,8 +1980,9 @@ impl Blocked {
     }
 }
 
-/// Reports the stragglers of partition `partition` whose snapshot the
-/// forced pass did not write, `blocked`: each increments
+/// Reports the agents of partition `partition` whose snapshot was not
+/// written, `blocked`: stragglers the forced pass could not snapshot, and
+/// agents whose snapshot storage refused as too large. Each increments
 /// `truso_snapshot_blocked_total` (labels `agent_type` and `reason`), and
 /// is named in a warning with its dirty offset and lag unless one was
 /// written for it less than [`BLOCKED_WARN_EVERY`] ago by `cfg.clock`. The
@@ -1974,7 +2021,7 @@ fn report_blocked<A: Agent, W>(
             dirty_offset,
             lag = dirty_offset.map(|offset| head - offset),
             reason,
-            "straggler's snapshot cannot be written; the agent stays dirty and holds the watermark back"
+            "snapshot cannot be written; the agent stays dirty and holds the watermark back"
         );
     }
     let still: HashSet<&AgentId> = blocked.iter().map(|(agent_id, _)| agent_id).collect();
@@ -2201,6 +2248,10 @@ mod tests {
         log: Arc<Mutex<WriterLog>>,
         commits: Mutex<VecDeque<Result<(), StorageError>>>,
         max_payload: Option<usize>,
+        /// Snapshot records longer than this, encoded, are refused as too
+        /// large when put: a limit storage applies that the runner does not
+        /// see.
+        max_snapshot: Option<usize>,
         /// A clock every commit moves forward, by this much, before it
         /// returns: a commit that takes this long.
         commit_takes: Option<(TestClock, Duration)>,
@@ -2212,6 +2263,7 @@ mod tests {
                 log: Arc::default(),
                 commits: Mutex::new(commits.into_iter().collect()),
                 max_payload: None,
+                max_snapshot: None,
                 commit_takes: None,
             }
         }
@@ -2283,7 +2335,11 @@ mod tests {
             agent_id: &str,
             record: &SnapshotRecord,
         ) -> Result<(), StorageError> {
-            self.check_size(&record.encode())?;
+            let encoded = record.encode();
+            self.check_size(&encoded)?;
+            if self.max_snapshot.is_some_and(|max| encoded.len() > max) {
+                return Err(StorageError::RecordTooLarge);
+            }
             let mut log = self.log.lock().unwrap();
             let entry = (agent_id.to_owned(), record.clone());
             log.snapshots_put.push(entry.clone());
@@ -6810,6 +6866,132 @@ mod tests {
         );
         let counts = blocked_counts(snapshotter.snapshot());
         assert_eq!(counts, HashMap::from([("blob_unavailable".to_owned(), 1)]));
+    }
+
+    /// A [`Big`] runner without a blob store, under the default record
+    /// limit, whose storage refuses snapshot records over 600 bytes.
+    async fn refusing_runner() -> (Runner<Big, FakeWriter>, i32, Arc<Mutex<WriterLog>>) {
+        let mut writer = FakeWriter::new([]);
+        writer.max_snapshot = Some(600);
+        let log = Arc::clone(&writer.log);
+        let config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let (runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
+        runner.parts[&p]
+            .store
+            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        (runner, p, log)
+    }
+
+    #[tokio::test]
+    async fn snapshot_storage_refuses_is_retried_without_and_the_commands_commit() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (mut runner, p, log) = refusing_runner().await;
+        // A quarter of max_lag is 1: any advance writes the watermark.
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 2,
+            max_lag: 4,
+        });
+        let b = agents_in(p, 2).pop().unwrap();
+        // b reaches every with a small state: its snapshot is written.
+        runner
+            .process(
+                "t.commands",
+                vec![grow_of(&b, p, 0, 10), grow_of(&b, p, 1, 10)],
+            )
+            .await
+            .unwrap();
+        // A unit that covered a would write the watermark at the head.
+        let head = runner.parts[&p].tracker.head();
+        assert!(runner.parts[&p].tracker.writes(head, 4));
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        // a reaches every with 1 000 bytes, then 2 000: `fit` lets its
+        // snapshot through, storage refuses it.
+        for offset in [2, 4] {
+            runner
+                .process(
+                    "t.commands",
+                    vec![grow_by(p, offset, 500), grow_by(p, offset + 1, 500)],
+                )
+                .await
+                .unwrap();
+        }
+        let a = AgentId::from("a");
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [2, 4, 6]);
+            assert_eq!(log.aborted, 2);
+            assert!(log.dead.is_empty(), "{:?}", log.dead);
+            // a's puts were refused as made.
+            let written: Vec<&str> = log.snapshots.iter().map(|(s, _)| s.as_str()).collect();
+            assert_eq!(written, [b.as_str()]);
+            assert_eq!(log.snapshots_put.len(), 1);
+            assert!(log.watermarks.is_empty(), "{:?}", log.watermarks);
+        }
+        let part = &runner.parts[&p];
+        assert_eq!(part.cells[&a].state.len(), 2000);
+        let dirty = part.tracker.dirty(&a).expect("a stays dirty");
+        assert!(dirty.offset >= head, "{dirty:?}");
+        assert_eq!(dirty.count, 8);
+        assert_eq!(part.tracker.candidate(&HashSet::new()), dirty.offset);
+        let stored = part
+            .store
+            .run(|s| s.restore::<Big>(0, i64::MAX, &HashSet::new()))
+            .await
+            .unwrap();
+        assert_eq!(stored.dirty.get(&a), Some(&dirty));
+        assert_eq!(stored.watermark, None);
+        let lines = lines.all();
+        let warned = warned(&lines, "holds the watermark back");
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].contains("agent=a"), "{}", warned[0]);
+        assert!(warned[0].contains("reason=too_large"), "{}", warned[0]);
+        assert!(!warned[0].contains("xxxx"), "{}", warned[0]);
+        let counts = blocked_counts(snapshotter.snapshot());
+        assert_eq!(counts, HashMap::from([("too_large".to_owned(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn extra_unit_storage_refuses_ends_the_pass_and_the_batch_commits() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let mut writer = FakeWriter::new([]);
+        writer.max_snapshot = Some(1);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        let stragglers = seed_stragglers(&mut runner, p, 300);
+        runner
+            .process("t.commands", vec![add_one(p, 7), add_one(p, 8)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            // The extra unit of 44 was refused; the batch's unit holds no
+            // snapshot and commits.
+            assert_eq!(log.committed, [9]);
+            assert_eq!(log.aborted, 1);
+            assert!(log.snapshots_put.is_empty(), "refused at the first put");
+            assert!(log.snapshots.is_empty() && log.watermarks.is_empty());
+            assert!(log.dead.is_empty(), "{:?}", log.dead);
+            assert_eq!(
+                snapshot_calls(log.units.last().unwrap()),
+                Vec::<&str>::new()
+            );
+        }
+        assert_eq!(value(&runner, p), Some(2));
+        let part = &runner.parts[&p];
+        assert!(stragglers.iter().all(|s| part.tracker.dirty(s).is_some()));
+        assert_eq!(part.tracker.candidate(&HashSet::new()), 0);
+        let counts = blocked_counts(snapshotter.snapshot());
+        assert_eq!(counts, HashMap::from([("too_large".to_owned(), 44)]));
     }
 
     #[tokio::test]
