@@ -15,6 +15,10 @@ use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
 use crate::store::encode_cell;
 
+/// The most snapshots one unit of work puts for the forced pass: more
+/// stragglers are committed first in extra units of at most this many.
+pub(crate) const SNAPSHOT_UNIT_MAX: usize = 256;
+
 /// When the runner snapshots the agents of an agent type
 /// ([`crate::AgentOptions::snapshots`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +31,16 @@ pub struct SnapshotPolicy {
     /// partition's watermark; defaults to 10 000. The watermark is written
     /// when it has advanced by at least a quarter of this (at least 1)
     /// since the last written value, or when it is lower than that value.
+    ///
+    /// Before each batch, every dirty agent whose oldest uncovered record
+    /// is more than this far behind the journal head (a straggler) is
+    /// snapshotted, whether the batch touches it or not. A straggler that
+    /// cannot be snapshotted (its key is missing, its snapshot is too large,
+    /// or the blob store failed) stays dirty and holds the watermark back:
+    /// the counter `truso_snapshot_blocked_total` (labels `agent_type` and
+    /// `reason`, one of `key_missing`, `too_large` and `blob_unavailable`)
+    /// counts it once per such pass, and a warning names it at most once a
+    /// minute.
     pub max_lag: u64,
 }
 
@@ -77,6 +91,30 @@ impl Tracker {
             head,
             written,
         }
+    }
+
+    /// The next journal offset as of the last commit.
+    pub fn head(&self) -> i64 {
+        self.head
+    }
+
+    /// The dirty agents whose dirty offset is below `head - max_lag`, oldest
+    /// first (by dirty offset, then by id).
+    pub fn stragglers(&self, max_lag: u64) -> Vec<AgentId> {
+        let bound = self
+            .head
+            .saturating_sub(i64::try_from(max_lag).unwrap_or(i64::MAX));
+        let mut behind: Vec<(i64, &AgentId)> = self
+            .dirty
+            .iter()
+            .filter(|(_, dirty)| dirty.offset < bound)
+            .map(|(agent_id, dirty)| (dirty.offset, agent_id))
+            .collect();
+        behind.sort_unstable();
+        behind
+            .into_iter()
+            .map(|(_, agent_id)| agent_id.clone())
+            .collect()
     }
 
     /// The dirty offset and count of `agent`; `None` if it is clean.
@@ -332,6 +370,26 @@ mod tests {
         );
         assert_eq!(tracker.candidate(&HashSet::from([b.clone()])), 7);
         assert_eq!(tracker.candidate(&HashSet::from([a, b])), 9);
+    }
+
+    #[test]
+    fn stragglers_are_below_head_minus_max_lag_oldest_first() {
+        let (a, b, c, d) = (id("a"), id("b"), id("c"), id("d"));
+        let tracker = Tracker::new(
+            HashMap::from([
+                (a.clone(), dirty(89, 1)),
+                (b.clone(), dirty(90, 1)),
+                (c.clone(), dirty(5, 2)),
+                (d.clone(), dirty(99, 1)),
+            ]),
+            100,
+            None,
+        );
+        assert_eq!(tracker.stragglers(10), [c.clone(), a.clone()]);
+        // max_lag 0: every dirty agent; one over head: none.
+        assert_eq!(tracker.stragglers(0), [c, a, b, d]);
+        assert!(tracker.stragglers(100).is_empty());
+        assert!(tracker.stragglers(u64::MAX).is_empty());
     }
 
     #[test]

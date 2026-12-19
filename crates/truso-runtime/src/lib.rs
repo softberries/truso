@@ -17,7 +17,9 @@
 //! `truso_commit_seconds` (histogram of each transaction's commit, retries
 //! included), `truso_batch_commands` (histogram of the commands per
 //! transaction) and `truso_slow_handle_total` (counter of steps slower than
-//! [`AgentOptions::slow_handle`]). They are recorded only if the embedding
+//! [`AgentOptions::slow_handle`]), and `truso_snapshot_blocked_total`
+//! (counter of stragglers whose snapshot could not be written, per forced
+//! pass; see [`SnapshotPolicy::max_lag`]). They are recorded only if the embedding
 //! application installs a recorder.
 //!
 //! Each owned partition has a local state store ([`StateStore`]), a cache of

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
 use truso_storage::{AgentKeys, CommandSource, JournalRead};
@@ -32,6 +33,10 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The partition's dirty agents, journal head and last written
     /// watermark, as of the last committed transaction.
     pub tracker: Tracker,
+    /// The [`crate::clock::Clock::monotonic`] time of the last warning
+    /// about each straggler whose snapshot the forced pass could not write;
+    /// see [`crate::SnapshotPolicy::max_lag`].
+    pub blocked_warned: HashMap<AgentId, Duration>,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -158,6 +163,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             keys,
             quarantined,
             tracker: Tracker::new(dirty, end, watermark),
+            blocked_warned: HashMap::new(),
         };
         (state, pending)
     }
