@@ -280,15 +280,7 @@ pub trait PartitionWriter: Send + Sync {
     /// snapshot is replaced by [`SnapshotRecord::erased_marker`].
     ///
     /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000.
-    ///
-    /// The default fails with [`StorageError::Fatal`]: a backend that has not
-    /// implemented snapshots.
-    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError> {
-        let _ = (agent_id, record);
-        Err(StorageError::Fatal(
-            "snapshots are not implemented by this backend".into(),
-        ))
-    }
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError>;
 
     /// Stores `offset` as the watermark of this writer's partition, in the
     /// open unit of work: the journal offset from which a replay that starts
@@ -296,15 +288,7 @@ pub trait PartitionWriter: Send + Sync {
     /// the unit of work commits; gone if it is aborted or the writer is
     /// fenced. Accepts any value, a lower one than the last included; the
     /// last one put in a unit of work wins.
-    ///
-    /// The default fails with [`StorageError::Fatal`]: a backend that has not
-    /// implemented snapshots.
-    fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
-        let _ = offset;
-        Err(StorageError::Fatal(
-            "snapshots are not implemented by this backend".into(),
-        ))
-    }
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError>;
 
     /// In the open unit of work, removes the payload and headers of every
     /// command record of this writer's partition whose key is `agent_id`,

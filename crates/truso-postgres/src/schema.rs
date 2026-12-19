@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS {s}.partitions (
     output_next bigint NOT NULL,
     dead_next bigint NOT NULL,
     committed bigint,
+    watermark bigint,
     PRIMARY KEY (agent_type, partition)
 );
 CREATE TABLE IF NOT EXISTS {s}.command_heads (
@@ -115,6 +116,13 @@ CREATE TABLE IF NOT EXISTS {s}.keys (
     key bytea NOT NULL,
     PRIMARY KEY (agent_type, partition, agent_id)
 );
+CREATE TABLE IF NOT EXISTS {s}.snapshots (
+    agent_type text NOT NULL,
+    partition integer NOT NULL,
+    agent_id text NOT NULL,
+    record bytea NOT NULL,
+    PRIMARY KEY (agent_type, partition, agent_id)
+);
 CREATE TABLE IF NOT EXISTS {s}.layout (
     version integer NOT NULL
 );
@@ -123,7 +131,7 @@ CREATE TABLE IF NOT EXISTS {s}.layout (
 /// The version of the layout [`CREATE`] makes, stored in `layout` when the
 /// schema is created and checked by every `ensure`. Raised whenever a
 /// table changes; there is no migration (nothing has been released).
-pub(crate) const LAYOUT_VERSION: i32 = 2;
+pub(crate) const LAYOUT_VERSION: i32 = 3;
 
 /// Stores the layout version of a schema just created. `$1` version.
 const INSERT_VERSION: &str =
@@ -144,7 +152,7 @@ const SESSION_TRANSACTION_TIMEOUT: &str = "SELECT set_config('transaction_timeou
      set_config('application_name', 'truso-ensure', false)";
 
 /// Every relation [`CREATE`] makes, by name within the schema.
-const RELATIONS: [&str; 14] = [
+const RELATIONS: [&str; 15] = [
     "agent_types",
     "partitions",
     "command_heads",
@@ -158,6 +166,7 @@ const RELATIONS: [&str; 14] = [
     "members",
     "claims",
     "keys",
+    "snapshots",
     "layout",
 ];
 
@@ -306,6 +315,16 @@ const SELECT_OWNERS: &str =
 const SELECT_KEYS: &str =
     "SELECT agent_id, key_id, key FROM {s}.keys WHERE agent_type = $1 AND partition = $2";
 
+/// The committed snapshots and watermark of one partition, in one
+/// statement (one snapshot of the database, so the watermark is never newer
+/// than the snapshots returned). `$1` agent type, `$2` partition. One row
+/// per snapshot (agent id, record), with the watermark (NULL if none); one
+/// row with NULL agent id and record if the partition has no snapshot; no
+/// row if the partition is not set up.
+const SELECT_SNAPSHOTS: &str = "SELECT s.agent_id, s.record, p.watermark FROM {s}.partitions p \
+     LEFT JOIN {s}.snapshots s ON s.agent_type = p.agent_type AND s.partition = p.partition \
+     WHERE p.agent_type = $1 AND p.partition = $2";
+
 /// Fences every earlier writer of one partition. `$1` agent type, `$2`
 /// partition. Returns the new epoch and the committed command position, or
 /// no row if the partition is not set up.
@@ -325,14 +344,18 @@ const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
 /// agent ids whose key to delete; the two lists name no agent twice, and
 /// none in both. `$27` the keys (agent ids as bytes) whose commands of the
 /// partition to blank: payload and headers emptied, row, offset, key and
-/// timestamp kept; a row already blank is not rewritten.
+/// timestamp kept; a row already blank is not rewritten. Snapshots: `$28`
+/// agent ids and `$29` encoded records to store (replacing an agent's
+/// snapshot; no agent twice), `$30` the watermark, NULL to leave the stored
+/// one unchanged. `p` writes the watermark with the rest of the writer row
+/// (a second update of that row in one statement is not allowed).
 ///
 /// `p` updates the writer row only if its epoch is still `$3`; it holds the
 /// row lock until the statement commits, so offsets are taken in commit
-/// order. Every insert, the key delete and the command blanking read `p`
-/// and change nothing if `p` returned no row; all of it commits or fails
-/// with the statement, so a fenced or failed commit writes no key and
-/// blanks no command. The final `SELECT` returns the
+/// order. Every insert, the key delete, the snapshot upsert and the command
+/// blanking read `p` and change nothing if `p` returned no row; all of it
+/// commits or fails with the statement, so a fenced or failed commit writes
+/// no key, no snapshot and no watermark, and blanks no command. The final `SELECT` returns the
 /// journal base offset, one row, or none if the writer was fenced; it also
 /// notifies the outputs channel when outputs were written (`CASE` evaluates
 /// `pg_notify` only then; an unreferenced `WITH` query would not run).
@@ -342,7 +365,8 @@ WITH p AS (
        SET journal_next = journal_next + $4::bigint,
            output_next = output_next + $5::bigint,
            dead_next = dead_next + $6::bigint,
-           committed = $7::bigint
+           committed = $7::bigint,
+           watermark = COALESCE($30::bigint, watermark)
      WHERE agent_type = $1 AND partition = $2 AND epoch = $3::bigint
     RETURNING journal_next - $4::bigint AS jb, output_next - $5::bigint AS ob,
               dead_next - $6::bigint AS db
@@ -373,6 +397,12 @@ WITH p AS (
 ), kd AS (
     DELETE FROM {s}.keys AS k USING p
     WHERE k.agent_type = $1 AND k.partition = $2 AND k.agent_id = ANY($26::text[])
+), sp AS (
+    INSERT INTO {s}.snapshots (agent_type, partition, agent_id, record)
+    SELECT $1, $2, u.agent_id, u.record
+    FROM p, unnest($28::text[], $29::bytea[]) AS u(agent_id, record)
+    ON CONFLICT (agent_type, partition, agent_id)
+    DO UPDATE SET record = EXCLUDED.record
 ), e AS (
     UPDATE {s}.commands AS c
        SET payload = ''::bytea, header_names = '{}', header_values = '{}'
@@ -558,6 +588,7 @@ pub(crate) struct Statements {
     pub(crate) upsert_owner: Stmt,
     pub(crate) select_owners: Stmt,
     pub(crate) select_keys: Stmt,
+    pub(crate) select_snapshots: Stmt,
     pub(crate) open: Stmt,
     pub(crate) commit: Stmt,
     pub(crate) poll_commands: Stmt,
@@ -595,6 +626,7 @@ impl Statements {
             upsert_owner: s(UPSERT_OWNER),
             select_owners: s(SELECT_OWNERS),
             select_keys: s(SELECT_KEYS),
+            select_snapshots: s(SELECT_SNAPSHOTS),
             open: s(OPEN),
             commit: s(COMMIT),
             poll_commands: s(POLL_COMMANDS),
@@ -819,9 +851,9 @@ mod tests {
     }
 
     #[test]
-    fn every_relation_of_layout_2_is_listed() {
-        assert_eq!(LAYOUT_VERSION, 2);
-        assert_eq!(RELATIONS.len(), 14);
+    fn every_relation_of_layout_3_is_listed() {
+        assert_eq!(LAYOUT_VERSION, 3);
+        assert_eq!(RELATIONS.len(), 15);
         let create = Statements::new("x").unwrap().create.0;
         for r in RELATIONS {
             let qualified = format!("\"x\".{r} ");

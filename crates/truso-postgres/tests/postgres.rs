@@ -116,7 +116,8 @@ async fn ensure_creates_the_tables_and_is_idempotent_under_8_concurrent_callers(
             "members",
             "outputs",
             "owners",
-            "partitions"
+            "partitions",
+            "snapshots"
         ]
     );
     let count = |table: &str| {
@@ -283,7 +284,7 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
 }
 
 /// A schema whose stored layout version is not this build's is a layout
-/// mismatch: one of layout 1 (no `keys` table or `commands_key` index, as
+/// mismatch: one of layout 2 (before snapshots), one of layout 1 (no `keys` table or `commands_key` index, as
 /// layout 1 made it), one of another version, and one with tables but no
 /// version (made before versioning); nothing is migrated.
 #[tokio::test]
@@ -307,10 +308,20 @@ async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
         }) => {
             assert_eq!(object, format!("schema {schema}"));
             assert_eq!(setting, "version");
-            assert_eq!((expected.as_str(), f.as_str()), ("2", found));
+            assert_eq!((expected.as_str(), f.as_str()), ("3", found));
         }
         other => panic!("expected a version mismatch, got {other:?}"),
     };
+    // Layout 2 (no `snapshots` table, no watermark): not migrated.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP TABLE \"{schema}\".snapshots; \
+         ALTER TABLE \"{schema}\".partitions DROP COLUMN watermark; \
+         UPDATE \"{schema}\".layout SET version = 2"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "2");
     sqlx::raw_sql(AssertSqlSafe(format!(
         "DROP TABLE \"{schema}\".keys; DROP INDEX \"{schema}\".commands_key; \
          UPDATE \"{schema}\".layout SET version = 1"

@@ -65,6 +65,7 @@ mod owners;
 mod reader;
 mod schema;
 mod sink;
+mod snapshots;
 mod source;
 mod writer;
 
@@ -75,7 +76,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use truso_storage::{
     BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
-    PartitionSnapshots, SnapshotRead, Storage, StorageError, check_agent_type,
+    SnapshotRead, Storage, StorageError, check_agent_type,
 };
 
 pub use config::PostgresConfig;
@@ -87,6 +88,7 @@ use crate::owners::PgOwners;
 use crate::reader::PgReader;
 use crate::schema::{Statements, ensure, partition_count};
 use crate::sink::PgCommandSink;
+use crate::snapshots::PgSnapshots;
 use crate::source::PgCommandSource;
 
 /// How often a command source's member heartbeats (default of
@@ -360,7 +362,9 @@ impl Storage for PostgresStorage {
     }
 
     fn snapshots(&self) -> Arc<dyn SnapshotRead> {
-        Arc::new(NoSnapshots)
+        Arc::new(PgSnapshots {
+            db: Arc::clone(&self.db),
+        })
     }
 
     fn outputs<'a>(
@@ -378,23 +382,6 @@ impl Storage for PostgresStorage {
     /// [`PostgresConfig::max_record_bytes`].
     fn max_record_bytes(&self) -> usize {
         self.db.max_record_bytes
-    }
-}
-
-/// Placeholder reader until this backend implements snapshots.
-struct NoSnapshots;
-
-impl SnapshotRead for NoSnapshots {
-    fn load<'a>(
-        &'a self,
-        _agent_type: &'a str,
-        _partition: i32,
-    ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>> {
-        Box::pin(async {
-            Err(StorageError::Fatal(
-                "snapshots are not implemented by this backend".into(),
-            ))
-        })
     }
 }
 

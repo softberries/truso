@@ -9,7 +9,8 @@ use sqlx::Row;
 use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
-    BoxFuture, CommitInfo, DeadRecord, PartitionWriter, StorageError, check_agent_id,
+    BoxFuture, CommitInfo, DeadRecord, PartitionWriter, SnapshotRecord, StorageError,
+    check_agent_id,
 };
 
 use crate::Db;
@@ -28,7 +29,8 @@ const OUTPUT_HEADER_NAMES: usize = "truso-seq".len() + "truso-codec".len();
 /// No row returned means a newer writer was opened: [`StorageError::Fenced`],
 /// for this and every later call. Nothing runs in `abort`: nothing was
 /// written. Key writes and command blanking are part of that statement,
-/// so they commit, or are fenced or fail, with the records.
+/// so they commit, or are fenced or fail, with the records. So are
+/// snapshots and the watermark.
 pub(crate) struct PgPartitionWriter {
     db: Arc<Db>,
     /// Keeps the source's membership alive while the writer is.
@@ -68,6 +70,10 @@ struct Unit {
     keys: BTreeMap<String, Option<AgentKey>>,
     /// Agents whose commands of the partition to blank.
     erase: BTreeSet<String>,
+    /// The last encoded snapshot put for each agent.
+    snapshots: BTreeMap<String, Vec<u8>>,
+    /// The last watermark put, if any.
+    watermark: Option<i64>,
 }
 
 impl PgPartitionWriter {
@@ -135,6 +141,8 @@ impl PgPartitionWriter {
                 None => delete_ids.push(agent_id.as_str()),
             }
         }
+        let snapshot_ids: Vec<&str> = u.snapshots.keys().map(String::as_str).collect();
+        let snapshot_records: Vec<&[u8]> = u.snapshots.values().map(Vec::as_slice).collect();
         let erase: Vec<&[u8]> = u.erase.iter().map(|a| a.as_bytes()).collect();
         let row = sqlx::query(self.db.stmts.commit.sql())
             .bind(&self.agent_type)
@@ -164,6 +172,9 @@ impl PgPartitionWriter {
             .bind(put_keys)
             .bind(delete_ids)
             .bind(erase)
+            .bind(snapshot_ids)
+            .bind(snapshot_records)
+            .bind(u.watermark)
             .fetch_optional(&self.db.pool)
             .await
             .map_err(commit_error)?;
@@ -268,6 +279,24 @@ impl PartitionWriter for PgPartitionWriter {
         self.check_fenced()?;
         check_agent_id(agent_id)?;
         self.unit().keys.insert(agent_id.to_owned(), None);
+        Ok(())
+    }
+
+    /// Fails with [`StorageError::Config`] if `agent_id` holds U+0000, and
+    /// with [`StorageError::RecordTooLarge`] if the encoded record is over
+    /// the size limit.
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        check_agent_id(agent_id)?;
+        let bytes = record.encode();
+        self.check_size(bytes.len())?;
+        self.unit().snapshots.insert(agent_id.to_owned(), bytes);
+        Ok(())
+    }
+
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        self.unit().watermark = Some(offset);
         Ok(())
     }
 

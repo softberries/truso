@@ -36,3 +36,4 @@ async fn postgres_storage() -> (StorageFactory, String) {
 
 truso_storage::conformance_tests!(postgres_storage());
 truso_storage::key_conformance_tests!(postgres_storage(), erases_commands = true);
+truso_storage::snapshot_conformance_tests!(postgres_storage());
