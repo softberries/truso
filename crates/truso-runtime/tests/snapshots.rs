@@ -1670,6 +1670,65 @@ async fn journal_truncated_through_its_last_record_fails_recovery() {
     assert_truncated(&name, p, w, end).await;
 }
 
+/// The journal is cut at its tail, below the watermark, and its counter
+/// set back, as a journal restored from an older copy (or recreated) while
+/// the snapshots were kept: the snapshots cover records the journal no
+/// longer holds, and the partition is not opened.
+#[tokio::test]
+async fn journal_cut_below_the_watermark_fails_as_snapshots_ahead() {
+    let f = fixture().await;
+    if skip_unless(
+        f,
+        Backend::Postgres,
+        "Kafka has no supported way to cut a journal's tail from a test; \
+         the unit tests of recovery cover the check with a reader that fails as Kafka's does",
+    ) {
+        return;
+    }
+    let (storage, name, p, w, _) = truncation_setup("snap-ahead").await;
+    assert!(w > 0, "watermark {w}");
+    let cut = w - 1;
+    f.postgres().unwrap().psql(
+        r#"DELETE FROM truso.journal
+           WHERE agent_type = :'t' AND partition = :'p' AND "offset" >= :'o';
+           UPDATE truso.partitions SET journal_next = :'o'
+           WHERE agent_type = :'t' AND partition = :'p'"#,
+        &[("t", &name), ("p", &p.to_string()), ("o", &cut.to_string())],
+    );
+    let (first, end) = storage.reader().offsets(&name, p).await.unwrap();
+    assert!(
+        first <= cut && end == cut,
+        "offsets ({first}, {end}), cut {cut}"
+    );
+    // Each agent's records have seqs from 1: a snapshot at `next_seq` covers
+    // `next_seq - 1` of them.
+    let covered: u64 = load(&storage, &name, p)
+        .await
+        .snapshots
+        .iter()
+        .map(|(_, record)| record.next_seq - 1)
+        .sum();
+    let needed = w.max(i64::try_from(covered).unwrap());
+
+    let node = start(&name, "b", &Setup::default()).await;
+    let err = ended(node)
+        .await
+        .expect_err("the node opened a partition its snapshots are ahead of");
+    match &err {
+        RuntimeError::SnapshotsAhead {
+            agent_type,
+            partition,
+            needed: n,
+            end: e,
+        } => assert_eq!(
+            (agent_type.as_str(), *partition, *n, *e),
+            (name.as_str(), p, needed, cut),
+            "{err}"
+        ),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
 #[tokio::test]
 async fn takeover_after_snapshot_only_units_recovers_the_same_state() {
     let (storage, name, mut d) = setup("snap-extra-units").await;

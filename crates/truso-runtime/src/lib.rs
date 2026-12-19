@@ -218,6 +218,28 @@ pub enum RuntimeError {
         /// The first offset the journal still holds.
         start: i64,
     },
+    /// The journal of a partition being recovered from its snapshots ends
+    /// below the offset its watermark and snapshots show it reached: the
+    /// journal was cut at its tail or recreated while the snapshots were
+    /// kept, so it no longer holds the records the snapshots cover. The
+    /// partition is not opened: its state could no longer be rebuilt from
+    /// the journal.
+    #[error(
+        "journal of {agent_type} partition {partition} ends at offset {end}, below offset \
+         {needed} its watermark and snapshots cover"
+    )]
+    SnapshotsAhead {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition being recovered.
+        partition: i32,
+        /// The lowest journal end the watermark and the snapshots imply:
+        /// the watermark, or the number of journal records the snapshots
+        /// cover if that is higher.
+        needed: i64,
+        /// The journal's end offset.
+        end: i64,
+    },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]
     Config(String),

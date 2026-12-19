@@ -215,7 +215,10 @@ fn limits() -> ChunkLimits {
 ///    ([`Recovered::ignored`]), the watermark still reported.
 /// 3. Fails with [`RuntimeError::Truncated`] if the journal starts above
 ///    the offset to read it from: the watermark, or 0 without one or when
-///    the whole journal is replayed.
+///    the whole journal is replayed. When the snapshots are used, fails
+///    with [`RuntimeError::SnapshotsAhead`] if the journal ends below the
+///    watermark or below the number of records the snapshots cover
+///    ([`check_end`]), before the journal is read.
 /// 4. Opens the snapshots ([`snapshots::open`]) and writes the cells to the
 ///    store ([`PartitionStore::seed`]). An agent whose snapshot names a key
 ///    it does not hold gets a hollow cell at the snapshot's `next_seq` and
@@ -257,6 +260,9 @@ async fn recover_without_store<A: Agent>(
             needed,
             start,
         });
+    }
+    if used {
+        check_end(name, partition, needed, &records, end)?;
     }
     if !used {
         // A full replay, as without snapshots.
@@ -343,6 +349,44 @@ async fn recover_without_store<A: Agent>(
         from_snapshots,
         ignored: None,
     })
+}
+
+/// Checks that the journal of partition `partition` of agent type `name`,
+/// ending at `end`, reaches what the snapshots recovery uses show it
+/// reached ([`recover_without_store`], step 3), or fails with
+/// [`RuntimeError::SnapshotsAhead`]:
+///
+/// - `watermark`, the offset recovery reads from: it is never above the
+///   journal end the unit that wrote it saw;
+/// - the number of journal records `records` cover: an agent's records
+///   have seqs from 1 up, one per record, so its snapshot at `next_seq`
+///   covers `next_seq - 1` records, each at its own offset below the end.
+///   Offsets are never reused, so a journal cut at its tail or recreated
+///   while the snapshots were kept ends lower.
+///
+/// Snapshots carry no offset, so a journal cut above both bounds, or
+/// recreated and grown past them, is not detected here.
+fn check_end(
+    name: &str,
+    partition: i32,
+    watermark: i64,
+    records: &[(String, SnapshotRecord)],
+    end: i64,
+) -> Result<(), RuntimeError> {
+    let covered = records
+        .iter()
+        .map(|(_, record)| record.next_seq.saturating_sub(1))
+        .fold(0_u64, u64::saturating_add);
+    let needed = watermark.max(i64::try_from(covered).unwrap_or(i64::MAX));
+    if needed > end {
+        return Err(RuntimeError::SnapshotsAhead {
+            agent_type: name.to_owned(),
+            partition,
+            needed,
+            end,
+        });
+    }
+    Ok(())
 }
 
 /// Checks the versions of `records`, the snapshots of partition
@@ -1272,11 +1316,13 @@ mod tests {
 
     /// A journal partition in memory: its records, its start offset (the
     /// first one still stored) and its end; records every `from_offset`
-    /// asked. Reading below the start fails, as storage does.
+    /// asked. Reading below the start fails, as storage does; with
+    /// `beyond_end_fails`, so does reading from above the end, as on Kafka.
     struct MemJournal {
         records: Vec<(i64, Envelope)>,
         start: i64,
         end: i64,
+        beyond_end_fails: bool,
         asked: Mutex<Vec<i64>>,
     }
 
@@ -1286,6 +1332,7 @@ mod tests {
                 records,
                 start: 0,
                 end,
+                beyond_end_fails: false,
                 asked: Mutex::new(Vec::new()),
             }
         }
@@ -1308,6 +1355,8 @@ mod tests {
                     "offset {from_offset} below the start {}",
                     self.start
                 )))
+            } else if self.beyond_end_fails && from_offset > self.end {
+                Err(StorageError::Fatal("consumer error".to_owned()))
             } else {
                 Ok(self
                     .records
@@ -2312,6 +2361,114 @@ mod tests {
             );
             assert!(journal.asked().is_empty(), "the journal was read");
         }
+    }
+
+    /// `w`'s journal cut at its tail at `end`, as a journal recreated or cut
+    /// while the snapshots were kept: no record at or above `end`. A read
+    /// from above the end fails with an error that names nothing, as Kafka's
+    /// consumer does (`auto.offset.reset=error`).
+    fn cut_at(w: &Written<Counter>, end: i64) -> MemJournal {
+        let records = w
+            .journal
+            .iter()
+            .filter(|(offset, _)| *offset < end)
+            .cloned()
+            .collect();
+        MemJournal {
+            beyond_end_fails: true,
+            ..MemJournal::new(records, end)
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_ending_below_the_watermark_fails_as_snapshots_ahead() {
+        // Units: a 0..=2, b 4..=6, a 8..=10; the watermark is 8.
+        let w = versioned("a", Counter::SCHEMA_VERSION, SNAPSHOT_FORMAT);
+        for end in [0, 4, 7] {
+            let journal = cut_at(&w, end);
+            let err = recover_from::<Counter>(
+                &journal,
+                &w.snapshot_read(),
+                &AgentKeys::new(),
+                &store_of::<Counter>(),
+            )
+            .await
+            .err()
+            .expect("snapshots ahead");
+            assert!(
+                matches!(&err, RuntimeError::SnapshotsAhead { agent_type, partition: 0, needed: 8, end: e }
+                    if agent_type == "t" && *e == end),
+                "end {end}: {err:?}"
+            );
+            let text = err.to_string();
+            assert!(
+                text.contains("partition 0") && text.contains("offset 8"),
+                "{text}"
+            );
+            assert!(journal.asked().is_empty(), "the journal was read");
+        }
+        // Ending at the watermark: nothing the snapshots cover is missing.
+        let rec = recover_from::<Counter>(
+            &cut_at(&w, 8),
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.from_snapshots, 2);
+    }
+
+    #[tokio::test]
+    async fn journal_ending_below_what_the_snapshots_cover_fails_without_a_watermark() {
+        // a's and b's snapshots cover 3 records each; no watermark.
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        w.snapshot("a");
+        w.snapshot("b");
+        assert_eq!(w.watermark, None);
+        for end in [0, 3, 5] {
+            let journal = cut_at(&w, end);
+            let err = recover_from::<Counter>(
+                &journal,
+                &w.snapshot_read(),
+                &AgentKeys::new(),
+                &store_of::<Counter>(),
+            )
+            .await
+            .err()
+            .expect("snapshots ahead");
+            assert!(
+                matches!(err, RuntimeError::SnapshotsAhead { partition: 0, needed: 6, end: e, .. } if e == end),
+                "end {end}: {err:?}"
+            );
+            assert!(journal.asked().is_empty(), "the journal was read");
+        }
+        // The whole journal (two units and their markers) holds them.
+        let rec = recover_from::<Counter>(
+            &w.reader(),
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((rec.from_snapshots, rec.replayed), (2, 0));
+        // Ignored snapshots (an older version) are not checked: the whole
+        // journal is replayed, whatever they claim.
+        let mut old = w.snapshot_read();
+        old.loaded.snapshots[0].1.format = SNAPSHOT_FORMAT - 1;
+        let rec = recover_from::<Counter>(
+            &cut_at(&w, 3),
+            &old,
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_some());
+        assert_eq!(rec.replayed, 3);
     }
 
     #[tokio::test]
