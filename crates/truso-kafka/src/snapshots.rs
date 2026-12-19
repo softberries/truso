@@ -21,7 +21,7 @@ use rdkafka::{Message, Offset};
 use truso_storage::{BoxFuture, PartitionSnapshots, SnapshotRead, SnapshotRecord, StorageError};
 
 use crate::config::KafkaConfig;
-use crate::reader::read_to_end;
+use crate::reader::fold_to_end;
 use crate::topics::{TopicSet, topic_partitions};
 
 /// The key of the record that holds a partition's watermark.
@@ -154,25 +154,26 @@ impl SnapshotRead for KafkaSnapshots {
                 }
                 Some(_) => {}
             }
-            let entries = read_to_end(
+            // Folded as read: only the last record of each key is held, not
+            // every record since the cleaner last ran.
+            let (watermark, snapshots) = fold_to_end(
                 &self.cfg,
                 agent_type,
                 &topic,
                 partition,
                 Offset::Beginning,
-                decode_entry,
+                (None, BTreeMap::new()),
+                |(watermark, snapshots), m| {
+                    match decode_entry(m)? {
+                        Entry::Watermark(offset) => *watermark = Some(offset),
+                        Entry::Snapshot(agent_id, record) => {
+                            snapshots.insert(agent_id, record);
+                        }
+                    }
+                    Ok(())
+                },
             )
             .await?;
-            let mut watermark = None;
-            let mut snapshots = BTreeMap::new();
-            for entry in entries {
-                match entry {
-                    Entry::Watermark(offset) => watermark = Some(offset),
-                    Entry::Snapshot(agent_id, record) => {
-                        snapshots.insert(agent_id, record);
-                    }
-                }
-            }
             Ok(PartitionSnapshots {
                 watermark,
                 snapshots: snapshots.into_iter().collect(),

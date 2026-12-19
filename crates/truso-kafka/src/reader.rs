@@ -206,6 +206,32 @@ pub(crate) async fn read_to_end<T>(
     from: Offset,
     decode: impl Fn(&BorrowedMessage<'_>) -> Result<T, StorageError>,
 ) -> Result<Vec<T>, StorageError> {
+    fold_to_end(
+        cfg,
+        name,
+        topic,
+        partition,
+        from,
+        Vec::new(),
+        |records, m| {
+            records.push(decode(m)?);
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// As [`read_to_end`], but folds each record into `acc` with `fold` as it
+/// is read instead of collecting them, so only what `fold` keeps is held.
+pub(crate) async fn fold_to_end<S>(
+    cfg: &KafkaConfig,
+    name: &str,
+    topic: &str,
+    partition: i32,
+    from: Offset,
+    mut acc: S,
+    mut fold: impl FnMut(&mut S, &BorrowedMessage<'_>) -> Result<(), StorageError>,
+) -> Result<S, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
@@ -225,11 +251,10 @@ pub(crate) async fn read_to_end<T>(
         .map_err(kafka)?;
     consumer.assign(&tpl).map_err(kafka)?;
 
-    let mut records = Vec::new();
     loop {
         match consumer.recv().await {
-            Ok(m) => records.push(decode(&m)?),
-            Err(KafkaError::PartitionEOF(_)) => return Ok(records),
+            Ok(m) => fold(&mut acc, &m)?,
+            Err(KafkaError::PartitionEOF(_)) => return Ok(acc),
             Err(e) => return Err(kafka(e)),
         }
     }
