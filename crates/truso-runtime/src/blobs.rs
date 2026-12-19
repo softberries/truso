@@ -194,7 +194,7 @@ fn media_type(codec: &str) -> &'static str {
 /// most [`MAX_BLOB_ATTEMPTS`] times, pausing [`BLOB_RETRY_BACKOFF`], doubled
 /// each time, between attempts. `stalled` names what waits on the call in
 /// the retry warnings.
-async fn with_retries<T, F>(
+pub(crate) async fn with_retries<T, F>(
     stalled: &(dyn Display + Sync),
     mut call: impl FnMut() -> F,
 ) -> Result<T, BlobError>

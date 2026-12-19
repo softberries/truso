@@ -57,6 +57,7 @@ pub use blobs::{BLOB_THRESHOLD, BlobOptions};
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
 pub use signal::stop_signal;
+pub use snapshots::SnapshotPolicy;
 pub use truso_blob::{BlobError, BlobStore};
 pub use truso_state::{StateError, StateStore, StoreKind};
 
@@ -119,7 +120,8 @@ pub enum RuntimeError {
     /// store (decision 038). Before a commit, nothing was committed; on
     /// recovery, the partition is not opened. A journal record that holds a
     /// blob reference when no blob store is configured is reported with
-    /// [`BlobError::Config`].
+    /// [`BlobError::Config`]. For an agent's snapshot, `seq` is the
+    /// snapshot's `next_seq`.
     #[error("blob of agent {agent_id} record {seq}: {source}")]
     Blob {
         /// Id of the agent the record belongs to.
@@ -153,6 +155,20 @@ pub enum RuntimeError {
         agent_id: String,
         /// The record's seq.
         seq: u64,
+    },
+    /// An agent's snapshot could not be built: its cell does not encode or
+    /// could not be sealed. Nothing of the unit of work was committed. The
+    /// reason never holds the agent's state.
+    #[error("snapshot of {agent_type} partition {partition} agent {agent} failed: {reason}")]
+    Snapshot {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition of the agent.
+        partition: i32,
+        /// Agent id.
+        agent: String,
+        /// What went wrong.
+        reason: String,
     },
     /// The node is misconfigured.
     #[error("configuration error: {0}")]

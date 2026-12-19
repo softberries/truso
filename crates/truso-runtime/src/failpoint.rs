@@ -13,7 +13,9 @@
 //! and `after_commit_before_apply` in the processing loop; `erase_before_commit`
 //! (just before the commit of a transaction that erases an agent) and
 //! `erase_after_commit` (right after that commit succeeded), hit only by
-//! such a transaction; `before_tool_call`
+//! such a transaction; `snapshot_before_commit` and `snapshot_after_commit`,
+//! the same around the commit of a transaction that writes a snapshot;
+//! `before_tool_call`
 //! (before each call of a tool, and for a `Queryable` tool before its start
 //! window is checked) and `after_tool_call_before_outcome_send` (before a
 //! tool call's outcome is sent, rejections excepted: after the call ended,

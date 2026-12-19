@@ -20,6 +20,7 @@ use crate::batch::BatchOptions;
 use crate::blobs::BlobOptions;
 use crate::clock::{Clock, SystemClock};
 use crate::runner::{Runner, RunnerConfig};
+use crate::snapshots::SnapshotPolicy;
 
 /// Opens the local state store of (agent type name, partition).
 pub(crate) type StoreFactory =
@@ -47,6 +48,7 @@ pub struct AgentOptions {
     slow_handle: Duration,
     tools: AllowList,
     encrypted: bool,
+    snapshots: Option<SnapshotPolicy>,
 }
 
 impl AgentOptions {
@@ -60,6 +62,7 @@ impl AgentOptions {
             slow_handle: DEFAULT_SLOW_HANDLE,
             tools: AllowList::Only(BTreeSet::new()),
             encrypted: false,
+            snapshots: Some(SnapshotPolicy::default()),
         }
     }
 
@@ -121,6 +124,23 @@ impl AgentOptions {
         self.encrypted = on;
         self
     }
+
+    /// Sets when the agent type's agents are snapshotted; defaults to
+    /// `Some(SnapshotPolicy::default())`: every 100 records, with a
+    /// `max_lag` of 10 000. An agent is snapshotted in the unit of work in
+    /// which its count of records its latest snapshot does not cover
+    /// reaches [`SnapshotPolicy::every`]; the unit then also writes the
+    /// partition's watermark if it moved enough. The snapshot of an agent
+    /// that holds a key is sealed with it, whether or not the type is
+    /// encrypted.
+    ///
+    /// With `None` no snapshot or watermark is written, except that an
+    /// erase always writes its agent's erased marker. [`NodeBuilder::build`]
+    /// fails if `every` is 0.
+    pub fn snapshots(mut self, policy: Option<SnapshotPolicy>) -> Self {
+        self.snapshots = policy;
+        self
+    }
 }
 
 /// One registered agent type.
@@ -131,6 +151,7 @@ struct Registration {
     slow_handle: Duration,
     allowed: AllowList,
     encrypted: bool,
+    snapshots: Option<SnapshotPolicy>,
     start: StartFn,
 }
 
@@ -265,6 +286,7 @@ impl NodeBuilder {
             slow_handle: opts.slow_handle,
             allowed: opts.tools,
             encrypted: opts.encrypted,
+            snapshots: opts.snapshots,
             start: start_runner::<A>,
         });
         self
@@ -272,8 +294,9 @@ impl NodeBuilder {
 
     /// Builds the node. Fails if no storage is set, no agent type is
     /// registered, two registrations share a name, a tool cannot be
-    /// registered (a duplicate name or a schema that does not compile), or an
-    /// allow-list names a tool that is not registered.
+    /// registered (a duplicate name or a schema that does not compile), an
+    /// allow-list names a tool that is not registered, or a snapshot
+    /// policy's `every` is 0.
     pub fn build(self) -> Result<Node, RuntimeError> {
         let storage = self
             .storage
@@ -286,6 +309,12 @@ impl NodeBuilder {
             if !names.insert(a.name.as_str()) {
                 return Err(RuntimeError::Config(format!(
                     "agent type {:?} registered twice",
+                    a.name
+                )));
+            }
+            if a.snapshots.is_some_and(|policy| policy.every == 0) {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} has a snapshot policy with every = 0; it must be at least 1",
                     a.name
                 )));
             }
@@ -402,6 +431,7 @@ impl Node {
                 blobs: self.blobs.clone(),
                 blob_options: self.blob_options,
                 encrypted: a.encrypted,
+                snapshots: a.snapshots,
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }
@@ -657,6 +687,43 @@ mod tests {
             .register::<Counter>(AgentOptions::new(1))
             .build();
         assert!(matches!(bad, Err(RuntimeError::Config(_))));
+    }
+
+    #[test]
+    fn snapshots_default_to_on() {
+        let build = |opts: AgentOptions| {
+            Node::builder()
+                .storage(storage())
+                .register::<Counter>(opts)
+                .build()
+                .unwrap()
+        };
+        let node = build(AgentOptions::new(1));
+        assert_eq!(node.agents[0].snapshots, Some(SnapshotPolicy::default()));
+        let policy = SnapshotPolicy {
+            every: 5,
+            max_lag: 0,
+        };
+        let node = build(AgentOptions::new(1).snapshots(Some(policy)));
+        assert_eq!(node.agents[0].snapshots, Some(policy));
+        let node = build(AgentOptions::new(1).snapshots(None));
+        assert_eq!(node.agents[0].snapshots, None);
+    }
+
+    #[test]
+    fn every_zero_fails_build() {
+        let built = Node::builder()
+            .storage(storage())
+            .register::<Counter>(AgentOptions::new(1).snapshots(Some(SnapshotPolicy {
+                every: 0,
+                max_lag: 10,
+            })))
+            .build();
+        assert!(
+            matches!(&built, Err(RuntimeError::Config(m)) if m.contains("every")),
+            "{:?}",
+            built.err()
+        );
     }
 
     #[test]

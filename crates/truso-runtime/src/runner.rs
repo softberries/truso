@@ -18,7 +18,7 @@ use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_storage::{
     AgentKeys, CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
-    PartitionWriter, Storage, StorageError, commands_store, headers, partition_for,
+    PartitionWriter, SnapshotRecord, Storage, StorageError, commands_store, headers, partition_for,
 };
 
 use crate::RuntimeError;
@@ -30,14 +30,18 @@ use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
 use crate::partition::PartitionState;
-use crate::snapshots::Dirty;
-use crate::store::commit_ops;
+use crate::snapshots::{self, Dirty, SnapshotPolicy};
+use crate::store::{SnapshotEntries, commit_ops};
 use crate::tools::{self, Origin};
 
 /// Attempts at one transaction before an abortable error stops the node.
 const MAX_TXN_ATTEMPTS: u32 = 5;
 /// Pause before retrying an aborted transaction, multiplied by the attempt number.
 const RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// Room left for a record's key, headers and framing: a snapshot whose
+/// encoded record is longer than [`Storage::max_record_bytes`] less this is
+/// not written.
+const SNAPSHOT_HEADROOM: usize = 4096;
 /// How long a fenced partition may stay assigned to this node before the
 /// node stops (decision 029): a revocation normally follows a fence well
 /// within it.
@@ -81,6 +85,9 @@ pub(crate) struct RunnerConfig {
     /// accepted for any of its agents. See
     /// [`crate::AgentOptions::encrypted`].
     pub encrypted: bool,
+    /// When the agent type's agents are snapshotted; `None` writes only
+    /// the erased markers of erases. See [`crate::AgentOptions::snapshots`].
+    pub snapshots: Option<SnapshotPolicy>,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -108,6 +115,14 @@ pub(crate) trait TxnWrite: Send + Sync {
     /// Blanks the command records of `agent_id` in this partition in the
     /// open transaction ([`PartitionWriter::erase_commands`]).
     fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError>;
+
+    /// Stores `record` as the snapshot of `agent_id` in the open
+    /// transaction ([`PartitionWriter::put_snapshot`]).
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError>;
+
+    /// Stores `offset` as the partition's watermark in the open transaction
+    /// ([`PartitionWriter::put_watermark`]).
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError>;
 
     /// Commits the open transaction together with the command position
     /// `next_offset`. Returns the offsets of the transaction's journal records.
@@ -153,6 +168,14 @@ impl TxnWrite for Writer {
 
     fn erase_commands(&self, agent_id: &str) -> Result<(), StorageError> {
         self.0.erase_commands(agent_id)
+    }
+
+    fn put_snapshot(&self, agent_id: &str, record: &SnapshotRecord) -> Result<(), StorageError> {
+        self.0.put_snapshot(agent_id, record)
+    }
+
+    fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+        self.0.put_watermark(offset)
     }
 
     fn commit(
@@ -516,6 +539,17 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// key) and processed as above; once it commits, the agent is no longer
     /// quarantined.
     ///
+    /// The transaction also puts, after its items, the snapshot of each of
+    /// its agents that is due under the type's [`SnapshotPolicy`] and, under
+    /// every policy, the erased marker of each agent it erases
+    /// ([`snapshot_set`], [`fit_snapshots`]). They are built before it
+    /// begins from the cells as they will be after it commits, so a
+    /// snapshot covers the transaction's own records. With a policy it also
+    /// puts the partition's watermark when it moved enough
+    /// ([`snapshots::Tracker::writes`]). Once it commits, the covered agents
+    /// are clean in the tracker and the store; an aborted or fenced
+    /// transaction changes neither, and its retries put the same snapshots.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
     /// holds a record over the size limit, or before beginning it if a
     /// payload is over the blob store's limit; nothing changed then.
@@ -718,6 +752,23 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             failpoint::hit("after_blob_put_before_commit");
         }
 
+        // Built before the transaction begins, from the cells as they will
+        // be after the commit; its retries reuse them.
+        let snapshots = snapshot_set(cfg, p, part, &new_keys, &working, &items)?;
+        let snapshots = fit_snapshots(cfg, p, snapshots).await?;
+        let covered: HashSet<AgentId> = snapshots
+            .iter()
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect();
+        // Without a policy the stored watermark stays valid: every record
+        // written since is above it.
+        let watermark = cfg.snapshots.and_then(|policy| {
+            let candidate = part.tracker.candidate(&covered);
+            part.tracker
+                .writes(candidate, policy.max_lag)
+                .then_some(candidate)
+        });
+
         failpoint::hit("before_txn_begin");
         // Read before the commit is issued, so it is no later than the
         // commit in storage: the start window of a `Queryable` call ordered
@@ -726,7 +777,17 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         // taken after the commit returned could open a window that a slow
         // commit has already outlasted.
         let ordered_at = cfg.clock.monotonic();
-        let info = match commit(cfg, &part.writer, p, &items, next_offset).await {
+        let info = match commit(
+            cfg,
+            &part.writer,
+            p,
+            &items,
+            &snapshots,
+            watermark,
+            next_offset,
+        )
+        .await
+        {
             Ok(info) => info,
             Err(StorageError::Fenced) => {
                 self.mark_fenced(p).await;
@@ -785,13 +846,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .flatten()
             .zip(info.journal_offsets.iter().copied())
             .collect();
-        // No snapshot is written yet: every agent with records stays dirty.
-        part.tracker.committed(&records, &HashSet::new(), None);
+        // The covered agents end clean, also those with records in this
+        // transaction; the store gets the tracker's values after it.
+        part.tracker.committed(&records, &covered, watermark);
         let touched: BTreeSet<&AgentId> = records.iter().map(|(agent_id, _)| *agent_id).collect();
         let dirty: Vec<(&AgentId, Dirty)> = touched
             .into_iter()
             .filter_map(|agent_id| Some((agent_id, part.tracker.dirty(agent_id)?)))
             .collect();
+        let covered: Vec<&AgentId> = snapshots.iter().map(|(agent_id, _)| agent_id).collect();
         let ops = commit_ops::<A>(
             &cfg.name,
             &working,
@@ -799,9 +862,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &info.journal_offsets,
             &key_ids,
             &erased_ids,
-            &dirty,
-            &[],
-            None,
+            SnapshotEntries {
+                dirty: &dirty,
+                covered: &covered,
+                watermark,
+            },
         )?;
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
@@ -876,13 +941,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             new_key: new_key.clone(),
             erase_commands,
         };
-        let mut result = commit(cfg, &part.writer, p, &[item(&rec)], next_offset).await;
+        let mut result = commit(cfg, &part.writer, p, &[item(&rec)], &[], None, next_offset).await;
         if matches!(result, Err(StorageError::RecordTooLarge)) {
             // Too large even as a dead record (`commit` aborted it): write it
             // without its payload. If that is still too large, the node stops.
             rec = rec.without_payload();
             rec.headers.retain(|(name, _)| name != headers::DEAD_ENC);
-            result = commit(cfg, &part.writer, p, &[item(&rec)], next_offset).await;
+            result = commit(cfg, &part.writer, p, &[item(&rec)], &[], None, next_offset).await;
         }
         match result {
             Ok(_) => {
@@ -890,8 +955,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 if !new_keys.is_empty() {
                     let key_ids: Vec<(&AgentId, &str)> =
                         new_keys.iter().map(|(a, k)| (a, k.id())).collect();
-                    let ops =
-                        commit_ops::<A>(&cfg.name, [], &[], &[], &key_ids, &[], &[], &[], None)?;
+                    let ops = commit_ops::<A>(
+                        &cfg.name,
+                        [],
+                        &[],
+                        &[],
+                        &key_ids,
+                        &[],
+                        SnapshotEntries::default(),
+                    )?;
                     part.store.run(move |store| store.write(ops)).await?;
                     part.keys.extend(
                         new_keys
@@ -1339,8 +1411,9 @@ enum Outcome {
     TooLarge,
 }
 
-/// Commits `items` of commands partition `partition` together with the
-/// command offset in one transaction. On an abortable error the transaction is
+/// Commits `items` of commands partition `partition`, then `snapshots` and
+/// `watermark` if it is set, together with the command offset in one
+/// transaction. On an abortable error the transaction is
 /// aborted and retried with the same records, up to [`MAX_TXN_ATTEMPTS`]
 /// attempts: they were computed from the live state, which an abort leaves
 /// unchanged, so computing them again gives the same records. On
@@ -1351,10 +1424,21 @@ async fn commit<W: TxnWrite>(
     writer: &W,
     partition: i32,
     items: &[Item],
+    snapshots: &[(AgentId, SnapshotRecord)],
+    watermark: Option<i64>,
     next_offset: i64,
 ) -> Result<CommitInfo, StorageError> {
     let started = cfg.clock.monotonic();
-    let result = commit_attempts(cfg, writer, partition, items, next_offset).await;
+    let result = commit_attempts(
+        cfg,
+        writer,
+        partition,
+        items,
+        snapshots,
+        watermark,
+        next_offset,
+    )
+    .await;
     metrics::histogram!("truso_commit_seconds")
         .record(cfg.clock.monotonic().saturating_sub(started).as_secs_f64());
     metrics::histogram!("truso_batch_commands").record(items.len() as f64);
@@ -1367,6 +1451,8 @@ async fn commit_attempts<W: TxnWrite>(
     writer: &W,
     partition: i32,
     items: &[Item],
+    snapshots: &[(AgentId, SnapshotRecord)],
+    watermark: Option<i64>,
     next_offset: i64,
 ) -> Result<CommitInfo, StorageError> {
     let count = |dead: bool| {
@@ -1384,7 +1470,7 @@ async fn commit_attempts<W: TxnWrite>(
         .sum();
     let mut attempt = 1;
     loop {
-        match transaction(writer, items, next_offset).await {
+        match transaction(writer, items, snapshots, watermark, next_offset).await {
             Err(StorageError::Abortable(reason)) => {
                 writer.abort().await?;
                 if attempt == MAX_TXN_ATTEMPTS {
@@ -1419,6 +1505,8 @@ async fn commit_attempts<W: TxnWrite>(
                     steps = count(false),
                     dead = count(true),
                     outputs,
+                    snapshots = snapshots.len(),
+                    watermark,
                     "transaction committed"
                 );
                 return Ok(info);
@@ -1428,10 +1516,12 @@ async fn commit_attempts<W: TxnWrite>(
     }
 }
 
-/// One attempt at a transaction of `items`.
+/// One attempt at a transaction of `items`, `snapshots` and `watermark`.
 async fn transaction<W: TxnWrite>(
     writer: &W,
     items: &[Item],
+    snapshots: &[(AgentId, SnapshotRecord)],
+    watermark: Option<i64>,
     next_offset: i64,
 ) -> Result<CommitInfo, StorageError> {
     writer.begin()?;
@@ -1480,6 +1570,12 @@ async fn transaction<W: TxnWrite>(
             }
         }
     }
+    for (agent_id, record) in snapshots {
+        writer.put_snapshot(agent_id.as_str(), record)?;
+    }
+    if let Some(offset) = watermark {
+        writer.put_watermark(offset)?;
+    }
     failpoint::hit("after_send_before_commit");
     let erasing = items
         .iter()
@@ -1487,11 +1583,131 @@ async fn transaction<W: TxnWrite>(
     if erasing {
         failpoint::hit("erase_before_commit");
     }
+    let snapshotting = !snapshots.is_empty();
+    if snapshotting {
+        failpoint::hit("snapshot_before_commit");
+    }
     let committed = writer.commit(next_offset).await;
     if erasing && committed.is_ok() {
         failpoint::hit("erase_after_commit");
     }
+    if snapshotting && committed.is_ok() {
+        failpoint::hit("snapshot_after_commit");
+    }
     committed
+}
+
+/// The snapshots a transaction of `items` in partition `partition`, whose
+/// state as of the last commit is `part`, writes; built before it begins
+/// from `working`, the cells as they will be after it commits
+/// ([`snapshots::build`]). [`fit_snapshots`] then makes them fit.
+///
+/// The agents snapshotted are, in the order of their first step in
+/// `items`: with a policy, those whose count of uncovered records reaches
+/// [`SnapshotPolicy::every`] with the records of their steps
+/// ([`snapshots::Tracker::due`]); and under every policy, each agent the
+/// transaction erases, whose snapshot is its erased marker. A quarantined
+/// agent is never snapshotted for its count, its cell not holding what its
+/// journal does; once erased, it gets the marker. A snapshot is sealed with
+/// the agent's key (in `part.keys`, or created in this transaction, in
+/// `new_keys`) if it holds one.
+fn snapshot_set<A: Agent, W>(
+    cfg: &RunnerConfig,
+    partition: i32,
+    part: &PartitionState<A, W>,
+    new_keys: &HashMap<AgentId, AgentKey>,
+    working: &HashMap<AgentId, AgentCell<A>>,
+    items: &[Item],
+) -> Result<Vec<(AgentId, SnapshotRecord)>, RuntimeError> {
+    // Each agent with a step, once, with the records of its steps.
+    let mut unit: Vec<(&AgentId, u32)> = Vec::new();
+    let mut position: HashMap<&AgentId, usize> = HashMap::new();
+    for item in items {
+        let Item::Step { agent_id, out, .. } = item else {
+            continue;
+        };
+        let records = u32::try_from(out.journal.len()).unwrap_or(u32::MAX);
+        match position.get(agent_id) {
+            Some(&at) => unit[at].1 = unit[at].1.saturating_add(records),
+            None => {
+                position.insert(agent_id, unit.len());
+                unit.push((agent_id, records));
+            }
+        }
+    }
+    let due: HashSet<AgentId> = match cfg.snapshots {
+        Some(policy) => part.tracker.due(policy.every, &unit).into_iter().collect(),
+        None => HashSet::new(),
+    };
+    let mut snapshots = Vec::new();
+    for (agent_id, _) in unit {
+        let Some(cell) = working.get(agent_id) else {
+            continue;
+        };
+        // A working cell is erased only by an erase in this transaction.
+        let chosen =
+            cell.erased || (due.contains(agent_id) && !part.quarantined.contains(agent_id));
+        if !chosen {
+            continue;
+        }
+        let key = part
+            .keys
+            .get(agent_id.as_str())
+            .or_else(|| new_keys.get(agent_id));
+        let record = snapshots::build::<A>(&cfg.name, partition, agent_id, cell, key)?;
+        snapshots.push((agent_id.clone(), record));
+    }
+    Ok(snapshots)
+}
+
+/// `snapshots`, of agents of partition `partition`, as they are written:
+/// each moved to the blob store if there is one and it is over the
+/// threshold ([`snapshots::offload`]), sealed ones as their ciphertext. A
+/// snapshot whose record is still longer than [`Storage::max_record_bytes`]
+/// less [`SNAPSHOT_HEADROOM`] is left out, with a warning that names the
+/// agent and the size: its agent stays dirty, and the transaction is not
+/// made too large by it.
+async fn fit_snapshots(
+    cfg: &RunnerConfig,
+    partition: i32,
+    snapshots: Vec<(AgentId, SnapshotRecord)>,
+) -> Result<Vec<(AgentId, SnapshotRecord)>, RuntimeError> {
+    let limit = cfg
+        .storage
+        .max_record_bytes()
+        .saturating_sub(SNAPSHOT_HEADROOM);
+    let mut fitted = Vec::with_capacity(snapshots.len());
+    for (agent_id, mut record) in snapshots {
+        if let Some(store) = &cfg.blobs {
+            match snapshots::offload(store.as_ref(), &cfg.blob_options, &agent_id, &mut record)
+                .await
+            {
+                Ok(()) => {}
+                // Over the blob store's own limit: the payload stays, and
+                // the size check below decides.
+                Err(RuntimeError::Blob {
+                    source: BlobError::TooLarge { .. },
+                    ..
+                }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let size = record.encode().len();
+        if size > limit {
+            tracing::warn!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition,
+                agent = %agent_id,
+                size,
+                limit,
+                "snapshot is over the record size limit; it is not written and the agent stays dirty"
+            );
+            continue;
+        }
+        fitted.push((agent_id, record));
+    }
+    Ok(fitted)
 }
 
 /// What [`command_blob`] found.
@@ -1630,7 +1846,8 @@ mod tests {
     use truso_storage::ConsumerEvent;
 
     use crate::clock::{SystemClock, TestClock};
-    use crate::store::{BlockingStore, PartitionStore};
+    use crate::snapshots::{Tracker, opened};
+    use crate::store::{BlockingStore, PartitionStore, Restored};
 
     /// Partition count of the runner under test.
     const PARTS: i32 = 4;
@@ -1687,6 +1904,20 @@ mod tests {
         txn_calls: Vec<String>,
         /// The calls of each committed transaction, as `txn_calls`.
         units: Vec<Vec<String>>,
+        /// Every snapshot put, as `(agent id, record)`, as put.
+        snapshots_put: Vec<(String, SnapshotRecord)>,
+        /// Snapshots put in the open transaction.
+        txn_snapshots: Vec<(String, SnapshotRecord)>,
+        /// Snapshots of the committed transactions.
+        snapshots: Vec<(String, SnapshotRecord)>,
+        /// Every watermark put, as put.
+        watermarks_put: Vec<i64>,
+        /// Watermarks put in the open transaction.
+        txn_watermarks: Vec<i64>,
+        /// Watermarks of the committed transactions.
+        watermarks: Vec<i64>,
+        /// Journal records of the committed transactions, with their offsets.
+        records: Vec<(i64, Envelope)>,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -1729,6 +1960,8 @@ mod tests {
             log.txn_dead.clear();
             log.txn_dead_records.clear();
             log.txn_calls.clear();
+            log.txn_snapshots.clear();
+            log.txn_watermarks.clear();
             Ok(())
         }
 
@@ -1772,6 +2005,29 @@ mod tests {
             Ok(())
         }
 
+        fn put_snapshot(
+            &self,
+            agent_id: &str,
+            record: &SnapshotRecord,
+        ) -> Result<(), StorageError> {
+            self.check_size(&record.encode())?;
+            let mut log = self.log.lock().unwrap();
+            let entry = (agent_id.to_owned(), record.clone());
+            log.snapshots_put.push(entry.clone());
+            log.txn_snapshots.push(entry);
+            log.txn_calls
+                .push(format!("snapshot {agent_id} {}", record.next_seq));
+            Ok(())
+        }
+
+        fn put_watermark(&self, offset: i64) -> Result<(), StorageError> {
+            let mut log = self.log.lock().unwrap();
+            log.watermarks_put.push(offset);
+            log.txn_watermarks.push(offset);
+            log.txn_calls.push(format!("watermark {offset}"));
+            Ok(())
+        }
+
         fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
             self.check_size(&rec.payload)?;
             let mut log = self.log.lock().unwrap();
@@ -1798,8 +2054,19 @@ mod tests {
             log.dead_records.extend(dead);
             let unit = std::mem::take(&mut log.txn_calls);
             log.units.push(unit);
+            let snapshots = std::mem::take(&mut log.txn_snapshots);
+            log.snapshots.extend(snapshots);
+            let watermarks = std::mem::take(&mut log.txn_watermarks);
+            log.watermarks.extend(watermarks);
             let first = log.next_journal_offset;
-            let journal_offsets = (first..first + log.txn_journal).collect();
+            let journal_offsets: Vec<i64> = (first..first + log.txn_journal).collect();
+            let appended = log.journal.len() - journal_offsets.len();
+            let records: Vec<(i64, Envelope)> = journal_offsets
+                .iter()
+                .copied()
+                .zip(log.journal[appended..].iter().cloned())
+                .collect();
+            log.records.extend(records);
             log.next_journal_offset = first + log.txn_journal + 1;
             Ok(CommitInfo { journal_offsets })
         }
@@ -1860,6 +2127,7 @@ mod tests {
             blobs: None,
             blob_options: BlobOptions::default(),
             encrypted: false,
+            snapshots: Some(SnapshotPolicy::default()),
         }
     }
 
@@ -4103,12 +4371,14 @@ mod tests {
         assert!(erased.payload.is_empty(), "{erased:?}");
         assert_eq!(erased.encryption, None, "{erased:?}");
         assert_eq!(erased.reason, None, "{erased:?}");
+        // The erased marker, at the erased cell's next seq, ends the unit.
         assert_eq!(
             log.units.last().unwrap(),
             &[
                 format!("journal a {}", erased.seq),
                 "delete_key a".to_owned(),
-                "erase_commands a".to_owned()
+                "erase_commands a".to_owned(),
+                format!("snapshot a {}", erased.seq + 1),
             ]
         );
         assert_eq!(log.keys_deleted, ["a"]);
@@ -4357,7 +4627,12 @@ mod tests {
             assert!(log.keys_put.is_empty(), "a key created: {:?}", log.keys_put);
             assert_eq!(
                 log.units[0],
-                ["journal a 1", "delete_key a", "erase_commands a"]
+                [
+                    "journal a 1",
+                    "delete_key a",
+                    "erase_commands a",
+                    "snapshot a 2"
+                ]
             );
         }
         let cell = &runner.parts[&p].cells[&AgentId::from("a")];
@@ -4513,7 +4788,10 @@ mod tests {
             let log = log.lock().unwrap();
             assert_eq!((log.begun, log.aborted), (1 + 5 + 2, 6));
             assert_eq!(log.committed, [1, 2]);
-            assert_eq!(log.units[1][1..], ["delete_key a", "erase_commands a"]);
+            assert_eq!(
+                log.units[1][1..],
+                ["delete_key a", "erase_commands a", "snapshot a 5"]
+            );
         }
         assert!(!runner.parts[&p].keys.contains_key("a"));
         assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
@@ -5047,5 +5325,659 @@ mod tests {
                 .unwrap();
             assert_eq!(restored.key_ids[&AgentId::from("a")], lost);
         }
+    }
+
+    /// A policy snapshotting every `every` records, with the default
+    /// `max_lag`.
+    fn every(every: u32) -> Option<SnapshotPolicy> {
+        Some(SnapshotPolicy {
+            every,
+            ..SnapshotPolicy::default()
+        })
+    }
+
+    /// The calls of `unit` that put a snapshot or a watermark.
+    fn snapshot_calls(unit: &[String]) -> Vec<&str> {
+        unit.iter()
+            .filter(|call| call.starts_with("snapshot ") || call.starts_with("watermark "))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// What restoring the store of partition `p` as a takeover would finds.
+    async fn stored(runner: &Runner<Counter, FakeWriter>, p: i32) -> Restored<Counter> {
+        let end = log_end(runner, p);
+        let restored = runner.parts[&p]
+            .store
+            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        restored
+    }
+
+    #[tokio::test]
+    async fn agent_is_snapshotted_in_the_unit_where_it_reaches_every() {
+        // Each `Add` journals three records: the third reaches 9.
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        runner.config.snapshots = every(9);
+        for offset in 0..3 {
+            runner
+                .process("t.commands", vec![add_one(p, offset)])
+                .await
+                .unwrap();
+        }
+        let a = AgentId::from("a");
+        let next_seq = runner.parts[&p].cells[&a].next_seq;
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.units.len(), 3);
+            assert!(snapshot_calls(&log.units[0]).is_empty(), "{:?}", log.units);
+            assert!(snapshot_calls(&log.units[1]).is_empty(), "{:?}", log.units);
+            let snapshot = format!("snapshot a {next_seq}");
+            assert_eq!(snapshot_calls(&log.units[2]), [snapshot.as_str()]);
+            assert_eq!(log.units[2].last(), Some(&snapshot), "after the records");
+            assert_eq!(log.snapshots.len(), 1);
+            let (agent, record) = &log.snapshots[0];
+            assert_eq!((agent.as_str(), record.next_seq), ("a", next_seq));
+        }
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+        assert!(stored(&runner, p).await.dirty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_holds_the_units_own_records() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        runner.config.snapshots = every(9);
+        // One unit of three commands: the snapshot covers all of them.
+        let batch = (0..3).map(|offset| add_one(p, offset)).collect();
+        runner.process("t.commands", batch).await.unwrap();
+        let a = AgentId::from("a");
+        let (agent, record) = log.lock().unwrap().snapshots[0].clone();
+        assert_eq!(agent, "a");
+        assert_eq!(value(&runner, p), Some(3));
+        assert_eq!(
+            opened::<Counter>(&a, &record, None),
+            runner.parts[&p].cells[&a]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_unit_leaves_the_tracker_unchanged_and_retries_the_same_snapshot() {
+        let abortable = || Err(StorageError::Abortable("busy".into()));
+        // The first unit commits; the second is aborted five times (the
+        // runner stops), then once more and committed.
+        let writer = FakeWriter::new(std::iter::once(Ok(())).chain((0..6).map(|_| abortable())));
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner.config.snapshots = every(4);
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 1)])
+            .await
+            .unwrap();
+        let a = AgentId::from("a");
+        let before = runner.parts[&p].tracker.clone();
+        let dirty = Dirty {
+            offset: 0,
+            count: 3,
+        };
+        assert_eq!(before.dirty(&a), Some(dirty));
+
+        let err = runner
+            .process("t.commands", vec![marked("a", p, 1, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
+            "{err:?}"
+        );
+        assert_eq!(runner.parts[&p].tracker, before);
+        assert_eq!(
+            stored(&runner, p).await.dirty,
+            HashMap::from([(a.clone(), dirty)])
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.snapshots_put.len(), 5, "one put per attempt");
+            assert!(
+                log.snapshots_put.iter().all(|s| *s == log.snapshots_put[0]),
+                "the attempts put different snapshots"
+            );
+            assert!(log.snapshots.is_empty());
+            assert!(log.snapshots_put[0].1.encryption.is_some());
+        }
+
+        // Processed again: aborted once, then committed with the snapshot
+        // of the aborted attempt.
+        runner
+            .process("t.commands", vec![marked("a", p, 1, 1)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.snapshots_put.len(), 7);
+            assert_eq!(log.snapshots_put[5], log.snapshots_put[6]);
+            assert_eq!(log.snapshots, log.snapshots_put[6..]);
+        }
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+    }
+
+    #[tokio::test]
+    async fn fenced_unit_writes_no_snapshot_to_the_store_or_tracker() {
+        let writer = FakeWriter::new([Ok(()), Err(StorageError::Fenced)]);
+        let log = Arc::clone(&writer.log);
+        let disk = SharedStore::default();
+        let (mut runner, p) = fake_runner_with_store(writer, Box::new(disk.clone()));
+        runner.config.snapshots = every(4);
+        runner.parts[&p]
+            .store
+            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        runner
+            .process("t.commands", vec![add_one(p, 0)])
+            .await
+            .unwrap();
+        let end = log_end(&runner, p);
+        // a reaches every; the unit is fenced.
+        runner
+            .process("t.commands", vec![add_one(p, 1)])
+            .await
+            .unwrap();
+        assert!(runner.fenced.contains_key(&p));
+        assert!(!runner.parts.contains_key(&p), "tracker kept");
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.snapshots_put.len(), 1, "no snapshot in the unit");
+            assert!(log.snapshots.is_empty());
+        }
+        // The store still holds a as dirty and no watermark.
+        let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
+        let restored = reopened
+            .restore::<Counter>(0, end, &HashSet::new())
+            .unwrap();
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert_eq!(
+            restored.dirty,
+            HashMap::from([(
+                AgentId::from("a"),
+                Dirty {
+                    offset: 0,
+                    count: 3
+                }
+            )])
+        );
+        assert_eq!(restored.watermark, None);
+    }
+
+    #[tokio::test]
+    async fn erase_writes_the_erased_marker_in_its_own_unit() {
+        for policy in [None, Some(SnapshotPolicy::default())] {
+            let writer = FakeWriter::new([]);
+            let log = Arc::clone(&writer.log);
+            let (mut runner, p) = encrypted_runner(writer).await;
+            runner.config.snapshots = policy;
+            runner
+                .process("t.commands", vec![marked("a", p, 0, 5)])
+                .await
+                .unwrap();
+            runner
+                .process("t.commands", vec![erase("a", p, 1)])
+                .await
+                .unwrap();
+            let a = AgentId::from("a");
+            let next_seq = runner.parts[&p].cells[&a].next_seq;
+            {
+                let log = log.lock().unwrap();
+                let erased_seq = log.journal.last().unwrap().seq;
+                assert_eq!(
+                    log.units[1],
+                    [
+                        format!("journal a {erased_seq}"),
+                        "delete_key a".to_owned(),
+                        "erase_commands a".to_owned(),
+                        format!("snapshot a {next_seq}"),
+                    ],
+                    "{policy:?}"
+                );
+                assert_eq!(
+                    log.snapshots,
+                    [(
+                        "a".to_owned(),
+                        SnapshotRecord::erased_marker(next_seq, Counter::SCHEMA_VERSION)
+                    )],
+                    "{policy:?}"
+                );
+            }
+            assert_eq!(runner.parts[&p].tracker.dirty(&a), None, "{policy:?}");
+            assert!(stored(&runner, p).await.dirty.is_empty(), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_reaching_every_and_erased_in_one_unit_gets_only_the_marker() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner.config.snapshots = every(2);
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5), erase("a", p, 1)])
+            .await
+            .unwrap();
+        let a = AgentId::from("a");
+        let next_seq = runner.parts[&p].cells[&a].next_seq;
+        let log = log.lock().unwrap();
+        assert_eq!(log.snapshots_put.len(), 1, "{:?}", log.snapshots_put);
+        assert_eq!(
+            log.snapshots,
+            [(
+                "a".to_owned(),
+                SnapshotRecord::erased_marker(next_seq, Counter::SCHEMA_VERSION)
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_with_a_key_is_sealed_also_when_the_type_is_not_encrypted() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = encrypted_runner(writer).await;
+        runner.config.snapshots = every(4);
+        runner
+            .process("t.commands", vec![marked("a", p, 0, 5)])
+            .await
+            .unwrap();
+        runner.config.encrypted = false;
+        runner
+            .process("t.commands", vec![marked("a", p, 1, 2)])
+            .await
+            .unwrap();
+        let a = AgentId::from("a");
+        let key = runner.parts[&p].keys["a"].clone();
+        let cell = &runner.parts[&p].cells[&a];
+        let log = log.lock().unwrap();
+        // The second command's records are plaintext; its snapshot is not.
+        assert!(log.journal.iter().any(|env| holds_marker(&env.payload)));
+        let (agent, record) = &log.snapshots[0];
+        assert_eq!(agent, "a");
+        assert_eq!(record.key_id.as_deref(), Some(key.id()));
+        assert!(record.encryption.is_some());
+        assert_ne!(record.payload, crate::store::encode_cell(cell).unwrap());
+        assert_eq!(opened::<Counter>(&a, record, Some(&key)), *cell);
+    }
+
+    #[tokio::test]
+    async fn quarantined_agent_is_not_snapshotted() {
+        let (mut runner, p, log) = quarantined_runner(true).await;
+        runner.config.snapshots = every(2);
+        let a = AgentId::from("a");
+        let b = agents_in(p, 2).pop().unwrap();
+        let dirty = runner.parts[&p].tracker.dirty(&a);
+        assert!(dirty.is_some_and(|d| d.count >= 2), "{dirty:?}");
+        // b reaches every; a's command is dead-lettered.
+        runner
+            .process(
+                "t.commands",
+                vec![marked("a", p, 1, 1), add_to(&b, p, 2, 3)],
+            )
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            let agents: Vec<&str> = log.snapshots.iter().map(|(a, _)| a.as_str()).collect();
+            assert_eq!(agents, [b.as_str()]);
+        }
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), dirty);
+        assert_eq!(
+            runner.parts[&p].tracker.dirty(&AgentId::from(b.as_str())),
+            None
+        );
+
+        // Its erase writes the erased marker, which holds nothing of the cell.
+        runner
+            .process("t.commands", vec![erase("a", p, 3)])
+            .await
+            .unwrap();
+        let next_seq = runner.parts[&p].cells[&a].next_seq;
+        let log = log.lock().unwrap();
+        let of_a: Vec<&SnapshotRecord> = log
+            .snapshots_put
+            .iter()
+            .filter(|(agent, _)| agent == "a")
+            .map(|(_, record)| record)
+            .collect();
+        assert_eq!(
+            of_a,
+            [&SnapshotRecord::erased_marker(
+                next_seq,
+                Counter::SCHEMA_VERSION
+            )]
+        );
+        drop(log);
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+    }
+
+    #[tokio::test]
+    async fn policy_none_writes_no_snapshot_and_no_watermark_but_keeps_the_tracker() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        runner.config.snapshots = None;
+        for offset in 0..3 {
+            runner
+                .process("t.commands", vec![add_one(p, offset)])
+                .await
+                .unwrap();
+        }
+        {
+            let log = log.lock().unwrap();
+            assert!(log.snapshots_put.is_empty(), "{:?}", log.snapshots_put);
+            assert!(log.watermarks_put.is_empty(), "{:?}", log.watermarks_put);
+        }
+        let a = AgentId::from("a");
+        let expected = Dirty {
+            offset: 0,
+            count: 9,
+        };
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), Some(expected));
+        let restored = stored(&runner, p).await;
+        assert_eq!(restored.dirty, HashMap::from([(a, expected)]));
+        assert_eq!(restored.watermark, None);
+    }
+
+    #[tokio::test]
+    async fn watermark_is_written_when_it_advances_a_quarter_of_max_lag() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = fake_runner(writer).await;
+        // Each unit snapshots a, so the candidate is the head before it:
+        // 0, 3, 7, 11, 15 (three records and a commit marker per unit).
+        // A quarter of max_lag is 6.
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 3,
+            max_lag: 24,
+        });
+        for offset in 0..5 {
+            runner
+                .process("t.commands", vec![add_one(p, offset)])
+                .await
+                .unwrap();
+        }
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.watermarks, [7, 15]);
+            let calls: Vec<Vec<&str>> = log.units.iter().map(|u| snapshot_calls(u)).collect();
+            assert_eq!(
+                calls,
+                [
+                    vec!["snapshot a 4"],
+                    vec!["snapshot a 7"],
+                    vec!["snapshot a 10", "watermark 7"],
+                    vec!["snapshot a 13"],
+                    vec!["snapshot a 16", "watermark 15"],
+                ]
+            );
+        }
+        assert_eq!(stored(&runner, p).await.watermark, Some(15));
+    }
+
+    /// A shared memory store whose writes fail while `failing` is set.
+    struct Flaky {
+        store: SharedStore,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StateStore for Flaky {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+            self.store.get(key)
+        }
+        fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), StateError> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StateError::Backend("disk full".into()));
+            }
+            self.store.write(batch)
+        }
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+            self.store.scan_prefix(prefix)
+        }
+        fn clear(&mut self) -> Result<(), StateError> {
+            self.store.clear()
+        }
+    }
+
+    /// The journal a [`FakeWriter`] committed, as a reader sees it.
+    struct FakeJournal {
+        records: Vec<(i64, Envelope)>,
+        end: i64,
+    }
+
+    impl truso_storage::JournalRead for FakeJournal {
+        fn read_partition<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+            from_offset: i64,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<(i64, Envelope)>, StorageError>> {
+            let records = self
+                .records
+                .iter()
+                .filter(|(offset, _)| *offset >= from_offset)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(records) })
+        }
+
+        fn offsets<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<(i64, i64), StorageError>> {
+            let end = self.end;
+            Box::pin(async move { Ok((0, end)) })
+        }
+
+        fn read_commands<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<
+            'a,
+            Result<Vec<Result<CommandRecord, DeadRecord>>, StorageError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_dead<'a>(
+            &'a self,
+            _agent_type: &'a str,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<DeadRecord>, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_outputs<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<truso_storage::OutputMessage>, StorageError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn committed_offsets<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partitions: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<Option<i64>>, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// Reopens partition `p` of `runner` from its store and the journal
+    /// its writer committed, as a takeover does: the cells and the tracker
+    /// are those recovery finds. The writer is kept.
+    async fn reopen(runner: &mut Runner<Counter, FakeWriter>, p: i32) {
+        let journal = {
+            let log = runner.parts[&p].writer.log.lock().unwrap();
+            FakeJournal {
+                records: log.records.clone(),
+                end: log.next_journal_offset,
+            }
+        };
+        let part = runner.parts.get_mut(&p).unwrap();
+        let recovered =
+            crate::recovery::recover::<Counter>(&journal, None, &part.keys, "t", p, &part.store)
+                .await
+                .unwrap();
+        assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
+        part.cells = recovered.cells;
+        part.tracker = Tracker::new(recovered.dirty, recovered.end, recovered.watermark);
+    }
+
+    #[tokio::test]
+    async fn watermark_moves_backwards_after_a_store_that_lagged_the_journal() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disk = Flaky {
+            store: SharedStore::default(),
+            failing: Arc::clone(&failing),
+        };
+        let (mut runner, p) = fake_runner_with_store(writer, Box::new(disk));
+        runner.parts[&p]
+            .store
+            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        // Every 6 records (two commands); a watermark at each advance.
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 6,
+            max_lag: 4,
+        });
+        let a = AgentId::from("a");
+        let c = agents_in(p, 2).pop().unwrap();
+        // c's records 0 to 5 reach every: c is snapshotted.
+        runner
+            .process("t.commands", vec![add_to(&c, p, 0, 1), add_to(&c, p, 1, 1)])
+            .await
+            .unwrap();
+        // a is dirty from offset 7; the watermark goes to 6.
+        runner
+            .process("t.commands", vec![add_one(p, 2)])
+            .await
+            .unwrap();
+        // a's records 11 to 13 reach every: the unit snapshots a and writes
+        // watermark 10, then the store write fails.
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = runner
+            .process("t.commands", vec![add_one(p, 3)])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::State { .. }), "{err:?}");
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.watermarks, [6, 10]);
+            let agents: Vec<&str> = log.snapshots.iter().map(|(a, _)| a.as_str()).collect();
+            assert_eq!(agents, [c.as_str(), "a"]);
+        }
+
+        // Reopened from the store, which lags the journal: a is dirty there,
+        // from its oldest record the store does not know is covered.
+        reopen(&mut runner, p).await;
+        let dirty = Dirty {
+            offset: 7,
+            count: 6,
+        };
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), Some(dirty));
+        assert_eq!(stored(&runner, p).await.dirty, HashMap::from([(a, dirty)]));
+
+        // c's next unit writes the watermark a holds: lower than the last.
+        runner
+            .process("t.commands", vec![add_to(&c, p, 4, 1)])
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap().watermarks, [6, 10, 7]);
+    }
+
+    #[tokio::test]
+    async fn dead_letter_only_unit_writes_no_snapshot() {
+        let (mut runner, p, log) = quarantined_runner(true).await;
+        runner.config.snapshots = every(1);
+        let a = AgentId::from("a");
+        assert!(runner.parts[&p].tracker.dirty(&a).is_some());
+        // Two dead letters in one unit, then one alone.
+        runner
+            .process(
+                "t.commands",
+                vec![marked("a", p, 1, 1), marked("a", p, 2, 1)],
+            )
+            .await
+            .unwrap();
+        let dead = marked("a", p, 3, 1).into_dead(DeadReason::BadHeader);
+        runner.dead_letter("t.commands", dead).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.units[1..], [vec!["dead 1", "dead 2"], vec!["dead 3"]]);
+        assert!(log.snapshots_put.is_empty(), "{:?}", log.snapshots_put);
+    }
+
+    #[tokio::test]
+    async fn oversized_snapshot_is_dropped_before_the_unit_begins_and_the_batch_commits() {
+        // Records over 5 000 - 4 096 = 904 bytes are refused, by the writer
+        // too: a snapshot that reached it would make the unit too large.
+        let mut writer = FakeWriter::new([]);
+        writer.max_payload = Some(904);
+        let log = Arc::clone(&writer.log);
+        let mut config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        config.storage = Arc::new(KafkaStorage::new(KafkaConfig {
+            bootstrap_servers: "127.0.0.1:9".into(),
+            overrides: vec![("message.max.bytes".into(), "5000".into())],
+        }));
+        config.snapshots = every(4);
+        let (mut runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
+        runner.parts[&p]
+            .store
+            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        // Two events of 500 bytes: each record fits, a snapshot of the
+        // 1 000 bytes of state does not.
+        runner
+            .process("t.commands", vec![grow_by(p, 0, 500), grow_by(p, 1, 500)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!((log.begun, log.aborted), (1, 0));
+            assert_eq!(log.committed, [2]);
+            assert!(log.dead.is_empty(), "{:?}", log.dead);
+            assert!(log.snapshots_put.is_empty(), "{:?}", log.snapshots_put);
+        }
+        let a = AgentId::from("a");
+        assert_eq!(runner.parts[&p].cells[&a].state.len(), 1000);
+        assert_eq!(
+            runner.parts[&p].tracker.dirty(&a),
+            Some(Dirty {
+                offset: 0,
+                count: 4
+            })
+        );
+        let lines = lines.all();
+        let warned: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("WARN") && line.contains("snapshot"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].contains("agent=a"), "{}", warned[0]);
+        assert!(warned[0].contains("size="), "{}", warned[0]);
+        assert!(!warned[0].contains("xxxx"), "{}", warned[0]);
     }
 }

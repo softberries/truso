@@ -111,7 +111,7 @@ struct StoredCell<S> {
 ///
 /// Floats round-trip exactly: `serde_json` is built with `float_roundtrip`.
 /// A non-finite float encodes as `null` and then fails to decode.
-fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serde_json::Error> {
+pub(crate) fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&CellRef {
         state: &cell.state,
         next_seq: cell.next_seq,
@@ -122,7 +122,7 @@ fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serde_json::Err
 }
 
 /// Decodes a cell encoded by [`encode_cell`].
-fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_json::Error> {
+pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_json::Error> {
     let cell: StoredCell<A::State> = serde_json::from_slice(bytes)?;
     Ok(AgentCell {
         state: cell.state,
@@ -628,6 +628,21 @@ fn cell_op<A: Agent>(
     Ok(put(cell_key(agent_id.as_str()), value))
 }
 
+/// The snapshot bookkeeping a committed transaction writes to its
+/// partition's store with [`commit_ops`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SnapshotEntries<'a> {
+    /// The dirty entries (`d/`) to write: the tracker's values after the
+    /// commit of the agents that stay dirty.
+    pub dirty: &'a [(&'a AgentId, Dirty)],
+    /// The agents the transaction snapshotted: their dirty entries are
+    /// deleted.
+    pub covered: &'a [&'a AgentId],
+    /// The watermark the transaction wrote, if any: written to
+    /// `m/watermark`.
+    pub watermark: Option<i64>,
+}
+
 /// The writes that record a committed transaction of agent type
 /// `agent_type` in its partition's store: the cell of each agent in `cells`
 /// (as of the commit), the index entries of the transaction's `journal`
@@ -640,14 +655,8 @@ fn cell_op<A: Agent>(
 /// changes no cell and applies no record: only the key ids of its new keys
 /// are written, if any, with the entries below.
 ///
-/// `dirty` holds the dirty entries (`d/`) to write: the tracker's values
-/// after the commit of the agents that stay dirty. The dirty entries of the
-/// agents in `covered`, which the transaction snapshotted, are deleted, and
-/// `watermark`, if the transaction wrote one, is written to `m/watermark`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one slice per kind of entry a committed transaction changes"
-)]
+/// `snapshots` holds the transaction's snapshot bookkeeping
+/// ([`SnapshotEntries`]).
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
     cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
@@ -655,10 +664,13 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     offsets: &[i64],
     new_keys: &[(&AgentId, &str)],
     erased: &[&AgentId],
-    dirty: &[(&AgentId, Dirty)],
-    covered: &[&AgentId],
-    watermark: Option<i64>,
+    snapshots: SnapshotEntries<'_>,
 ) -> Result<Vec<WriteOp>, RuntimeError> {
+    let SnapshotEntries {
+        dirty,
+        covered,
+        watermark,
+    } = snapshots;
     if journal.len() != offsets.len() {
         return Err(RuntimeError::Storage(StorageError::Fatal(format!(
             "commit reported {} journal offsets for {} journal records",
@@ -902,9 +914,10 @@ mod tests {
                     &offsets,
                     &[],
                     &[],
-                    &dirty,
-                    &[],
-                    None,
+                    SnapshotEntries {
+                        dirty: &dirty,
+                        ..SnapshotEntries::default()
+                    },
                 );
                 self.store.write(ops.unwrap()).unwrap();
             }
@@ -1062,7 +1075,8 @@ mod tests {
         let offsets: Vec<i64> = (10..10 + journal.len() as i64).collect();
         let touched = [(&a, &cells[&a]), (&b, &cells[&b])];
         let ops =
-            commit_ops::<Counter>("t", touched, &refs, &offsets, &[], &[], &[], &[], None).unwrap();
+            commit_ops::<Counter>("t", touched, &refs, &offsets, &[], &[], Default::default())
+                .unwrap();
 
         let keys: Vec<&[u8]> = ops.iter().map(|op| op.key()).collect();
         let cell_keys: Vec<&[u8]> = keys
@@ -1097,7 +1111,7 @@ mod tests {
 
     #[test]
     fn commit_without_journal_records_writes_nothing() {
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], &[], &[], None).unwrap();
+        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], Default::default()).unwrap();
         assert!(ops.is_empty());
     }
 
@@ -1114,9 +1128,7 @@ mod tests {
             &[7],
             &[],
             &[],
-            &[],
-            &[],
-            None,
+            Default::default(),
         )
         .unwrap_err();
         assert!(
@@ -1161,9 +1173,7 @@ mod tests {
             &offsets,
             &[(&a, "0123456789abcdef")],
             &[],
-            &[],
-            &[],
-            None,
+            Default::default(),
         )
         .unwrap();
         let cell_at = ops.iter().position(|op| op.key() == b"c/a").unwrap();
@@ -1574,9 +1584,10 @@ mod tests {
             &offsets,
             &[(&a, KEY_ID)],
             &[],
-            &dirty,
-            &[],
-            None,
+            SnapshotEntries {
+                dirty: &dirty,
+                ..SnapshotEntries::default()
+            },
         )
         .unwrap();
         sim.store.write(ops).unwrap();
@@ -1598,9 +1609,10 @@ mod tests {
             &offsets,
             &[],
             &erased_ids,
-            &dirty,
-            &[],
-            None,
+            SnapshotEntries {
+                dirty: &dirty,
+                ..SnapshotEntries::default()
+            },
         )
         .unwrap();
         sim.store.write(ops).unwrap();
@@ -2178,9 +2190,11 @@ mod tests {
             &offsets,
             &[],
             &[],
-            &[(&a, a_dirty)],
-            &[&b],
-            Some(7),
+            SnapshotEntries {
+                dirty: &[(&a, a_dirty)],
+                covered: &[&b],
+                watermark: Some(7),
+            },
         )
         .unwrap();
         assert!(
@@ -2219,7 +2233,20 @@ mod tests {
     #[test]
     fn commit_without_journal_still_writes_covered_and_watermark() {
         let a = AgentId::from("a");
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], &[], &[&a], Some(42)).unwrap();
+        let ops = commit_ops::<Counter>(
+            "t",
+            [],
+            &[],
+            &[],
+            &[],
+            &[],
+            SnapshotEntries {
+                covered: &[&a],
+                watermark: Some(42),
+                ..SnapshotEntries::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             ops,
             [
@@ -2230,7 +2257,19 @@ mod tests {
             ]
         );
         // Without a watermark, only the deletes.
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], &[], &[&a], None).unwrap();
+        let ops = commit_ops::<Counter>(
+            "t",
+            [],
+            &[],
+            &[],
+            &[],
+            &[],
+            SnapshotEntries {
+                covered: &[&a],
+                ..SnapshotEntries::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             ops,
             [WriteOp::Delete {
@@ -2253,7 +2292,19 @@ mod tests {
         assert_eq!(restored.dirty, sim.expected_dirty());
         assert_eq!(restored.watermark, None, "none written yet");
         // A watermark written by a later commit is restored with them.
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], &[], &[], Some(3)).unwrap();
+        let ops = commit_ops::<Counter>(
+            "t",
+            [],
+            &[],
+            &[],
+            &[],
+            &[],
+            SnapshotEntries {
+                watermark: Some(3),
+                ..SnapshotEntries::default()
+            },
+        )
+        .unwrap();
         sim.store.write(ops).unwrap();
         let restored = sim
             .store
