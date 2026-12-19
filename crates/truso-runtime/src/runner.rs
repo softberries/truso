@@ -554,12 +554,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// transaction changes neither, and its retries put the same snapshots.
     ///
     /// With a policy, the forced pass runs first
-    /// ([`Runner::snapshot_stragglers`]): the snapshots of the stragglers it
-    /// returns join the transaction's, except that a straggler the batch
-    /// steps is snapshotted from its cell as it will be after the commit,
-    /// and one whose key the transaction creates (for a dead letter) is
-    /// snapshotted again sealed with it; each agent has one snapshot in the
-    /// transaction.
+    /// ([`Runner::snapshot_stragglers`]). The stragglers it returns are
+    /// snapshotted in the transaction, built only once the transaction is
+    /// about to begin (a batch that is a lone dead letter, or that ends
+    /// [`Outcome::TooLarge`] before it begins, builds and offloads none of
+    /// them; they stay dirty for the next unit): a straggler the batch
+    /// steps from its cell as it will be after the commit, any other from
+    /// its live cell, sealed with the key it holds or the one the
+    /// transaction creates for it (for a dead letter); each agent has one
+    /// snapshot in the transaction. After a blob store failure, in the pass
+    /// or here, the store is not called again for snapshots of the batch.
     ///
     /// If storage refuses the transaction as holding a record over the size
     /// limit while it puts snapshots other than erased markers, or a
@@ -584,8 +588,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         if !self.owns(p, first.offset) {
             return Ok(Outcome::Committed);
         }
+        // After one blob store failure the store is not called again for
+        // snapshots in this batch, forced pass included: each call would be
+        // retried with backoff.
+        let mut failed = None;
         // May commit extra units, or find the partition fenced.
-        let stragglers = self.snapshot_stragglers(p, first.offset).await?;
+        let stragglers = self
+            .snapshot_stragglers(p, first.offset, &mut failed)
+            .await?;
         let Some(part) = self.parts.get_mut(&p) else {
             return Ok(Outcome::Committed);
         };
@@ -775,32 +785,36 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
 
         // Built before the transaction begins, from the cells as they will
-        // be after the commit; its retries reuse them.
-        // A straggler the batch steps is snapshotted from its working cell;
-        // one whose key the batch creates (for a dead letter) is sealed
-        // with it: the agent holds it once the unit commits.
+        // be after the commit; its retries reuse them. The stragglers of
+        // the forced pass are built only here, once the unit is known to
+        // be begun: a lone dead letter or a payload over the blob store's
+        // limit above has built and offloaded none of them.
+        // A straggler the batch steps is snapshotted from its working cell
+        // (`snapshot_set`); the others from their live cells, sealed with
+        // the key the agent holds or the one this unit creates for it (for
+        // a dead letter): it holds that once the unit commits.
         let forced: HashSet<AgentId> = stragglers
             .iter()
-            .map(|(agent_id, _)| agent_id)
             .filter(|agent_id| working.contains_key(*agent_id))
             .cloned()
             .collect();
         let mut snapshots = snapshot_set(cfg, p, part, &new_keys, &working, &items, &forced)?;
-        let mut kept = Vec::with_capacity(stragglers.len());
-        for (agent_id, record) in stragglers {
-            if forced.contains(&agent_id) {
+        for agent_id in &stragglers {
+            if forced.contains(agent_id) {
                 continue;
             }
-            match (new_keys.get(&agent_id), part.cells.get(&agent_id)) {
-                (Some(key), Some(cell)) => {
-                    let record = snapshots::build::<A>(&cfg.name, p, &agent_id, cell, Some(key))?;
-                    snapshots.push((agent_id, record));
-                }
-                _ => kept.push((agent_id, record)),
-            }
+            let Some(cell) = part.cells.get(agent_id) else {
+                continue;
+            };
+            let key = part
+                .keys
+                .get(agent_id.as_str())
+                .or_else(|| new_keys.get(agent_id));
+            let record = snapshots::build::<A>(&cfg.name, p, agent_id, cell, key)?;
+            snapshots.push((agent_id.clone(), record));
         }
-        let mut snapshots = fit_snapshots(cfg, p, snapshots).await;
-        snapshots.extend(kept);
+        let stragglers: HashSet<AgentId> = stragglers.into_iter().collect();
+        let mut snapshots = fit_snapshots(cfg, p, part, snapshots, &stragglers, &mut failed).await;
         let mut covered: HashSet<AgentId> = snapshots
             .iter()
             .map(|(agent_id, _)| agent_id.clone())
@@ -969,28 +983,33 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// The forced pass of partition `p`, before a batch whose first command
     /// is at `first_offset`; nothing without a [`SnapshotPolicy`].
     ///
-    /// Builds the snapshots of the partition's stragglers
-    /// ([`snapshots::Tracker::stragglers`] under
-    /// [`SnapshotPolicy::max_lag`]) from their live cells, oldest first, and
-    /// makes them fit ([`fit`]; after a blob store failure, the store is not
-    /// called again in the pass). A quarantined straggler is not built, its
-    /// cell being hollow: its erase releases it. A straggler not built or
-    /// not fitting stays dirty and is reported ([`report_blocked`]).
+    /// Selects the partition's stragglers ([`snapshots::Tracker::stragglers`]
+    /// under [`SnapshotPolicy::max_lag`]), oldest first. A quarantined
+    /// straggler is not snapshotted, its cell being hollow: its erase
+    /// releases it. The last [`SNAPSHOT_UNIT_MAX`] of the others are
+    /// returned unbuilt, for the batch's unit to snapshot once it is known to
+    /// commit ([`Runner::process_batch`]).
     ///
-    /// All but the last [`SNAPSHOT_UNIT_MAX`] snapshots are committed first,
-    /// in extra units of at most that many, each with the watermark by the
-    /// rule of a batch's unit and the command position `first_offset`, so
-    /// it consumes no command; after each commit the tracker, then the
-    /// partition's store, record it. Returns the rest, for the batch's
-    /// unit. A fenced extra unit marks the partition fenced and returns
-    /// nothing. An extra unit storage refuses as too large leaves its
-    /// agents dirty, reported as [`Blocked::TooLarge`], and ends the pass:
-    /// nothing more is committed or returned for this batch.
+    /// The ones before them are committed first, chunk by chunk, in extra
+    /// units of at most [`SNAPSHOT_UNIT_MAX`]: each chunk's snapshots are
+    /// built from the live cells, made to fit ([`fit`]; after a blob store
+    /// failure, recorded in `failed`, the store is not called again in the
+    /// pass) and committed with the watermark by the rule of a batch's unit
+    /// and the command position `first_offset`, so the unit consumes no
+    /// command; after each commit the tracker, then the partition's store,
+    /// record it. Only one chunk's records are held at a time.
+    ///
+    /// A straggler not snapshotted stays dirty and is reported
+    /// ([`report_blocked`]). A fenced extra unit marks the partition fenced
+    /// and returns nothing. An extra unit storage refuses as too large leaves
+    /// its agents dirty, reported as [`Blocked::TooLarge`], and ends the
+    /// pass: nothing more is committed or returned for this batch.
     async fn snapshot_stragglers(
         &mut self,
         p: i32,
         first_offset: i64,
-    ) -> Result<Vec<(AgentId, SnapshotRecord)>, RuntimeError> {
+        failed: &mut Option<&'static str>,
+    ) -> Result<Vec<AgentId>, RuntimeError> {
         let Some(policy) = self.config.snapshots else {
             return Ok(Vec::new());
         };
@@ -998,31 +1017,35 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             return Ok(Vec::new());
         };
         let cfg = &self.config;
-        let mut built = Vec::new();
         let mut blocked = Vec::new();
-        // After one blob store failure the store is not called again in
-        // this pass: each call would be retried with backoff.
-        let mut failed = None;
+        let mut ids = Vec::new();
         for agent_id in part.tracker.stragglers(policy.max_lag) {
             if part.quarantined.contains(&agent_id) {
                 blocked.push((agent_id, Blocked::KeyMissing));
-                continue;
-            }
-            // A dirty agent has a cell: its records were folded into it.
-            let Some(cell) = part.cells.get(&agent_id) else {
-                continue;
-            };
-            let key = part.keys.get(agent_id.as_str());
-            let record = snapshots::build::<A>(&cfg.name, p, &agent_id, cell, key)?;
-            match fit(cfg, &agent_id, record, &mut failed).await {
-                Fit::Fits(record) => built.push((agent_id, record)),
-                Fit::TooLarge { .. } => blocked.push((agent_id, Blocked::TooLarge)),
-                Fit::BlobFailed(_) => blocked.push((agent_id, Blocked::BlobUnavailable)),
+            } else if part.cells.contains_key(&agent_id) {
+                // A dirty agent has a cell: its records were folded into it.
+                ids.push(agent_id);
             }
         }
-        report_blocked(cfg, p, part, &blocked);
-        let rest = built.split_off(built.len().saturating_sub(SNAPSHOT_UNIT_MAX));
-        for unit in built.chunks(SNAPSHOT_UNIT_MAX) {
+        let rest = ids.split_off(ids.len().saturating_sub(SNAPSHOT_UNIT_MAX));
+        let mut fenced = false;
+        for chunk in ids.chunks(SNAPSHOT_UNIT_MAX) {
+            let mut unit = Vec::with_capacity(chunk.len());
+            for agent_id in chunk {
+                let cell = &part.cells[agent_id];
+                let key = part.keys.get(agent_id.as_str());
+                let record = snapshots::build::<A>(&cfg.name, p, agent_id, cell, key)?;
+                match fit(cfg, agent_id, record, failed).await {
+                    Fit::Fits(record) => unit.push((agent_id.clone(), record)),
+                    Fit::TooLarge { .. } => blocked.push((agent_id.clone(), Blocked::TooLarge)),
+                    Fit::BlobFailed(_) => {
+                        blocked.push((agent_id.clone(), Blocked::BlobUnavailable));
+                    }
+                }
+            }
+            if unit.is_empty() {
+                continue;
+            }
             let covered: HashSet<AgentId> =
                 unit.iter().map(|(agent_id, _)| agent_id.clone()).collect();
             let candidate = part.tracker.candidate(&covered);
@@ -1030,21 +1053,21 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 .tracker
                 .writes(candidate, policy.max_lag)
                 .then_some(candidate);
-            match commit(cfg, &part.writer, p, &[], unit, watermark, first_offset).await {
+            match commit(cfg, &part.writer, p, &[], &unit, watermark, first_offset).await {
                 Ok(_) => {}
                 Err(StorageError::Fenced) => {
-                    self.mark_fenced(p).await;
-                    return Ok(Vec::new());
+                    fenced = true;
+                    break;
                 }
                 Err(StorageError::RecordTooLarge) => {
                     // Storage refused a snapshot `fit` let through (see
                     // `process_batch`): this unit's agents stay dirty, and
                     // the rest of the pass waits for the next batch.
-                    let refused: Vec<(AgentId, Blocked)> = unit
-                        .iter()
-                        .map(|(agent_id, _)| (agent_id.clone(), Blocked::TooLarge))
-                        .collect();
-                    report_blocked(cfg, p, part, &refused);
+                    blocked.extend(
+                        unit.into_iter()
+                            .map(|(agent_id, _)| (agent_id, Blocked::TooLarge)),
+                    );
+                    report_blocked(cfg, p, part, &blocked);
                     return Ok(Vec::new());
                 }
                 Err(e) => return Err(e.into()),
@@ -1065,6 +1088,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 },
             )?;
             part.store.run(move |store| store.write(ops)).await?;
+        }
+        report_blocked(cfg, p, part, &blocked);
+        if fenced {
+            self.mark_fenced(p).await;
+            return Ok(Vec::new());
         }
         Ok(rest)
     }
@@ -1882,15 +1910,9 @@ async fn fit(
             Ok(()) => {}
             // Over the blob store's own limit: the payload stays, and the
             // size check below decides.
-            Err(RuntimeError::Blob {
-                source: BlobError::TooLarge { .. },
-                ..
-            }) => {}
-            Err(e) => {
-                let kind = match &e {
-                    RuntimeError::Blob { source, .. } => blob_failure(source),
-                    _ => "other",
-                };
+            Err(BlobError::TooLarge { .. }) => {}
+            Err(error) => {
+                let kind = blob_failure(&error);
                 *failed = Some(kind);
                 return Fit::BlobFailed(kind);
             }
@@ -1919,22 +1941,33 @@ fn blob_failure(error: &BlobError) -> &'static str {
     }
 }
 
-/// `snapshots`, of agents of partition `partition`, as they are written
-/// ([`fit`]); after a blob store failure, the store is not called again
-/// for them. A snapshot that does not fit is left out, with a warning
-/// that names the agent and the size or the blob store's failure kind:
-/// its agent stays dirty, and neither the transaction nor the batch fails
-/// for it.
-async fn fit_snapshots(
+/// `snapshots`, of agents of partition `partition` whose state as of the
+/// last commit is `part`, as they are written ([`fit`]); `failed` as there,
+/// shared with the forced pass that ran before. A snapshot that does not
+/// fit is left out and its agent stays dirty; neither the transaction nor
+/// the batch fails for it. A straggler of the forced pass (in
+/// `stragglers`) is then reported as the pass reports one
+/// ([`report_blocked`]); for any other agent a warning names it and the
+/// size or the blob store's failure kind.
+async fn fit_snapshots<A: Agent, W>(
     cfg: &RunnerConfig,
     partition: i32,
+    part: &mut PartitionState<A, W>,
     snapshots: Vec<(AgentId, SnapshotRecord)>,
+    stragglers: &HashSet<AgentId>,
+    failed: &mut Option<&'static str>,
 ) -> Vec<(AgentId, SnapshotRecord)> {
     let mut fitted = Vec::with_capacity(snapshots.len());
-    let mut failed = None;
+    let mut blocked = Vec::new();
     for (agent_id, record) in snapshots {
-        match fit(cfg, &agent_id, record, &mut failed).await {
+        match fit(cfg, &agent_id, record, failed).await {
             Fit::Fits(record) => fitted.push((agent_id, record)),
+            Fit::TooLarge { .. } if stragglers.contains(&agent_id) => {
+                blocked.push((agent_id, Blocked::TooLarge));
+            }
+            Fit::BlobFailed(_) if stragglers.contains(&agent_id) => {
+                blocked.push((agent_id, Blocked::BlobUnavailable));
+            }
             Fit::TooLarge { size, limit } => tracing::warn!(
                 node_id = cfg.node_id,
                 agent_type = cfg.name,
@@ -1953,6 +1986,9 @@ async fn fit_snapshots(
                 "snapshot could not be stored in the blob store; it is not written and the agent stays dirty"
             ),
         }
+    }
+    if !blocked.is_empty() {
+        report_blocked(cfg, partition, part, &blocked);
     }
     fitted
 }
@@ -6992,6 +7028,227 @@ mod tests {
         assert_eq!(part.tracker.candidate(&HashSet::new()), 0);
         let counts = blocked_counts(snapshotter.snapshot());
         assert_eq!(counts, HashMap::from([("too_large".to_owned(), 44)]));
+    }
+
+    /// An in-memory blob store that refuses payloads over `limit` bytes as
+    /// too large and counts the puts it stores and refuses.
+    struct CountingStore {
+        inner: truso_blob::ObjectBlobStore,
+        limit: usize,
+        stored: std::sync::atomic::AtomicUsize,
+        refused: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new(limit: usize) -> Self {
+            CountingStore {
+                inner: truso_blob::ObjectBlobStore::memory(),
+                limit,
+                stored: Default::default(),
+                refused: Default::default(),
+            }
+        }
+
+        /// The puts stored and refused so far.
+        fn puts(&self) -> (usize, usize) {
+            let load =
+                |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+            (load(&self.stored), load(&self.refused))
+        }
+    }
+
+    impl BlobStore for CountingStore {
+        fn put<'a>(
+            &'a self,
+            bytes: &'a [u8],
+            media_type: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<truso_blob::BlobRef, BlobError>> + Send + 'a>,
+        > {
+            use std::sync::atomic::Ordering::SeqCst;
+            if bytes.len() > self.limit {
+                self.refused.fetch_add(1, SeqCst);
+                let size = bytes.len();
+                return Box::pin(async move { Err(BlobError::TooLarge { size }) });
+            }
+            self.stored.fetch_add(1, SeqCst);
+            self.inner.put(bytes, media_type)
+        }
+
+        fn get<'a>(
+            &'a self,
+            blob: &'a truso_blob::BlobRef,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, BlobError>> + Send + 'a>>
+        {
+            self.inner.get(blob)
+        }
+    }
+
+    /// A runner of `A` whose blob store is `blobs`, every payload offloaded.
+    async fn offloading_runner<A: Agent>(
+        writer: FakeWriter,
+        blobs: Arc<CountingStore>,
+    ) -> (Runner<A, FakeWriter>, i32) {
+        let mut config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        config.blobs = Some(blobs);
+        config.blob_options = BlobOptions { threshold: 0 };
+        let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
+        runner.parts[&p]
+            .store
+            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        (runner, p)
+    }
+
+    #[tokio::test]
+    async fn lone_dead_letter_builds_no_straggler_snapshot_and_the_next_unit_takes_them() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let blobs = Arc::new(CountingStore::new(usize::MAX));
+        let (mut runner, p) = offloading_runner::<Counter>(writer, blobs.clone()).await;
+        let stragglers = seed_stragglers(&mut runner, p, 300);
+        // A command of an agent of another partition: the batch is one
+        // dead letter.
+        let other = (0..)
+            .map(|i| format!("o{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        runner
+            .process("t.commands", vec![add_to(&other, p, 7, 1)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            // The extra unit, then the dead letter's.
+            assert_eq!(log.committed, [7, 8]);
+            assert_eq!(log.dead, [(7, DeadReason::Misplaced, false)]);
+            assert_eq!(log.snapshots.len(), 44);
+            assert!(
+                snapshot_calls(&log.units[1]).is_empty(),
+                "{:?}",
+                log.units[1]
+            );
+        }
+        // Only the snapshots committed were offloaded: no orphan blob.
+        assert_eq!(blobs.puts(), (44, 0));
+        let part = &runner.parts[&p];
+        assert!(
+            stragglers[..44]
+                .iter()
+                .all(|s| part.tracker.dirty(s).is_none())
+        );
+        assert!(
+            stragglers[44..]
+                .iter()
+                .all(|s| part.tracker.dirty(s).is_some())
+        );
+        // No journal record: the head, so the bound, did not move.
+        assert_eq!(part.tracker.head(), 300);
+
+        // The next unit that commits snapshots the rest.
+        runner
+            .process("t.commands", vec![add_one(p, 8)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [7, 8, 9]);
+            let last = log.units.last().unwrap();
+            assert_eq!(
+                snapshotted(last),
+                stragglers[44..]
+                    .iter()
+                    .map(AgentId::as_str)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(log.watermarks.last(), Some(&300));
+        }
+        // 256 snapshots and the batch's own journal records.
+        let (stored, refused) = blobs.puts();
+        assert!(stored >= 300 && refused == 0, "{stored} {refused}");
+        let part = &runner.parts[&p];
+        assert!(stragglers.iter().all(|s| part.tracker.dirty(s).is_none()));
+    }
+
+    #[tokio::test]
+    async fn early_too_large_builds_no_straggler_snapshot_and_the_next_unit_takes_them() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        // Payloads over 1 000 bytes are over the blob store's limit.
+        let blobs = Arc::new(CountingStore::new(1000));
+        let (mut runner, p) = offloading_runner::<Big>(writer, blobs.clone()).await;
+        runner.config.snapshots = None;
+        let agents = agents_in(p, 301);
+        let stragglers: Vec<AgentId> = agents[1..]
+            .iter()
+            .map(|a| AgentId::from(a.as_str()))
+            .collect();
+        for (offset, agent) in (0..).zip(&agents[1..]) {
+            runner
+                .process("t.commands", vec![grow_of(agent, p, offset, 10)])
+                .await
+                .unwrap();
+        }
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 100,
+            max_lag: 0,
+        });
+        assert_eq!(runner.parts[&p].tracker.stragglers(0).len(), 300);
+        let before = blobs.puts();
+        let committed = log.lock().unwrap().committed.len();
+        // a's command journals 5 000 bytes: over the blob store's limit, so
+        // the batch ends `TooLarge` before its unit begins, and the command
+        // is dead-lettered alone.
+        runner
+            .process("t.commands", vec![grow_by(p, 300, 5000)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            // The extra unit, then the dead letter's.
+            assert_eq!(log.committed[committed..], [300, 301]);
+            assert_eq!(log.dead, [(300, DeadReason::TooLarge, false)]);
+            assert!(snapshot_calls(log.units.last().unwrap()).is_empty());
+        }
+        let after = blobs.puts();
+        // The extra unit's 44 snapshots, a's first record (its input) and
+        // its refused second one (the event).
+        assert_eq!((after.0 - before.0, after.1 - before.1), (45, 1));
+        let part = &runner.parts[&p];
+        assert!(
+            stragglers[..44]
+                .iter()
+                .all(|s| part.tracker.dirty(s).is_none())
+        );
+        assert!(
+            stragglers[44..]
+                .iter()
+                .all(|s| part.tracker.dirty(s).is_some())
+        );
+
+        runner
+            .process("t.commands", vec![grow_by(p, 301, 10)])
+            .await
+            .unwrap();
+        {
+            let log = log.lock().unwrap();
+            let last = log.units.last().unwrap();
+            assert_eq!(
+                snapshotted(last),
+                stragglers[44..]
+                    .iter()
+                    .map(AgentId::as_str)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let part = &runner.parts[&p];
+        assert!(stragglers.iter().all(|s| part.tracker.dirty(s).is_none()));
+        assert_eq!(blobs.puts().1, 1);
     }
 
     #[tokio::test]

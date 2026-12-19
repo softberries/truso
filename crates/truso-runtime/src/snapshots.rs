@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use truso_blob::{BlobRef, BlobStore};
+use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::codec::json_decode_fault;
 use truso_core::{Agent, AgentCell, AgentId};
 use truso_crypt::{Aad, AgentKey};
@@ -247,16 +247,15 @@ pub(crate) fn build<A: Agent>(
 /// `application/octet-stream` if it is sealed, `application/json`
 /// otherwise), empties it and sets the record's `blob`. A record that
 /// already names a blob is left as it is. A call that fails with
-/// [`truso_blob::BlobError::Unavailable`] is tried
-/// [`blobs::MAX_BLOB_ATTEMPTS`] times in all; on failure, reported as
-/// [`RuntimeError::Blob`] with the record's `next_seq`, `record` is
+/// [`BlobError::Unavailable`] is tried [`blobs::MAX_BLOB_ATTEMPTS`] times in
+/// all; on failure, the store's error is returned and `record` is
 /// unchanged.
 pub(crate) async fn offload(
     store: &dyn BlobStore,
     opts: &BlobOptions,
     agent_id: &AgentId,
     record: &mut SnapshotRecord,
-) -> Result<(), RuntimeError> {
+) -> Result<(), BlobError> {
     if record.blob.is_some() || record.payload.len() <= opts.threshold {
         return Ok(());
     }
@@ -266,13 +265,7 @@ pub(crate) async fn offload(
         "application/json"
     };
     let stalled = format!("snapshot of agent {agent_id}");
-    let blob = blobs::with_retries(&stalled, || store.put(&record.payload, media_type))
-        .await
-        .map_err(|source| RuntimeError::Blob {
-            agent_id: agent_id.to_string(),
-            seq: record.next_seq,
-            source,
-        })?;
+    let blob = blobs::with_retries(&stalled, || store.put(&record.payload, media_type)).await?;
     record.payload = Vec::new();
     record.blob = Some(SnapshotBlob {
         hash: blob.hash.to_vec(),
