@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Envelope, PendingCall, apply_journal, skip_journal,
+    Agent, AgentCell, AgentId, CallId, Envelope, NotMigrated, PendingCall, apply_journal,
+    migrated_state, skip_journal,
 };
 use truso_state::{StateError, StateStore, WriteOp};
 use truso_storage::StorageError;
@@ -131,6 +132,34 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         unknown_calls: cell.unknown_calls,
         erased: cell.erased,
     })
+}
+
+/// Decodes a cell encoded by [`encode_cell`] under schema version
+/// `written`, a snapshot's.
+///
+/// At the node's version ([`Agent::SCHEMA_VERSION`]) it decodes as
+/// [`decode_cell`] does. Below it, the cell is decoded with its state as a
+/// [`serde_json::Value`], which [`migrated_state`] migrates; `next_seq`, the
+/// pending and unknown calls and `erased` are kept as decoded. The inner
+/// `Err` says why the state was not migrated. Never called with `written`
+/// above the node's version: recovery refuses such a snapshot first.
+pub(crate) fn decode_cell_at<A: Agent>(
+    bytes: &[u8],
+    written: u32,
+) -> Result<Result<AgentCell<A>, NotMigrated>, serde_json::Error> {
+    if written >= A::SCHEMA_VERSION {
+        return decode_cell::<A>(bytes).map(Ok);
+    }
+    let cell: StoredCell<serde_json::Value> = serde_json::from_slice(bytes)?;
+    Ok(
+        migrated_state::<A>(written, cell.state).map(|state| AgentCell {
+            state,
+            next_seq: cell.next_seq,
+            pending_calls: cell.pending_calls,
+            unknown_calls: cell.unknown_calls,
+            erased: cell.erased,
+        }),
+    )
 }
 
 /// The key of an agent's cell.
@@ -2727,5 +2756,84 @@ mod tests {
             .restore::<Counter>(0, sim.next_offset, &present)
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+    }
+
+    // ---- Cells of an older schema version ----------------------------------
+
+    #[test]
+    fn decode_cell_at_migrates_only_the_state() {
+        use crate::test_support::{V1, V1State, V2, V2State};
+        let llm = CallId::from("a:3");
+        let unknown = CallId::from("a:5");
+        let cell = AgentCell::<V1> {
+            state: V1State { value: 5 },
+            next_seq: 9,
+            pending_calls: BTreeMap::from([(
+                llm.clone(),
+                PendingCall::Llm(truso_core::LlmRequest::prompt("m", "p", 8)),
+            )]),
+            unknown_calls: BTreeSet::from([unknown.clone()]),
+            erased: false,
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        let migrated = decode_cell_at::<V2>(&bytes, 1)
+            .unwrap()
+            .unwrap_or_else(|why| panic!("not migrated: {}", why.as_str()));
+        assert_eq!(migrated.state, V2State { total: 5 });
+        assert_eq!(migrated.next_seq, 9);
+        assert_eq!(migrated.pending_calls, cell.pending_calls);
+        assert_eq!(migrated.unknown_calls, BTreeSet::from([unknown]));
+        assert!(!migrated.erased);
+        // Without a migration, the cell is not migrated.
+        let refused = decode_cell_at::<crate::test_support::V2NoMigration>(&bytes, 1).unwrap();
+        assert!(matches!(refused, Err(truso_core::NotMigrated::NoMigration)));
+    }
+
+    /// An agent whose state holds a `u128`, which `serde_json::Value`
+    /// cannot hold.
+    struct Wide;
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct WideState {
+        n: u128,
+    }
+
+    impl Agent for Wide {
+        const TYPE: &'static str = "wide";
+        const SCHEMA_VERSION: u32 = 2;
+        type State = WideState;
+        type Command = ();
+        type Event = ();
+
+        fn handle(
+            _state: &WideState,
+            _input: truso_core::Input<()>,
+            _ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<()> {
+            truso_core::Decision::Reject("not used".into())
+        }
+
+        fn apply(_state: &mut WideState, _event: &()) {}
+    }
+
+    #[test]
+    fn decode_cell_at_the_current_version_takes_no_value_route() {
+        let cell = AgentCell::<Wide> {
+            state: WideState { n: u128::MAX },
+            next_seq: 4,
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| serde_json::from_value::<StoredCell<WideState>>(v).ok())
+                .is_none(),
+            "the state survives a Value round trip: the test proves nothing"
+        );
+        let decoded = decode_cell_at::<Wide>(&bytes, Wide::SCHEMA_VERSION)
+            .unwrap()
+            .unwrap_or_else(|why| panic!("not decoded: {}", why.as_str()));
+        assert_eq!(decoded, cell);
     }
 }

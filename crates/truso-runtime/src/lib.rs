@@ -52,6 +52,8 @@ mod runner;
 mod signal;
 mod snapshots;
 mod store;
+#[cfg(test)]
+mod test_support;
 mod tools;
 
 pub use batch::BatchOptions;
