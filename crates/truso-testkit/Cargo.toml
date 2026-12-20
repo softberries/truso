@@ -10,6 +10,8 @@ publish = false
 workspace = true
 
 [dependencies]
+# Golden fixture files: journal records and snapshot payloads as base64.
+base64 = "0.22.1"
 # The test tool server: HTTP/1 on tokio, query strings parsed; no JSON,
 # form, tracing or tower-log features.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
@@ -29,6 +31,7 @@ serde_json = "1.0.157"
 # with aws-lc-rs, and with both providers in one build rustls has no default
 # provider for bollard's Docker-over-TLS client.
 testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka", "postgres"] }
+thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 # Ends the test MCP server's sessions on restart.
 tokio-util = "0.7.20"
@@ -42,6 +45,8 @@ truso-runtime = { version = "0.0.0", path = "../truso-runtime", default-features
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
+# Fixture directories of the golden tests.
+tempfile = "3.27.0"
 # A plain SDK client for the MCP test server's own tests.
 rmcp = { version = "3.15.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "rt", "rt-multi-thread"] }

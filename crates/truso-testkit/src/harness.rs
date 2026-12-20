@@ -1,12 +1,15 @@
 //! The in-memory agent harness.
 
 use serde::de::DeserializeOwned;
+use std::path::Path;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, Envelope, Incoming, IncomingKind,
     JsonCodec, LlmOutput, LlmRequest, Message, PendingCall, Role, StepOutput, StopReason,
     TEXT_CODEC, Timestamp, ToolRequest, Usage, apply_journal, step,
 };
+
+use crate::golden::{self, GoldenError, GoldenFixture, JOURNAL};
 
 /// Timestamp of the first input: 2023-11-14T22:13:20Z.
 const START_MS: i64 = 1_700_000_000_000;
@@ -292,6 +295,56 @@ impl<A: Agent> AgentHarness<A> {
             replayed.unknown_calls, self.cell.unknown_calls,
             "replayed unknown calls differ"
         );
+    }
+
+    /// Saves the journal and the cell as a golden fixture in `dir`, created
+    /// if needed: `journal.b64`, `snapshots.b64` (one snapshot, of the
+    /// current cell, as the runtime would write it unsealed and inline) and
+    /// `state.json` (see [`GoldenFixture`]). Run it once with the version
+    /// to keep, then check the files in.
+    ///
+    /// Refuses with [`GoldenError::Exists`], writing nothing, if `dir`
+    /// holds a `journal.b64`: a fixture is never overwritten.
+    pub fn save_fixture(&self, dir: impl AsRef<Path>) -> Result<(), GoldenError> {
+        let files = golden::render(&self.agent_id, &self.journal, &self.cell)?;
+        golden::save(dir.as_ref(), files)
+    }
+
+    /// A harness that continues from the golden fixture in `dir`: its
+    /// journal is the fixture's, folded with the current code of `A`, so
+    /// calls pending at the end of the journal are pending here. Its agent
+    /// is the fixture's (that of the first journal record, else of the
+    /// first snapshot); later inputs take command offsets after the last
+    /// record's and its timestamp. No outputs are known. The fixture's
+    /// snapshots and expected state are not used.
+    ///
+    /// Fails as [`GoldenFixture::load`] does, with [`GoldenError::Replay`]
+    /// if a record does not fold (for example it is newer than `A`), and
+    /// with [`GoldenError::Malformed`] if the fixture names no agent.
+    pub fn from_fixture(dir: impl AsRef<Path>) -> Result<Self, GoldenError> {
+        let fixture = GoldenFixture::load(dir)?;
+        let cell = fixture.replay::<A>()?;
+        let agent_id = fixture.agent().ok_or(GoldenError::Malformed {
+            file: JOURNAL,
+            line: 0,
+            what: "the fixture names no agent",
+        })?;
+        let journal = fixture.journal().to_vec();
+        let (now, next_offset) =
+            journal
+                .last()
+                .map_or((Timestamp::from_millis(START_MS), 0), |last| {
+                    let offset = last.cause.as_ref().map_or(-1, |cause| cause.offset);
+                    (Timestamp::from_millis(last.timestamp_ms), offset + 1)
+                });
+        Ok(AgentHarness {
+            agent_id,
+            cell,
+            journal,
+            outputs: Vec::new(),
+            now,
+            next_offset,
+        })
     }
 
     /// Delivers a tool outcome with an empty payload.

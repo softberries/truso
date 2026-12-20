@@ -306,7 +306,7 @@ pub(crate) fn key_missing(keys: &AgentKeys, agent_id: &str, record: &SnapshotRec
 /// Opens `record`, the snapshot of agent `agent_id` of partition
 /// `partition` of agent type `agent_type`. Fetches the blob if any, opens
 /// the seal, decodes the cell at the record's schema version
-/// ([`decode_cell_at`]). Does not check versions: the caller refuses a
+/// ([`decode`]). Does not check versions: the caller refuses a
 /// record newer than the node first.
 ///
 /// An erased marker gives the cell a full replay gives for an erased agent
@@ -336,11 +336,7 @@ pub(crate) async fn open<A: Agent>(
 ) -> Result<Opened<A>, RuntimeError> {
     let next_seq = record.next_seq;
     if record.erased {
-        return Ok(Opened::Erased(AgentCell {
-            next_seq,
-            erased: true,
-            ..AgentCell::default()
-        }));
+        return Ok(Opened::Erased(erased_cell(next_seq)));
     }
     if key_missing(keys, agent_id.as_str(), &record) {
         let key_id = record.key_id.unwrap_or_default();
@@ -404,8 +400,55 @@ pub(crate) async fn open<A: Agent>(
         };
         payload = truso_crypt::open(key, &aad, &seal.nonce, &payload).map_err(|_| decrypt())?;
     }
+    let decoded = decode::<A>(
+        agent_type,
+        partition,
+        agent_id,
+        next_seq,
+        record.schema_version,
+        &payload,
+    )?;
+    Ok(match decoded {
+        Ok(cell) => Opened::Cell(cell),
+        Err(why) => Opened::Unmigrated(why),
+    })
+}
+
+/// The cell a full replay gives for an erased agent at `next_seq`: what an
+/// erased marker at that seq opens as.
+pub(crate) fn erased_cell<A: Agent>(next_seq: u64) -> AgentCell<A> {
+    AgentCell {
+        next_seq,
+        erased: true,
+        ..AgentCell::default()
+    }
+}
+
+/// Decodes `payload`, the plain (fetched and unsealed) payload of a
+/// snapshot record of `agent_id` at `next_seq` and schema version
+/// `written`, in partition `partition` of agent type `agent_type`: the
+/// last step of [`open`]. The cell is decoded at `written`
+/// ([`decode_cell_at`]), its state migrated if `written` is older than the
+/// node's version; the inner `Err` says why it was not migrated.
+///
+/// A payload that does not decode, or whose `next_seq` differs from
+/// `next_seq`, is [`RuntimeError::Snapshot`]; the error holds no payload.
+pub(crate) fn decode<A: Agent>(
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    next_seq: u64,
+    written: u32,
+    payload: &[u8],
+) -> Result<Result<AgentCell<A>, NotMigrated>, RuntimeError> {
+    let failed = |reason: String| RuntimeError::Snapshot {
+        agent_type: agent_type.to_owned(),
+        partition,
+        agent: agent_id.to_string(),
+        reason,
+    };
     // serde's own text would quote the cell's plaintext.
-    let decoded = decode_cell_at::<A>(&payload, record.schema_version).map_err(|e| {
+    let decoded = decode_cell_at::<A>(payload, written).map_err(|e| {
         failed(format!(
             "the payload does not decode: {}",
             json_decode_fault(&e, payload.len())
@@ -413,7 +456,7 @@ pub(crate) async fn open<A: Agent>(
     })?;
     let cell = match decoded {
         Ok(cell) => cell,
-        Err(why) => return Ok(Opened::Unmigrated(why)),
+        Err(why) => return Ok(Err(why)),
     };
     if cell.next_seq != next_seq {
         return Err(failed(format!(
@@ -421,7 +464,7 @@ pub(crate) async fn open<A: Agent>(
             cell.next_seq
         )));
     }
-    Ok(Opened::Cell(cell))
+    Ok(Ok(cell))
 }
 
 /// The cell [`open`] gives for `record`, a snapshot of `agent_id` in

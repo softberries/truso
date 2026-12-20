@@ -45,6 +45,7 @@ mod clock;
 mod crypt;
 mod dispatch;
 pub mod failpoint;
+pub mod golden;
 mod node;
 mod partition;
 mod recovery;
