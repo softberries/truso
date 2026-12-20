@@ -75,6 +75,7 @@ mod tests {
     use super::*;
     use crate::agent::{Decision, Input};
     use crate::ctx::Ctx;
+    use crate::test_support::{BOOM, with_boom_silenced};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
@@ -107,7 +108,7 @@ mod tests {
     v2_agent!(V2, |_, v| Ok(Some(json!({"total": v["value"]}))));
     v2_agent!(V2NoMigration, |_, _| Ok(None));
     v2_agent!(V2BadMigration, |_, _| Ok(Some(json!({"wrong": 1}))));
-    v2_agent!(V2PanicMigration, |_, _| panic!("migration panic"));
+    v2_agent!(V2PanicMigration, |_, _| panic!("{BOOM}"));
     v2_agent!(V2FailedMigration, |_, _| Err(SchemaError::new("too old")));
 
     #[test]
@@ -126,10 +127,8 @@ mod tests {
 
     #[test]
     fn migrated_state_panic_is_caught() {
-        let previous = panic::take_hook();
-        panic::set_hook(Box::new(|_| {}));
-        let result = migrated_state::<V2PanicMigration>(1, json!({"value": 5}));
-        panic::set_hook(previous);
+        let result =
+            with_boom_silenced(|| migrated_state::<V2PanicMigration>(1, json!({"value": 5})));
         assert_eq!(result.unwrap_err(), NotMigrated::Panicked);
     }
 

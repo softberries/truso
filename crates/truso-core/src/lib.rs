@@ -7,6 +7,8 @@ pub mod envelope;
 pub mod ids;
 pub mod schema;
 pub mod step;
+#[cfg(test)]
+mod test_support;
 
 pub use agent::{
     Agent, Block, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest, LlmResult,

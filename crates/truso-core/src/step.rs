@@ -1059,9 +1059,8 @@ fn record_call_id(env: &Envelope) -> Result<CallId, ReplayError> {
 mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
-    use std::sync::Arc;
 
-    const BOOM: &str = "tally boom";
+    use crate::test_support::{BOOM, with_boom_silenced};
 
     struct Tally;
 
@@ -1409,30 +1408,6 @@ mod tests {
         incoming.codec = "cbor".into();
         let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
         assert_eq!(kinds(&out), [Kind::InputRejected]);
-    }
-
-    /// Runs `f` with a panic hook that silences the `BOOM` panic and passes every
-    /// other panic to the previous hook, which is restored afterwards. Calls
-    /// are serialized: the hook is global to the test process.
-    fn with_boom_silenced<R>(f: impl FnOnce() -> R) -> R {
-        static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _serial = HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = Arc::new(panic::take_hook());
-        let delegate = previous.clone();
-        panic::set_hook(Box::new(move |info| {
-            if info.payload().downcast_ref::<String>().map(String::as_str) != Some(BOOM) {
-                delegate(info);
-            }
-        }));
-        let result = f();
-        let _ = panic::take_hook();
-        match Arc::try_unwrap(previous) {
-            Ok(hook) => panic::set_hook(hook),
-            Err(_) => unreachable!("silencing hook was dropped above"),
-        }
-        result
     }
 
     #[test]
@@ -2720,6 +2695,7 @@ mod schema_tests {
     use super::*;
     use crate::agent::{Decision, Input};
     use crate::schema::SchemaError;
+    use crate::test_support::{BOOM, with_boom_silenced};
     use serde_json::{Value, json};
     use std::sync::Mutex;
 
@@ -2749,7 +2725,7 @@ mod schema_tests {
         match kind {
             0 => None,
             1 => Some(legacy_source),
-            2 => Some(|_, _| panic!("upcast boom")),
+            2 => Some(|_, _| panic!("{BOOM}")),
             3 => Some(|_, _| Err(SchemaError::new("no source"))),
             _ => Some(|_, _| Ok(Value::String("SECRET-MARKER".into()))),
         }
@@ -2808,18 +2784,6 @@ mod schema_tests {
 
     const V1_EVENT: &[u8] = br#"{"Added":{"amount":5}}"#;
     const V2_EVENT: &[u8] = br#"{"Added":{"amount":5,"source":"legacy"}}"#;
-
-    fn silenced<R>(f: impl FnOnce() -> R) -> R {
-        static HOOK: Mutex<()> = Mutex::new(());
-        let _serial = HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = panic::take_hook();
-        panic::set_hook(Box::new(|_| {}));
-        let result = f();
-        panic::set_hook(previous);
-        result
-    }
 
     #[test]
     fn old_event_with_an_upcaster_folds_like_the_new_event() {
@@ -2881,7 +2845,8 @@ mod schema_tests {
     fn panicking_upcaster_is_an_upcast_error() {
         let mut cell = AgentCell::<V2PanicUpcast>::default();
         let before = cell.clone();
-        let err = silenced(|| apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)));
+        let err =
+            with_boom_silenced(|| apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)));
         assert!(
             matches!(
                 err,
