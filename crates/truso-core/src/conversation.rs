@@ -5,7 +5,7 @@
 //! Turns and summary text never appear in `Debug` output: the types that
 //! hold them print seqs, ids, versions, counts and byte lengths only.
 
-use crate::agent::{ConverseRequest, Message};
+use crate::agent::{Block, ConverseRequest, Message, Role};
 use crate::ids::CallId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -123,6 +123,30 @@ pub struct ViewUpdate {
     pub call_id: CallId,
 }
 
+/// How many of the oldest `turns` a compaction drops, keeping at least the
+/// newest `keep_recent` (at least 1): the first kept turn must start
+/// cleanly ([`starts_cleanly`]), so the cut moves earlier until it does.
+/// `None` if nothing would be dropped.
+pub(crate) fn choose_cut(turns: &[Turn], keep_recent: usize) -> Option<usize> {
+    let keep = keep_recent.max(1).min(turns.len());
+    // Index of the first kept turn.
+    let mut k = turns.len() - keep;
+    while k > 0 && !starts_cleanly(&turns[k].message) {
+        k -= 1;
+    }
+    (k > 0).then_some(k)
+}
+
+/// Whether a conversation may start with `message`: a user turn holding no
+/// tool result, so no kept tool result loses its tool call.
+pub(crate) fn starts_cleanly(message: &Message) -> bool {
+    message.role == Role::User
+        && !message
+            .content
+            .iter()
+            .any(|block| matches!(block, Block::ToolResult { .. }))
+}
+
 /// The shape of a message, for `Debug`: its role, block count and text
 /// length, never its content.
 struct Shape<'a>(&'a Message);
@@ -198,6 +222,146 @@ impl fmt::Debug for ViewUpdate {
 mod tests {
     use super::*;
     use crate::test_support::{compaction, view_update};
+    use proptest::prelude::*;
+
+    fn turn(seq: u64, role: Role, content: Vec<Block>) -> Turn {
+        Turn {
+            seq,
+            message: Message { role, content },
+        }
+    }
+
+    fn text(text: &str) -> Block {
+        Block::Text { text: text.into() }
+    }
+
+    fn tool_use(id: &str) -> Block {
+        Block::ToolUse {
+            id: id.into(),
+            name: "lookup".into(),
+            input: serde_json::json!({}),
+        }
+    }
+
+    fn tool_result(id: &str) -> Block {
+        Block::ToolResult {
+            tool_use_id: id.into(),
+            content: "ok".into(),
+            is_error: false,
+        }
+    }
+
+    /// Turns of the given roles and blocks, with seqs 1, 2, ...
+    fn turns(spec: Vec<(Role, Vec<Block>)>) -> Vec<Turn> {
+        (1..)
+            .zip(spec)
+            .map(|(seq, (role, content))| turn(seq, role, content))
+            .collect()
+    }
+
+    #[test]
+    fn cut_keeps_recent_and_starts_at_a_plain_user_turn() {
+        let conv = turns(vec![
+            (Role::User, vec![text("u1")]),
+            (Role::Assistant, vec![text("a1"), tool_use("t1")]),
+            (Role::User, vec![tool_result("t1")]),
+            (Role::Assistant, vec![text("a2")]),
+            (Role::User, vec![text("u3")]),
+            (Role::Assistant, vec![text("a3")]),
+        ]);
+        assert_eq!(choose_cut(&conv, 2), Some(4));
+        assert_eq!(conv[4].message.text(), "u3");
+        // keep 3: the first kept turn is a2, then u2 (a tool result), then
+        // a1, then u1 at index 0: nothing is dropped.
+        assert_eq!(choose_cut(&conv, 3), None);
+        // keep 0 keeps 1: a3 moves to u3.
+        assert_eq!(choose_cut(&conv, 0), Some(4));
+    }
+
+    #[test]
+    fn cut_is_none_when_nothing_would_be_dropped() {
+        let conv = turns(vec![
+            (Role::User, vec![text("u1")]),
+            (Role::Assistant, vec![text("a1")]),
+        ]);
+        assert_eq!(choose_cut(&conv, 2), None);
+        assert_eq!(choose_cut(&conv, 8), None);
+        assert_eq!(choose_cut(&[], 2), None);
+    }
+
+    #[test]
+    fn cut_without_a_plain_user_turn_is_none() {
+        let mut spec = vec![(Role::User, vec![text("u1")])];
+        for i in 0..39 {
+            let id = format!("t{}", i / 2);
+            spec.push(if i % 2 == 0 {
+                (Role::Assistant, vec![tool_use(&id)])
+            } else {
+                (Role::User, vec![tool_result(&id)])
+            });
+        }
+        let conv = turns(spec);
+        assert_eq!(conv.len(), 40);
+        assert_eq!(choose_cut(&conv, 2), None);
+    }
+
+    /// A well-formed conversation of `rounds` rounds: a user text turn,
+    /// 0-3 tool rounds (an assistant turn with 1-3 tool uses of fresh ids,
+    /// then one user turn with their results), then an assistant text turn.
+    fn well_formed_conversation(
+        rounds: std::ops::Range<usize>,
+    ) -> impl Strategy<Value = Vec<Turn>> {
+        proptest::collection::vec(proptest::collection::vec(1usize..=3, 0..=3), rounds).prop_map(
+            |rounds| {
+                let mut spec = Vec::new();
+                let mut next_id = 0;
+                for tool_rounds in rounds {
+                    spec.push((Role::User, vec![text("q")]));
+                    for uses in tool_rounds {
+                        let ids: Vec<String> =
+                            (next_id..next_id + uses).map(|n| format!("t{n}")).collect();
+                        next_id += uses;
+                        spec.push((Role::Assistant, ids.iter().map(|id| tool_use(id)).collect()));
+                        spec.push((Role::User, ids.iter().map(|id| tool_result(id)).collect()));
+                    }
+                    spec.push((Role::Assistant, vec![text("a")]));
+                }
+                turns(spec)
+            },
+        )
+    }
+
+    fn tool_use_ids(turns: &[Turn]) -> Vec<String> {
+        let blocks = turns.iter().flat_map(|turn| &turn.message.content);
+        blocks
+            .filter_map(|block| match block {
+                Block::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_result_ids(turns: &[Turn]) -> Vec<String> {
+        let blocks = turns.iter().flat_map(|turn| &turn.message.content);
+        blocks
+            .filter_map(|block| match block {
+                Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn cut_never_orphans_a_tool_result(conv in well_formed_conversation(1..12), keep in 1usize..7) {
+            if let Some(k) = choose_cut(&conv, keep) {
+                let kept = &conv[k..];
+                prop_assert!(k > 0 && starts_cleanly(&kept[0].message));
+                prop_assert!(kept.len() >= keep);
+                for id in tool_result_ids(kept) { prop_assert!(tool_use_ids(kept).contains(&id)); }
+            }
+        }
+    }
 
     fn to_json<T: serde::Serialize>(value: &T) -> String {
         serde_json::to_string(value).unwrap()

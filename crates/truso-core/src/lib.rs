@@ -30,4 +30,6 @@ pub use step::{
     RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,
     skip_journal, step, step_with,
 };
-pub use summariser::{ConversationPolicy, DEFAULT_KEEP_RECENT, Summariser, render_summary};
+pub use summariser::{
+    ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser, Summariser, render_summary,
+};

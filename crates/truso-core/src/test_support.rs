@@ -161,7 +161,39 @@ impl crate::Agent for Talk {
 }
 
 /// Test summariser: deterministic, renders a summary as `"[S] {summary}"`.
-pub(crate) struct Scripted;
+/// Every variant but [`Scripted::Plain`] panics with [`BOOM`] in the method
+/// it names. Each method call adds one to [`scripted_calls`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scripted {
+    /// Panics nowhere.
+    Plain,
+    /// Panics in `request`.
+    PanicRequest,
+    /// Panics in `summary`.
+    PanicSummary,
+    /// Panics in `render`.
+    PanicRender,
+}
+
+thread_local! {
+    /// Calls of [`Scripted`] methods on this thread (a test runs on one).
+    static SCRIPTED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`Scripted`] method calls this thread made.
+pub(crate) fn scripted_calls() -> usize {
+    SCRIPTED_CALLS.with(std::cell::Cell::get)
+}
+
+impl Scripted {
+    /// Counts the call and panics if `self` is `panicking`.
+    fn enter(self, panicking: Scripted) {
+        SCRIPTED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        if std::mem::discriminant(&self) == std::mem::discriminant(&panicking) {
+            panic!("{BOOM}");
+        }
+    }
+}
 
 impl crate::summariser::Summariser for Scripted {
     fn name(&self) -> &str {
@@ -173,26 +205,38 @@ impl crate::summariser::Summariser for Scripted {
         previous: Option<&str>,
         turns: &[crate::agent::Message],
     ) -> crate::LlmRequest {
+        self.enter(Scripted::PanicRequest);
         let texts: Vec<String> = turns.iter().map(crate::agent::Message::text).collect();
         crate::LlmRequest::prompt("sum", format!("{previous:?}|{}", texts.join("|")), 32)
     }
 
     fn summary(&self, output: &crate::LlmOutput) -> Option<String> {
+        self.enter(Scripted::PanicSummary);
         let text = output.message.text();
         (output.stop == crate::StopReason::EndTurn && !text.is_empty()).then_some(text)
     }
 
     fn render(&self, summary: &str) -> String {
+        self.enter(Scripted::PanicRender);
         format!("[S] {summary}")
     }
 }
 
 /// A policy compacting past `turns` turns, keeping `keep`, with [`Scripted`].
 pub(crate) fn policy(turns: usize, keep: usize) -> crate::summariser::ConversationPolicy {
+    policy_with(turns, keep, Scripted::Plain)
+}
+
+/// [`policy`] with the given [`Scripted`] variant.
+pub(crate) fn policy_with(
+    turns: usize,
+    keep: usize,
+    scripted: Scripted,
+) -> crate::summariser::ConversationPolicy {
     crate::summariser::ConversationPolicy {
         max_input_tokens: None,
         max_turns: Some(turns),
         keep_recent: keep,
-        summariser: Arc::new(Scripted),
+        summariser: Arc::new(scripted),
     }
 }
