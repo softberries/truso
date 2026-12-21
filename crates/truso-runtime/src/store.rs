@@ -15,7 +15,7 @@
 //! | `m/identity` | JSON `{ "agent_type", "partition", "schema_version" }` |
 //! | `m/applied` | next journal offset to apply, `i64` big-endian |
 //! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
-//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased" }` |
+//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased", "conversation" }`; `conversation` is left out while it is empty |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
 //! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none, and for an erased agent |
 //! | `q/<agent_id>` | empty; present for an agent whose records were folded without their payloads (its key was missing): its cell is hollow. Removed when the agent is erased |
@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Envelope, NotMigrated, PendingCall, apply_journal,
-    migrated_state, skip_journal,
+    Agent, AgentCell, AgentId, CallId, Conversation, Envelope, NotMigrated, PendingCall,
+    apply_journal, migrated_state, skip_journal,
 };
 use truso_state::{StateError, StateStore, WriteOp};
 use truso_storage::StorageError;
@@ -42,8 +42,9 @@ use crate::snapshots::{Dirty, add_record};
 /// pending calls as [`PendingCall`] and adds the unknown calls; format 3
 /// stores a pending LLM call's request in its message-based shape; format 4
 /// adds whether the agent was erased and the key ids (`k/`); format 5 adds
-/// the dirty agents (`d/`) and the last written watermark (`m/watermark`).
-const FORMAT: u32 = 5;
+/// the dirty agents (`d/`) and the last written watermark (`m/watermark`);
+/// format 6 adds the conversation.
+const FORMAT: u32 = 6;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
@@ -88,7 +89,8 @@ impl LastApplied {
     }
 }
 
-/// A cell as stored, borrowed for encoding.
+/// A cell as stored, borrowed for encoding. An empty conversation is left
+/// out, so the cell of an agent that never uses it encodes as before.
 #[derive(Serialize)]
 struct CellRef<'a, S> {
     state: &'a S,
@@ -96,9 +98,12 @@ struct CellRef<'a, S> {
     pending_calls: &'a BTreeMap<CallId, PendingCall>,
     unknown_calls: &'a BTreeSet<CallId>,
     erased: bool,
+    #[serde(skip_serializing_if = "Conversation::is_empty")]
+    conversation: &'a Conversation,
 }
 
-/// A cell as stored, decoded.
+/// A cell as stored, decoded. A payload without a conversation (a snapshot
+/// of format 1, or an agent that never used it) decodes with an empty one.
 #[derive(Deserialize)]
 struct StoredCell<S> {
     state: S,
@@ -106,6 +111,8 @@ struct StoredCell<S> {
     pending_calls: BTreeMap<CallId, PendingCall>,
     unknown_calls: BTreeSet<CallId>,
     erased: bool,
+    #[serde(default)]
+    conversation: Conversation,
 }
 
 /// Encodes a cell as stored under `c/<agent_id>`.
@@ -119,6 +126,7 @@ pub(crate) fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serd
         pending_calls: &cell.pending_calls,
         unknown_calls: &cell.unknown_calls,
         erased: cell.erased,
+        conversation: &cell.conversation,
     })
 }
 
@@ -131,6 +139,7 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         pending_calls: cell.pending_calls,
         unknown_calls: cell.unknown_calls,
         erased: cell.erased,
+        conversation: cell.conversation,
     })
 }
 
@@ -140,7 +149,8 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
 /// At the node's version ([`Agent::SCHEMA_VERSION`]) it decodes as
 /// [`decode_cell`] does. Below it, the cell is decoded with its state as a
 /// [`serde_json::Value`], which [`migrated_state`] migrates; `next_seq`, the
-/// pending and unknown calls and `erased` are kept as decoded. The inner
+/// pending and unknown calls, `erased` and the conversation are kept as
+/// decoded. The inner
 /// `Err` says why the state was not migrated. Never called with `written`
 /// above the node's version: recovery refuses such a snapshot first.
 pub(crate) fn decode_cell_at<A: Agent>(
@@ -158,6 +168,7 @@ pub(crate) fn decode_cell_at<A: Agent>(
             pending_calls: cell.pending_calls,
             unknown_calls: cell.unknown_calls,
             erased: cell.erased,
+            conversation: cell.conversation,
         }),
     )
 }
@@ -1871,6 +1882,7 @@ mod tests {
                 pending_calls: BTreeMap::new(),
                 unknown_calls: BTreeSet::new(),
                 erased: false,
+                ..AgentCell::default()
             };
             let decoded = decode_cell::<Floats>(&encode_cell(&cell).unwrap()).unwrap();
             let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -1902,6 +1914,7 @@ mod tests {
             ]),
             unknown_calls: BTreeSet::from([CallId::from("a:7")]),
             erased: false,
+            ..AgentCell::default()
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
@@ -1926,6 +1939,7 @@ mod tests {
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
             erased: false,
+            ..AgentCell::default()
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
@@ -2761,6 +2775,121 @@ mod tests {
     // ---- Cells of an older schema version ----------------------------------
 
     #[test]
+    fn format_5_store_is_wiped() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), true);
+        let live = sim.cells.clone();
+        sim.disk.put(KEY_FORMAT, &5_u32.to_be_bytes());
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let reason = restored.wiped.expect("a format-5 store is wiped");
+        assert!(reason.starts_with("format"), "{reason}");
+        assert!(restored.cells.is_empty());
+        assert!(restored.dirty.is_empty());
+        assert_eq!(restored.from, 0);
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_eq!(sim.cells, live);
+        assert_eq!(
+            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+            FORMAT.to_be_bytes()
+        );
+    }
+
+    /// A conversation with every field set: a view, two turns, the
+    /// last input tokens, an outstanding call and a compaction.
+    fn busy_conversation() -> truso_core::Conversation {
+        use truso_core::{
+            Compaction, ContextView, Conversation, ConversationCall, ConverseRequest, DeferredCall,
+            Message, Turn,
+        };
+        Conversation {
+            view: Some(ContextView {
+                version: 2,
+                generator: "rolling".into(),
+                covers_up_to: 4,
+                summary: "earlier".into(),
+            }),
+            turns: vec![
+                Turn {
+                    seq: 6,
+                    message: Message::user("hi"),
+                },
+                Turn {
+                    seq: 8,
+                    message: Message::user("again"),
+                },
+            ],
+            last_input_tokens: 1234,
+            call: Some(ConversationCall {
+                call_id: CallId::from("a:7"),
+                upto_seq: 6,
+            }),
+            compacting: Some(Compaction {
+                summary_call: CallId::from("a:10"),
+                cut_seq: 6,
+                generator: "rolling".into(),
+                deferred: DeferredCall {
+                    call_id: CallId::from("a:9"),
+                    upto_seq: 8,
+                    request: ConverseRequest {
+                        model: "m".into(),
+                        system: Some("Be brief.".into()),
+                        tools: vec![],
+                        max_tokens: 64,
+                        params: serde_json::Map::new(),
+                    },
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn cell_with_a_conversation_round_trips() {
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 3 },
+            next_seq: 11,
+            conversation: busy_conversation(),
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert!(
+            String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("conversation")
+        );
+        assert_eq!(decode_cell::<Counter>(&bytes).unwrap(), cell);
+        assert_eq!(
+            decode_cell_at::<Counter>(&bytes, Counter::SCHEMA_VERSION)
+                .unwrap()
+                .unwrap(),
+            cell
+        );
+    }
+
+    #[test]
+    fn cell_without_a_conversation_encodes_as_before() {
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 3 },
+            next_seq: 11,
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("conversation")
+        );
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            r#"{"state":{"value":3},"next_seq":11,"pending_calls":{},"unknown_calls":[],"erased":false}"#
+        );
+        assert_eq!(decode_cell::<Counter>(&bytes).unwrap(), cell);
+    }
+
+    #[test]
     fn decode_cell_at_migrates_only_the_state() {
         use crate::test_support::{V1, V1State, V2, V2State};
         let llm = CallId::from("a:3");
@@ -2774,6 +2903,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([unknown.clone()]),
             erased: false,
+            conversation: busy_conversation(),
         };
         let bytes = encode_cell(&cell).unwrap();
         let migrated = decode_cell_at::<V2>(&bytes, 1)
@@ -2784,6 +2914,7 @@ mod tests {
         assert_eq!(migrated.pending_calls, cell.pending_calls);
         assert_eq!(migrated.unknown_calls, BTreeSet::from([unknown]));
         assert!(!migrated.erased);
+        assert_eq!(migrated.conversation, cell.conversation);
         // Without a migration, the cell is not migrated.
         let refused = decode_cell_at::<crate::test_support::V2NoMigration>(&bytes, 1).unwrap();
         assert!(matches!(refused, Err(truso_core::NotMigrated::NoMigration)));

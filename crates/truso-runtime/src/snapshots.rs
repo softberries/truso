@@ -16,6 +16,11 @@ use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
 use crate::store::{decode_cell_at, encode_cell};
 
+/// The oldest snapshot format this node reads: format 1 payloads read as
+/// format 2 with an empty conversation. A snapshot of an older format makes
+/// recovery ignore the partition's snapshots.
+pub(crate) const OLDEST_SNAPSHOT_FORMAT: u32 = 1;
+
 /// The most snapshots one unit of work puts for the forced pass: more
 /// stragglers are committed first in extra units of at most this many.
 pub(crate) const SNAPSHOT_UNIT_MAX: usize = 256;
@@ -617,6 +622,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([CallId::from("a:5")]),
             erased: false,
+            ..AgentCell::default()
         }
     }
 
@@ -656,6 +662,65 @@ mod tests {
         assert!(record.blob.is_none());
         assert!(holds_marker(&encode_cell(&cell).unwrap()));
         assert!(!holds_marker(&record.payload), "plaintext in the snapshot");
+        assert_eq!(
+            open_cell::<Counter>(&id("a"), &record, Some(&key)).await,
+            cell
+        );
+    }
+
+    #[tokio::test]
+    async fn format_1_payload_opens_with_an_empty_conversation() {
+        let record = SnapshotRecord {
+            next_seq: 3,
+            schema_version: Counter::SCHEMA_VERSION,
+            format: 1,
+            erased: false,
+            key_id: None,
+            encryption: None,
+            payload: br#"{"state":{"value":5},"next_seq":3,"pending_calls":{},"unknown_calls":[],"erased":false}"#
+                .to_vec(),
+            blob: None,
+        };
+        let cell = open_cell::<Counter>(&id("a"), &record, None).await;
+        assert_eq!(cell.state, counter::State { value: 5 });
+        assert_eq!(cell.next_seq, 3);
+        assert_eq!(cell.conversation, truso_core::Conversation::default());
+    }
+
+    #[tokio::test]
+    async fn sealed_snapshot_of_a_conversation_holds_no_text() {
+        use truso_core::{ContextView, Conversation, Message, Turn};
+        const MARK: &[u8] = b"SECRET-MARKER";
+        let holds = |bytes: &[u8]| bytes.windows(MARK.len()).any(|w| w == MARK);
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 2 },
+            next_seq: 9,
+            conversation: Conversation {
+                view: Some(ContextView {
+                    version: 1,
+                    generator: "rolling".into(),
+                    covers_up_to: 3,
+                    summary: "SECRET-MARKER summary".into(),
+                }),
+                turns: vec![Turn {
+                    seq: 5,
+                    message: Message::user("SECRET-MARKER turn"),
+                }],
+                last_input_tokens: 40,
+                call: None,
+                compacting: None,
+            },
+            ..AgentCell::default()
+        };
+        assert!(
+            holds(&encode_cell(&cell).unwrap()),
+            "the test proves nothing"
+        );
+        let key = AgentKey::generate().unwrap();
+        let record = build::<Counter>("t", 2, &id("a"), &cell, Some(&key)).unwrap();
+        assert!(record.encryption.is_some());
+        assert!(!holds(&record.payload), "plaintext in the snapshot");
+        assert!(!format!("{record:?}").contains("SECRET-MARKER"));
         assert_eq!(
             open_cell::<Counter>(&id("a"), &record, Some(&key)).await,
             cell
@@ -1201,6 +1266,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([CallId::from("a:5")]),
             erased: false,
+            ..AgentCell::default()
         }
     }
 

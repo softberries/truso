@@ -201,7 +201,7 @@ pub enum RuntimeError {
         found_format: u32,
         /// The agent type's schema version on this node.
         node_schema: u32,
-        /// The snapshot format this node reads and writes.
+        /// The snapshot format this node writes, the newest it reads.
         node_format: u32,
     },
     /// The journal of a partition being recovered starts above the offset

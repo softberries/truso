@@ -174,7 +174,7 @@ impl GoldenFixture {
     /// 2. Each snapshot opens as recovery opens it (migrated if older), and
     ///    with the journal records of its agent from its `next_seq` on
     ///    folded, gives the same state, `next_seq`, pending and unknown
-    ///    calls and erased flag as step 1.
+    ///    calls, erased flag and conversation as step 1.
     ///
     /// A record that does not fold is [`GoldenError::Replay`]; a snapshot
     /// not migrated, [`GoldenError::NotMigrated`]; a snapshot that does not
@@ -204,7 +204,8 @@ impl GoldenFixture {
                 && cell.next_seq == replayed.next_seq
                 && cell.pending_calls == replayed.pending_calls
                 && cell.unknown_calls == replayed.unknown_calls
-                && cell.erased == replayed.erased;
+                && cell.erased == replayed.erased
+                && cell.conversation == replayed.conversation;
             if !same {
                 return Err(GoldenError::StateDiffers { which: "snapshot" });
             }

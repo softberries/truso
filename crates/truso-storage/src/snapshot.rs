@@ -12,8 +12,9 @@ use prost::Message;
 use crate::StorageError;
 
 /// The [`SnapshotRecord::format`] this version writes: the layout of the
-/// payload.
-pub const SNAPSHOT_FORMAT: u32 = 1;
+/// payload. Format 2 adds the conversation to the payload; format 1
+/// payloads read as format 2 with an empty one.
+pub const SNAPSHOT_FORMAT: u32 = 2;
 
 /// The first byte of an encoded [`SnapshotRecord`].
 const WIRE_VERSION: u8 = 1;
@@ -26,7 +27,8 @@ pub struct SnapshotRecord {
     pub next_seq: u64,
     /// The journal schema version the state was written under.
     pub schema_version: u32,
-    /// The layout of `payload`: [`SNAPSHOT_FORMAT`].
+    /// The layout of `payload`: [`SNAPSHOT_FORMAT`] when written by this
+    /// version.
     pub format: u32,
     /// Whether the agent was erased. An erased marker has an empty payload,
     /// no `key_id`, no `encryption` and no `blob`.
@@ -249,7 +251,7 @@ mod tests {
         let r = SnapshotRecord {
             next_seq: 5,
             schema_version: 2,
-            format: SNAPSHOT_FORMAT,
+            format: 1,
             erased: false,
             key_id: Some("k".into()),
             encryption: Some(SnapshotSeal {
@@ -278,6 +280,11 @@ mod tests {
             SnapshotRecord::encode(&SnapshotRecord::decode(golden).unwrap()),
             golden
         );
+    }
+
+    #[test]
+    fn snapshot_format_is_2() {
+        assert_eq!(SNAPSHOT_FORMAT, 2);
     }
 
     #[test]

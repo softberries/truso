@@ -29,3 +29,214 @@ pub(crate) fn with_boom_silenced<R>(f: impl FnOnce() -> R) -> R {
     }
     result
 }
+
+/// The `Compaction` payload the conversation tests share: summary call
+/// `a:9` cutting at seq 5, deferring call `a:8` (up to seq 7).
+pub(crate) fn compaction() -> crate::conversation::Compaction {
+    use crate::conversation::{Compaction, DeferredCall};
+    Compaction {
+        summary_call: "a:9".into(),
+        cut_seq: 5,
+        generator: "rolling".into(),
+        deferred: DeferredCall {
+            call_id: "a:8".into(),
+            upto_seq: 7,
+            request: crate::agent::ConverseRequest {
+                model: "m".into(),
+                system: None,
+                tools: Vec::new(),
+                max_tokens: 64,
+                params: serde_json::Map::new(),
+            },
+        },
+    }
+}
+
+/// The `ViewUpdate` payload the conversation tests share: version 1 of
+/// `rolling`, covering up to seq 5, from call `a:9`.
+pub(crate) fn view_update() -> crate::conversation::ViewUpdate {
+    crate::conversation::ViewUpdate {
+        version: 1,
+        generator: "rolling".into(),
+        covers_up_to: 5,
+        summary: "s".into(),
+        call_id: "a:9".into(),
+    }
+}
+
+/// The request every `Talk` conversation call makes.
+pub(crate) fn req() -> crate::agent::ConverseRequest {
+    crate::agent::ConverseRequest {
+        model: "m".into(),
+        system: Some("Be brief.".into()),
+        tools: vec![],
+        max_tokens: 64,
+        params: serde_json::Map::new(),
+    }
+}
+
+/// Test agent that talks through the runtime-kept conversation.
+pub(crate) struct Talk;
+
+/// State of [`Talk`]: how many replies it appended.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct TalkState {
+    pub(crate) replies: u32,
+}
+
+/// Commands of [`Talk`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum TalkCmd {
+    /// `append(user(text))`, then `converse(req())`.
+    Say(String),
+    /// `append(user(text))` only.
+    Note(String),
+    /// `append(user(text))`, then `converse` twice.
+    SayTwice(String),
+    /// `retract(n)`.
+    Undo(usize),
+    /// `append(user(text))`, `converse`, then `retract(n)`.
+    SayThenUndo(String, usize),
+}
+
+/// Events of [`Talk`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum TalkEvent {
+    /// A reply was appended.
+    Replied,
+}
+
+impl crate::Agent for Talk {
+    const TYPE: &'static str = "talk";
+    type State = TalkState;
+    type Command = TalkCmd;
+    type Event = TalkEvent;
+
+    fn handle(
+        _state: &TalkState,
+        input: crate::Input<TalkCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<TalkEvent> {
+        use crate::agent::Message;
+        match input {
+            crate::Input::Command(TalkCmd::Say(text)) => {
+                ctx.append(Message::user(text));
+                ctx.converse(req());
+            }
+            crate::Input::Command(TalkCmd::Note(text)) => ctx.append(Message::user(text)),
+            crate::Input::Command(TalkCmd::SayTwice(text)) => {
+                ctx.append(Message::user(text));
+                ctx.converse(req());
+                ctx.converse(req());
+            }
+            crate::Input::Command(TalkCmd::Undo(n)) => ctx.retract(n),
+            crate::Input::Command(TalkCmd::SayThenUndo(text, n)) => {
+                ctx.append(Message::user(text));
+                ctx.converse(req());
+                ctx.retract(n);
+            }
+            crate::Input::LlmResult(result) => {
+                ctx.append(result.output.message);
+                return crate::Decision::Accept(vec![TalkEvent::Replied]);
+            }
+            _ => return crate::Decision::Reject("talk takes no tool outcome".into()),
+        }
+        crate::Decision::Accept(vec![])
+    }
+
+    fn on_llm_failed(
+        _state: &TalkState,
+        _failure: crate::LlmFailure,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<TalkEvent> {
+        ctx.retract(1);
+        crate::Decision::Accept(vec![])
+    }
+
+    fn apply(state: &mut TalkState, event: &TalkEvent) {
+        match event {
+            TalkEvent::Replied => state.replies += 1,
+        }
+    }
+}
+
+/// Test summariser: deterministic, renders a summary as `"[S] {summary}"`.
+/// Every variant but [`Scripted::Plain`] panics with [`BOOM`] in the method
+/// it names. Each method call adds one to [`scripted_calls`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Scripted {
+    /// Panics nowhere.
+    Plain,
+    /// Panics in `request`.
+    PanicRequest,
+    /// Panics in `summary`.
+    PanicSummary,
+    /// Panics in `render`.
+    PanicRender,
+}
+
+thread_local! {
+    /// Calls of [`Scripted`] methods on this thread (a test runs on one).
+    static SCRIPTED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`Scripted`] method calls this thread made.
+pub(crate) fn scripted_calls() -> usize {
+    SCRIPTED_CALLS.with(std::cell::Cell::get)
+}
+
+impl Scripted {
+    /// Counts the call and panics if `self` is `panicking`.
+    fn enter(self, panicking: Scripted) {
+        SCRIPTED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        if std::mem::discriminant(&self) == std::mem::discriminant(&panicking) {
+            panic!("{BOOM}");
+        }
+    }
+}
+
+impl crate::summariser::Summariser for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn request(
+        &self,
+        previous: Option<&str>,
+        turns: &[crate::agent::Message],
+    ) -> crate::LlmRequest {
+        self.enter(Scripted::PanicRequest);
+        let texts: Vec<String> = turns.iter().map(crate::agent::Message::text).collect();
+        crate::LlmRequest::prompt("sum", format!("{previous:?}|{}", texts.join("|")), 32)
+    }
+
+    fn summary(&self, output: &crate::LlmOutput) -> Option<String> {
+        self.enter(Scripted::PanicSummary);
+        let text = output.message.text();
+        (output.stop == crate::StopReason::EndTurn && !text.is_empty()).then_some(text)
+    }
+
+    fn render(&self, summary: &str) -> String {
+        self.enter(Scripted::PanicRender);
+        format!("[S] {summary}")
+    }
+}
+
+/// A policy compacting past `turns` turns, keeping `keep`, with [`Scripted`].
+pub(crate) fn policy(turns: usize, keep: usize) -> crate::summariser::ConversationPolicy {
+    policy_with(turns, keep, Scripted::Plain)
+}
+
+/// [`policy`] with the given [`Scripted`] variant.
+pub(crate) fn policy_with(
+    turns: usize,
+    keep: usize,
+    scripted: Scripted,
+) -> crate::summariser::ConversationPolicy {
+    crate::summariser::ConversationPolicy {
+        max_input_tokens: None,
+        max_turns: Some(turns),
+        keep_recent: keep,
+        summariser: Arc::new(scripted),
+    }
+}

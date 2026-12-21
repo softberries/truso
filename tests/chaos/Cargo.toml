@@ -45,7 +45,7 @@ echo-llm = { version = "0.0.0", path = "../../examples/echo-llm" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tool-agent = { version = "0.0.0", path = "../../examples/tool-agent" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-backends = { version = "0.0.0", path = "../../crates/truso-backends" }
 truso-blob = { version = "0.0.0", path = "../../crates/truso-blob" }

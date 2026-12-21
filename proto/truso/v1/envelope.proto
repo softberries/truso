@@ -113,4 +113,13 @@ enum Kind {
   KIND_TOOL_RETRY = 16;
   // The agent was erased: its key is deleted and it accepts nothing more.
   KIND_ERASED = 17;
+  // The conversation changed: a turn was appended, turns were retracted,
+  // a conversation call's input tokens were recorded, or a call was marked
+  // the conversation call.
+  KIND_CONVERSATION_CHANGED = 18;
+  // A compaction of the conversation started; the conversation call it
+  // delays is sent when the summary is recorded.
+  KIND_COMPACTION_STARTED = 19;
+  // A new context view (summary) replaced the turns it covers.
+  KIND_CONTEXT_VIEW_UPDATED = 20;
 }

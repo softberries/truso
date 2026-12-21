@@ -3,11 +3,13 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use truso_core::{
-    Agent, Ctx, Decision, Input, Kind, LlmRequest, NotMigrated, ReplayError, SchemaError,
+    Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Kind, LlmOutput, LlmRequest,
+    Message, NotMigrated, ReplayError, SchemaError, Summariser,
 };
 use truso_testkit::{AgentHarness, GoldenError, GoldenFixture};
 
@@ -564,4 +566,91 @@ fn golden_errors_hold_no_state() {
         }
         assert!(!text.contains(SECRET), "an error holds the state: {text}");
     }
+}
+
+// ---- Conversation fixtures -----------------------------------------------------
+
+/// Talks through the runtime-kept conversation.
+struct Talker;
+
+impl Agent for Talker {
+    const TYPE: &'static str = "talker";
+    type State = u32;
+    type Command = String;
+    type Event = ();
+
+    fn handle(_: &u32, input: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+        match input {
+            Input::Command(text) => {
+                ctx.append(Message::user(text));
+                ctx.converse(ConverseRequest {
+                    model: "m".into(),
+                    system: None,
+                    tools: vec![],
+                    max_tokens: 64,
+                    params: serde_json::Map::new(),
+                });
+                Decision::Accept(vec![])
+            }
+            Input::LlmResult(result) => {
+                ctx.append(result.output.message);
+                Decision::Accept(vec![()])
+            }
+            _ => Decision::Reject("unexpected input".into()),
+        }
+    }
+
+    fn apply(state: &mut u32, _: &()) {
+        *state += 1;
+    }
+}
+
+/// Summariser that asks model `sum`.
+struct Sum;
+
+impl Summariser for Sum {
+    fn name(&self) -> &str {
+        "sum"
+    }
+
+    fn request(&self, previous: Option<&str>, turns: &[Message]) -> LlmRequest {
+        let texts: Vec<String> = turns.iter().map(Message::text).collect();
+        LlmRequest::prompt("sum", format!("{previous:?}|{}", texts.join("|")), 32)
+    }
+
+    fn summary(&self, output: &LlmOutput) -> Option<String> {
+        Some(output.message.text()).filter(|text| !text.is_empty())
+    }
+
+    fn render(&self, summary: &str) -> String {
+        format!("[S] {summary}")
+    }
+}
+
+#[test]
+fn fixture_with_a_conversation_round_trips() {
+    let mut h = AgentHarness::<Talker>::new("talk-1").with_conversation(ConversationPolicy {
+        max_input_tokens: None,
+        max_turns: Some(6),
+        keep_recent: 2,
+        summariser: Arc::new(Sum),
+    });
+    for n in 0..3 {
+        h.send(format!("q{n}"));
+        let (call, _) = h.pending_llm().remove(0);
+        h.resolve_llm(&call, &format!("r{n}"));
+    }
+    h.send("q3".into());
+    let summary = h
+        .pending_llm()
+        .into_iter()
+        .find(|(_, request)| request.model == "sum")
+        .unwrap();
+    h.resolve_llm(&summary.0, "S");
+    assert!(h.view().is_some(), "the fixture holds a compaction");
+    assert!(!h.conversation().is_empty(), "the snapshot holds turns");
+
+    let dir = tempfile::tempdir().unwrap();
+    h.save_fixture(dir.path()).unwrap();
+    load(dir.path()).check::<Talker>().unwrap();
 }

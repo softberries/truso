@@ -16,14 +16,22 @@
 //! (required), `TRUSO_AGENT_NAME`, `TRUSO_STORE` and `TRUSO_STATE_DIR`.
 //! `--encrypted` encrypts the agent type's journal, results and dead
 //! letters under per-agent keys.
+//!
+//! The runtime keeps the conversation and compacts it with a rolling
+//! summary, written by the turn's model: when a conversation call read at
+//! least `TRUSO_MAX_INPUT_TOKENS` input tokens (default 100000), or would
+//! send more than `TRUSO_MAX_TURNS` turns (default 200), the older turns
+//! are summarised and the latest `TRUSO_KEEP_RECENT` (default 8, at least
+//! 1) are kept verbatim.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use chat_agent::{ChatAgent, DEFAULT_MODEL, LOOKUP, http_tool, set_model};
+use chat_agent::{ChatAgent, DEFAULT_MODEL, LOOKUP, MAX_TOKENS, http_tool, set_model};
 use clap::{Parser, ValueEnum};
 use tracing_subscriber::EnvFilter;
+use truso_core::{ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser};
 use truso_effects::{AnthropicProvider, LlmProvider, OpenAiProvider};
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
@@ -73,6 +81,18 @@ struct Args {
     /// per-agent keys.
     #[arg(long)]
     encrypted: bool,
+    /// Compact the conversation when a call read at least this many input
+    /// tokens.
+    #[arg(long, env = "TRUSO_MAX_INPUT_TOKENS", default_value_t = 100_000)]
+    max_input_tokens: u64,
+    /// Compact the conversation when a call would send more than this many
+    /// turns.
+    #[arg(long, env = "TRUSO_MAX_TURNS", default_value_t = 200)]
+    max_turns: usize,
+    /// How many of the latest turns a compaction keeps verbatim; at least 1
+    /// and below `--max-turns`.
+    #[arg(long, env = "TRUSO_KEEP_RECENT", default_value_t = DEFAULT_KEEP_RECENT)]
+    keep_recent: usize,
 }
 
 /// The provider and model `args` choose. Keys come from the environment.
@@ -115,10 +135,20 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("TRUSO_STATE_DIR is required for the {store:?} store");
     }
     let (llm, model) = provider(&args)?;
+    let policy = ConversationPolicy {
+        max_input_tokens: Some(args.max_input_tokens),
+        max_turns: Some(args.max_turns),
+        keep_recent: args.keep_recent,
+        summariser: Arc::new(RollingSummariser {
+            model: model.clone(),
+            max_tokens: MAX_TOKENS,
+        }),
+    };
     anyhow::ensure!(set_model(model), "the model is already set");
     let mut opts = AgentOptions::new(args.partitions)
         .tools([LOOKUP])
-        .encrypted(args.encrypted);
+        .encrypted(args.encrypted)
+        .conversation(policy);
     if let Some(name) = args.name {
         opts = opts.name(name);
     }

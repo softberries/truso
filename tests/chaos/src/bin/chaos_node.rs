@@ -77,6 +77,21 @@
 //! Each command and each answer emits `{"total", "answers"}`, the state
 //! after it.
 //!
+//! `TRUSO_TALKER_AGENT_NAME` registers the [`talker`] agent under that name,
+//! with a conversation policy that compacts past 4 turns, keeping 2, by a
+//! rolling summary on the model `sum` ([`talker::policy`]). The agent
+//! records no events of its own: its conversation is journaled by the
+//! runtime, so that a node without conversation support that runs another
+//! agent type under its name fails on the first conversation record. Its
+//! command, as JSON: `{"Say": {"text": "<t>"}}` appends `<t>` as a user turn
+//! and makes a conversation call, rejected with `busy` while one is
+//! outstanding; each reply is appended and emitted as
+//! `{"said": "<t>", "reply": "<text>"}`, `<t>` being the last user turn.
+//! The fake LLM answers the summary calls too. `TRUSO_SUMMARY_GATE` names
+//! a file: while it exists, the fake LLM holds every call to model `sum`
+//! (it checks every 10 ms), so a test can keep the summary calls a node
+//! sends in flight, and with them the compactions they belong to.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -168,6 +183,9 @@ struct Args {
     /// Base URL of an Anthropic Messages API fake; the fake LLM if unset.
     #[arg(long, env = "TRUSO_LLM_URL")]
     llm_url: Option<String>,
+    /// A file whose existence holds the fake LLM's summary calls.
+    #[arg(long, env = "TRUSO_SUMMARY_GATE")]
+    summary_gate: Option<PathBuf>,
     /// Directory of a local blob store shared by every node; none if unset.
     #[arg(long, env = "TRUSO_BLOB_DIR")]
     blob_dir: Option<PathBuf>,
@@ -184,6 +202,9 @@ struct Args {
     /// name.
     #[arg(long, env = "TRUSO_VERSIONED_SCHEMA")]
     versioned_schema: Option<u32>,
+    /// Agent type name of the talker agent; not registered if unset.
+    #[arg(long, env = "TRUSO_TALKER_AGENT_NAME")]
+    talker_agent_name: Option<String>,
 }
 
 #[tokio::main]
@@ -208,7 +229,10 @@ async fn main() -> anyhow::Result<()> {
         Some(url) => builder.llm(Arc::new(
             AnthropicProvider::new(FAKE_API_KEY)?.base_url(url)?,
         )),
-        None => builder.llm(Arc::new(FakeLlm::new())),
+        None => match &args.summary_gate {
+            Some(gate) => builder.llm(Arc::new(talker::GatedLlm::new(gate.clone()))),
+            None => builder.llm(Arc::new(FakeLlm::new())),
+        },
     };
     if let Some(dir) = &args.blob_dir {
         builder = builder.blob_store(Arc::new(ObjectBlobStore::local(dir)?));
@@ -276,6 +300,15 @@ async fn main() -> anyhow::Result<()> {
             Some(2) => builder.register::<versioned::VersionedV2>(options),
             other => anyhow::bail!("TRUSO_VERSIONED_SCHEMA must be 1 or 2, not {other:?}"),
         };
+    }
+    if let Some(name) = args.talker_agent_name {
+        builder = builder.register::<talker::Talker>(
+            AgentOptions::new(args.partitions)
+                .name(name)
+                .batch(batch)
+                .snapshots(snapshots)
+                .conversation(talker::policy()),
+        );
     }
     if let Some(store) = args.store {
         builder = builder.store(store);
@@ -708,6 +741,160 @@ mod versioned {
             };
             object.insert("total".to_owned(), value);
             Ok(Some(state))
+        }
+    }
+}
+
+/// An agent that keeps its conversation in the runtime and records no
+/// events of its own, for the conversation chaos tests.
+mod talker {
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde::{Deserialize, Serialize};
+    use truso_core::{
+        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, LlmOutput, LlmRequest,
+        Message, Role, RollingSummariser,
+    };
+    use truso_effects::{FakeLlm, LlmError, LlmProvider};
+
+    /// The model of the conversation calls; the fake LLM ignores it.
+    const MODEL: &str = "claude-opus-5-5";
+    /// The model of the summary calls; the fake LLM ignores it.
+    const SUMMARY_MODEL: &str = "sum";
+    /// Most tokens a conversation call asks for.
+    const MAX_TOKENS: u32 = 64;
+    /// Most tokens a summary call asks for.
+    const SUMMARY_MAX_TOKENS: u32 = 256;
+    /// How often a held summary call looks at its gate.
+    const GATE_POLL: Duration = Duration::from_millis(10);
+
+    /// The fake LLM, holding every call to the summary model while the
+    /// gate file exists.
+    pub struct GatedLlm {
+        inner: FakeLlm,
+        gate: PathBuf,
+    }
+
+    impl GatedLlm {
+        /// A fake LLM whose summary calls wait while `gate` exists.
+        pub fn new(gate: PathBuf) -> Self {
+            GatedLlm {
+                inner: FakeLlm::new(),
+                gate,
+            }
+        }
+    }
+
+    impl LlmProvider for GatedLlm {
+        fn complete<'a>(
+            &'a self,
+            req: &'a LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
+            Box::pin(async move {
+                if req.model == SUMMARY_MODEL {
+                    while self.gate.exists() {
+                        tokio::time::sleep(GATE_POLL).await;
+                    }
+                }
+                self.inner.complete(req).await
+            })
+        }
+    }
+
+    /// The talker agent.
+    pub struct Talker;
+
+    /// Talker state: none, its conversation is in the agent's cell.
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+    pub struct State {}
+
+    /// Commands the agent accepts.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum Cmd {
+        /// Appends `text` as a user turn and makes a conversation call.
+        Say {
+            /// The text of the user turn.
+            text: String,
+        },
+    }
+
+    /// The agent records no events.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum Event {}
+
+    /// What each reply emits.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct Said {
+        /// The last user turn: the text of the `Say` answered.
+        pub said: String,
+        /// The text of the reply.
+        pub reply: String,
+    }
+
+    /// Compacts when a call would send more than 4 turns, keeping the
+    /// latest 2, with a rolling summary on model `sum`.
+    pub fn policy() -> ConversationPolicy {
+        ConversationPolicy {
+            max_input_tokens: None,
+            max_turns: Some(4),
+            keep_recent: 2,
+            summariser: Arc::new(RollingSummariser {
+                model: SUMMARY_MODEL.to_owned(),
+                max_tokens: SUMMARY_MAX_TOKENS,
+            }),
+        }
+    }
+
+    /// The request of every conversation call.
+    fn request() -> ConverseRequest {
+        ConverseRequest {
+            model: MODEL.to_owned(),
+            system: Some("Be brief.".to_owned()),
+            tools: vec![],
+            max_tokens: MAX_TOKENS,
+            params: serde_json::Map::new(),
+        }
+    }
+
+    impl Agent for Talker {
+        const TYPE: &'static str = "talker";
+        type State = State;
+        type Command = Cmd;
+        type Event = Event;
+
+        fn handle(_state: &State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Event> {
+            match input {
+                Input::Command(Cmd::Say { text }) => {
+                    if ctx.conversation_busy() {
+                        return Decision::Reject("busy".to_owned());
+                    }
+                    ctx.append(Message::user(text));
+                    ctx.converse(request());
+                    Decision::Accept(vec![])
+                }
+                Input::LlmResult(result) => {
+                    let said = ctx
+                        .conversation()
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == Role::User)
+                        .map(Message::text)
+                        .unwrap_or_default();
+                    let reply = result.text();
+                    ctx.append(result.output.message);
+                    ctx.emit(&Said { said, reply });
+                    Decision::Accept(vec![])
+                }
+                _ => Decision::Reject("unsupported input".to_owned()),
+            }
+        }
+
+        fn apply(_state: &mut State, event: &Event) {
+            match *event {}
         }
     }
 }

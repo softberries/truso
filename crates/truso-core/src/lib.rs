@@ -2,19 +2,25 @@
 
 pub mod agent;
 pub mod codec;
+pub mod conversation;
 pub mod ctx;
 pub mod envelope;
 pub mod ids;
 pub mod schema;
 pub mod step;
+pub mod summariser;
 #[cfg(test)]
 mod test_support;
 
 pub use agent::{
-    Agent, Block, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest, LlmResult,
-    Message, Role, StopReason, ToolOutcome, ToolRequest, ToolResult, ToolSpec, Usage,
+    Agent, Block, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
+    LlmResult, Message, Role, StopReason, ToolOutcome, ToolRequest, ToolResult, ToolSpec, Usage,
 };
 pub use codec::{Codec, CodecError, JsonCodec};
+pub use conversation::{
+    Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
+    Turn, ViewUpdate,
+};
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
@@ -22,5 +28,8 @@ pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
     RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,
-    skip_journal, step,
+    skip_journal, step, step_with,
+};
+pub use summariser::{
+    ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser, Summariser, render_summary,
 };

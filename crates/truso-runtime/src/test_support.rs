@@ -1,5 +1,5 @@
-//! Helpers shared by the unit tests of this crate: a panic silencer and
-//! the schema-evolution test agents.
+//! Helpers shared by the unit tests of this crate: a panic silencer, the
+//! schema-evolution test agents and a conversation test agent.
 
 use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -265,3 +265,110 @@ later_agent!(
         value_to_total(from, state)
     }
 );
+
+// ---- Conversation test agent -----------------------------------------------
+//
+// `Talk` keeps its conversation in the runtime: a `Say` appends the user's
+// text and makes a conversation call; an LLM result appends the reply.
+// `Scripted` summarises deterministically. Both mirror truso-core's test
+// agents of the same names.
+
+/// The request every [`Talk`] conversation call makes.
+pub(crate) fn req() -> truso_core::ConverseRequest {
+    truso_core::ConverseRequest {
+        model: "m".into(),
+        system: Some("Be brief.".into()),
+        tools: vec![],
+        max_tokens: 64,
+        params: serde_json::Map::new(),
+    }
+}
+
+/// Test agent that talks through the runtime-kept conversation.
+pub(crate) struct Talk;
+
+/// State of [`Talk`]: how many replies it appended.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct TalkState {
+    /// Replies appended.
+    pub replies: u32,
+}
+
+/// Commands of [`Talk`].
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TalkCmd {
+    /// `append(user(text))`, then `converse(req())`.
+    Say(String),
+}
+
+/// Events of [`Talk`].
+#[derive(Serialize, Deserialize)]
+pub(crate) enum TalkEvent {
+    /// A reply was appended.
+    Replied,
+}
+
+impl Agent for Talk {
+    const TYPE: &'static str = "talk";
+    type State = TalkState;
+    type Command = TalkCmd;
+    type Event = TalkEvent;
+
+    fn handle(_state: &TalkState, input: Input<TalkCmd>, ctx: &mut Ctx) -> Decision<TalkEvent> {
+        match input {
+            Input::Command(TalkCmd::Say(text)) => {
+                ctx.append(truso_core::Message::user(text));
+                ctx.converse(req());
+                Decision::Accept(vec![])
+            }
+            Input::LlmResult(result) => {
+                ctx.append(result.output.message);
+                Decision::Accept(vec![TalkEvent::Replied])
+            }
+            _ => Decision::Reject("talk takes no tool outcome".into()),
+        }
+    }
+
+    fn apply(state: &mut TalkState, event: &TalkEvent) {
+        let TalkEvent::Replied = event;
+        state.replies += 1;
+    }
+}
+
+/// Test summariser, named `"scripted"`: the summary is the output's text
+/// if it ended its turn and is not empty; renders it as `"[S] {summary}"`.
+pub(crate) struct Scripted;
+
+impl truso_core::Summariser for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn request(
+        &self,
+        previous: Option<&str>,
+        turns: &[truso_core::Message],
+    ) -> truso_core::LlmRequest {
+        let texts: Vec<String> = turns.iter().map(truso_core::Message::text).collect();
+        truso_core::LlmRequest::prompt("sum", format!("{previous:?}|{}", texts.join("|")), 32)
+    }
+
+    fn summary(&self, output: &truso_core::LlmOutput) -> Option<String> {
+        let text = output.message.text();
+        (output.stop == truso_core::StopReason::EndTurn && !text.is_empty()).then_some(text)
+    }
+
+    fn render(&self, summary: &str) -> String {
+        format!("[S] {summary}")
+    }
+}
+
+/// A policy compacting past `turns` turns, keeping `keep`, with [`Scripted`].
+pub(crate) fn policy(turns: usize, keep: usize) -> truso_core::ConversationPolicy {
+    truso_core::ConversationPolicy {
+        max_input_tokens: None,
+        max_turns: Some(turns),
+        keep_recent: keep,
+        summariser: Arc::new(Scripted),
+    }
+}

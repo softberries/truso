@@ -7,7 +7,7 @@ use truso_core::{Agent, AgentCell, AgentId, NotMigrated};
 use truso_storage::{SNAPSHOT_FORMAT, SnapshotRecord};
 
 use crate::RuntimeError;
-use crate::snapshots;
+use crate::snapshots::{self, OLDEST_SNAPSHOT_FORMAT};
 
 /// The partition named in errors of this module: a golden snapshot belongs
 /// to no partition.
@@ -34,7 +34,10 @@ pub fn snapshot_record<A: Agent>(
 /// The inner `Err` says why the state was not migrated.
 ///
 /// A record with a schema version or format newer than the node's is
-/// [`RuntimeError::SnapshotVersion`], as recovery refuses it. A sealed
+/// [`RuntimeError::SnapshotVersion`], as recovery refuses it. Formats 1
+/// and 2 are read (a format 1 payload opens with an empty conversation); a
+/// format older than any the node reads is [`RuntimeError::Snapshot`]
+/// (recovery ignores the partition's snapshots then). A sealed
 /// record, one naming a key or one whose payload is in the blob store is
 /// [`RuntimeError::Snapshot`], as is a payload that does not decode or does
 /// not match the record's `next_seq`. Errors name `A::TYPE` and partition
@@ -52,6 +55,17 @@ pub fn restore<A: Agent>(
             found_format: record.format,
             node_schema: A::SCHEMA_VERSION,
             node_format: SNAPSHOT_FORMAT,
+        });
+    }
+    if record.format < OLDEST_SNAPSHOT_FORMAT {
+        return Err(RuntimeError::Snapshot {
+            agent_type: A::TYPE.to_owned(),
+            partition: NO_PARTITION,
+            agent: agent_id.to_string(),
+            reason: format!(
+                "snapshot format {} is older than any this node reads",
+                record.format
+            ),
         });
     }
     if record.erased {
@@ -131,6 +145,37 @@ mod tests {
             Err(RuntimeError::SnapshotVersion {
                 found_schema: 2,
                 node_schema: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn restore_reads_formats_1_and_2_and_refuses_0() {
+        let id = AgentId::from("a");
+        let plain = snapshot_record(&id, &v1_cell(5)).unwrap();
+        for format in [1, 2] {
+            let record = SnapshotRecord {
+                format,
+                ..plain.clone()
+            };
+            let cell = restore::<V1>(&id, record).unwrap().unwrap();
+            assert_eq!((cell.state, cell.next_seq), (V1State { value: 5 }, 4));
+        }
+        let record = SnapshotRecord {
+            format: 0,
+            ..plain.clone()
+        };
+        assert_eq!(
+            refused(record),
+            "snapshot format 0 is older than any this node reads"
+        );
+        let record = SnapshotRecord { format: 3, ..plain };
+        assert!(matches!(
+            restore::<V1>(&id, record),
+            Err(RuntimeError::SnapshotVersion {
+                found_format: 3,
+                node_format: 2,
                 ..
             })
         ));

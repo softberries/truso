@@ -1,10 +1,11 @@
 //! The context handed to [`Agent::handle`](crate::Agent::handle).
 
-use crate::agent::{LlmRequest, ToolRequest};
+use crate::agent::{ConverseRequest, LlmRequest, Message, ToolRequest};
 use crate::codec::{Codec, JsonCodec};
 use crate::ids::{AgentId, CallId, Timestamp};
 use crate::step::EffectRequest;
 use serde::Serialize;
+use std::fmt;
 
 /// Deterministic environment for one call of `handle`.
 ///
@@ -22,16 +23,20 @@ pub struct Ctx {
     /// Why an output or tool arguments could not be encoded; the first such
     /// error rejects the whole input.
     pub(crate) encode_error: Option<String>,
+    /// The conversation as this decision changes it.
+    pub(crate) conversation: ConversationDraft,
 }
 
 impl Ctx {
     /// Creates a context. `step_seq` is the first seq of the step (seeds `random`);
-    /// `first_intent_seq` is the seq the first intent record will take.
+    /// `first_intent_seq` is the seq the first intent record will take;
+    /// `conversation` is the cell's conversation as the decision starts.
     pub(crate) fn new(
         agent_id: &AgentId,
         now: Timestamp,
         step_seq: u64,
         first_intent_seq: u64,
+        conversation: ConversationDraft,
     ) -> Self {
         Ctx {
             agent_id: agent_id.clone(),
@@ -41,6 +46,7 @@ impl Ctx {
             calls: Vec::new(),
             outputs: Vec::new(),
             encode_error: None,
+            conversation,
         }
     }
 
@@ -113,6 +119,74 @@ impl Ctx {
         call_id
     }
 
+    /// The conversation's turns kept verbatim, oldest first, with this
+    /// decision's `append`s and `retract`s so far. Never the summary of
+    /// older turns.
+    pub fn conversation(&self) -> &[Message] {
+        &self.conversation.turns
+    }
+
+    /// Adds `message` as the conversation's last turn. Journaled only if the
+    /// input is accepted.
+    pub fn append(&mut self, message: Message) {
+        self.conversation.turns.push(message.clone());
+        self.conversation.ops.push(DraftOp::Append(message));
+    }
+
+    /// Removes the last `count` turns, for example to roll back a turn
+    /// whose call failed. It cannot remove a turn behind the summary, nor
+    /// a turn an outstanding conversation call includes (one made in this
+    /// decision included): a larger `count` removes what it may. Journaled
+    /// only if the input is accepted and something is removed.
+    pub fn retract(&mut self, count: usize) {
+        let draft = &mut self.conversation;
+        let removable = draft.turns.len().saturating_sub(draft.floor);
+        let count = count.min(removable);
+        if count == 0 {
+            return;
+        }
+        draft.turns.truncate(draft.turns.len() - count);
+        draft.ops.push(DraftOp::Retract(count as u64));
+    }
+
+    /// Requests a model call whose messages are the conversation's turns
+    /// as they are now (with the summary of older turns, if any, after
+    /// `request.system`), and returns its id. Turns appended later are not
+    /// in it. The call runs only after the step commits; its result arrives
+    /// as [`Input::LlmResult`](crate::Input::LlmResult), and the agent
+    /// appends the reply itself.
+    ///
+    /// One conversation call at a time: if one is outstanding
+    /// ([`Ctx::conversation_busy`]), or this decision already made one, the
+    /// whole input is rejected with reason `conversation_call_pending`.
+    pub fn converse(&mut self, request: ConverseRequest) -> CallId {
+        let call_id = self.next_call_id();
+        if self.conversation.busy {
+            self.conversation.refused = true;
+            return call_id;
+        }
+        self.calls.push(EffectRequest::Llm {
+            call_id: call_id.clone(),
+            request: request.fill(None, Vec::new()),
+        });
+        let draft = &mut self.conversation;
+        draft.ops.push(DraftOp::Converse {
+            index: self.calls.len() - 1,
+            turns: draft.turns.len(),
+            request,
+        });
+        draft.floor = draft.turns.len();
+        draft.busy = true;
+        call_id
+    }
+
+    /// Whether a conversation call is outstanding and this input does not
+    /// answer it (or this decision made one): a [`Ctx::converse`] now would
+    /// reject the input.
+    pub fn conversation_busy(&self) -> bool {
+        self.conversation.busy
+    }
+
     /// The id the next call takes: derived from the seq of its intent record.
     fn next_call_id(&self) -> CallId {
         CallId::derive(
@@ -120,6 +194,65 @@ impl Ctx {
             self.first_intent_seq + self.calls.len() as u64,
         )
     }
+}
+
+/// The cell's conversation as one decision changes it: a working copy of
+/// the turn messages and the changes made, in call order.
+pub(crate) struct ConversationDraft {
+    /// The turns, with the decision's changes so far.
+    pub(crate) turns: Vec<Message>,
+    /// How many of the first turns `retract` may not remove.
+    pub(crate) floor: usize,
+    /// Whether a conversation call is outstanding or was made.
+    pub(crate) busy: bool,
+    /// The decision's changes, in call order.
+    pub(crate) ops: Vec<DraftOp>,
+    /// Whether `converse` was called while `busy`: the input is rejected.
+    pub(crate) refused: bool,
+}
+
+impl ConversationDraft {
+    /// A draft of `turns` (the cell's turn messages) with no change yet.
+    pub(crate) fn new(turns: Vec<Message>, floor: usize, busy: bool) -> Self {
+        ConversationDraft {
+            turns,
+            floor,
+            busy,
+            ops: Vec::new(),
+            refused: false,
+        }
+    }
+}
+
+/// Counts only: the turns are never printed.
+impl fmt::Debug for ConversationDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConversationDraft")
+            .field("turns", &self.turns.len())
+            .field("floor", &self.floor)
+            .field("busy", &self.busy)
+            .field("ops", &self.ops.len())
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+
+/// One change a decision made to the conversation.
+pub(crate) enum DraftOp {
+    /// `append`.
+    Append(Message),
+    /// `retract`, with the number of turns it removed (never 0).
+    Retract(u64),
+    /// `converse`.
+    Converse {
+        /// Index of its placeholder in `Ctx::calls`.
+        index: usize,
+        /// How many turns the working copy held at the call: its request
+        /// holds these.
+        turns: usize,
+        /// The request, without its messages.
+        request: ConverseRequest,
+    },
 }
 
 /// FNV-1a 64 over the agent id and the seq: stable across processes and Rust versions.

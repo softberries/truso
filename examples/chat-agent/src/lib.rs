@@ -2,9 +2,10 @@
 //! model, calls every tool the model asks for, sends all the results back
 //! in one message, and repeats until the model answers.
 //!
-//! Every change to the conversation comes from a journaled event, so the
-//! state replays exactly: the results of one round are sent in the order of
-//! the model's tool uses, not in the order they arrived.
+//! The conversation is kept by the runtime ([`Ctx::append`],
+//! [`Ctx::retract`], [`Ctx::converse`]) and journaled with the agent's
+//! events, so it replays exactly: the results of one round are sent in the
+//! order of the model's tool uses, not in the order they arrived.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -12,8 +13,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use truso_core::{
-    Agent, Block, CallId, Ctx, Decision, Input, LlmFailure, LlmRequest, Message, Role, StopReason,
-    ToolOutcome, ToolSpec,
+    Agent, Block, CallId, ConverseRequest, Ctx, Decision, Input, LlmFailure, Message, Role,
+    StopReason, ToolOutcome, ToolSpec,
 };
 use truso_effects::{HttpTool, HttpToolError, Semantics};
 
@@ -78,11 +79,10 @@ pub fn http_tool(url: &str) -> Result<HttpTool, HttpToolError> {
     HttpTool::new(LOOKUP, url, Semantics::Idempotent, lookup_schema())
 }
 
-/// Chat-agent state.
+/// Chat-agent state. The conversation itself is kept by the runtime
+/// ([`Ctx::conversation`]).
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct State {
-    /// The conversation so far, oldest first.
-    pub messages: Vec<Message>,
     /// Tool calls without an outcome yet: Truso call id to the id of the
     /// model's tool use it answers.
     pub waiting: BTreeMap<CallId, String>,
@@ -93,10 +93,10 @@ pub struct State {
 }
 
 impl State {
-    /// Whether a call is pending: an LLM call (the conversation ends with a
-    /// user message) or a tool call.
-    pub fn busy(&self) -> bool {
-        !self.waiting.is_empty() || self.messages.last().is_some_and(|m| m.role == Role::User)
+    /// Whether a call is pending: a tool call, or a conversation call
+    /// (`ctx` is the context of the input being handled).
+    pub fn busy(&self, ctx: &Ctx) -> bool {
+        !self.waiting.is_empty() || ctx.conversation_busy()
     }
 }
 
@@ -111,24 +111,17 @@ pub enum Cmd {
     },
 }
 
-/// Events the agent records.
+/// Events the agent records. The conversation's changes are journaled by
+/// the runtime, not in these.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Event {
     /// A turn started.
     Asked {
-        /// The user's text.
-        text: String,
         /// The model the turn asks.
         model: String,
     },
     /// The model replied.
     Replied {
-        /// Its message as recorded in the conversation: as received when
-        /// it stopped for tool use; otherwise without its tool uses (no
-        /// result will answer them), and without its opaque blocks if a
-        /// tool use was removed. `None` if no text is left: the turn is
-        /// dropped, as for [`Event::Failed`].
-        message: Option<Message>,
         /// The tool calls made for its tool uses: Truso call id to the
         /// model's tool-use id. Empty unless it stopped for tool use.
         calls: BTreeMap<CallId, String>,
@@ -189,11 +182,13 @@ impl Agent for ChatAgent {
     fn handle(state: &State, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Event> {
         match input {
             Input::Command(Cmd::Ask { text }) => {
-                if state.busy() {
+                if state.busy(ctx) {
                     return Decision::Reject("a call is pending".to_owned());
                 }
                 let model = configured_model().to_owned();
-                call_model(state, vec![Event::Asked { text, model }], ctx)
+                ctx.append(Message::user(text));
+                converse(&model, ctx);
+                Decision::Accept(vec![Event::Asked { model }])
             }
             Input::LlmResult(result) => {
                 let output = result.output;
@@ -206,10 +201,8 @@ impl Agent for ChatAgent {
                     }
                 }
                 if !calls.is_empty() {
-                    return Decision::Accept(vec![Event::Replied {
-                        message: Some(output.message),
-                        calls,
-                    }]);
+                    ctx.append(output.message);
+                    return Decision::Accept(vec![Event::Replied { calls }]);
                 }
                 // The turn ends, a tool-use stop without a tool use too:
                 // there is nothing to wait for.
@@ -217,10 +210,12 @@ impl Agent for ChatAgent {
                     answer: output.message.text(),
                     stop: output.stop,
                 });
-                Decision::Accept(vec![Event::Replied {
-                    message: final_message(output.message),
-                    calls,
-                }])
+                match final_message(output.message) {
+                    Some(message) => ctx.append(message),
+                    // No text left: the turn is dropped, as a failed one is.
+                    None => drop_turn(ctx),
+                }
+                Decision::Accept(vec![Event::Replied { calls }])
             }
             Input::ToolResult(outcome) => {
                 let Some(tool_use_id) = state.waiting.get(&outcome.call_id) else {
@@ -235,19 +230,28 @@ impl Agent for ChatAgent {
                     | ToolOutcome::Rejected(reason)
                     | ToolOutcome::Unknown(reason) => (reason, true),
                 };
+                let result = Block::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content,
+                    is_error,
+                };
                 let mut events = vec![Event::ToolDone {
                     call_id: outcome.call_id,
-                    result: Block::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content,
-                        is_error,
-                    },
+                    result: result.clone(),
                 }];
                 if state.waiting.len() > 1 {
                     return Decision::Accept(events);
                 }
+                let mut results = state.results.clone();
+                results.push(result);
+                sort_results(&mut results, &last_tool_uses(ctx.conversation()));
+                ctx.append(Message {
+                    role: Role::User,
+                    content: results,
+                });
+                converse(&state.model, ctx);
                 events.push(Event::ResultsSent);
-                call_model(state, events, ctx)
+                Decision::Accept(events)
             }
             Input::LateResult(late) => Decision::Accept(vec![Event::Late {
                 call_id: late.call_id,
@@ -262,6 +266,7 @@ impl Agent for ChatAgent {
             failed: failure.call_id.to_string(),
             reason: failure.reason.clone(),
         });
+        drop_turn(ctx);
         Decision::Accept(vec![Event::Failed {
             call_id: failure.call_id,
             reason: failure.reason,
@@ -270,58 +275,41 @@ impl Agent for ChatAgent {
 
     fn apply(state: &mut State, event: &Event) {
         match event {
-            Event::Asked { text, model } => {
-                state.messages.push(Message::user(text.clone()));
-                state.model.clone_from(model);
-            }
-            Event::Replied {
-                message: Some(message),
-                calls,
-            } => {
-                state.messages.push(message.clone());
-                state
-                    .waiting
-                    .extend(calls.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-            Event::Replied { message: None, .. } => drop_turn(state),
+            Event::Asked { model } => state.model.clone_from(model),
+            Event::Replied { calls } => state
+                .waiting
+                .extend(calls.iter().map(|(k, v)| (k.clone(), v.clone()))),
             Event::ToolDone { call_id, result } => {
                 state.waiting.remove(call_id);
                 state.results.push(result.clone());
             }
-            Event::ResultsSent => {
-                let order = last_tool_uses(&state.messages);
-                let mut results = std::mem::take(&mut state.results);
-                // Stable: results the model did not ask for (none, in
-                // practice) keep their arrival order, after the others.
-                results.sort_by_key(|block| match block {
-                    Block::ToolResult { tool_use_id, .. } => order
-                        .iter()
-                        .position(|id| id == tool_use_id)
-                        .unwrap_or(usize::MAX),
-                    _ => usize::MAX,
-                });
-                state.messages.push(Message {
-                    role: Role::User,
-                    content: results,
-                });
-            }
+            Event::ResultsSent => state.results.clear(),
             Event::Late { .. } => {}
-            Event::Failed { .. } => drop_turn(state),
+            Event::Failed { .. } => {
+                state.waiting.clear();
+                state.results.clear();
+            }
         }
     }
 }
 
-/// Drops the current turn, up to and including the user's text that
-/// started it (tool results are never text), so the next turn sends a
-/// conversation the model can continue.
-fn drop_turn(state: &mut State) {
-    state.waiting.clear();
-    state.results.clear();
-    while let Some(message) = state.messages.pop() {
-        if message.role == Role::User && message.content.iter().any(is_text) {
-            break;
-        }
-    }
+/// Drops the current turn from the conversation, up to and including the
+/// user's text that started it, so the next turn sends a conversation the
+/// model can continue.
+fn drop_turn(ctx: &mut Ctx) {
+    let count = turn_start(ctx.conversation());
+    ctx.retract(count);
+}
+
+/// How many of the last turns of `conversation` the current turn holds:
+/// those after the last user message with text (tool results are never
+/// text), and that message. All of them if there is none.
+fn turn_start(conversation: &[Message]) -> usize {
+    conversation
+        .iter()
+        .rev()
+        .position(|m| m.role == Role::User && m.content.iter().any(is_text))
+        .map_or(conversation.len(), |i| i + 1)
 }
 
 /// Whether `block` is text.
@@ -343,22 +331,29 @@ fn final_message(mut message: Message) -> Option<Message> {
     message.content.iter().any(is_text).then_some(message)
 }
 
-/// Records `events`, then calls the model with the conversation they leave
-/// in the state, the model of the turn and [`ChatAgent::tools`].
-fn call_model(state: &State, events: Vec<Event>, ctx: &mut Ctx) -> Decision<Event> {
-    let mut next = state.clone();
-    for event in &events {
-        ChatAgent::apply(&mut next, event);
-    }
-    ctx.call_llm(LlmRequest {
-        model: next.model,
+/// Calls `model` with the conversation as it is now and
+/// [`ChatAgent::tools`].
+fn converse(model: &str, ctx: &mut Ctx) {
+    ctx.converse(ConverseRequest {
+        model: model.to_owned(),
         system: None,
-        messages: next.messages,
         tools: ChatAgent::tools(),
         max_tokens: MAX_TOKENS,
         params: serde_json::Map::new(),
     });
-    Decision::Accept(events)
+}
+
+/// Sorts tool results into the order of the tool uses `order`. Stable:
+/// results the model did not ask for (none, in practice) keep their
+/// arrival order, after the others.
+fn sort_results(results: &mut [Block], order: &[String]) {
+    results.sort_by_key(|block| match block {
+        Block::ToolResult { tool_use_id, .. } => order
+            .iter()
+            .position(|id| id == tool_use_id)
+            .unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    });
 }
 
 /// A tool's value as the text of a tool result: a JSON string as its text,
@@ -390,7 +385,10 @@ fn last_tool_uses(messages: &[Message]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use truso_core::{Kind, LlmOutput, ToolRequest, Usage};
+    use std::sync::Arc;
+    use truso_core::{
+        ConversationPolicy, Kind, LlmOutput, LlmRequest, RollingSummariser, ToolRequest, Usage,
+    };
     use truso_testkit::AgentHarness;
 
     const AGENT: &str = "chat-1";
@@ -458,6 +456,11 @@ mod tests {
         h.journal().iter().filter(|e| e.kind() == kind).count()
     }
 
+    /// Whether a call is pending: an LLM call or a tool call.
+    fn busy(h: &AgentHarness<ChatAgent>) -> bool {
+        !h.state().waiting.is_empty() || !h.pending_llm().is_empty()
+    }
+
     /// Sends `Ask` and answers its call with tool uses `ids`, looking up
     /// orders 7, 8, ...; returns the tool calls made, in tool-use order.
     fn ask_with_tools(h: &mut AgentHarness<ChatAgent>, ids: &[&str]) -> Vec<CallId> {
@@ -485,7 +488,7 @@ mod tests {
             }
         );
         assert_eq!(request.tools[0].name, LOOKUP);
-        assert_eq!(h.state().messages, [Message::user("Where is order 7?")]);
+        assert_eq!(h.conversation(), [Message::user("Where is order 7?")]);
         assert_eq!(h.state().model, DEFAULT_MODEL);
         assert!(h.pending_tools().is_empty());
         h.assert_replay_matches();
@@ -523,7 +526,7 @@ mod tests {
             .zip(["tu_1".to_owned(), "tu_2".to_owned()])
             .collect();
         assert_eq!(h.state().waiting, waiting);
-        assert_eq!(h.state().messages[1], assistant(content));
+        assert_eq!(h.conversation()[1], assistant(content));
         assert!(h.pending_llm().is_empty());
         assert!(h.outputs::<Answer>().is_empty());
         h.assert_replay_matches();
@@ -551,7 +554,7 @@ mod tests {
                 ],
             }
         );
-        assert_eq!(request.messages, h.state().messages);
+        assert_eq!(request.messages, h.conversation());
         assert!(h.state().waiting.is_empty());
         assert!(h.state().results.is_empty());
         h.assert_replay_matches();
@@ -594,9 +597,9 @@ mod tests {
             }]
         );
         assert!(h.pending_llm().is_empty() && h.pending_tools().is_empty());
-        assert_eq!(h.state().messages.len(), 4);
-        assert_eq!(h.state().messages[3], assistant(vec![text]));
-        assert!(!h.state().busy());
+        assert_eq!(h.conversation().len(), 4);
+        assert_eq!(h.conversation()[3], assistant(vec![text]));
+        assert!(!busy(&h));
         h.assert_replay_matches();
     }
 
@@ -629,7 +632,7 @@ mod tests {
             }
         );
         assert!(h.pending_tools().is_empty() && h.pending_llm().is_empty());
-        assert!(!h.state().busy(), "the turn is not over");
+        assert!(!busy(h), "the turn is not over");
         h.send(ask("Where is order 7?"));
         llm_call(h).1
     }
@@ -720,7 +723,7 @@ mod tests {
             h.send(ask("Hi"));
             let (call, _) = llm_call(&h);
             h.resolve_llm(&call, "Hello.");
-            let answered = h.state().messages.clone();
+            let answered = h.conversation();
             h.send(ask("And?"));
             let next = end_turn_then_ask(&mut h, content.clone(), stop, "");
             let mut expected = answered.clone();
@@ -762,7 +765,7 @@ mod tests {
         h.send(ask("second"));
         assert_eq!(count(&h, Kind::InputRejected), 1);
         let (call, _) = llm_call(&h);
-        assert_eq!(h.state().messages, [Message::user("first")]);
+        assert_eq!(h.conversation(), [Message::user("first")]);
 
         // Tool calls are pending.
         h.resolve_llm_with(&call, reply(vec![tool_use("tu_1", 7)], StopReason::ToolUse));
@@ -775,7 +778,7 @@ mod tests {
         h.send(ask("fourth"));
         assert_eq!(count(&h, Kind::InputRejected), 3);
         assert_eq!(count(&h, Kind::LlmIntent), 2);
-        assert_eq!(h.state().messages.len(), 3);
+        assert_eq!(h.conversation().len(), 3);
         h.assert_replay_matches();
     }
 
@@ -785,7 +788,7 @@ mod tests {
         let calls = ask_with_tools(&mut h, &["tu_1"]);
         h.unknown_tool(&calls[0], "owner_changed");
         let (follow_up, _) = llm_call(&h);
-        let before = h.state().clone();
+        let before = (h.state().clone(), h.conversation());
         let (llm, tools) = (count(&h, Kind::LlmIntent), count(&h, Kind::ToolIntent));
 
         h.resolve_tool(&calls[0], json!("shipped"));
@@ -795,7 +798,7 @@ mod tests {
         assert_eq!(count(&h, Kind::ToolIntent), tools);
         assert_eq!(llm_call(&h).0, follow_up);
         assert!(h.pending_tools().is_empty());
-        assert_eq!(h.state(), &before);
+        assert_eq!((h.state().clone(), h.conversation()), before);
         h.assert_replay_matches();
     }
 
@@ -805,7 +808,7 @@ mod tests {
         h.send(ask("Hi"));
         let (call, _) = llm_call(&h);
         h.resolve_llm(&call, "Hello.");
-        let answered = h.state().messages.clone();
+        let answered = h.conversation();
 
         let calls = ask_with_tools(&mut h, &["tu_1"]);
         h.resolve_tool(&calls[0], json!("shipped"));
@@ -820,8 +823,8 @@ mod tests {
             }
         );
         // Back to the last answered turn; a new turn may start.
-        assert_eq!(h.state().messages, answered);
-        assert!(!h.state().busy());
+        assert_eq!(h.conversation(), answered);
+        assert!(!busy(&h));
         h.send(ask("Again?"));
         assert_eq!(llm_call(&h).1.messages.len(), answered.len() + 1);
         h.assert_replay_matches();
@@ -871,8 +874,113 @@ mod tests {
         let (call, _) = llm_call(&h);
         h.resolve_llm(&call, "You're welcome.");
 
-        assert_eq!(h.state().messages.len(), 8);
+        assert_eq!(h.conversation().len(), 8);
         assert_eq!(h.outputs::<Value>().len(), 3);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn ask_appends_the_user_turn_and_converses() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("hi"));
+        assert_eq!(h.conversation(), [Message::user("hi")]);
+        let (_, request) = llm_call(&h);
+        assert_eq!(request.messages, [Message::user("hi")]);
+        assert_eq!(request.tools, ChatAgent::tools());
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn failed_llm_call_rolls_the_turn_back() {
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT);
+        h.send(ask("Hi"));
+        let (call, _) = llm_call(&h);
+        h.resolve_llm(&call, "Hello.");
+        let before = h.conversation();
+        assert_eq!(before.len(), 2);
+
+        h.send(ask("And?"));
+        let (call, _) = llm_call(&h);
+        h.fail_llm(&call, "overloaded");
+        assert_eq!(h.conversation(), before);
+        assert!(!busy(&h));
+        h.assert_replay_matches();
+    }
+
+    /// Answers every pending summary call (model `"sum"`) with `"summary"`
+    /// until only the conversation call is pending; records its request in
+    /// `requests` and returns its id.
+    fn conversation_call(
+        h: &mut AgentHarness<ChatAgent>,
+        requests: &mut Vec<LlmRequest>,
+    ) -> CallId {
+        loop {
+            let pending = h.pending_llm();
+            let summaries: Vec<CallId> = pending
+                .iter()
+                .filter(|(_, request)| request.model == "sum")
+                .map(|(call, _)| call.clone())
+                .collect();
+            if summaries.is_empty() {
+                let (call, request) = llm_call(h);
+                requests.push(request);
+                return call;
+            }
+            for call in &summaries {
+                h.resolve_llm(call, "summary");
+            }
+        }
+    }
+
+    #[test]
+    fn long_chat_is_compacted_and_tool_pairs_survive() {
+        let policy = ConversationPolicy {
+            max_input_tokens: None,
+            max_turns: Some(6),
+            keep_recent: 2,
+            summariser: Arc::new(RollingSummariser {
+                model: "sum".into(),
+                max_tokens: 256,
+            }),
+        };
+        let mut h = AgentHarness::<ChatAgent>::new(AGENT).with_conversation(policy);
+        let mut requests = Vec::new();
+        for turn in 0..4u64 {
+            h.send(ask(&format!("Where is order {turn}?")));
+            let call = conversation_call(&mut h, &mut requests);
+            let id = format!("tu_{turn}");
+            h.resolve_llm_with(&call, reply(vec![tool_use(&id, turn)], StopReason::ToolUse));
+            let tools = tool_calls(&h);
+            assert_eq!(tools.len(), 1);
+            h.resolve_tool(&tools[0], json!("shipped"));
+            let call = conversation_call(&mut h, &mut requests);
+            h.resolve_llm(&call, &format!("Order {turn} shipped."));
+            assert!(!busy(&h));
+        }
+        assert!(h.view().is_some(), "nothing was compacted");
+        assert_eq!(requests.len(), 8);
+        for request in &requests {
+            let first = &request.messages[0];
+            assert!(
+                first.role == Role::User
+                    && first.content.iter().any(is_text)
+                    && !first
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, Block::ToolResult { .. })),
+                "the request starts with {first:?}"
+            );
+            let blocks = || request.messages.iter().flat_map(|m| &m.content);
+            for block in blocks() {
+                if let Block::ToolResult { tool_use_id, .. } = block {
+                    assert!(
+                        blocks()
+                            .any(|b| matches!(b, Block::ToolUse { id, .. } if id == tool_use_id)),
+                        "tool result {tool_use_id} without its tool use"
+                    );
+                }
+            }
+        }
         h.assert_replay_matches();
     }
 }

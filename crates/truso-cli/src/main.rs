@@ -779,6 +779,9 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::LateResult => "LateResult",
         Kind::ToolRetry => "ToolRetry",
         Kind::Erased => "Erased",
+        Kind::ConversationChanged => "ConversationChanged",
+        Kind::CompactionStarted => "CompactionStarted",
+        Kind::ContextViewUpdated => "ContextViewUpdated",
     }
 }
 
@@ -833,6 +836,9 @@ mod tests {
             (Kind::LateResult, "LateResult"),
             (Kind::ToolRetry, "ToolRetry"),
             (Kind::Erased, "Erased"),
+            (Kind::ConversationChanged, "ConversationChanged"),
+            (Kind::CompactionStarted, "CompactionStarted"),
+            (Kind::ContextViewUpdated, "ContextViewUpdated"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {

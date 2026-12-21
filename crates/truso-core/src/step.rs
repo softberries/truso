@@ -1,13 +1,18 @@
 //! The pure processing step and journal folding.
 
 use crate::agent::{
-    Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, ToolOutcome,
-    ToolRequest, ToolResult,
+    Agent, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
+    LlmResult, Message, ToolOutcome, ToolRequest, ToolResult,
 };
 use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
-use crate::ctx::Ctx;
+use crate::conversation::{
+    Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
+    Turn, ViewUpdate, choose_cut,
+};
+use crate::ctx::{ConversationDraft, Ctx, DraftOp};
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
+use crate::summariser::{ConversationPolicy, render_summary};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -60,6 +65,8 @@ pub struct AgentCell<A: Agent> {
     /// Whether the agent was erased (an `Erased` record was folded). An
     /// erased cell folds no further record.
     pub erased: bool,
+    /// The agent's conversation; empty for an agent that never uses it.
+    pub conversation: Conversation,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -70,6 +77,7 @@ impl<A: Agent> Default for AgentCell<A> {
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
             erased: false,
+            conversation: Conversation::default(),
         }
     }
 }
@@ -82,6 +90,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             pending_calls: self.pending_calls.clone(),
             unknown_calls: self.unknown_calls.clone(),
             erased: self.erased,
+            conversation: self.conversation.clone(),
         }
     }
 }
@@ -96,6 +105,7 @@ where
             && self.pending_calls == other.pending_calls
             && self.unknown_calls == other.unknown_calls
             && self.erased == other.erased
+            && self.conversation == other.conversation
     }
 }
 
@@ -110,6 +120,7 @@ where
             .field("pending_calls", &self.pending_calls)
             .field("unknown_calls", &self.unknown_calls)
             .field("erased", &self.erased)
+            .field("conversation", &self.conversation)
             .finish()
     }
 }
@@ -120,7 +131,7 @@ pub enum IncomingKind {
     /// A command for the agent.
     Command,
     /// The result of an LLM call; the payload is its
-    /// [`LlmOutput`](crate::LlmOutput) as JSON.
+    /// [`LlmOutput`] as JSON.
     LlmResult,
     /// An LLM call that ended without a result; [`Incoming::reason`] says why.
     LlmFailed,
@@ -168,6 +179,9 @@ pub enum RejectReason {
     /// An order to erase an agent that has no key, of a type that is not
     /// encrypted.
     NotEncrypted,
+    /// The agent called `converse` while a conversation call was
+    /// outstanding, or twice in one decision.
+    ConversationCallPending,
 }
 
 impl RejectReason {
@@ -179,6 +193,7 @@ impl RejectReason {
             RejectReason::DecodeFailed => "decode_failed",
             RejectReason::Agent => "agent",
             RejectReason::NotEncrypted => "not_encrypted",
+            RejectReason::ConversationCallPending => "conversation_call_pending",
         }
     }
 }
@@ -490,10 +505,38 @@ enum Refusal {
 /// Runs one input through the agent and returns the records to commit.
 ///
 /// Pure: does not mutate the cell, reads no clock, and never panics outward
-/// (a panic in the agent becomes an `InputRejected` record). Record order is
-/// `InputReceived`, [answer], (`LlmIntent` | `ToolIntent`)* in call order,
-/// `Event`*, `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
+/// (a panic in the agent becomes an `InputRejected` record). Record order of
+/// an accepted decision is `InputReceived`, \[answer\], \[`ConversationChanged`
+/// `{"usage": n}`\], (`LlmIntent` | `ToolIntent`)* in call order (a
+/// `converse` is an `LlmIntent` in its slot), `ConversationChanged`* in the
+/// order of the agent's `append`, `retract` and `converse` calls (a
+/// `converse` writes `{"call": {call_id, upto_seq}}`), `Event`*,
+/// `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
 /// `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`, `LateResult`.
+/// The usage record holds the `usage.input_tokens` of the conversation
+/// call's result, when the input is that result. A `converse`'s request
+/// holds the turns as they were at the call, and the summary of older turns,
+/// rendered by [`render_summary`], after its system text. A `retract` that
+/// removes nothing writes no record. A decision that calls `converse` while a
+/// conversation call is outstanding, or twice, is rejected with reason
+/// `conversation_call_pending`, as an agent rejection.
+///
+/// Compaction (only with a policy, [`step_with`]): when a decision's
+/// `converse` is due (the last conversation call read at least
+/// `max_input_tokens`, this input's usage if it has one; or the call would
+/// send more than `max_turns` turns) and a cut drops at least one turn, the
+/// converse's slot holds `CompactionStarted` (its envelope `call_id` is the
+/// converse's `CallId`, its payload the cut and the deferred call), the
+/// summary call's `LlmIntent` follows the other intents, then the
+/// `ConversationChanged` records without `{"call": ..}`. The effects are the
+/// other calls, then the summary call. The summary call's outcome does not
+/// reach the agent: it records `InputReceived`, the answer, then
+/// \[`ContextViewUpdated`\] if the summary is usable, and the deferred
+/// call's `LlmIntent` under its original `CallId`, with the new summary and
+/// the turns after the cut (or, unusable, the old summary and every turn), up
+/// to its `upto_seq`; the effect is the deferred call. Summariser panics are
+/// caught: no compaction (in `request`), an unusable summary (in `summary`),
+/// or no summary in the system text (in `render`).
 /// The `InputReceived` record of an outcome carries the call id and an empty
 /// payload; a result is in the answer record. A `tool_retry` below
 /// [`MAX_TOOL_RETRIES`] records `InputReceived`, `ToolRetry` and runs the
@@ -503,6 +546,23 @@ enum Refusal {
 /// payload; one not allowed records only `InputRejected` with reason
 /// `not_encrypted`. Neither calls the agent.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
+    step_with(agent_id, cell, incoming, None)
+}
+
+/// `step` with the agent type's conversation policy; `step(a, c, i)` is `step_with(a, c, i, None)`.
+///
+/// With a policy, the summary of older turns is rendered into a
+/// conversation call's system text by the policy's
+/// [`Summariser::render`](crate::Summariser::render) (left out if it
+/// panics) instead of [`render_summary`], and a conversation over the
+/// policy's limits is compacted (see [`step`]). Without one, the outcome of
+/// a summary call already out sends the deferred call uncompacted.
+pub fn step_with<A: Agent>(
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+    incoming: Incoming,
+    policy: Option<&ConversationPolicy>,
+) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
     let delivery = match classify::<A>(agent_id, cell, &incoming) {
@@ -544,13 +604,52 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
     let answer = Answer::of(&delivery, &incoming);
+    let conversation = &cell.conversation;
+    // The LLM call the input answers, if it is an LLM outcome.
+    let answered = match &delivery {
+        Delivery::LlmResult(result) => Some(&result.call_id),
+        Delivery::LlmFailure(failure) => Some(&failure.call_id),
+        _ => None,
+    };
+    let summarised = conversation
+        .compacting
+        .as_ref()
+        .filter(|compaction| answered == Some(&compaction.summary_call));
+    if let Some(compaction) = summarised {
+        let output = match &delivery {
+            Delivery::LlmResult(result) => Some(&result.output),
+            _ => None,
+        };
+        return finish_compaction(records, answer, output, conversation, compaction, policy);
+    }
+    let answers_call =
+        answered.is_some() && answered == conversation.call.as_ref().map(|call| &call.call_id);
+    // The input tokens of the conversation call's result, if the input is it.
+    let usage = match &delivery {
+        Delivery::LlmResult(result) if answers_call => Some(result.output.usage.input_tokens),
+        _ => None,
+    };
+    // An outstanding call the input does not answer: its turns stay.
+    let (floor, busy) = match &conversation.call {
+        Some(call) if !answers_call => {
+            let protected = conversation.turns.iter();
+            (
+                protected.filter(|turn| turn.seq <= call.upto_seq).count(),
+                true,
+            )
+        }
+        _ => (0, false),
+    };
+    let draft = ConversationDraft::new(turn_messages(conversation), floor, busy);
 
-    let first_intent_seq = cell.next_seq + 1 + u64::from(answer.is_some());
+    let first_intent_seq =
+        cell.next_seq + 1 + u64::from(answer.is_some()) + u64::from(usage.is_some());
     let mut ctx = Ctx::new(
         agent_id,
         incoming.timestamp,
         cell.next_seq,
         first_intent_seq,
+        draft,
     );
     // Agent code (handle, on_llm_failed, and the Serialize impls of its
     // events) runs inside catch_unwind.
@@ -572,32 +671,108 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     }));
     let encoded_events = match decision {
         Ok(Ok(encoded)) => encoded,
-        Ok(Err(detail)) => return rejected_by_agent(records, answer, detail),
+        Ok(Err(detail)) => return rejected_by_agent(records, answer, RejectReason::Agent, detail),
         Err(panic) => {
             return rejected_by_agent(
                 records,
                 answer,
+                RejectReason::Agent,
                 format!("agent panicked: {}", panic_message(&*panic)),
             );
         }
     };
+    if ctx.conversation.refused {
+        return rejected_by_agent(
+            records,
+            answer,
+            RejectReason::ConversationCallPending,
+            "a conversation call is outstanding".to_owned(),
+        );
+    }
     if let Some(detail) = ctx.encode_error.take() {
-        return rejected_by_agent(records, answer, detail);
+        return rejected_by_agent(records, answer, RejectReason::Agent, detail);
     }
 
-    let mut encoded_intents = Vec::with_capacity(ctx.calls.len());
-    for call in &ctx.calls {
-        let encoded = match call {
-            EffectRequest::Llm { request, .. } => JsonCodec::encode(request)
-                .map(|bytes| (Kind::LlmIntent, bytes))
+    let ops = std::mem::take(&mut ctx.conversation.ops);
+    // Seq of the first record after the intents of the decision's calls.
+    let after_calls = first_intent_seq + ctx.calls.len() as u64;
+    let tokens = usage.unwrap_or(conversation.last_input_tokens);
+    let started = policy
+        .filter(|policy| compaction_due(policy, tokens, &ops))
+        .and_then(|policy| {
+            start_compaction(agent_id, conversation, &ops, &ctx, after_calls, policy)
+        });
+    let (resolved, started, first_change_seq) = match started {
+        // The summary call's intent takes `after_calls`.
+        Some((resolved, started)) => (resolved, Some(started), after_calls + 1),
+        None => (
+            resolve_conversation(conversation, &ops, &ctx.calls, after_calls, false),
+            None,
+            after_calls,
+        ),
+    };
+    if let (Some(call), None) = (&resolved.converse, &started) {
+        let rendered = render_view(conversation.view.as_ref(), policy);
+        let messages = ctx.conversation.turns[..call.seqs.len()].to_vec();
+        let EffectRequest::Llm { request, .. } = &mut ctx.calls[call.index] else {
+            unreachable!("a converse slot holds an LLM call");
+        };
+        *request = call.request.fill(rendered.as_deref(), messages);
+    }
+    let changes = resolved.changes;
+    let encoded = usage
+        .map(|tokens| JsonCodec::encode(&ConversationChange::Usage(tokens)))
+        .transpose()
+        .and_then(|usage| {
+            let changes = changes
+                .iter()
+                .map(JsonCodec::encode)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((usage, changes))
+        });
+    let (encoded_usage, encoded_changes) = match encoded {
+        Ok(encoded) => encoded,
+        Err(e) => {
+            let detail = format!("conversation change encoding failed: {e}");
+            return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+        }
+    };
+
+    // The records of the calls' slots, then the summary call's intent.
+    let mut encoded_intents = Vec::with_capacity(ctx.calls.len() + 1);
+    for (slot, call) in ctx.calls.iter().enumerate() {
+        let encoded = match (call, &started) {
+            (EffectRequest::Llm { call_id, .. }, Some(started)) if slot == started.slot => {
+                JsonCodec::encode(&started.compaction)
+                    .map(|bytes| (Kind::CompactionStarted, bytes, call_id))
+                    .map_err(|e| format!("compaction encoding failed: {e}"))
+            }
+            (EffectRequest::Llm { call_id, request }, _) => JsonCodec::encode(request)
+                .map(|bytes| (Kind::LlmIntent, bytes, call_id))
                 .map_err(|e| format!("LLM request encoding failed: {e}")),
-            EffectRequest::Tool { request, .. } => JsonCodec::encode(request)
-                .map(|bytes| (Kind::ToolIntent, bytes))
+            (
+                EffectRequest::Tool {
+                    call_id, request, ..
+                },
+                _,
+            ) => JsonCodec::encode(request)
+                .map(|bytes| (Kind::ToolIntent, bytes, call_id))
                 .map_err(|e| format!("tool request encoding failed: {e}")),
         };
         match encoded {
             Ok(encoded) => encoded_intents.push(encoded),
-            Err(detail) => return rejected_by_agent(records, answer, detail),
+            Err(detail) => return rejected_by_agent(records, answer, RejectReason::Agent, detail),
+        }
+    }
+    if let Some(started) = &started {
+        match JsonCodec::encode(&started.request) {
+            Ok(bytes) => {
+                encoded_intents.push((Kind::LlmIntent, bytes, &started.compaction.summary_call));
+            }
+            Err(e) => {
+                let detail = format!("summary request encoding failed: {e}");
+                return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+            }
         }
     }
     let input_payload = if answer.is_some() {
@@ -609,14 +784,25 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     if let Some(answer) = answer {
         answer.push(&mut records);
     }
-    for (call, (kind, bytes)) in ctx.calls.iter().zip(encoded_intents) {
-        let call_id = match call {
-            EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => call_id,
-        };
+    if let Some(bytes) = encoded_usage {
+        push_change(&mut records, bytes);
+    }
+    for (kind, bytes, call_id) in encoded_intents {
         let seq = records.push(kind, bytes, JsonCodec::NAME, Some(call_id), None);
         debug_assert_eq!(*call_id, CallId::derive(agent_id, seq));
     }
-    let effects = ctx.calls;
+    debug_assert_eq!(records.next_seq, first_change_seq);
+    for bytes in encoded_changes {
+        push_change(&mut records, bytes);
+    }
+    let mut effects = ctx.calls;
+    if let Some(started) = started {
+        effects.remove(started.slot);
+        effects.push(EffectRequest::Llm {
+            call_id: started.compaction.summary_call,
+            request: started.request,
+        });
+    }
     for bytes in encoded_events {
         records.push(Kind::Event, bytes, JsonCodec::NAME, None, None);
     }
@@ -640,6 +826,304 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         journal: records.journal,
         outputs,
         effects,
+    }
+}
+
+/// The messages of the conversation's turns, oldest first.
+fn turn_messages(conversation: &Conversation) -> Vec<Message> {
+    conversation
+        .turns
+        .iter()
+        .map(|turn| turn.message.clone())
+        .collect()
+}
+
+/// Appends a `ConversationChanged` record holding `bytes`.
+fn push_change(records: &mut Records<'_>, bytes: Vec<u8>) {
+    records.push(
+        Kind::ConversationChanged,
+        bytes,
+        JsonCodec::NAME,
+        None,
+        None,
+    );
+}
+
+/// The decision's conversation changes, resolved to records.
+struct Resolved {
+    /// The `ConversationChanged` payloads, in call order.
+    changes: Vec<ConversationChange>,
+    /// The decision's `converse`, if it made one.
+    converse: Option<Converse>,
+}
+
+/// A decision's `converse`, resolved.
+struct Converse {
+    /// Index of its placeholder in `Ctx::calls`.
+    index: usize,
+    /// The seqs of the turns at the call, oldest first: its request holds
+    /// these turns (the first ones of the decision's working turns).
+    seqs: Vec<u64>,
+    /// The request, without its messages.
+    request: ConverseRequest,
+}
+
+impl Converse {
+    /// Seq of the last turn its request holds; 0 if it holds none.
+    fn upto_seq(&self) -> u64 {
+        self.seqs.last().copied().unwrap_or(0)
+    }
+}
+
+/// The `ConversationChanged` payloads of the decision's `append`, `retract`
+/// and `converse` calls (`ops`), in call order; the first takes seq
+/// `first_change_seq`, and a turn appended in this decision has the seq of
+/// its `Append` record. A `converse` writes `{"call": ..}`, unless
+/// `compacted` (its `CompactionStarted` record marks the call instead).
+///
+/// The turns at a call are the first ones of the decision's final turns: a
+/// `retract` after a `converse` cannot reach them.
+fn resolve_conversation(
+    conversation: &Conversation,
+    ops: &[DraftOp],
+    calls: &[EffectRequest],
+    first_change_seq: u64,
+    compacted: bool,
+) -> Resolved {
+    // The seqs of the working turns, as the ops change them.
+    let mut seqs: Vec<u64> = conversation.turns.iter().map(|turn| turn.seq).collect();
+    let mut changes = Vec::with_capacity(ops.len());
+    let mut converse = None;
+    for op in ops {
+        let seq = first_change_seq + changes.len() as u64;
+        match op {
+            DraftOp::Append(message) => {
+                seqs.push(seq);
+                changes.push(ConversationChange::Append(message.clone()));
+            }
+            DraftOp::Retract(count) => {
+                let removed = usize::try_from(*count).unwrap_or(usize::MAX);
+                seqs.truncate(seqs.len().saturating_sub(removed));
+                changes.push(ConversationChange::Retract(*count));
+            }
+            DraftOp::Converse {
+                index,
+                turns,
+                request,
+            } => {
+                debug_assert_eq!(*turns, seqs.len());
+                let call = Converse {
+                    index: *index,
+                    seqs: seqs.clone(),
+                    request: request.clone(),
+                };
+                if !compacted {
+                    let EffectRequest::Llm { call_id, .. } = &calls[*index] else {
+                        unreachable!("a converse slot holds an LLM call");
+                    };
+                    changes.push(ConversationChange::Call(ConversationCall {
+                        call_id: call_id.clone(),
+                        upto_seq: call.upto_seq(),
+                    }));
+                }
+                converse = Some(call);
+            }
+        }
+    }
+    Resolved { changes, converse }
+}
+
+/// Whether the decision's `converse` (if it made one) is to be compacted
+/// under `policy`: the last conversation call read at least
+/// `max_input_tokens` (`tokens`), or the call would send more than
+/// `max_turns` turns.
+fn compaction_due(policy: &ConversationPolicy, tokens: u64, ops: &[DraftOp]) -> bool {
+    let Some(request_turns) = ops.iter().find_map(|op| match op {
+        DraftOp::Converse { turns, .. } => Some(*turns),
+        _ => None,
+    }) else {
+        return false;
+    };
+    policy.max_input_tokens.is_some_and(|max| tokens >= max)
+        || policy.max_turns.is_some_and(|max| request_turns > max)
+}
+
+/// A compaction a decision starts in its `converse`'s slot.
+struct Started {
+    /// Index of the `converse`'s slot in `Ctx::calls`.
+    slot: usize,
+    /// The `CompactionStarted` payload.
+    compaction: Compaction,
+    /// The summary call's request.
+    request: LlmRequest,
+}
+
+/// The compaction of the decision's `converse` under `policy`, with the
+/// decision's changes resolved for it (the summary call's intent takes seq
+/// `after_calls`). `None` if no turn can be dropped ([`choose_cut`]) or a
+/// summariser method panics: the call then goes out uncompacted.
+fn start_compaction(
+    agent_id: &AgentId,
+    conversation: &Conversation,
+    ops: &[DraftOp],
+    ctx: &Ctx,
+    after_calls: u64,
+    policy: &ConversationPolicy,
+) -> Option<(Resolved, Started)> {
+    let resolved = resolve_conversation(conversation, ops, &ctx.calls, after_calls + 1, true);
+    let call = resolved.converse.as_ref()?;
+    let turns: Vec<Turn> = call
+        .seqs
+        .iter()
+        .zip(&ctx.conversation.turns)
+        .map(|(seq, message)| Turn {
+            seq: *seq,
+            message: message.clone(),
+        })
+        .collect();
+    let cut = choose_cut(&turns, policy.keep_recent)?;
+    let dropped: Vec<Message> = turns[..cut]
+        .iter()
+        .map(|turn| turn.message.clone())
+        .collect();
+    let previous = conversation.view.as_ref().map(|view| view.summary.as_str());
+    let summariser = &policy.summariser;
+    let (generator, request) = panic::catch_unwind(AssertUnwindSafe(|| {
+        (
+            summariser.name().to_owned(),
+            summariser.request(previous, &dropped),
+        )
+    }))
+    .ok()?;
+    let EffectRequest::Llm { call_id, .. } = &ctx.calls[call.index] else {
+        unreachable!("a converse slot holds an LLM call");
+    };
+    let started = Started {
+        slot: call.index,
+        compaction: Compaction {
+            summary_call: CallId::derive(agent_id, after_calls),
+            cut_seq: turns[cut - 1].seq,
+            generator,
+            deferred: DeferredCall {
+                call_id: call_id.clone(),
+                upto_seq: call.upto_seq(),
+                request: call.request.clone(),
+            },
+        },
+        request,
+    };
+    Some((resolved, started))
+}
+
+/// The step of the summary call's outcome (`output`, `None` for an
+/// `LlmFailed`); the agent is not called. Records `InputReceived`, the
+/// answer, then, if the summary is usable (a policy whose summariser is
+/// named as the compaction's `generator` and finds one in `output`),
+/// `ContextViewUpdated` and the deferred call's
+/// `LlmIntent` with the new summary and the turns after the cut; otherwise
+/// that `LlmIntent` alone, with the old view and every turn. Either way
+/// with the deferred call's id and only the turns up to its `upto_seq`.
+fn finish_compaction(
+    mut records: Records<'_>,
+    answer: Option<Answer>,
+    output: Option<&LlmOutput>,
+    conversation: &Conversation,
+    compaction: &Compaction,
+    policy: Option<&ConversationPolicy>,
+) -> StepOutput {
+    // A summariser other than the one that wrote the summary request does
+    // not read its output.
+    let same_summariser = |policy: &&ConversationPolicy| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            policy.summariser.name() == compaction.generator
+        }))
+        .unwrap_or(false)
+    };
+    let usable = policy
+        .filter(same_summariser)
+        .zip(output)
+        .and_then(|(policy, output)| {
+            let summary =
+                panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.summary(output)));
+            Some((policy, summary.ok()??))
+        });
+    let deferred = &compaction.deferred;
+    // The view update, the rendered summary and the seq of the last turn
+    // the summary covers.
+    let (update, rendered, covered) = match usable {
+        Some((policy, summary)) => {
+            let rendered =
+                panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.render(&summary))).ok();
+            let update = ViewUpdate {
+                version: conversation.view.as_ref().map_or(0, |view| view.version) + 1,
+                generator: compaction.generator.clone(),
+                covers_up_to: compaction.cut_seq,
+                summary,
+                call_id: compaction.summary_call.clone(),
+            };
+            (Some(update), rendered, compaction.cut_seq)
+        }
+        None => (None, render_view(conversation.view.as_ref(), policy), 0),
+    };
+    let messages = conversation
+        .turns
+        .iter()
+        .filter(|turn| turn.seq > covered && turn.seq <= deferred.upto_seq)
+        .map(|turn| turn.message.clone())
+        .collect();
+    let request = deferred.request.fill(rendered.as_deref(), messages);
+    let encoded = update
+        .as_ref()
+        .map(JsonCodec::encode)
+        .transpose()
+        .and_then(|update| Ok((update, JsonCodec::encode(&request)?)));
+    let (encoded_update, encoded_request) = match encoded {
+        Ok(encoded) => encoded,
+        // Not reached: both hold only strings, numbers and JSON values.
+        Err(e) => {
+            let detail = format!("deferred call encoding failed: {e}");
+            return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+        }
+    };
+    records.push_input(
+        Kind::InputReceived,
+        Vec::new(),
+        &records.incoming.codec,
+        None,
+    );
+    if let Some(answer) = answer {
+        answer.push(&mut records);
+    }
+    if let Some(bytes) = encoded_update {
+        records.push(Kind::ContextViewUpdated, bytes, JsonCodec::NAME, None, None);
+    }
+    records.push(
+        Kind::LlmIntent,
+        encoded_request,
+        JsonCodec::NAME,
+        Some(&deferred.call_id),
+        None,
+    );
+    StepOutput {
+        journal: records.journal,
+        outputs: Vec::new(),
+        effects: vec![EffectRequest::Llm {
+            call_id: deferred.call_id.clone(),
+            request,
+        }],
+    }
+}
+
+/// The view's summary as it goes into a conversation call's system text:
+/// rendered by the policy's summariser (`None` if it panics), or by
+/// [`render_summary`] without a policy. `None` without a view.
+fn render_view(view: Option<&ContextView>, policy: Option<&ConversationPolicy>) -> Option<String> {
+    let summary = &view?.summary;
+    match policy {
+        Some(policy) => {
+            panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.render(summary))).ok()
+        }
+        None => Some(render_summary(summary)),
     }
 }
 
@@ -825,14 +1309,16 @@ fn result_rejected(mut records: Records<'_>, reason: &str) -> StepOutput {
 /// the `InputRejected` payload. The answer to a pending call resolves it
 /// whatever the agent decides (decisions 026 and 030): `InputReceived` and
 /// the answer record are recorded first, then `InputRejected`, and no
-/// records of the agent's.
+/// records of the agent's (no conversation usage either). `reason` is
+/// [`RejectReason::Agent`] or [`RejectReason::ConversationCallPending`].
 fn rejected_by_agent(
     mut records: Records<'_>,
     answer: Option<Answer>,
+    reason: RejectReason,
     detail: String,
 ) -> StepOutput {
     let Some(answer) = answer else {
-        return rejected(records, RejectReason::Agent, detail);
+        return rejected(records, reason, detail);
     };
     records.push_input(
         Kind::InputReceived,
@@ -845,7 +1331,7 @@ fn rejected_by_agent(
         Kind::InputRejected,
         detail.into_bytes(),
         TEXT_CODEC,
-        Some(RejectReason::Agent.as_str()),
+        Some(reason.as_str()),
     );
     only(records.journal)
 }
@@ -873,21 +1359,42 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// Whether [`apply_journal`] reads the payload of a record of `kind`: true
-/// for `Event`, `LlmIntent` and `ToolIntent`, false for every other kind.
+/// for `Event`, `LlmIntent`, `ToolIntent`, `ConversationChanged`,
+/// `CompactionStarted` and `ContextViewUpdated`, false for every other kind.
 /// Recovery fetches a payload held in the blob store only for these kinds
 /// (decision 038); a record of another kind keeps its reference.
 pub fn replay_reads_payload(kind: Kind) -> bool {
-    matches!(kind, Kind::Event | Kind::LlmIntent | Kind::ToolIntent)
+    matches!(
+        kind,
+        Kind::Event
+            | Kind::LlmIntent
+            | Kind::ToolIntent
+            | Kind::ConversationChanged
+            | Kind::CompactionStarted
+            | Kind::ContextViewUpdated
+    )
 }
 
 /// Folds one journal record into the cell. Used after commit and on recovery.
 ///
-/// An `Erased` record resets the state to its default, drops pending and
-/// unknown calls and marks the cell erased; an erased cell folds no further
-/// record (`Unsupported`). A record with a schema version newer than
-/// `A::SCHEMA_VERSION` is refused (`NewerSchema`); an `Event` with an older
-/// one goes through [`Agent::upcast_event`] before it is decoded. On error
-/// the cell is left unchanged.
+/// A `ConversationChanged` record appends a turn (with the record's seq),
+/// retracts the last turns (no more than there are), records the input
+/// tokens of a conversation call or marks the conversation call. A
+/// `CompactionStarted` record marks the compaction in progress and makes its
+/// deferred call the conversation call. A `ContextViewUpdated` record sets
+/// the context view and drops the turns it covers. An `LlmResult` or
+/// `LlmFailed` record ends the conversation call and the compaction whose
+/// call it answers.
+///
+/// An `Erased` record resets the state and the conversation to their
+/// defaults, drops pending and unknown calls and marks the cell erased; an
+/// erased cell folds no further record (`Unsupported`).
+///
+/// A record with a schema version newer than `A::SCHEMA_VERSION` is refused
+/// (`NewerSchema`); an `Event` with an older one goes through
+/// [`Agent::upcast_event`] before it is decoded. A JSON payload that does not
+/// decode is [`ReplayError::Decode`], with a text naming no byte of it. On
+/// error the cell is left unchanged.
 pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     check_next::<A>(cell, env)?;
     let kind = Kind::try_from(env.kind)
@@ -907,11 +1414,26 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.pending_calls
                 .insert(call_id, PendingCall::Llm(request));
         }
-        Kind::LlmResult
-        | Kind::LlmFailed
-        | Kind::ToolResult
-        | Kind::ToolFailed
-        | Kind::ToolRejected => {
+        Kind::LlmResult | Kind::LlmFailed => {
+            let call_id = record_call_id(env)?;
+            cell.pending_calls.remove(&call_id);
+            let conversation = &mut cell.conversation;
+            if conversation
+                .call
+                .as_ref()
+                .is_some_and(|call| call.call_id == call_id)
+            {
+                conversation.call = None;
+            }
+            if conversation
+                .compacting
+                .as_ref()
+                .is_some_and(|compaction| compaction.summary_call == call_id)
+            {
+                conversation.compacting = None;
+            }
+        }
+        Kind::ToolResult | Kind::ToolFailed | Kind::ToolRejected => {
             cell.pending_calls.remove(&record_call_id(env)?);
         }
         Kind::ToolIntent => {
@@ -944,7 +1466,47 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.state = A::State::default();
             cell.pending_calls.clear();
             cell.unknown_calls.clear();
+            cell.conversation = Conversation::default();
             cell.erased = true;
+        }
+        Kind::ConversationChanged => {
+            let change: ConversationChange = decode_json(env, "conversation change")?;
+            let conversation = &mut cell.conversation;
+            match change {
+                ConversationChange::Append(message) => conversation.turns.push(Turn {
+                    seq: env.seq,
+                    message,
+                }),
+                ConversationChange::Retract(count) => {
+                    let count = usize::try_from(count).unwrap_or(usize::MAX);
+                    let keep = conversation.turns.len().saturating_sub(count);
+                    conversation.turns.truncate(keep);
+                }
+                ConversationChange::Usage(tokens) => conversation.last_input_tokens = tokens,
+                ConversationChange::Call(call) => conversation.call = Some(call),
+            }
+        }
+        Kind::CompactionStarted => {
+            let compaction: Compaction = decode_json(env, "compaction")?;
+            let conversation = &mut cell.conversation;
+            conversation.call = Some(ConversationCall {
+                call_id: compaction.deferred.call_id.clone(),
+                upto_seq: compaction.deferred.upto_seq,
+            });
+            conversation.compacting = Some(compaction);
+        }
+        Kind::ContextViewUpdated => {
+            let update: ViewUpdate = decode_json(env, "context view")?;
+            let conversation = &mut cell.conversation;
+            conversation
+                .turns
+                .retain(|turn| turn.seq > update.covers_up_to);
+            conversation.view = Some(ContextView {
+                version: update.version,
+                generator: update.generator,
+                covers_up_to: update.covers_up_to,
+                summary: update.summary,
+            });
         }
         Kind::InputReceived
         | Kind::InputRejected
@@ -960,9 +1522,10 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 }
 
 /// Folds one journal record into the cell without reading its payload or
-/// call id: an `Erased` record folds as in [`apply_journal`]; a record of
-/// any other known kind only advances `next_seq`. For records whose payload
-/// cannot be read.
+/// call id: an `Erased` record folds as in [`apply_journal`] (the state and
+/// the conversation reset); a record of any other known kind, the
+/// conversation kinds included, only advances `next_seq`. For records whose
+/// payload cannot be read.
 ///
 /// Fails as [`apply_journal`] does on a record of a newer schema version, a
 /// seq gap, a cell already erased, and an unknown or unspecified kind (the
@@ -1063,7 +1626,11 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
 
-    use crate::test_support::{BOOM, with_boom_silenced};
+    use crate::agent::Message;
+    use crate::conversation::{
+        ContextView, Conversation, ConversationCall, ConversationChange, Turn,
+    };
+    use crate::test_support::{BOOM, compaction, view_update, with_boom_silenced};
 
     struct Tally;
 
@@ -1335,7 +1902,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=17).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=20).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -1353,6 +1920,9 @@ mod tests {
         assert!(replay_reads_payload(Kind::Event));
         assert!(replay_reads_payload(Kind::LlmIntent));
         assert!(replay_reads_payload(Kind::ToolIntent));
+        assert!(replay_reads_payload(Kind::ConversationChanged));
+        assert!(replay_reads_payload(Kind::CompactionStarted));
+        assert!(replay_reads_payload(Kind::ContextViewUpdated));
     }
 
     #[test]
@@ -2689,6 +3259,1684 @@ mod tests {
             let err = skip_journal(&mut cell, &env);
             assert!(matches!(err, Err(ReplayError::Unsupported(_))), "{err:?}");
             assert_eq!(cell, before);
+        }
+    }
+
+    fn change(seq: u64, change: &ConversationChange) -> Envelope {
+        record(
+            seq,
+            Kind::ConversationChanged,
+            JsonCodec::NAME,
+            &serde_json::to_vec(change).unwrap(),
+        )
+    }
+
+    fn answer(seq: u64, kind: Kind, call_id: &str) -> Envelope {
+        let mut env = record(seq, kind, JsonCodec::NAME, b"");
+        env.call_id = Some(call_id.into());
+        env
+    }
+
+    fn fold_all(cell: &mut AgentCell<Tally>, records: &[Envelope]) {
+        for env in records {
+            apply_journal(cell, env).unwrap();
+        }
+    }
+
+    /// A cell whose conversation holds turns at seqs 1..=6.
+    fn talking_cell() -> AgentCell<Tally> {
+        let mut cell = AgentCell::<Tally>::default();
+        let records: Vec<_> = (1..=6)
+            .map(|seq| {
+                change(
+                    seq,
+                    &ConversationChange::Append(Message::user(format!("t{seq}"))),
+                )
+            })
+            .collect();
+        fold_all(&mut cell, &records);
+        cell
+    }
+
+    #[test]
+    fn appends_and_retracts_fold_into_turns() {
+        let (a, b, c) = (Message::user("a"), Message::user("b"), Message::user("c"));
+        let mut cell = AgentCell::<Tally>::default();
+        fold_all(
+            &mut cell,
+            &[
+                change(1, &ConversationChange::Append(a.clone())),
+                change(2, &ConversationChange::Append(b)),
+                change(3, &ConversationChange::Append(c)),
+                change(4, &ConversationChange::Retract(2)),
+            ],
+        );
+        assert_eq!(cell.conversation.turns, [Turn { seq: 1, message: a }]);
+        assert_eq!(cell.next_seq, 5);
+        fold_all(&mut cell, &[change(5, &ConversationChange::Retract(9))]);
+        assert!(cell.conversation.turns.is_empty());
+    }
+
+    #[test]
+    fn usage_and_call_fold() {
+        let mut cell = AgentCell::<Tally>::default();
+        let call = ConversationCall {
+            call_id: "acct-1:3".into(),
+            upto_seq: 1,
+        };
+        fold_all(&mut cell, &[change(1, &ConversationChange::Usage(70))]);
+        assert_eq!(cell.conversation.last_input_tokens, 70);
+        fold_all(
+            &mut cell,
+            &[change(2, &ConversationChange::Call(call.clone()))],
+        );
+        assert_eq!(cell.conversation.call, Some(call));
+        // An answer to another call leaves the conversation call outstanding.
+        fold_all(&mut cell, &[answer(3, Kind::LlmResult, "acct-1:9")]);
+        assert!(cell.conversation.call.is_some());
+        fold_all(&mut cell, &[answer(4, Kind::LlmResult, "acct-1:3")]);
+        assert_eq!(cell.conversation.call, None);
+        assert_eq!(cell.conversation.last_input_tokens, 70);
+        // A failure ends the call as a result does.
+        let call = ConversationCall {
+            call_id: "acct-1:6".into(),
+            upto_seq: 1,
+        };
+        fold_all(
+            &mut cell,
+            &[
+                change(5, &ConversationChange::Call(call)),
+                answer(6, Kind::LlmFailed, "acct-1:6"),
+            ],
+        );
+        assert_eq!(cell.conversation.call, None);
+    }
+
+    #[test]
+    fn compaction_folds_to_a_view() {
+        let mut cell = talking_cell();
+        let started = record(
+            7,
+            Kind::CompactionStarted,
+            JsonCodec::NAME,
+            &serde_json::to_vec(&compaction()).unwrap(),
+        );
+        fold_all(&mut cell, &[started]);
+        let call = cell.conversation.call.clone().unwrap();
+        assert_eq!(call.call_id, CallId::from("a:8"));
+        assert_eq!(call.upto_seq, 7);
+        assert_eq!(cell.conversation.compacting, Some(compaction()));
+        fold_all(&mut cell, &[answer(8, Kind::LlmResult, "a:9")]);
+        assert!(cell.conversation.compacting.is_none());
+        assert!(cell.conversation.call.is_some());
+        let updated = record(
+            9,
+            Kind::ContextViewUpdated,
+            JsonCodec::NAME,
+            &serde_json::to_vec(&view_update()).unwrap(),
+        );
+        fold_all(&mut cell, &[updated]);
+        let view = cell.conversation.view.clone().unwrap();
+        assert_eq!(
+            view,
+            ContextView {
+                version: 1,
+                generator: "rolling".into(),
+                covers_up_to: 5,
+                summary: "s".into(),
+            }
+        );
+        assert!(cell.conversation.turns.iter().all(|t| t.seq > 5));
+        assert_eq!(cell.conversation.turns.len(), 1);
+    }
+
+    #[test]
+    fn erased_resets_the_conversation() {
+        let mut cell = talking_cell();
+        fold_all(
+            &mut cell,
+            &[
+                record(
+                    7,
+                    Kind::CompactionStarted,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&compaction()).unwrap(),
+                ),
+                record(
+                    8,
+                    Kind::ContextViewUpdated,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&view_update()).unwrap(),
+                ),
+            ],
+        );
+        cell.pending_calls.insert(
+            CallId::from("a:8"),
+            PendingCall::Llm(LlmRequest::prompt("m", "q", 8)),
+        );
+        assert!(cell.conversation.view.is_some() && cell.conversation.compacting.is_some());
+        assert!(!cell.conversation.turns.is_empty());
+        fold_all(&mut cell, &[record(9, Kind::Erased, TEXT_CODEC, b"")]);
+        assert_eq!(cell.conversation, Conversation::default());
+        assert!(cell.pending_calls.is_empty());
+    }
+
+    #[test]
+    fn bad_conversation_payload_is_a_decode_error_without_content() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        for kind in [
+            Kind::ConversationChanged,
+            Kind::CompactionStarted,
+            Kind::ContextViewUpdated,
+        ] {
+            let env = record(7, kind, JsonCodec::NAME, br#"{"append":"SECRET-MARKER"}"#);
+            let err = apply_journal(&mut cell, &env);
+            assert!(
+                matches!(err, Err(ReplayError::Decode(_))),
+                "{kind:?}: {err:?}"
+            );
+            let text = err.unwrap_err().to_string();
+            assert!(!text.contains("SECRET-MARKER"), "{text}");
+            assert_eq!(cell, before);
+        }
+    }
+
+    #[test]
+    fn skip_journal_advances_over_the_new_kinds() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        for (n, kind) in [
+            Kind::ConversationChanged,
+            Kind::CompactionStarted,
+            Kind::ContextViewUpdated,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let env = record(cell.next_seq, kind, JsonCodec::NAME, b"\xff not json");
+            skip_journal(&mut cell, &env).unwrap();
+            assert_eq!(cell.next_seq, before.next_seq + n as u64 + 1);
+            assert_eq!(cell.conversation, before.conversation);
+        }
+    }
+
+    #[test]
+    fn unknown_kind_after_20_is_refused() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        let mut env = record(cell.next_seq, Kind::Event, JsonCodec::NAME, b"{}");
+        env.kind = 21;
+        for fold in [apply_journal::<Tally>, skip_journal::<Tally>] {
+            let err = fold(&mut cell, &env);
+            assert!(
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 21"),
+                "{err:?}"
+            );
+            assert_eq!(cell, before);
+        }
+    }
+
+    /// The runtime-kept conversation: `Ctx::append`, `retract`, `converse`
+    /// and the records `step_with` writes for them.
+    mod conversation {
+        use super::*;
+        use crate::summariser::render_summary;
+        use crate::test_support::{Talk, TalkCmd, policy, req};
+
+        fn run_talk(cell: &AgentCell<Talk>, incoming: Incoming) -> (StepOutput, AgentCell<Talk>) {
+            run(cell, incoming)
+        }
+
+        fn run<A: Agent>(cell: &AgentCell<A>, incoming: Incoming) -> (StepOutput, AgentCell<A>) {
+            let out = step_with::<A>(&id(), cell, incoming, None);
+            let mut next = cell.clone();
+            for env in &out.journal {
+                apply_journal(&mut next, env).unwrap();
+            }
+            (out, next)
+        }
+
+        fn talk(command: TalkCmd) -> Incoming {
+            cmd(&serde_json::to_string(&command).unwrap())
+        }
+
+        fn say(text: &str) -> Incoming {
+            talk(TalkCmd::Say(text.into()))
+        }
+
+        /// The output of a conversation call that answered `text`, having
+        /// read `input_tokens` tokens.
+        fn reply_output(text: &str, input_tokens: u64) -> crate::LlmOutput {
+            let mut output = output(text);
+            output.usage.input_tokens = input_tokens;
+            output
+        }
+
+        fn llm_result(call_id: &CallId, text: &str, input_tokens: u64) -> Incoming {
+            Incoming {
+                payload: serde_json::to_vec(&reply_output(text, input_tokens)).unwrap(),
+                ..super::llm_result(call_id.as_str(), text)
+            }
+        }
+
+        fn change(env: &Envelope) -> ConversationChange {
+            assert_eq!(env.kind(), Kind::ConversationChanged);
+            serde_json::from_slice(&env.payload).unwrap()
+        }
+
+        fn intent(env: &Envelope) -> LlmRequest {
+            assert_eq!(env.kind(), Kind::LlmIntent);
+            serde_json::from_slice(&env.payload).unwrap()
+        }
+
+        fn turn_texts<A: Agent>(cell: &AgentCell<A>) -> Vec<String> {
+            cell.conversation
+                .turns
+                .iter()
+                .map(|turn| turn.message.text())
+                .collect()
+        }
+
+        fn rejection_reason(out: &StepOutput) -> Option<&str> {
+            out.journal
+                .iter()
+                .find(|env| env.kind() == Kind::InputRejected)
+                .and_then(|env| env.reason.as_deref())
+        }
+
+        /// One operation of an [`Ops`] command.
+        #[derive(Serialize, Deserialize)]
+        enum Op {
+            Append(String),
+            Retract(usize),
+            Converse,
+        }
+
+        /// Runs the conversation operations of its command and records
+        /// `ctx.conversation().len()` after each one; rejects every result.
+        struct Ops;
+
+        impl Agent for Ops {
+            const TYPE: &'static str = "ops";
+            type State = ();
+            type Command = Vec<Op>;
+            type Event = usize;
+
+            fn handle(_: &(), input: Input<Vec<Op>>, ctx: &mut Ctx) -> Decision<usize> {
+                let Input::Command(ops) = input else {
+                    return Decision::Reject("ops rejects results".into());
+                };
+                let mut lens = Vec::new();
+                for op in ops {
+                    match op {
+                        Op::Append(text) => ctx.append(Message::user(text)),
+                        Op::Retract(n) => ctx.retract(n),
+                        Op::Converse => {
+                            ctx.converse(req());
+                        }
+                    }
+                    lens.push(ctx.conversation().len());
+                }
+                Decision::Accept(lens)
+            }
+
+            fn apply(_: &mut (), _: &usize) {}
+        }
+
+        fn ops(ops: &[Op]) -> Incoming {
+            cmd(&serde_json::to_string(ops).unwrap())
+        }
+
+        fn events(out: &StepOutput) -> Vec<usize> {
+            out.journal
+                .iter()
+                .filter(|env| env.kind() == Kind::Event)
+                .map(|env| serde_json::from_slice(&env.payload).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn say_journals_intent_then_turn_then_call_marker() {
+            use Kind::*;
+            let (out, cell) = run_talk(&AgentCell::default(), say("hi"));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmIntent,
+                    ConversationChanged,
+                    ConversationChanged
+                ]
+            );
+            let call_id = CallId::derive(&id(), 2);
+            assert_eq!(out.journal[1].call_id.as_deref(), Some(call_id.as_str()));
+            assert_eq!(
+                change(&out.journal[2]),
+                ConversationChange::Append(Message::user("hi"))
+            );
+            assert_eq!(
+                change(&out.journal[3]),
+                ConversationChange::Call(ConversationCall {
+                    call_id: call_id.clone(),
+                    upto_seq: 3
+                })
+            );
+            assert_eq!(out.journal[2].call_id, None);
+            assert_eq!(out.journal[3].call_id, None);
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("hi")]);
+            assert_eq!(intent(&out.journal[1]).system.as_deref(), Some("Be brief."));
+            assert_eq!(
+                out.effects,
+                vec![EffectRequest::Llm {
+                    call_id: call_id.clone(),
+                    request: intent(&out.journal[1]),
+                }]
+            );
+            assert_eq!(cell.conversation.call.clone().unwrap().upto_seq, 3);
+            assert_eq!(turn_texts(&cell), ["hi"]);
+        }
+
+        #[test]
+        fn turns_appended_after_converse_are_not_in_the_request() {
+            let (out, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Converse, Op::Append("b".into())]),
+            );
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("a")]);
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+            let append_a = out.journal[2].seq;
+            assert_eq!(
+                change(&out.journal[2]),
+                ConversationChange::Append(Message::user("a"))
+            );
+            assert_eq!(cell.conversation.call.unwrap().upto_seq, append_a);
+        }
+
+        #[test]
+        fn reply_appends_and_records_usage_first() {
+            use Kind::*;
+            let (_, cell) = run_talk(&AgentCell::default(), say("hi"));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run_talk(&cell, llm_result(&call, "yo", 70));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmResult,
+                    ConversationChanged,
+                    ConversationChanged,
+                    Event
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Usage(70));
+            assert_eq!(
+                change(&out.journal[3]),
+                ConversationChange::Append(reply_output("yo", 70).message)
+            );
+            assert_eq!(cell.conversation.call, None);
+            assert_eq!(cell.conversation.last_input_tokens, 70);
+            assert_eq!(turn_texts(&cell), ["hi", "yo"]);
+            assert_eq!(cell.state.replies, 1);
+        }
+
+        #[test]
+        fn usage_of_zero_is_recorded_and_counted_before_the_intents() {
+            use Kind::*;
+            /// Converses on every input, appending the reply first.
+            struct Chain;
+            impl Agent for Chain {
+                const TYPE: &'static str = "chain";
+                type State = ();
+                type Command = String;
+                type Event = ();
+                fn handle(_: &(), input: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+                    match input {
+                        Input::Command(text) => ctx.append(Message::user(text)),
+                        Input::LlmResult(result) => ctx.append(result.output.message),
+                        _ => return Decision::Reject("chain takes no tool outcome".into()),
+                    }
+                    ctx.converse(req());
+                    Decision::Accept(vec![])
+                }
+                fn apply(_: &mut (), _: &()) {}
+            }
+            let (_, cell) = run(&AgentCell::<Chain>::default(), cmd(r#""hi""#));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run(&cell, llm_result(&call, "yo", 0));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmResult,
+                    ConversationChanged,
+                    LlmIntent,
+                    ConversationChanged,
+                    ConversationChanged
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Usage(0));
+            let next = CallId::derive(&id(), out.journal[3].seq);
+            assert_eq!(out.journal[3].call_id.as_deref(), Some(next.as_str()));
+            assert_eq!(
+                intent(&out.journal[3]).messages,
+                vec![Message::user("hi"), reply_output("yo", 0).message]
+            );
+            assert_eq!(
+                change(&out.journal[5]),
+                ConversationChange::Call(ConversationCall {
+                    call_id: next,
+                    upto_seq: out.journal[4].seq
+                })
+            );
+            assert_eq!(cell.conversation.last_input_tokens, 0);
+        }
+
+        #[test]
+        fn rejected_reply_records_no_usage() {
+            use Kind::*;
+            let (_, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Converse]),
+            );
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run(&cell, llm_result(&call, "yo", 70));
+            assert_eq!(kinds(&out), [InputReceived, LlmResult, InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("agent"));
+            assert_eq!(cell.conversation.last_input_tokens, 0);
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn converse_twice_is_rejected() {
+            let (out, cell) = run_talk(&AgentCell::default(), talk(TalkCmd::SayTwice("a".into())));
+            assert_eq!(kinds(&out), [Kind::InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("conversation_call_pending"));
+            assert_eq!(
+                out.journal[0].payload,
+                b"a conversation call is outstanding".to_vec()
+            );
+            assert!(out.effects.is_empty());
+            assert!(cell.conversation.turns.is_empty());
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn converse_while_outstanding_is_rejected() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            assert!(cell.conversation.call.is_some());
+            let (out, after) = run_talk(&cell, say("b"));
+            assert_eq!(kinds(&out), [Kind::InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("conversation_call_pending"));
+            assert!(out.effects.is_empty());
+            assert_eq!(turn_texts(&after), ["a"]);
+            assert_eq!(after.conversation.call, cell.conversation.call);
+        }
+
+        #[test]
+        fn retract_cannot_reach_turns_of_an_outstanding_call() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            let (_, cell) = run_talk(&cell, talk(TalkCmd::Note("b".into())));
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+            let (out, cell) = run_talk(&cell, talk(TalkCmd::Undo(5)));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::ConversationChanged]
+            );
+            assert_eq!(change(&out.journal[1]), ConversationChange::Retract(1));
+            assert_eq!(turn_texts(&cell), ["a"]);
+        }
+
+        #[test]
+        fn retract_after_converse_in_the_same_decision_keeps_the_request_turns() {
+            let (out, cell) = run_talk(
+                &AgentCell::default(),
+                talk(TalkCmd::SayThenUndo("a".into(), 3)),
+            );
+            let changes: Vec<_> = out
+                .journal
+                .iter()
+                .filter(|env| env.kind() == Kind::ConversationChanged)
+                .map(change)
+                .collect();
+            assert!(
+                !changes
+                    .iter()
+                    .any(|c| matches!(c, ConversationChange::Retract(_))),
+                "{changes:?}"
+            );
+            assert_eq!(turn_texts(&cell), ["a"]);
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("a")]);
+        }
+
+        #[test]
+        fn failed_conversation_call_may_retract_its_turns() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run_talk(&cell, llm_failed(call.as_str(), "down"));
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::LlmFailed,
+                    Kind::ConversationChanged
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+            assert!(cell.conversation.turns.is_empty());
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn reply_with_a_view_renders_it_into_system() {
+            let mut cell = AgentCell::<Talk>::default();
+            let update = ViewUpdate {
+                version: 1,
+                generator: "scripted".into(),
+                covers_up_to: 0,
+                summary: "old".into(),
+                call_id: "acct-1:9".into(),
+            };
+            apply_journal(
+                &mut cell,
+                &record(
+                    1,
+                    Kind::ContextViewUpdated,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&update).unwrap(),
+                ),
+            )
+            .unwrap();
+
+            let with_policy = step_with::<Talk>(&id(), &cell, say("x"), Some(&policy(100, 2)));
+            assert_eq!(
+                intent(&with_policy.journal[1]).system.as_deref(),
+                Some("Be brief.\n\n[S] old")
+            );
+            assert_eq!(
+                intent(&with_policy.journal[1]).messages,
+                vec![Message::user("x")]
+            );
+
+            let (without, _) = run_talk(&cell, say("x"));
+            let system = intent(&without.journal[1]).system.unwrap();
+            assert!(system.ends_with(&render_summary("old")), "{system}");
+            assert!(system.starts_with("Be brief.\n\n"), "{system}");
+        }
+
+        #[test]
+        fn converse_with_an_empty_conversation_sends_no_messages() {
+            let empty_call = |out: &StepOutput| {
+                let intent = intent(&out.journal[1]);
+                assert!(intent.messages.is_empty());
+                let call = change(
+                    out.journal
+                        .iter()
+                        .rfind(|env| env.kind() == Kind::ConversationChanged)
+                        .unwrap(),
+                );
+                assert_eq!(
+                    call,
+                    ConversationChange::Call(ConversationCall {
+                        call_id: CallId::derive(&id(), out.journal[1].seq),
+                        upto_seq: 0
+                    })
+                );
+            };
+            let (out, _) = run(&AgentCell::<Ops>::default(), ops(&[Op::Converse]));
+            empty_call(&out);
+
+            let (out, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Retract(1), Op::Converse]),
+            );
+            empty_call(&out);
+            assert!(cell.conversation.turns.is_empty());
+
+            let (_, cell) = run(&AgentCell::<Ops>::default(), ops(&[Op::Append("a".into())]));
+            let (out, cell) = run(&cell, ops(&[Op::Retract(5), Op::Converse]));
+            empty_call(&out);
+            assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+            assert!(cell.conversation.turns.is_empty());
+        }
+
+        #[test]
+        fn ctx_conversation_reflects_the_decision_so_far() {
+            let (_, cell) = run(&AgentCell::<Ops>::default(), ops(&[Op::Append("a".into())]));
+            let (out, cell) = run(
+                &cell,
+                ops(&[
+                    Op::Append("b".into()),
+                    Op::Append("c".into()),
+                    Op::Retract(1),
+                ]),
+            );
+            assert_eq!(events(&out), [2, 3, 2]);
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+        }
+
+        #[test]
+        fn ctx_debug_holds_no_turn_text() {
+            const MARK: &str = "SECRET-MARKER";
+            let draft = ConversationDraft::new(vec![Message::user(MARK)], 1, true);
+            let mut ctx = Ctx::new(&id(), Timestamp::from_millis(0), 1, 2, draft);
+            ctx.append(Message::user(MARK));
+            let printed = format!("{ctx:?}");
+            assert!(!printed.contains(MARK), "{printed}");
+            assert!(printed.contains("turns: 2"), "{printed}");
+        }
+
+        #[test]
+        fn conversation_busy_tells_whether_a_call_is_outstanding() {
+            /// Records `conversation_busy()` before anything else.
+            struct Probe;
+            impl Agent for Probe {
+                const TYPE: &'static str = "probe";
+                type State = ();
+                type Command = Vec<Op>;
+                type Event = bool;
+                fn handle(_: &(), input: Input<Vec<Op>>, ctx: &mut Ctx) -> Decision<bool> {
+                    let busy = ctx.conversation_busy();
+                    if let Input::Command(ops) = input {
+                        for op in ops {
+                            if let Op::Converse = op {
+                                ctx.converse(req());
+                            }
+                        }
+                    }
+                    Decision::Accept(vec![busy, ctx.conversation_busy()])
+                }
+                fn apply(_: &mut (), _: &bool) {}
+            }
+            let busy = |out: &StepOutput| -> Vec<bool> {
+                out.journal
+                    .iter()
+                    .filter(|env| env.kind() == Kind::Event)
+                    .map(|env| serde_json::from_slice(&env.payload).unwrap())
+                    .collect()
+            };
+            let (out, cell) = run(&AgentCell::<Probe>::default(), ops(&[Op::Converse]));
+            assert_eq!(busy(&out), [false, true]);
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, _) = run(&cell, ops(&[]));
+            assert_eq!(busy(&out), [true, true]);
+            let (out, _) = run(&cell, llm_result(&call, "yo", 1));
+            assert_eq!(busy(&out), [false, false]);
+        }
+
+        /// Inline compaction: the trigger, the `CompactionStarted` slot, the
+        /// summary call and its outcome.
+        mod compaction {
+            use super::*;
+            use crate::conversation::{Compaction, ViewUpdate};
+            use crate::summariser::ConversationPolicy;
+            use crate::test_support::{Scripted, policy_with, scripted_calls};
+            use std::sync::Arc;
+
+            /// A `Talk` cell with its whole journal.
+            struct Live {
+                cell: AgentCell<Talk>,
+                journal: Vec<Envelope>,
+            }
+
+            impl Live {
+                fn new() -> Live {
+                    Live {
+                        cell: AgentCell::default(),
+                        journal: Vec::new(),
+                    }
+                }
+
+                /// Steps `incoming` with `policy` and folds the records.
+                fn step(
+                    &mut self,
+                    incoming: Incoming,
+                    policy: Option<&ConversationPolicy>,
+                ) -> StepOutput {
+                    let out = step_with::<Talk>(&id(), &self.cell, incoming, policy);
+                    for env in &out.journal {
+                        apply_journal(&mut self.cell, env).unwrap();
+                        self.journal.push(env.clone());
+                    }
+                    out
+                }
+
+                /// `Say(text)`, then the reply `r{text}` reading `tokens`.
+                fn round(&mut self, text: &str, tokens: u64, policy: &ConversationPolicy) {
+                    let out = self.step(say(text), Some(policy));
+                    assert!(
+                        !kinds(&out).contains(&Kind::CompactionStarted),
+                        "{:?}",
+                        kinds(&out)
+                    );
+                    let call = self.call();
+                    self.step(llm_result(&call, &format!("r{text}"), tokens), Some(policy));
+                }
+
+                /// The outstanding conversation call.
+                fn call(&self) -> CallId {
+                    self.cell.conversation.call.clone().unwrap().call_id
+                }
+
+                /// The compaction in progress.
+                fn compacting(&self) -> Compaction {
+                    self.cell.conversation.compacting.clone().unwrap()
+                }
+
+                /// The cell folded from the journal alone: equal to the live
+                /// cell, and no summariser method runs.
+                fn assert_replays(&self) {
+                    let before = scripted_calls();
+                    let mut replayed = AgentCell::<Talk>::default();
+                    for env in &self.journal {
+                        apply_journal(&mut replayed, env).unwrap();
+                    }
+                    assert_eq!(replayed, self.cell);
+                    assert_eq!(scripted_calls(), before);
+                }
+            }
+
+            /// Four rounds under `policy(100, 2)`, then `Say("5")` under
+            /// `policy(4, 2)`, which compacts: turns 1 r1 2 r2 3 r3 4 r4 5,
+            /// the cut drops 1..r3.
+            fn compacted() -> (Live, StepOutput) {
+                let mut live = Live::new();
+                for text in ["1", "2", "3", "4"] {
+                    live.round(text, 10, &policy(100, 2));
+                }
+                let out = live.step(say("5"), Some(&policy(4, 2)));
+                (live, out)
+            }
+
+            /// The output of a summary call: `text`, stopping for `stop`.
+            fn summary_output(call: &CallId, text: &str, stop: crate::StopReason) -> Incoming {
+                let mut output = reply_output(text, 1);
+                output.stop = stop;
+                Incoming {
+                    payload: serde_json::to_vec(&output).unwrap(),
+                    ..super::super::llm_result(call.as_str(), text)
+                }
+            }
+
+            fn texts(messages: &[Message]) -> Vec<String> {
+                messages.iter().map(Message::text).collect()
+            }
+
+            fn count(journal: &[Envelope], kind: Kind) -> usize {
+                journal.iter().filter(|env| env.kind() == kind).count()
+            }
+
+            #[test]
+            fn compaction_replaces_the_slot_and_appends_the_summary_intent() {
+                use Kind::*;
+                let (live, out) = compacted();
+                assert_eq!(
+                    kinds(&out),
+                    [
+                        InputReceived,
+                        CompactionStarted,
+                        LlmIntent,
+                        ConversationChanged
+                    ]
+                );
+                let started = &out.journal[1];
+                let deferred_id = CallId::derive(&id(), started.seq);
+                assert_eq!(started.call_id.as_deref(), Some(deferred_id.as_str()));
+                let compaction: Compaction = serde_json::from_slice(&started.payload).unwrap();
+                assert_eq!(compaction.deferred.call_id, deferred_id);
+                assert_eq!(compaction.deferred.upto_seq, out.journal[3].seq);
+                assert_eq!(compaction.deferred.request, req());
+                assert_eq!(compaction.generator, "scripted");
+                assert_eq!(
+                    change(&out.journal[3]),
+                    ConversationChange::Append(Message::user("5"))
+                );
+                assert_eq!(out.journal[3].call_id, None);
+
+                let summary = &out.journal[2];
+                let summary_call = CallId::derive(&id(), summary.seq);
+                assert_eq!(summary.call_id.as_deref(), Some(summary_call.as_str()));
+                assert_eq!(compaction.summary_call, summary_call);
+                let turns = &live.cell.conversation.turns;
+                assert_eq!(
+                    texts_of(turns),
+                    ["1", "r1", "2", "r2", "3", "r3", "4", "r4", "5"]
+                );
+                assert_eq!(compaction.cut_seq, turns[5].seq);
+                let request = intent(summary);
+                assert_eq!(request.model, "sum");
+                assert_eq!(texts(&request.messages), ["None|1|r1|2|r2|3|r3"]);
+                assert_eq!(
+                    out.effects,
+                    vec![EffectRequest::Llm {
+                        call_id: summary_call.clone(),
+                        request
+                    }]
+                );
+
+                let conversation = &live.cell.conversation;
+                assert_eq!(
+                    conversation.call,
+                    Some(ConversationCall {
+                        call_id: deferred_id.clone(),
+                        upto_seq: compaction.deferred.upto_seq
+                    })
+                );
+                assert_eq!(conversation.compacting, Some(compaction));
+                assert!(live.cell.pending_calls.contains_key(&summary_call));
+                assert!(!live.cell.pending_calls.contains_key(&deferred_id));
+                live.assert_replays();
+            }
+
+            fn texts_of(turns: &[crate::conversation::Turn]) -> Vec<String> {
+                turns.iter().map(|turn| turn.message.text()).collect()
+            }
+
+            #[test]
+            fn usable_summary_sends_the_deferred_call_under_its_id() {
+                use Kind::*;
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                let replies = live.cell.state.replies;
+                let out = live.step(
+                    llm_result(&compaction.summary_call, "S1", 5),
+                    Some(&policy(4, 2)),
+                );
+                assert_eq!(
+                    kinds(&out),
+                    [InputReceived, LlmResult, ContextViewUpdated, LlmIntent]
+                );
+                let summary_call = Some(compaction.summary_call.as_str());
+                assert_eq!(out.journal[0].call_id.as_deref(), summary_call);
+                assert!(out.journal[0].payload.is_empty());
+                assert_eq!(out.journal[1].call_id.as_deref(), summary_call);
+                let update: ViewUpdate = serde_json::from_slice(&out.journal[2].payload).unwrap();
+                assert_eq!(
+                    update,
+                    ViewUpdate {
+                        version: 1,
+                        generator: "scripted".into(),
+                        covers_up_to: compaction.cut_seq,
+                        summary: "S1".into(),
+                        call_id: compaction.summary_call.clone(),
+                    }
+                );
+                assert_eq!(out.journal[2].call_id, None);
+
+                let deferred = &out.journal[3];
+                let deferred_id = &compaction.deferred.call_id;
+                assert_eq!(deferred.call_id.as_deref(), Some(deferred_id.as_str()));
+                assert_ne!(CallId::derive(&id(), deferred.seq), *deferred_id);
+                let request = intent(deferred);
+                assert_eq!(request.system.as_deref(), Some("Be brief.\n\n[S] S1"));
+                assert_eq!(texts(&request.messages), ["4", "r4", "5"]);
+                assert_eq!(
+                    out.effects,
+                    vec![EffectRequest::Llm {
+                        call_id: deferred_id.clone(),
+                        request: request.clone()
+                    }]
+                );
+
+                let cell = &live.cell;
+                assert_eq!(cell.conversation.view.as_ref().unwrap().version, 1);
+                assert!(cell.conversation.compacting.is_none());
+                assert_eq!(
+                    cell.conversation.call.as_ref().unwrap().call_id,
+                    *deferred_id
+                );
+                assert_eq!(turn_texts(cell), ["4", "r4", "5"]);
+                assert_eq!(cell.state.replies, replies);
+                assert_eq!(
+                    cell.pending_calls.get(deferred_id),
+                    Some(&PendingCall::Llm(request))
+                );
+                assert!(!cell.pending_calls.contains_key(&compaction.summary_call));
+                live.assert_replays();
+            }
+
+            #[test]
+            fn deferred_request_equals_the_uncompacted_one_apart_from_the_summary() {
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                let out = live.step(
+                    llm_result(&compaction.summary_call, "S1", 5),
+                    Some(&policy(4, 2)),
+                );
+                let deferred = intent(&out.journal[3]);
+
+                let mut plain = Live::new();
+                for text in ["1", "2", "3", "4"] {
+                    plain.round(text, 10, &policy(100, 2));
+                }
+                let out = plain.step(say("5"), Some(&policy(100, 2)));
+                assert!(!kinds(&out).contains(&Kind::CompactionStarted));
+                let mut uncompacted = intent(&out.journal[1]);
+                let seqs = plain.cell.conversation.turns.iter().map(|turn| turn.seq);
+                uncompacted.messages = seqs
+                    .zip(uncompacted.messages)
+                    .filter(|(seq, _)| *seq > compaction.cut_seq)
+                    .map(|(_, message)| message)
+                    .collect();
+                uncompacted.system = Some("Be brief.\n\n[S] S1".into());
+                assert_eq!(deferred, uncompacted);
+            }
+
+            #[test]
+            fn unusable_failed_or_refused_summary_sends_the_call_uncompacted() {
+                use Kind::*;
+                /// A case: its name, the summary call's answer, the answer's kind.
+                type Case = (&'static str, fn(&CallId) -> Incoming, Kind);
+                let cases: [Case; 3] = [
+                    ("empty", |call| llm_result(call, "", 5), LlmResult),
+                    (
+                        "refused",
+                        |call| summary_output(call, "S1", crate::StopReason::Refusal),
+                        LlmResult,
+                    ),
+                    ("failed", |call| llm_failed(call.as_str(), "x"), LlmFailed),
+                ];
+                for (case, answer, answer_kind) in cases {
+                    let (mut live, _) = compacted();
+                    let compaction = live.compacting();
+                    let out = live.step(answer(&compaction.summary_call), Some(&policy(4, 2)));
+                    assert_eq!(
+                        kinds(&out),
+                        [InputReceived, answer_kind, LlmIntent],
+                        "{case}"
+                    );
+                    let deferred = &out.journal[2];
+                    let deferred_id = &compaction.deferred.call_id;
+                    assert_eq!(deferred.call_id.as_deref(), Some(deferred_id.as_str()));
+                    let request = intent(deferred);
+                    assert_eq!(
+                        texts(&request.messages),
+                        ["1", "r1", "2", "r2", "3", "r3", "4", "r4", "5"],
+                        "{case}"
+                    );
+                    assert_eq!(request.system.as_deref(), Some("Be brief."), "{case}");
+                    assert_eq!(
+                        out.effects,
+                        vec![EffectRequest::Llm {
+                            call_id: deferred_id.clone(),
+                            request
+                        }]
+                    );
+                    assert_eq!(live.cell.conversation.view, None, "{case}");
+                    assert!(live.cell.conversation.compacting.is_none());
+
+                    // Compaction is tried again at the next converse.
+                    live.step(llm_result(deferred_id, "r5", 10), Some(&policy(4, 2)));
+                    let out = live.step(say("6"), Some(&policy(4, 2)));
+                    assert_eq!(out.journal[1].kind(), CompactionStarted, "{case}");
+                    live.assert_replays();
+                }
+            }
+
+            #[test]
+            fn reply_to_the_deferred_call_reaches_the_agent_once() {
+                use Kind::*;
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                live.step(
+                    llm_result(&compaction.summary_call, "S1", 5),
+                    Some(&policy(4, 2)),
+                );
+                let replies = live.cell.state.replies;
+                let deferred_id = compaction.deferred.call_id;
+                let out = live.step(llm_result(&deferred_id, "r5", 70), Some(&policy(4, 2)));
+                assert_eq!(
+                    kinds(&out),
+                    [
+                        InputReceived,
+                        LlmResult,
+                        ConversationChanged,
+                        ConversationChanged,
+                        Event
+                    ]
+                );
+                assert_eq!(change(&out.journal[2]), ConversationChange::Usage(70));
+                assert_eq!(live.cell.state.replies, replies + 1);
+                assert_eq!(live.cell.conversation.call, None);
+                assert_eq!(turn_texts(&live.cell), ["4", "r4", "5", "r5"]);
+
+                let out = live.step(llm_result(&deferred_id, "r5", 70), Some(&policy(4, 2)));
+                assert_eq!(kinds(&out), [DuplicateResultIgnored]);
+                assert_eq!(live.cell.state.replies, replies + 1);
+                live.assert_replays();
+            }
+
+            #[test]
+            fn duplicate_summary_result_is_ignored() {
+                let (mut live, _) = compacted();
+                let summary_call = live.compacting().summary_call;
+                live.step(llm_result(&summary_call, "S1", 5), Some(&policy(4, 2)));
+                let out = live.step(llm_result(&summary_call, "S2", 5), Some(&policy(4, 2)));
+                assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+                assert!(out.effects.is_empty());
+                assert_eq!(count(&live.journal, Kind::ContextViewUpdated), 1);
+                assert_eq!(count(&live.journal, Kind::LlmIntent), 4 + 1 + 1);
+                assert_eq!(live.cell.conversation.view.as_ref().unwrap().summary, "S1");
+                live.assert_replays();
+            }
+
+            #[test]
+            fn turns_appended_while_summarising_stay_out_of_the_deferred_request() {
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                let p = policy(4, 2);
+                live.step(talk(TalkCmd::Note("late".into())), Some(&p));
+                let out = live.step(talk(TalkCmd::Undo(5)), Some(&p));
+                assert_eq!(change(&out.journal[1]), ConversationChange::Retract(1));
+                assert_eq!(turn_texts(&live.cell).last().unwrap(), "5");
+                live.step(talk(TalkCmd::Note("late".into())), Some(&p));
+
+                let out = live.step(llm_result(&compaction.summary_call, "S1", 5), Some(&p));
+                let request = intent(&out.journal[3]);
+                assert_eq!(texts(&request.messages), ["4", "r4", "5"]);
+                assert_eq!(turn_texts(&live.cell), ["4", "r4", "5", "late"]);
+                live.assert_replays();
+            }
+
+            #[test]
+            fn usage_trigger_compacts_on_the_next_converse() {
+                let tokens = ConversationPolicy {
+                    max_input_tokens: Some(100),
+                    max_turns: None,
+                    keep_recent: 2,
+                    summariser: Arc::new(Scripted::Plain),
+                };
+                let mut live = Live::new();
+                live.round("1", 10, &tokens);
+                live.round("2", 50, &tokens);
+                // Turns 1 r1 2 r2 3 could be cut, but 50 tokens do not trigger.
+                let out = live.step(say("3"), Some(&tokens));
+                assert_eq!(out.journal[1].kind(), Kind::LlmIntent);
+                let call = live.call();
+                live.step(llm_result(&call, "r3", 120), Some(&tokens));
+                let out = live.step(say("4"), Some(&tokens));
+                assert_eq!(out.journal[1].kind(), Kind::CompactionStarted);
+                let summary = intent(&out.journal[2]);
+                assert_eq!(texts(&summary.messages), ["None|1|r1|2|r2"]);
+                live.assert_replays();
+            }
+
+            #[test]
+            fn panicking_summariser_costs_money_not_availability() {
+                use Kind::*;
+                let boom = BOOM.as_bytes();
+                let holds_boom = |journal: &[Envelope]| {
+                    journal.iter().any(|env| {
+                        env.payload.windows(boom.len()).any(|w| w == boom)
+                            || env.reason.as_deref().is_some_and(|r| r.contains(BOOM))
+                    })
+                };
+                with_boom_silenced(|| {
+                    // A panic in `request`: no compaction, an ordinary call.
+                    let mut live = Live::new();
+                    for text in ["1", "2", "3", "4"] {
+                        live.round(text, 10, &policy(100, 2));
+                    }
+                    let panicking = policy_with(4, 2, Scripted::PanicRequest);
+                    let out = live.step(say("5"), Some(&panicking));
+                    assert_eq!(
+                        kinds(&out),
+                        [
+                            InputReceived,
+                            LlmIntent,
+                            ConversationChanged,
+                            ConversationChanged
+                        ]
+                    );
+                    assert_eq!(intent(&out.journal[1]).messages.len(), 9);
+                    assert!(!holds_boom(&live.journal));
+
+                    // A panic in `summary`: the summary is unusable.
+                    let (mut live, _) = compacted();
+                    let compaction = live.compacting();
+                    let panicking = policy_with(4, 2, Scripted::PanicSummary);
+                    let out = live.step(
+                        llm_result(&compaction.summary_call, "S1", 5),
+                        Some(&panicking),
+                    );
+                    assert_eq!(kinds(&out), [InputReceived, LlmResult, LlmIntent]);
+                    assert_eq!(intent(&out.journal[2]).messages.len(), 9);
+                    assert_eq!(live.cell.conversation.view, None);
+                    assert!(!holds_boom(&live.journal));
+
+                    // A panic in `render`: the view is kept, its summary is
+                    // left out of the system text.
+                    let (mut live, _) = compacted();
+                    let compaction = live.compacting();
+                    let panicking = policy_with(4, 2, Scripted::PanicRender);
+                    let out = live.step(
+                        llm_result(&compaction.summary_call, "S1", 5),
+                        Some(&panicking),
+                    );
+                    assert_eq!(
+                        kinds(&out),
+                        [InputReceived, LlmResult, ContextViewUpdated, LlmIntent]
+                    );
+                    let request = intent(&out.journal[3]);
+                    assert_eq!(request.system.as_deref(), Some("Be brief."));
+                    assert_eq!(texts(&request.messages), ["4", "r4", "5"]);
+                    live.step(
+                        llm_result(&compaction.deferred.call_id, "r5", 5),
+                        Some(&panicking),
+                    );
+                    let renders = policy_with(100, 2, Scripted::PanicRender);
+                    let out = live.step(say("6"), Some(&renders));
+                    assert!(live.cell.conversation.view.is_some());
+                    assert_eq!(intent(&out.journal[1]).system.as_deref(), Some("Be brief."));
+                    assert!(!holds_boom(&live.journal));
+                    assert!(!out.journal.iter().any(|env| env.kind() == InputRejected));
+                });
+            }
+
+            #[test]
+            fn summary_result_without_a_policy_is_unusable() {
+                use Kind::*;
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                let out = live.step(llm_result(&compaction.summary_call, "S1", 5), None);
+                assert_eq!(kinds(&out), [InputReceived, LlmResult, LlmIntent]);
+                let request = intent(&out.journal[2]);
+                assert_eq!(
+                    out.journal[2].call_id,
+                    Some(compaction.deferred.call_id.to_string())
+                );
+                assert_eq!(request.messages.len(), 9);
+                assert_eq!(request.system.as_deref(), Some("Be brief."));
+                assert_eq!(live.cell.conversation.view, None);
+                live.assert_replays();
+            }
+
+            /// [`Scripted`] under another name.
+            struct Renamed;
+
+            impl crate::summariser::Summariser for Renamed {
+                fn name(&self) -> &str {
+                    "renamed"
+                }
+
+                fn request(&self, previous: Option<&str>, turns: &[Message]) -> LlmRequest {
+                    Scripted::Plain.request(previous, turns)
+                }
+
+                fn summary(&self, output: &crate::LlmOutput) -> Option<String> {
+                    Scripted::Plain.summary(output)
+                }
+
+                fn render(&self, summary: &str) -> String {
+                    Scripted::Plain.render(summary)
+                }
+            }
+
+            #[test]
+            fn summary_result_under_another_summariser_is_unusable() {
+                use Kind::*;
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                assert_eq!(compaction.generator, "scripted");
+                let renamed = ConversationPolicy {
+                    summariser: Arc::new(Renamed),
+                    ..policy(4, 2)
+                };
+                let out = live.step(
+                    llm_result(&compaction.summary_call, "S1", 5),
+                    Some(&renamed),
+                );
+                assert_eq!(kinds(&out), [InputReceived, LlmResult, LlmIntent]);
+                let deferred_id = &compaction.deferred.call_id;
+                assert_eq!(
+                    out.journal[2].call_id.as_deref(),
+                    Some(deferred_id.as_str())
+                );
+                let request = intent(&out.journal[2]);
+                assert_eq!(request.messages.len(), 9);
+                assert_eq!(request.system.as_deref(), Some("Be brief."));
+                assert_eq!(
+                    out.effects,
+                    vec![EffectRequest::Llm {
+                        call_id: deferred_id.clone(),
+                        request
+                    }]
+                );
+                assert_eq!(live.cell.conversation.view, None);
+                assert!(live.cell.conversation.compacting.is_none());
+                live.assert_replays();
+            }
+
+            #[test]
+            fn deferred_call_failing_after_a_usable_summary_reaches_the_agent_once() {
+                use Kind::*;
+                let p = policy(4, 2);
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                live.step(llm_result(&compaction.summary_call, "S1", 5), Some(&p));
+                let view = live.cell.conversation.view.clone().expect("a view");
+                assert_eq!(turn_texts(&live.cell), ["4", "r4", "5"]);
+
+                // `Talk::on_llm_failed` retracts one turn: its record shows
+                // the hook ran.
+                let deferred_id = compaction.deferred.call_id.clone();
+                let out = live.step(llm_failed(deferred_id.as_str(), "down"), Some(&p));
+                assert_eq!(kinds(&out), [InputReceived, LlmFailed, ConversationChanged]);
+                assert_eq!(
+                    out.journal[1].call_id.as_deref(),
+                    Some(deferred_id.as_str())
+                );
+                assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+                assert!(out.effects.is_empty());
+                assert_eq!(live.cell.conversation.call, None);
+                assert!(live.cell.pending_calls.is_empty());
+                assert_eq!(live.cell.conversation.view.as_ref(), Some(&view));
+                assert_eq!(turn_texts(&live.cell), ["4", "r4"]);
+
+                // A second failure is a duplicate: the hook does not run again.
+                let out = live.step(llm_failed(deferred_id.as_str(), "down"), Some(&p));
+                assert_eq!(kinds(&out), [DuplicateResultIgnored]);
+                assert_eq!(turn_texts(&live.cell), ["4", "r4"]);
+
+                // A later converse is accepted and reads the view.
+                let out = live.step(say("6"), Some(&p));
+                assert_eq!(
+                    kinds(&out),
+                    [
+                        InputReceived,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged
+                    ]
+                );
+                let request = intent(&out.journal[1]);
+                assert_eq!(request.system.as_deref(), Some("Be brief.\n\n[S] S1"));
+                assert_eq!(texts(&request.messages), ["4", "r4", "6"]);
+                assert_eq!(live.cell.conversation.view, Some(view));
+                live.assert_replays();
+            }
+
+            /// Commands of [`Mix`].
+            #[derive(Serialize, Deserialize)]
+            enum MixCmd {
+                /// `append(user(text))`, then `converse(req())`.
+                Say(String),
+                /// `call_tool`, `append(user(text))`, `converse(req())`,
+                /// `call_llm`, then `append(user("after"))`.
+                Mixed(String),
+            }
+
+            /// State of [`Mix`].
+            #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+            struct MixState {
+                /// The call id of its last `converse`.
+                conversed: Option<CallId>,
+                /// The call ids of its `call_tool` and `call_llm`.
+                called: Vec<CallId>,
+                /// The results it was handed: `"tool <id>"`, `"llm <id>"`
+                /// or `"reply <id>"` (the result of its `converse`).
+                resolved: Vec<String>,
+            }
+
+            /// Events of [`Mix`].
+            #[derive(Serialize, Deserialize)]
+            enum MixEvent {
+                Conversed(CallId),
+                Called(CallId),
+                Resolved(String),
+            }
+
+            /// Test agent making a `converse` alongside other calls.
+            struct Mix;
+
+            impl Agent for Mix {
+                const TYPE: &'static str = "mix";
+                type State = MixState;
+                type Command = MixCmd;
+                type Event = MixEvent;
+
+                fn handle(
+                    state: &MixState,
+                    input: Input<MixCmd>,
+                    ctx: &mut Ctx,
+                ) -> Decision<MixEvent> {
+                    Decision::Accept(match input {
+                        Input::Command(MixCmd::Say(text)) => {
+                            ctx.append(Message::user(text));
+                            vec![MixEvent::Conversed(ctx.converse(req()))]
+                        }
+                        Input::Command(MixCmd::Mixed(text)) => {
+                            let tool = ctx.call_tool("lookup", &serde_json::json!({ "n": 1 }));
+                            ctx.append(Message::user(text));
+                            let conversed = ctx.converse(req());
+                            let llm = ctx.call_llm(LlmRequest::prompt("plain", "p", 16));
+                            ctx.append(Message::user("after"));
+                            vec![
+                                MixEvent::Called(tool),
+                                MixEvent::Conversed(conversed),
+                                MixEvent::Called(llm),
+                            ]
+                        }
+                        Input::LlmResult(r) if state.conversed.as_ref() == Some(&r.call_id) => {
+                            let resolved = format!("reply {}", r.call_id);
+                            ctx.append(r.output.message);
+                            vec![MixEvent::Resolved(resolved)]
+                        }
+                        Input::LlmResult(r) => {
+                            vec![MixEvent::Resolved(format!("llm {}", r.call_id))]
+                        }
+                        Input::ToolResult(r) => {
+                            vec![MixEvent::Resolved(format!("tool {}", r.call_id))]
+                        }
+                        Input::LateResult(_) => {
+                            return Decision::Reject("mix takes no late result".into());
+                        }
+                    })
+                }
+
+                fn apply(state: &mut MixState, event: &MixEvent) {
+                    match event {
+                        MixEvent::Conversed(id) => state.conversed = Some(id.clone()),
+                        MixEvent::Called(id) => state.called.push(id.clone()),
+                        MixEvent::Resolved(what) => state.resolved.push(what.clone()),
+                    }
+                }
+            }
+
+            /// Steps `incoming` on `cell` under `policy`, folds the records
+            /// into `cell` and adds them to `journal`.
+            fn step_mix(
+                cell: &mut AgentCell<Mix>,
+                journal: &mut Vec<Envelope>,
+                incoming: Incoming,
+                policy: Option<&ConversationPolicy>,
+            ) -> StepOutput {
+                let out = step_with::<Mix>(&id(), cell, incoming, policy);
+                for env in &out.journal {
+                    apply_journal(cell, env).unwrap();
+                    journal.push(env.clone());
+                }
+                out
+            }
+
+            fn mix(command: MixCmd) -> Incoming {
+                cmd(&serde_json::to_string(&command).unwrap())
+            }
+
+            fn effect_id(effect: &EffectRequest) -> &CallId {
+                match effect {
+                    EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => {
+                        call_id
+                    }
+                }
+            }
+
+            /// A `converse` made between a tool call and an LLM call, with
+            /// `policy` (compacting or not): the record layout, call ids
+            /// derived from the seqs of their own slot records, the fold of
+            /// the records equal to the live step, and each result handed
+            /// to the agent for the right call.
+            fn converse_among_other_calls(policy: Option<&ConversationPolicy>) {
+                use Kind::*;
+                let compacting = policy.is_some();
+                let mut cell = AgentCell::<Mix>::default();
+                let mut journal = Vec::new();
+                // History: 1 r1 2 r2, never compacted (3 turns at most).
+                for text in ["1", "2"] {
+                    step_mix(
+                        &mut cell,
+                        &mut journal,
+                        mix(MixCmd::Say(text.into())),
+                        policy,
+                    );
+                    let call = cell.conversation.call.clone().unwrap().call_id;
+                    let reply = llm_result(&call, &format!("r{text}"), 10);
+                    step_mix(&mut cell, &mut journal, reply, policy);
+                }
+                assert!(journal.iter().all(|env| env.kind() != CompactionStarted));
+                assert!(cell.pending_calls.is_empty());
+                let history = cell.state.resolved.len();
+
+                // The decision: tool, converse (5 turns), LLM.
+                let at = cell.next_seq;
+                let out = step_mix(
+                    &mut cell,
+                    &mut journal,
+                    mix(MixCmd::Mixed("q".into())),
+                    policy,
+                );
+                let first = at + 1;
+                let derive = |seq: u64| CallId::derive(&id(), seq);
+                let (tool_id, converse_id, llm_id) =
+                    (derive(first), derive(first + 1), derive(first + 2));
+                let expected = if compacting {
+                    vec![
+                        InputReceived,
+                        ToolIntent,
+                        CompactionStarted,
+                        LlmIntent,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged,
+                        Event,
+                        Event,
+                        Event,
+                    ]
+                } else {
+                    vec![
+                        InputReceived,
+                        ToolIntent,
+                        LlmIntent,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged,
+                        ConversationChanged,
+                        Event,
+                        Event,
+                        Event,
+                    ]
+                };
+                assert_eq!(kinds(&out), expected);
+                assert_eq!(seqs(&out), (at..at + 10).collect::<Vec<_>>());
+                // Every slot record names the call derived from its own seq.
+                for env in &out.journal {
+                    if matches!(env.kind(), ToolIntent | LlmIntent | CompactionStarted) {
+                        assert_eq!(env.call_id.as_ref(), Some(&derive(env.seq).to_string()));
+                    } else {
+                        assert_eq!(env.call_id, None, "{:?}", env.kind());
+                    }
+                }
+                assert_eq!(
+                    cell.state.called,
+                    [tool_id.clone(), llm_id.clone()],
+                    "the agent got the ids of its calls"
+                );
+                assert_eq!(cell.state.conversed.as_ref(), Some(&converse_id));
+                assert_eq!(intent(&out.journal[3]).model, "plain");
+                let conversation = &cell.conversation;
+                let summary_id = derive(first + 3);
+                let (effect_ids, upto) = if compacting {
+                    let compaction: Compaction =
+                        serde_json::from_slice(&out.journal[2].payload).unwrap();
+                    assert_eq!(compaction.summary_call, summary_id);
+                    assert_eq!(compaction.deferred.call_id, converse_id);
+                    assert_eq!(compaction.deferred.upto_seq, first + 4);
+                    assert_eq!(compaction.cut_seq, conversation.turns[1].seq);
+                    let summary = intent(&out.journal[4]);
+                    assert_eq!(texts(&summary.messages), ["None|1|r1"]);
+                    assert_eq!(
+                        change(&out.journal[5]),
+                        ConversationChange::Append(Message::user("q"))
+                    );
+                    assert_eq!(out.journal[5].seq, first + 4);
+                    assert_eq!(conversation.compacting.as_ref(), Some(&compaction));
+                    (vec![&tool_id, &llm_id, &summary_id], first + 4)
+                } else {
+                    let request = intent(&out.journal[2]);
+                    assert_eq!(texts(&request.messages), ["1", "r1", "2", "r2", "q"]);
+                    assert_eq!(
+                        change(&out.journal[4]),
+                        ConversationChange::Append(Message::user("q"))
+                    );
+                    assert_eq!(out.journal[4].seq, first + 3);
+                    assert_eq!(
+                        change(&out.journal[5]),
+                        ConversationChange::Call(ConversationCall {
+                            call_id: converse_id.clone(),
+                            upto_seq: first + 3,
+                        })
+                    );
+                    assert!(matches!(
+                        &out.effects[1],
+                        EffectRequest::Llm { request: sent, .. } if *sent == request
+                    ));
+                    (vec![&tool_id, &converse_id, &llm_id], first + 3)
+                };
+                assert_eq!(
+                    out.effects.iter().map(effect_id).collect::<Vec<_>>(),
+                    effect_ids
+                );
+                assert!(matches!(&out.effects[0], EffectRequest::Tool { .. }));
+                assert_eq!(
+                    conversation.call,
+                    Some(ConversationCall {
+                        call_id: converse_id.clone(),
+                        upto_seq: upto,
+                    })
+                );
+                assert_eq!(turn_texts(&cell), ["1", "r1", "2", "r2", "q", "after"]);
+                let pending: Vec<&CallId> = cell.pending_calls.keys().collect();
+                let mut sent = effect_ids.clone();
+                sent.sort();
+                assert_eq!(pending, sent, "the pending calls are the effects");
+                let replay = |journal: &[Envelope]| {
+                    let mut replayed = AgentCell::<Mix>::default();
+                    for env in journal {
+                        apply_journal(&mut replayed, env).unwrap();
+                    }
+                    replayed
+                };
+                assert_eq!(replay(&journal), cell);
+
+                // The results, out of call order.
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    llm_result(&llm_id, "plain", 99),
+                    policy,
+                );
+                assert_eq!(
+                    cell.conversation.last_input_tokens, 10,
+                    "not a conversation reply"
+                );
+                if compacting {
+                    let out = step_mix(
+                        &mut cell,
+                        &mut journal,
+                        llm_result(&summary_id, "S", 5),
+                        policy,
+                    );
+                    assert_eq!(
+                        kinds(&out),
+                        [InputReceived, LlmResult, ContextViewUpdated, LlmIntent]
+                    );
+                    assert_eq!(
+                        out.journal[3].call_id.as_ref(),
+                        Some(&converse_id.to_string())
+                    );
+                    let deferred = intent(&out.journal[3]);
+                    assert_eq!(texts(&deferred.messages), ["2", "r2", "q"]);
+                    assert_eq!(deferred.system.as_deref(), Some("Be brief.\n\n[S] S"));
+                    assert_eq!(
+                        cell.state.resolved[history..],
+                        [format!("llm {llm_id}")],
+                        "the agent saw the summary"
+                    );
+                }
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    tool_ok(tool_id.as_str(), r#"{"ok":true}"#),
+                    policy,
+                );
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    llm_result(&converse_id, "rq", 70),
+                    policy,
+                );
+                assert_eq!(
+                    cell.state.resolved[history..],
+                    [
+                        format!("llm {llm_id}"),
+                        format!("tool {tool_id}"),
+                        format!("reply {converse_id}"),
+                    ]
+                );
+                assert!(cell.pending_calls.is_empty());
+                assert_eq!(cell.conversation.call, None);
+                assert_eq!(cell.conversation.last_input_tokens, 70);
+                assert_eq!(turn_texts(&cell).last().map(String::as_str), Some("rq"));
+                assert_eq!(replay(&journal), cell);
+            }
+
+            #[test]
+            fn converse_among_other_calls_without_a_policy() {
+                converse_among_other_calls(None);
+            }
+
+            #[test]
+            fn converse_among_other_calls_compacted() {
+                converse_among_other_calls(Some(&policy(4, 2)));
+            }
+
+            #[test]
+            fn erase_during_compaction_leaves_no_view_and_no_deferred_call() {
+                let (mut live, _) = compacted();
+                assert!(live.cell.conversation.compacting.is_some());
+                assert!(live.cell.conversation.call.is_some());
+                let erase = Incoming {
+                    kind: IncomingKind::Erase { allowed: true },
+                    ..cmd("null")
+                };
+                let out = live.step(erase, Some(&policy(4, 2)));
+                assert_eq!(kinds(&out), [Kind::Erased]);
+                assert_eq!(live.cell.conversation, Conversation::default());
+                assert!(live.cell.pending_calls.is_empty());
+                live.assert_replays();
+            }
+
+            #[test]
+            fn replay_of_a_compacting_journal_matches() {
+                let p = policy(4, 2);
+                let (mut live, _) = compacted();
+                live.assert_replays();
+                let first = live.compacting();
+                live.step(talk(TalkCmd::Note("late".into())), Some(&p));
+                live.step(llm_result(&first.summary_call, "S1", 5), Some(&p));
+                live.assert_replays();
+                live.step(llm_result(&first.deferred.call_id, "r5", 10), Some(&p));
+                live.round("6", 10, &policy(100, 2));
+                // Turns 4 r4 5 late r5 6 r6 7: compacts again, folding in S1.
+                let out = live.step(say("7"), Some(&p));
+                assert_eq!(out.journal[1].kind(), Kind::CompactionStarted);
+                assert_eq!(
+                    texts(&intent(&out.journal[2]).messages),
+                    [r#"Some("S1")|4|r4|5|late|r5"#]
+                );
+                live.assert_replays();
+                let second = live.compacting();
+                live.step(llm_result(&second.summary_call, "S2", 5), Some(&p));
+                assert_eq!(live.cell.conversation.view.as_ref().unwrap().version, 2);
+                live.step(llm_result(&second.deferred.call_id, "r7", 10), Some(&p));
+                live.round("8", 10, &policy(100, 2));
+                let out = live.step(say("9"), Some(&p));
+                assert_eq!(out.journal[1].kind(), Kind::CompactionStarted);
+                let third = live.compacting();
+                live.step(llm_failed(third.summary_call.as_str(), "x"), Some(&p));
+                live.assert_replays();
+                assert_eq!(live.cell.conversation.view.as_ref().unwrap().summary, "S2");
+            }
         }
     }
 }

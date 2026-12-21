@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_blob::BlobStore;
-use truso_core::Agent;
+use truso_core::{Agent, ConversationPolicy};
 use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
 use truso_state::{StateError, StateStore, StoreKind};
 use truso_storage::Storage;
@@ -40,7 +40,7 @@ fn start_runner<A: Agent>(config: RunnerConfig, stop: watch::Receiver<bool>) -> 
 const DEFAULT_SLOW_HANDLE: Duration = Duration::from_millis(50);
 
 /// How a registered agent type is deployed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AgentOptions {
     partitions: i32,
     name: Option<String>,
@@ -49,6 +49,7 @@ pub struct AgentOptions {
     tools: AllowList,
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
+    conversation: Option<ConversationPolicy>,
 }
 
 impl AgentOptions {
@@ -63,6 +64,7 @@ impl AgentOptions {
             tools: AllowList::Only(BTreeSet::new()),
             encrypted: false,
             snapshots: Some(SnapshotPolicy::default()),
+            conversation: None,
         }
     }
 
@@ -141,6 +143,15 @@ impl AgentOptions {
         self.snapshots = policy;
         self
     }
+
+    /// Keeps the agent type's conversation compacted by `policy`. Without it `converse` works and nothing is compacted.
+    ///
+    /// [`NodeBuilder::build`] fails if the policy's `keep_recent` is 0, or
+    /// its `max_turns` is set and not above `keep_recent`.
+    pub fn conversation(mut self, policy: ConversationPolicy) -> Self {
+        self.conversation = Some(policy);
+        self
+    }
 }
 
 /// One registered agent type.
@@ -152,6 +163,7 @@ struct Registration {
     allowed: AllowList,
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
+    conversation: Option<ConversationPolicy>,
     start: StartFn,
 }
 
@@ -287,6 +299,7 @@ impl NodeBuilder {
             allowed: opts.tools,
             encrypted: opts.encrypted,
             snapshots: opts.snapshots,
+            conversation: opts.conversation,
             start: start_runner::<A>,
         });
         self
@@ -295,8 +308,9 @@ impl NodeBuilder {
     /// Builds the node. Fails if no storage is set, no agent type is
     /// registered, two registrations share a name, a tool cannot be
     /// registered (a duplicate name or a schema that does not compile), an
-    /// allow-list names a tool that is not registered, or a snapshot
-    /// policy's `every` is 0.
+    /// allow-list names a tool that is not registered, a snapshot policy's
+    /// `every` is 0, or a conversation policy's `keep_recent` is 0 or its
+    /// `max_turns` is set and not above `keep_recent`.
     pub fn build(self) -> Result<Node, RuntimeError> {
         let storage = self
             .storage
@@ -316,6 +330,26 @@ impl NodeBuilder {
                 return Err(RuntimeError::Config(format!(
                     "agent type {:?} has a snapshot policy with every = 0; it must be at least 1",
                     a.name
+                )));
+            }
+            if a.conversation
+                .as_ref()
+                .is_some_and(|policy| policy.keep_recent == 0)
+            {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} has a conversation policy with keep_recent = 0; it must be at least 1",
+                    a.name
+                )));
+            }
+            if let Some(policy) = &a.conversation
+                && let Some(max_turns) = policy.max_turns
+                && max_turns <= policy.keep_recent
+            {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} has a conversation policy with max_turns = {max_turns} and \
+                     keep_recent = {}; max_turns must be above keep_recent, or every \
+                     conversation call compacts",
+                    a.name, policy.keep_recent
                 )));
             }
         }
@@ -432,6 +466,7 @@ impl Node {
                 blob_options: self.blob_options,
                 encrypted: a.encrypted,
                 snapshots: a.snapshots,
+                conversation: a.conversation,
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }
@@ -724,6 +759,69 @@ mod tests {
             "{:?}",
             built.err()
         );
+    }
+
+    #[test]
+    fn conversation_policy_with_keep_recent_0_is_refused() {
+        let policy = |keep_recent| truso_core::ConversationPolicy {
+            keep_recent,
+            ..truso_core::ConversationPolicy::new(Arc::new(truso_core::RollingSummariser {
+                model: "m".into(),
+                max_tokens: 64,
+            }))
+        };
+        let build = |keep_recent| {
+            Node::builder()
+                .storage(storage())
+                .register::<Counter>(AgentOptions::new(1).conversation(policy(keep_recent)))
+                .build()
+        };
+        let built = build(0);
+        assert!(
+            matches!(&built, Err(RuntimeError::Config(m)) if m == "agent type \"counter\" has a \
+                conversation policy with keep_recent = 0; it must be at least 1"),
+            "{:?}",
+            built.err()
+        );
+        let node = build(1).unwrap();
+        let kept = node.agents[0].conversation.as_ref().expect("a policy");
+        assert_eq!(kept.keep_recent, 1);
+    }
+
+    #[test]
+    fn conversation_policy_with_max_turns_not_above_keep_recent_is_refused() {
+        let policy = |max_turns, keep_recent| truso_core::ConversationPolicy {
+            max_turns: Some(max_turns),
+            keep_recent,
+            ..truso_core::ConversationPolicy::new(Arc::new(truso_core::RollingSummariser {
+                model: "m".into(),
+                max_tokens: 64,
+            }))
+        };
+        let build = |max_turns, keep_recent| {
+            Node::builder()
+                .storage(storage())
+                .register::<Counter>(
+                    AgentOptions::new(1).conversation(policy(max_turns, keep_recent)),
+                )
+                .build()
+        };
+        for (max_turns, keep_recent) in [(6, 8), (3, 3)] {
+            let built = build(max_turns, keep_recent);
+            let expected = format!(
+                "agent type \"counter\" has a conversation policy with max_turns = {max_turns} \
+                 and keep_recent = {keep_recent}; max_turns must be above keep_recent, or every \
+                 conversation call compacts"
+            );
+            assert!(
+                matches!(&built, Err(RuntimeError::Config(m)) if *m == expected),
+                "{:?}",
+                built.err()
+            );
+        }
+        let node = build(4, 3).unwrap();
+        let kept = node.agents[0].conversation.as_ref().expect("a policy");
+        assert_eq!((kept.max_turns, kept.keep_recent), (Some(4), 3));
     }
 
     #[test]

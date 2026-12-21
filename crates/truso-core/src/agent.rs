@@ -152,6 +152,47 @@ impl LlmRequest {
     }
 }
 
+/// A model call whose messages the runtime fills in from the conversation
+/// (`Ctx::converse`): an [`LlmRequest`] without `messages`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConverseRequest {
+    /// Model name, interpreted by the provider.
+    pub model: String,
+    /// System text, if any. The rendered summary of the conversation, when
+    /// there is one, is sent after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// Tools the model may ask to call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolSpec>,
+    /// Most tokens the model may generate.
+    pub max_tokens: u32,
+    /// Provider-specific parameters, as in [`LlmRequest::params`].
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ConverseRequest {
+    /// The `LlmRequest` sent: `messages`, and `system` followed by
+    /// `rendered` (joined by `"\n\n"`; `rendered` alone if `system` is
+    /// `None`).
+    pub(crate) fn fill(&self, rendered: Option<&str>, messages: Vec<Message>) -> LlmRequest {
+        let system = match (&self.system, rendered) {
+            (Some(system), Some(rendered)) => Some(format!("{system}\n\n{rendered}")),
+            (Some(system), None) => Some(system.clone()),
+            (None, rendered) => rendered.map(str::to_owned),
+        };
+        LlmRequest {
+            model: self.model.clone(),
+            system,
+            messages,
+            tools: self.tools.clone(),
+            max_tokens: self.max_tokens,
+            params: self.params.clone(),
+        }
+    }
+}
+
 /// Who wrote a [`Message`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
