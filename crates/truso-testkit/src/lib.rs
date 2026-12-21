@@ -3,13 +3,15 @@
 //! PostgreSQL container), a command client, a journal invariant checker,
 //! node processes for crash tests, a manual clock for nodes, an HTTP tool
 //! server that logs every call, an MCP server that does the same, a
-//! scripted HTTP server that stands in for an LLM provider's API, and an
-//! out-of-band change of an agent type's stored keys.
+//! scripted HTTP server that stands in for an LLM provider's API, an
+//! out-of-band change of an agent type's stored keys, and golden fixtures
+//! of journals and snapshots written by older versions of an agent.
 
 mod checker;
 mod client;
 mod clock;
 mod fixture;
+mod golden;
 mod harness;
 mod http_script;
 mod kafka;
@@ -23,6 +25,7 @@ pub use checker::{CheckReport, JournalChecker, Violation};
 pub use client::CommandClient;
 pub use clock::ManualClock;
 pub use fixture::{Backend, StorageFixture, skip_unless};
+pub use golden::{GoldenError, GoldenFixture};
 pub use harness::AgentHarness;
 pub use http_script::{RecordedRequest, Reply, ScriptedServer};
 pub use kafka::KafkaFixture;

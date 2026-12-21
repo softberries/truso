@@ -8,13 +8,13 @@ use std::collections::{HashMap, HashSet};
 
 use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::codec::json_decode_fault;
-use truso_core::{Agent, AgentCell, AgentId};
+use truso_core::{Agent, AgentCell, AgentId, NotMigrated};
 use truso_crypt::{Aad, AgentKey};
 use truso_storage::{AgentKeys, SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
 
 use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
-use crate::store::{decode_cell, encode_cell};
+use crate::store::{decode_cell_at, encode_cell};
 
 /// The most snapshots one unit of work puts for the forced pass: more
 /// stragglers are committed first in extra units of at most this many.
@@ -289,6 +289,9 @@ pub(crate) enum Opened<A: Agent> {
         /// The id of the key the record names.
         key_id: String,
     },
+    /// The record is of an older schema version than the node's and its
+    /// state was not migrated, for this reason.
+    Unmigrated(NotMigrated),
 }
 
 /// Whether `record`, a snapshot of `agent_id`, names a key the agent does
@@ -301,12 +304,21 @@ pub(crate) fn key_missing(keys: &AgentKeys, agent_id: &str, record: &SnapshotRec
 }
 
 /// Opens `record`, the snapshot of agent `agent_id` of partition
-/// `partition` of agent type `agent_type`. Fetches the blob if any, opens the seal, decodes the cell. Does not check versions.
+/// `partition` of agent type `agent_type`. Fetches the blob if any, opens
+/// the seal, decodes the cell at the record's schema version
+/// ([`decode`]). Does not check versions: the caller refuses a
+/// record newer than the node first.
 ///
 /// An erased marker gives the cell a full replay gives for an erased agent
 /// at the marker's `next_seq` ([`Opened::Erased`]). A record naming a key
 /// the agent does not hold in `keys` is not opened and its blob is not
-/// fetched ([`Opened::KeyMissing`]).
+/// fetched ([`Opened::KeyMissing`]). Neither is decoded, so neither is
+/// migrated.
+///
+/// A record of an older schema version than the node's
+/// ([`Agent::SCHEMA_VERSION`]) has its state migrated
+/// ([`truso_core::migrated_state`]) and opens as [`Opened::Cell`]; one whose
+/// state is not migrated opens as [`Opened::Unmigrated`], with the reason.
 ///
 /// A seal that does not open under the agent's key is
 /// [`RuntimeError::Decrypt`], its seq the record's `next_seq`. A payload
@@ -324,11 +336,7 @@ pub(crate) async fn open<A: Agent>(
 ) -> Result<Opened<A>, RuntimeError> {
     let next_seq = record.next_seq;
     if record.erased {
-        return Ok(Opened::Erased(AgentCell {
-            next_seq,
-            erased: true,
-            ..AgentCell::default()
-        }));
+        return Ok(Opened::Erased(erased_cell(next_seq)));
     }
     if key_missing(keys, agent_id.as_str(), &record) {
         let key_id = record.key_id.unwrap_or_default();
@@ -392,20 +400,71 @@ pub(crate) async fn open<A: Agent>(
         };
         payload = truso_crypt::open(key, &aad, &seal.nonce, &payload).map_err(|_| decrypt())?;
     }
+    let decoded = decode::<A>(
+        agent_type,
+        partition,
+        agent_id,
+        next_seq,
+        record.schema_version,
+        &payload,
+    )?;
+    Ok(match decoded {
+        Ok(cell) => Opened::Cell(cell),
+        Err(why) => Opened::Unmigrated(why),
+    })
+}
+
+/// The cell a full replay gives for an erased agent at `next_seq`: what an
+/// erased marker at that seq opens as.
+pub(crate) fn erased_cell<A: Agent>(next_seq: u64) -> AgentCell<A> {
+    AgentCell {
+        next_seq,
+        erased: true,
+        ..AgentCell::default()
+    }
+}
+
+/// Decodes `payload`, the plain (fetched and unsealed) payload of a
+/// snapshot record of `agent_id` at `next_seq` and schema version
+/// `written`, in partition `partition` of agent type `agent_type`: the
+/// last step of [`open`]. The cell is decoded at `written`
+/// ([`decode_cell_at`]), its state migrated if `written` is older than the
+/// node's version; the inner `Err` says why it was not migrated.
+///
+/// A payload that does not decode, or whose `next_seq` differs from
+/// `next_seq`, is [`RuntimeError::Snapshot`]; the error holds no payload.
+pub(crate) fn decode<A: Agent>(
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    next_seq: u64,
+    written: u32,
+    payload: &[u8],
+) -> Result<Result<AgentCell<A>, NotMigrated>, RuntimeError> {
+    let failed = |reason: String| RuntimeError::Snapshot {
+        agent_type: agent_type.to_owned(),
+        partition,
+        agent: agent_id.to_string(),
+        reason,
+    };
     // serde's own text would quote the cell's plaintext.
-    let cell = decode_cell::<A>(&payload).map_err(|e| {
+    let decoded = decode_cell_at::<A>(payload, written).map_err(|e| {
         failed(format!(
             "the payload does not decode: {}",
             json_decode_fault(&e, payload.len())
         ))
     })?;
+    let cell = match decoded {
+        Ok(cell) => cell,
+        Err(why) => return Ok(Err(why)),
+    };
     if cell.next_seq != next_seq {
         return Err(failed(format!(
             "the payload is at seq {} and the record at seq {next_seq}",
             cell.next_seq
         )));
     }
-    Ok(Opened::Cell(cell))
+    Ok(Ok(cell))
 }
 
 /// The cell [`open`] gives for `record`, a snapshot of `agent_id` in
@@ -1121,5 +1180,139 @@ mod tests {
         // One that snapshots the agent leaves it clean.
         tracker.committed(&[], &HashSet::from([a.clone()]), Some(9));
         assert_eq!(tracker, Tracker::new(HashMap::new(), 9, Some(9)));
+    }
+
+    // ---- Snapshots of an older schema version ------------------------------
+
+    use crate::test_support::{
+        BOOM, V1, V1State, V2, V2BadMigration, V2NoMigration, V2PanicMigration, V2State,
+        silence_boom,
+    };
+
+    /// A V1 cell of agent `a` holding `value`, with a pending LLM call and an
+    /// unknown call, at `next_seq` 12.
+    fn v1_cell(value: i64) -> AgentCell<V1> {
+        AgentCell {
+            state: V1State { value },
+            next_seq: 12,
+            pending_calls: BTreeMap::from([(
+                CallId::from("a:3"),
+                PendingCall::Llm(LlmRequest::prompt("m", "p", 8)),
+            )]),
+            unknown_calls: BTreeSet::from([CallId::from("a:5")]),
+            erased: false,
+        }
+    }
+
+    /// Opens `record` as agent `a` of partition 2 of type `t` for `A`.
+    async fn open_v<A: Agent>(
+        keys: &AgentKeys,
+        record: SnapshotRecord,
+    ) -> Result<Opened<A>, RuntimeError> {
+        open::<A>(None, keys, "t", 2, &id("a"), record).await
+    }
+
+    /// Asserts that `opened` is the migration of [`v1_cell`]`(5)`.
+    fn assert_migrated(opened: Result<Opened<V2>, RuntimeError>) {
+        match opened {
+            Ok(Opened::Cell(cell)) => {
+                let v1 = v1_cell(5);
+                assert_eq!(cell.state, V2State { total: 5 });
+                assert_eq!(cell.next_seq, v1.next_seq);
+                assert_eq!(cell.pending_calls, v1.pending_calls);
+                assert_eq!(cell.unknown_calls, v1.unknown_calls);
+                assert!(!cell.erased);
+            }
+            Ok(_) => panic!("the snapshot did not open as a cell"),
+            Err(e) => panic!("the snapshot does not open: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn older_snapshot_opens_migrated() {
+        let record = build::<V1>("t", 2, &id("a"), &v1_cell(5), None).unwrap();
+        assert_eq!(record.schema_version, 1);
+        assert_migrated(open_v::<V2>(&AgentKeys::new(), record).await);
+    }
+
+    #[tokio::test]
+    async fn older_sealed_snapshot_opens_migrated() {
+        let key = AgentKey::generate().unwrap();
+        let record = build::<V1>("t", 2, &id("a"), &v1_cell(5), Some(&key)).unwrap();
+        assert!(record.encryption.is_some());
+        assert_migrated(open_v::<V2>(&holding("a", &key), record).await);
+    }
+
+    #[tokio::test]
+    async fn older_snapshot_without_a_migration_opens_unmigrated() {
+        let record = build::<V1>("t", 2, &id("a"), &v1_cell(5), None).unwrap();
+        match open_v::<V2NoMigration>(&AgentKeys::new(), record).await {
+            Ok(Opened::Unmigrated(why)) => assert_eq!(why, NotMigrated::NoMigration),
+            Ok(_) => panic!("the snapshot opened"),
+            Err(e) => panic!("the snapshot does not open: {e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unmigrated_and_errors_hold_no_state() {
+        const MARKER: &str = "SECRET-MARKER";
+        let clean = |text: String| assert!(!text.contains(MARKER), "{text}");
+        let v1 = build::<V1>("t", 2, &id("a"), &v1_cell(5), None).unwrap();
+        // A V1 cell whose state holds the marker: V2 migrates it into a
+        // state that does not decode.
+        let marked = SnapshotRecord {
+            payload: format!(
+                r#"{{"state":{{"value":"{MARKER}"}},"next_seq":12,"pending_calls":{{}},"unknown_calls":[],"erased":false}}"#
+            )
+            .into_bytes(),
+            ..v1.clone()
+        };
+        let mut reasons = Vec::new();
+        match open_v::<V2>(&AgentKeys::new(), marked.clone()).await {
+            Ok(Opened::Unmigrated(why)) => {
+                assert_eq!(why, NotMigrated::Undecodable);
+                reasons.push(why);
+            }
+            _ => panic!("not unmigrated"),
+        }
+        match open_v::<V2NoMigration>(&AgentKeys::new(), marked.clone()).await {
+            Ok(Opened::Unmigrated(why)) => reasons.push(why),
+            _ => panic!("not unmigrated"),
+        }
+        match open_v::<V2BadMigration>(&AgentKeys::new(), marked.clone()).await {
+            Ok(Opened::Unmigrated(why)) => reasons.push(why),
+            _ => panic!("not unmigrated"),
+        }
+        {
+            let _quiet = silence_boom();
+            match open_v::<V2PanicMigration>(&AgentKeys::new(), marked.clone()).await {
+                Ok(Opened::Unmigrated(why)) => {
+                    assert_eq!(why, NotMigrated::Panicked);
+                    reasons.push(why);
+                }
+                _ => panic!("not unmigrated"),
+            }
+        }
+        for why in reasons {
+            clean(format!("{why:?}"));
+            clean(why.as_str().to_owned());
+            assert!(!why.as_str().contains(BOOM), "{}", why.as_str());
+        }
+        // A payload that does not decode as a cell: an error naming no state.
+        let broken = SnapshotRecord {
+            payload: format!(r#"{{"state":{{"value":"{MARKER}"}},"next_seq":12}}"#).into_bytes(),
+            ..v1
+        };
+        match open_v::<V2>(&AgentKeys::new(), broken).await {
+            Err(err) => {
+                assert!(
+                    matches!(&err, RuntimeError::Snapshot { agent, .. } if agent == "a"),
+                    "{err:?}"
+                );
+                clean(format!("{err}"));
+                clean(format!("{err:?}"));
+            }
+            Ok(_) => panic!("the broken snapshot opened"),
+        }
     }
 }

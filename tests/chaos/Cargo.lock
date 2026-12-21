@@ -4062,6 +4062,7 @@ name = "truso-testkit"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "hyper",
  "hyper-util",
  "percent-encoding",
@@ -4069,6 +4070,7 @@ dependencies = [
  "serde",
  "serde_json",
  "testcontainers-modules",
+ "thiserror",
  "tokio",
  "tokio-util",
  "truso-blob",

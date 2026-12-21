@@ -65,6 +65,18 @@
 //! type encrypted: its journal, results and dead letters are sealed under
 //! per-agent keys, and it accepts erase commands.
 //!
+//! `TRUSO_VERSIONED_AGENT_NAME` registers the [`versioned`] agent under that
+//! name, at the schema version `TRUSO_VERSIONED_SCHEMA` gives (`1` or `2`;
+//! required with the name, anything else is a startup error). The two
+//! versions share one agent type: V1 keeps `{"value", "answers"}` and records
+//! `{"Added": {"amount"}}`; V2 keeps `{"total", "answers"}`, records
+//! `{"Added": {"amount", "source"}}`, upcasts V1 events (`source` is
+//! `"legacy"`) and migrates V1 state. Its commands, as JSON:
+//! `{"Add": {"amount": <n>}}` adds `<n>` and `{"Ask": {"text": "<text>"}}`
+//! asks the LLM `<text>` and keeps its answer; `"Report"` records nothing.
+//! Each command and each answer emits `{"total", "answers"}`, the state
+//! after it.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -165,6 +177,13 @@ struct Args {
     /// Registers the digest agent type encrypted, under per-agent keys.
     #[arg(long, env = "TRUSO_ENCRYPTED")]
     encrypted: bool,
+    /// Agent type name of the versioned agent; not registered if unset.
+    #[arg(long, env = "TRUSO_VERSIONED_AGENT_NAME")]
+    versioned_agent_name: Option<String>,
+    /// Schema version of the versioned agent, `1` or `2`; required with its
+    /// name.
+    #[arg(long, env = "TRUSO_VERSIONED_SCHEMA")]
+    versioned_schema: Option<u32>,
 }
 
 #[tokio::main]
@@ -246,6 +265,17 @@ async fn main() -> anyhow::Result<()> {
                 .tools([DIGEST_TOOL])
                 .encrypted(args.encrypted),
         );
+    }
+    if let Some(name) = args.versioned_agent_name {
+        let options = AgentOptions::new(args.partitions)
+            .name(name)
+            .batch(batch)
+            .snapshots(snapshots);
+        builder = match args.versioned_schema {
+            Some(1) => builder.register::<versioned::VersionedV1>(options),
+            Some(2) => builder.register::<versioned::VersionedV2>(options),
+            other => anyhow::bail!("TRUSO_VERSIONED_SCHEMA must be 1 or 2, not {other:?}"),
+        };
     }
     if let Some(store) = args.store {
         builder = builder.store(store);
@@ -473,6 +503,211 @@ mod digest {
                     state.pending.remove(call_id);
                 }
             }
+        }
+    }
+}
+
+/// One agent type at two schema versions, for the schema evolution tests:
+/// a node runs [`VersionedV1`] or [`VersionedV2`] and the journal and
+/// snapshots it leaves are read by the other.
+mod versioned {
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use truso_core::{Agent, Ctx, Decision, Input, LlmRequest, SchemaError};
+
+    /// The model the agent names; the fake LLM ignores it.
+    const MODEL: &str = "claude-opus-5-5";
+    /// Most tokens the agent asks for; the fake LLM ignores it.
+    const MAX_TOKENS: u32 = 1024;
+
+    /// Commands both versions accept.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum Cmd {
+        /// Adds `amount` to the total.
+        Add {
+            /// What to add.
+            amount: i64,
+        },
+        /// Asks the LLM `text` and keeps its answer.
+        Ask {
+            /// The text of the user message.
+            text: String,
+        },
+        /// Emits the state, records nothing.
+        Report,
+    }
+
+    /// What every command and answer emits: the state after it, whatever
+    /// the version.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct Reported {
+        /// The total.
+        pub total: i64,
+        /// The LLM's answers, oldest first.
+        pub answers: Vec<String>,
+    }
+
+    /// State of [`VersionedV1`].
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+    pub struct StateV1 {
+        /// The total.
+        pub value: i64,
+        /// The LLM's answers, oldest first.
+        pub answers: Vec<String>,
+    }
+
+    /// Events of [`VersionedV1`].
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum EventV1 {
+        /// An amount was added.
+        Added {
+            /// What was added.
+            amount: i64,
+        },
+        /// The LLM answered.
+        Answered {
+            /// The answer text.
+            text: String,
+        },
+    }
+
+    /// State of [`VersionedV2`].
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+    pub struct StateV2 {
+        /// The total.
+        pub total: i64,
+        /// The LLM's answers, oldest first.
+        pub answers: Vec<String>,
+    }
+
+    /// Events of [`VersionedV2`].
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum EventV2 {
+        /// An amount was added.
+        Added {
+            /// What was added.
+            amount: i64,
+            /// Where the amount came from: `legacy` for a V1 event.
+            source: String,
+        },
+        /// The LLM answered.
+        Answered {
+            /// The answer text.
+            text: String,
+        },
+    }
+
+    /// The agent at schema version 1.
+    pub struct VersionedV1;
+
+    /// The agent at schema version 2, with both schema hooks.
+    pub struct VersionedV2;
+
+    /// The state after `input` if it is accepted, emitted, for a command
+    /// or an answer; `None` for any other input.
+    fn report(total: i64, answers: &[String], input: &Input<Cmd>) -> Option<Reported> {
+        let mut answers = answers.to_vec();
+        let total = match input {
+            Input::Command(Cmd::Add { amount }) => total + amount,
+            Input::Command(Cmd::Report) => total,
+            Input::LlmResult(result) => {
+                answers.push(result.text());
+                total
+            }
+            _ => return None,
+        };
+        Some(Reported { total, answers })
+    }
+
+    impl Agent for VersionedV1 {
+        const TYPE: &'static str = "versioned";
+        const SCHEMA_VERSION: u32 = 1;
+        type State = StateV1;
+        type Command = Cmd;
+        type Event = EventV1;
+
+        fn handle(state: &StateV1, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<EventV1> {
+            if let Some(reported) = report(state.value, &state.answers, &input) {
+                ctx.emit(&reported);
+            }
+            match input {
+                Input::Command(Cmd::Add { amount }) => {
+                    Decision::Accept(vec![EventV1::Added { amount }])
+                }
+                Input::Command(Cmd::Ask { text }) => {
+                    ctx.call_llm(LlmRequest::prompt(MODEL, text, MAX_TOKENS));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(Cmd::Report) => Decision::Accept(vec![]),
+                Input::LlmResult(result) => Decision::Accept(vec![EventV1::Answered {
+                    text: result.text(),
+                }]),
+                _ => Decision::Reject("unsupported input".to_owned()),
+            }
+        }
+
+        fn apply(state: &mut StateV1, event: &EventV1) {
+            match event {
+                EventV1::Added { amount } => state.value += amount,
+                EventV1::Answered { text } => state.answers.push(text.clone()),
+            }
+        }
+    }
+
+    impl Agent for VersionedV2 {
+        const TYPE: &'static str = "versioned";
+        const SCHEMA_VERSION: u32 = 2;
+        type State = StateV2;
+        type Command = Cmd;
+        type Event = EventV2;
+
+        fn handle(state: &StateV2, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<EventV2> {
+            if let Some(reported) = report(state.total, &state.answers, &input) {
+                ctx.emit(&reported);
+            }
+            match input {
+                Input::Command(Cmd::Add { amount }) => Decision::Accept(vec![EventV2::Added {
+                    amount,
+                    source: "live".to_owned(),
+                }]),
+                Input::Command(Cmd::Ask { text }) => {
+                    ctx.call_llm(LlmRequest::prompt(MODEL, text, MAX_TOKENS));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(Cmd::Report) => Decision::Accept(vec![]),
+                Input::LlmResult(result) => Decision::Accept(vec![EventV2::Answered {
+                    text: result.text(),
+                }]),
+                _ => Decision::Reject("unsupported input".to_owned()),
+            }
+        }
+
+        fn apply(state: &mut StateV2, event: &EventV2) {
+            match event {
+                EventV2::Added { amount, .. } => state.total += amount,
+                EventV2::Answered { text } => state.answers.push(text.clone()),
+            }
+        }
+
+        fn upcast_event(_from: u32, mut event: Value) -> Result<Value, SchemaError> {
+            if let Some(added) = event.get_mut("Added") {
+                added
+                    .as_object_mut()
+                    .ok_or(SchemaError::new("an Added event that is not an object"))?
+                    .insert("source".to_owned(), json!("legacy"));
+            }
+            Ok(event)
+        }
+
+        fn migrate_state(_from: u32, mut state: Value) -> Result<Option<Value>, SchemaError> {
+            let Some(object) = state.as_object_mut() else {
+                return Ok(None);
+            };
+            let Some(value) = object.remove("value") else {
+                return Ok(None);
+            };
+            object.insert("total".to_owned(), value);
+            Ok(Some(state))
         }
     }
 }

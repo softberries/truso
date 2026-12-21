@@ -5,7 +5,10 @@ pub mod codec;
 pub mod ctx;
 pub mod envelope;
 pub mod ids;
+pub mod schema;
 pub mod step;
+#[cfg(test)]
+mod test_support;
 
 pub use agent::{
     Agent, Block, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest, LlmResult,
@@ -15,6 +18,7 @@ pub use codec::{Codec, CodecError, JsonCodec};
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
+pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
     RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,

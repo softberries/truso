@@ -274,6 +274,23 @@ pub enum ReplayError {
     /// content ([`crate::codec::json_decode_fault`]).
     #[error("journal payload decode failed: {0}")]
     Decode(#[from] CodecError),
+    /// The record was written with a schema version newer than this node's
+    /// agent. It is never folded.
+    #[error("journal record has schema version {found}, newer than this node's {node}")]
+    NewerSchema {
+        /// Schema version of the record.
+        found: u32,
+        /// `SCHEMA_VERSION` of the agent on this node.
+        node: u32,
+    },
+    /// [`Agent::upcast_event`] failed or panicked for an older event.
+    #[error("upcast of an event from schema version {from} failed: {reason}")]
+    Upcast {
+        /// Schema version the event was written with.
+        from: u32,
+        /// The hook's static reason, never payload content.
+        reason: &'static str,
+    },
 }
 
 /// Builds the journal records of one step, assigning contiguous seqs.
@@ -867,14 +884,21 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 ///
 /// An `Erased` record resets the state to its default, drops pending and
 /// unknown calls and marks the cell erased; an erased cell folds no further
-/// record (`Unsupported`). On error the cell is left unchanged.
+/// record (`Unsupported`). A record with a schema version newer than
+/// `A::SCHEMA_VERSION` is refused (`NewerSchema`); an `Event` with an older
+/// one goes through [`Agent::upcast_event`] before it is decoded. On error
+/// the cell is left unchanged.
 pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
-    check_next(cell, env)?;
+    check_next::<A>(cell, env)?;
     let kind = Kind::try_from(env.kind)
         .map_err(|_| ReplayError::Unsupported(format!("unknown kind {}", env.kind)))?;
     match kind {
         Kind::Event => {
-            let event: A::Event = decode_json(env, "event")?;
+            let event: A::Event = if env.schema_version < A::SCHEMA_VERSION {
+                decode_upcast::<A>(env)?
+            } else {
+                decode_json(env, "event")?
+            };
             A::apply(&mut cell.state, &event);
         }
         Kind::LlmIntent => {
@@ -940,11 +964,11 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 /// any other known kind only advances `next_seq`. For records whose payload
 /// cannot be read.
 ///
-/// Fails as [`apply_journal`] on a seq gap, on a cell already erased and on
-/// an unknown or unspecified kind (the kind is not encrypted). On error the
-/// cell is left unchanged.
+/// Fails as [`apply_journal`] does on a record of a newer schema version, a
+/// seq gap, a cell already erased, and an unknown or unspecified kind (the
+/// kind is not encrypted). On error the cell is left unchanged.
 pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
-    check_next(cell, env)?;
+    check_next::<A>(cell, env)?;
     match Kind::try_from(env.kind) {
         Ok(Kind::Erased) => apply_journal(cell, env),
         Ok(Kind::Unspecified) => Err(ReplayError::Unsupported("unspecified kind".to_owned())),
@@ -959,11 +983,17 @@ pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result
     }
 }
 
-/// Checks that the cell can fold `env`: it is not erased and `env` has the
-/// seq it expects next.
+/// Checks that the cell can fold `env`: it is not erased, `env` is not newer
+/// than the agent's schema version and has the seq the cell expects next.
 fn check_next<A: Agent>(cell: &AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     if cell.erased {
         return Err(ReplayError::Unsupported("record after erase".to_owned()));
+    }
+    if env.schema_version > A::SCHEMA_VERSION {
+        return Err(ReplayError::NewerSchema {
+            found: env.schema_version,
+            node: A::SCHEMA_VERSION,
+        });
     }
     if env.seq != cell.next_seq {
         return Err(ReplayError::SeqGap {
@@ -991,6 +1021,35 @@ fn decode_json<T: serde::de::DeserializeOwned>(
         .map_err(|e| CodecError::Decode(json_decode_fault(&e, env.payload.len())).into())
 }
 
+/// Decodes an `Event` record written under an older schema version: parses
+/// the payload, runs [`Agent::upcast_event`] with panics caught, then decodes
+/// the result. No error names payload content.
+fn decode_upcast<A: Agent>(env: &Envelope) -> Result<A::Event, ReplayError> {
+    if env.payload_codec != JsonCodec::NAME {
+        return Err(ReplayError::Unsupported(format!(
+            "event codec {:?}",
+            env.payload_codec
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&env.payload)
+        .map_err(|e| CodecError::Decode(json_decode_fault(&e, env.payload.len())))?;
+    let from = env.schema_version;
+    let upcast = panic::catch_unwind(AssertUnwindSafe(|| A::upcast_event(from, value)))
+        .map_err(|_| ReplayError::Upcast {
+            from,
+            reason: "the hook panicked",
+        })?
+        .map_err(|e| ReplayError::Upcast {
+            from,
+            reason: e.reason(),
+        })?;
+    // The upcast value is not a slice: its length is not reported. The text
+    // says the decode failed after the upcast, not on the stored payload.
+    serde_json::from_value(upcast).map_err(|e| {
+        CodecError::Decode(format!("after the upcast: {}", json_decode_fault(&e, 0))).into()
+    })
+}
+
 /// The call id of a record of an LLM or tool call.
 fn record_call_id(env: &Envelope) -> Result<CallId, ReplayError> {
     env.call_id
@@ -1003,9 +1062,8 @@ fn record_call_id(env: &Envelope) -> Result<CallId, ReplayError> {
 mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
-    use std::sync::Arc;
 
-    const BOOM: &str = "tally boom";
+    use crate::test_support::{BOOM, with_boom_silenced};
 
     struct Tally;
 
@@ -1353,30 +1411,6 @@ mod tests {
         incoming.codec = "cbor".into();
         let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
         assert_eq!(kinds(&out), [Kind::InputRejected]);
-    }
-
-    /// Runs `f` with a panic hook that silences the `BOOM` panic and passes every
-    /// other panic to the previous hook, which is restored afterwards. Calls
-    /// are serialized: the hook is global to the test process.
-    fn with_boom_silenced<R>(f: impl FnOnce() -> R) -> R {
-        static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _serial = HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = Arc::new(panic::take_hook());
-        let delegate = previous.clone();
-        panic::set_hook(Box::new(move |info| {
-            if info.payload().downcast_ref::<String>().map(String::as_str) != Some(BOOM) {
-                delegate(info);
-            }
-        }));
-        let result = f();
-        let _ = panic::take_hook();
-        match Arc::try_unwrap(previous) {
-            Ok(hook) => panic::set_hook(hook),
-            Err(_) => unreachable!("silencing hook was dropped above"),
-        }
-        result
     }
 
     #[test]
@@ -2656,5 +2690,303 @@ mod tests {
             assert!(matches!(err, Err(ReplayError::Unsupported(_))), "{err:?}");
             assert_eq!(cell, before);
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::agent::{Decision, Input};
+    use crate::schema::SchemaError;
+    use crate::test_support::{BOOM, with_boom_silenced};
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+    struct Total {
+        total: i64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum Ev {
+        Added { amount: i64, source: String },
+    }
+
+    type Upcast = fn(u32, Value) -> Result<Value, SchemaError>;
+
+    fn legacy_source(_: u32, mut v: Value) -> Result<Value, SchemaError> {
+        v["Added"]["source"] = json!("legacy");
+        Ok(v)
+    }
+
+    /// An agent at `VERSION` with the given upcaster.
+    struct Versioned<const VERSION: u32, const KIND: u8>;
+
+    // KIND selects the upcaster: 0 default, 1 legacy_source, 2 panic, 3 error,
+    // 4 wrong shape.
+    fn upcaster(kind: u8) -> Option<Upcast> {
+        match kind {
+            0 => None,
+            1 => Some(legacy_source),
+            2 => Some(|_, _| panic!("{BOOM}")),
+            3 => Some(|_, _| Err(SchemaError::new("no source"))),
+            _ => Some(|_, _| Ok(Value::String("SECRET-MARKER".into()))),
+        }
+    }
+
+    impl<const VERSION: u32, const KIND: u8> Agent for Versioned<VERSION, KIND> {
+        const TYPE: &'static str = "versioned";
+        const SCHEMA_VERSION: u32 = VERSION;
+        type State = Total;
+        type Command = ();
+        type Event = Ev;
+        fn handle(_: &Total, _: Input<()>, _: &mut Ctx) -> Decision<Ev> {
+            Decision::Accept(vec![])
+        }
+        fn apply(state: &mut Total, event: &Ev) {
+            let Ev::Added { amount, .. } = event;
+            state.total += amount;
+        }
+        fn upcast_event(from: u32, event: Value) -> Result<Value, SchemaError> {
+            match upcaster(KIND) {
+                Some(f) => f(from, event),
+                None => Ok(event),
+            }
+        }
+    }
+
+    type V2 = Versioned<2, 1>;
+    type V2NoHooks = Versioned<2, 0>;
+    type V2PanicUpcast = Versioned<2, 2>;
+    type V2ErrUpcast = Versioned<2, 3>;
+    type V2WrongShape = Versioned<2, 4>;
+
+    fn record_v(version: u32, seq: u64, kind: Kind, payload: &[u8]) -> Envelope {
+        Envelope {
+            schema_version: version,
+            agent_id: "acct-1".into(),
+            seq,
+            kind: kind as i32,
+            cause: Some(Cause {
+                topic: "truso.versioned.commands".into(),
+                partition: 0,
+                offset: 7,
+            }),
+            timestamp_ms: 0,
+            trace_id: vec![],
+            span_id: vec![],
+            payload: payload.to_vec(),
+            payload_codec: JsonCodec::NAME.into(),
+            command_id: None,
+            encryption: None,
+            call_id: Some("acct-1:1".into()),
+            reason: None,
+            blob: None,
+        }
+    }
+
+    const V1_EVENT: &[u8] = br#"{"Added":{"amount":5}}"#;
+    const V2_EVENT: &[u8] = br#"{"Added":{"amount":5,"source":"legacy"}}"#;
+
+    #[test]
+    fn old_event_with_an_upcaster_folds_like_the_new_event() {
+        let mut old = AgentCell::<V2>::default();
+        apply_journal(&mut old, &record_v(1, 1, Kind::Event, V1_EVENT)).unwrap();
+        let mut new = AgentCell::<V2>::default();
+        apply_journal(&mut new, &record_v(2, 1, Kind::Event, V2_EVENT)).unwrap();
+        assert_eq!(old.state, Total { total: 5 });
+        assert_eq!(old.state, new.state);
+    }
+
+    #[test]
+    fn old_event_without_an_upcaster_fails_closed() {
+        let mut cell = AgentCell::<V2NoHooks>::default();
+        let before = cell.clone();
+        let err = apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT));
+        assert!(matches!(err, Err(ReplayError::Decode(_))), "{err:?}");
+        assert_eq!(cell, before);
+    }
+
+    #[test]
+    fn newer_record_is_refused_before_the_seq_check() {
+        let env = record_v(3, 7, Kind::Event, V2_EVENT);
+        let mut cell = AgentCell::<V2>::default();
+        let err = apply_journal(&mut cell, &env).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::NewerSchema { found: 3, node: 2 }),
+            "{err:?}"
+        );
+        let err = skip_journal(&mut cell, &env).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::NewerSchema { found: 3, node: 2 }),
+            "{err:?}"
+        );
+        assert_eq!(cell, AgentCell::<V2>::default());
+    }
+
+    #[test]
+    fn newer_record_of_every_kind_is_refused() {
+        for n in 1..=17 {
+            let kind = Kind::try_from(n).unwrap();
+            if kind == Kind::Unspecified {
+                continue;
+            }
+            let env = record_v(3, 1, kind, V2_EVENT);
+            for result in [
+                apply_journal(&mut AgentCell::<V2>::default(), &env),
+                skip_journal(&mut AgentCell::<V2>::default(), &env),
+            ] {
+                assert!(
+                    matches!(result, Err(ReplayError::NewerSchema { found: 3, node: 2 })),
+                    "{kind:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panicking_upcaster_is_an_upcast_error() {
+        let mut cell = AgentCell::<V2PanicUpcast>::default();
+        let before = cell.clone();
+        let err =
+            with_boom_silenced(|| apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)));
+        assert!(
+            matches!(
+                err,
+                Err(ReplayError::Upcast {
+                    from: 1,
+                    reason: "the hook panicked"
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(cell, before);
+    }
+
+    #[test]
+    fn upcaster_error_carries_the_static_reason() {
+        let mut cell = AgentCell::<V2ErrUpcast>::default();
+        let err = apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT));
+        assert!(
+            matches!(
+                err,
+                Err(ReplayError::Upcast {
+                    from: 1,
+                    reason: "no source"
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(cell, AgentCell::default());
+    }
+
+    #[test]
+    fn upcaster_returning_the_wrong_shape_is_a_decode_error_without_content() {
+        let mut cell = AgentCell::<V2WrongShape>::default();
+        let err = apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)).unwrap_err();
+        assert!(matches!(err, ReplayError::Decode(_)), "{err:?}");
+        assert!(err.to_string().contains("after the upcast"), "{err}");
+        assert!(!err.to_string().contains("SECRET-MARKER"), "{err}");
+        assert!(!format!("{err:?}").contains("SECRET-MARKER"), "{err:?}");
+    }
+
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    struct Recording;
+
+    impl Agent for Recording {
+        const TYPE: &'static str = "recording";
+        const SCHEMA_VERSION: u32 = 3;
+        type State = Total;
+        type Command = ();
+        type Event = Ev;
+        fn handle(_: &Total, _: Input<()>, _: &mut Ctx) -> Decision<Ev> {
+            Decision::Accept(vec![])
+        }
+        fn apply(state: &mut Total, event: &Ev) {
+            let Ev::Added { amount, .. } = event;
+            state.total += amount;
+        }
+        fn upcast_event(from: u32, event: Value) -> Result<Value, SchemaError> {
+            SEEN.lock().unwrap().push(from);
+            legacy_source(from, event)
+        }
+    }
+
+    #[test]
+    fn hook_is_called_once_with_the_written_version() {
+        SEEN.lock().unwrap().clear();
+        let mut cell = AgentCell::<Recording>::default();
+        apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)).unwrap();
+        assert_eq!(*SEEN.lock().unwrap(), [1]);
+        assert_eq!(cell.state.total, 5);
+    }
+
+    #[test]
+    fn pending_intents_of_an_older_version_fold_without_a_hook() {
+        let llm = serde_json::to_vec(&LlmRequest::prompt("m", "hi", 1)).unwrap();
+        let tool = serde_json::to_vec(&ToolRequest {
+            tool: "t".into(),
+            args: json!({}),
+        })
+        .unwrap();
+        let mut cell = AgentCell::<V2PanicUpcast>::default();
+        let mut llm_env = record_v(1, 1, Kind::LlmIntent, &llm);
+        llm_env.call_id = Some("acct-1:1".into());
+        let mut tool_env = record_v(1, 2, Kind::ToolIntent, &tool);
+        tool_env.call_id = Some("acct-1:2".into());
+        apply_journal(&mut cell, &llm_env).unwrap();
+        apply_journal(&mut cell, &tool_env).unwrap();
+        assert_eq!(cell.pending_calls.len(), 2);
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Big {
+        n: u128,
+    }
+
+    /// The state of [`BigAgent`]: the last `n` folded, whole.
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+    struct BigState {
+        n: u128,
+    }
+
+    struct BigAgent<const VERSION: u32>;
+
+    impl<const VERSION: u32> Agent for BigAgent<VERSION> {
+        const TYPE: &'static str = "big";
+        const SCHEMA_VERSION: u32 = VERSION;
+        type State = BigState;
+        type Command = ();
+        type Event = Big;
+        fn handle(_: &BigState, _: Input<()>, _: &mut Ctx) -> Decision<Big> {
+            Decision::Accept(vec![])
+        }
+        fn apply(state: &mut BigState, event: &Big) {
+            state.n = event.n;
+        }
+    }
+
+    /// Integers beyond u64 do not survive `serde_json::Value` without
+    /// `arbitrary_precision`. At the current version the payload is decoded
+    /// from the slice and `u128::MAX` is exact. Through the upcaster route
+    /// (identity upcaster, older version) the observed outcome is a
+    /// `ReplayError::Decode` (the value is out of range once parsed to a
+    /// `Value`), not a different number; the cell stays unchanged.
+    #[test]
+    fn u128_event_is_exact_at_the_current_version_and_lossy_through_an_upcaster() {
+        let payload = format!(r#"{{"n":{}}}"#, u128::MAX);
+        let mut current = AgentCell::<BigAgent<2>>::default();
+        apply_journal(
+            &mut current,
+            &record_v(2, 1, Kind::Event, payload.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(current.state.n, u128::MAX);
+
+        let mut old = AgentCell::<BigAgent<2>>::default();
+        let result = apply_journal(&mut old, &record_v(1, 1, Kind::Event, payload.as_bytes()));
+        assert!(matches!(result, Err(ReplayError::Decode(_))), "{result:?}");
+        assert_eq!(old, AgentCell::default());
     }
 }

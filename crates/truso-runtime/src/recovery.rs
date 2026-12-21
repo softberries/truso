@@ -66,9 +66,11 @@ pub(crate) struct Recovered<A: Agent> {
 ///
 /// A store that does not match the journal is wiped first. Without a usable
 /// store (wiped, or empty) the partition's snapshots are loaded from
-/// `snapshots` ([`recover_without_store`]): the cells are built from them and
-/// the journal is read from the watermark; without snapshots or watermark,
-/// or when the snapshots are ignored, the whole journal is read.
+/// `snapshots` ([`recover_without_store`]): the cells are built from them,
+/// those of an older schema version migrated, and the journal is read from
+/// the watermark; without snapshots or watermark, or when the snapshots are
+/// ignored (one of an older format, or one whose state was not migrated),
+/// the whole journal is read.
 ///
 /// Records to fold whose payload is in the blob store are resolved from
 /// `blobs` first, for the kinds whose payload replay reads. The records are
@@ -208,22 +210,37 @@ fn limits() -> ChunkLimits {
 /// 1. Loads the snapshots and the watermark. Without either, the whole
 ///    journal is replayed.
 /// 2. Checks the versions of every snapshot that is neither an erased
-///    marker nor names a key its agent does not hold: one newer than the
-///    node's ([`Agent::SCHEMA_VERSION`], [`SNAPSHOT_FORMAT`]) fails with
-///    [`RuntimeError::SnapshotVersion`]; else one older makes recovery
-///    ignore every snapshot and replay the whole journal
-///    ([`Recovered::ignored`]), the watermark still reported.
-/// 3. Fails with [`RuntimeError::Truncated`] if the journal starts above
+///    marker nor names a key its agent does not hold ([`check_versions`]):
+///    one newer than the node's ([`Agent::SCHEMA_VERSION`],
+///    [`SNAPSHOT_FORMAT`]) fails with [`RuntimeError::SnapshotVersion`];
+///    else one of an older format makes recovery ignore every snapshot and
+///    replay the whole journal ([`Recovered::ignored`]), the watermark
+///    still reported.
+/// 3. Unless they are ignored, opens those of the checked snapshots that
+///    are of an older schema version than the node's, in agent id order,
+///    migrating their state ([`snapshots::open`]). Migration is all or
+///    nothing for the partition: the first snapshot whose state is not
+///    migrated ([`Opened::Unmigrated`]) stops this pass and makes recovery
+///    ignore every snapshot and replay the whole journal, as in step 2. A
+///    snapshot that fails to open fails recovery. When two older snapshots
+///    are both bad in different ways, the outcome depends on agent id
+///    order: one that fails to open before a later unmigrated one fails
+///    recovery; in the other order recovery falls back to a full replay.
+///    Both outcomes are safe.
+/// 4. Fails with [`RuntimeError::Truncated`] if the journal starts above
 ///    the offset to read it from: the watermark, or 0 without one or when
-///    the whole journal is replayed. When the snapshots are used, fails
-///    with [`RuntimeError::SnapshotsAhead`] if the journal ends below the
+///    the whole journal is replayed (when a state was not migrated, why is
+///    logged first). When the snapshots are used, fails with
+///    [`RuntimeError::SnapshotsAhead`] if the journal ends below the
 ///    watermark or below the number of records the snapshots cover
 ///    ([`check_end`]), before the journal is read.
-/// 4. Opens the snapshots ([`snapshots::open`]) and writes the cells to the
-///    store ([`PartitionStore::seed`]). An agent whose snapshot names a key
-///    it does not hold gets a hollow cell at the snapshot's `next_seq` and
-///    is keyless.
-/// 5. Reads the journal from that offset and folds it in: a record of an
+/// 5. Opens the snapshots step 3 did not open ([`snapshots::open`]) and
+///    writes the cells, migrated ones included, to the store
+///    ([`PartitionStore::seed`]). An agent whose snapshot names a key it
+///    does not hold gets a hollow cell at the snapshot's `next_seq` and is
+///    keyless. A migrated cell is not marked dirty and its snapshot is not
+///    rewritten.
+/// 6. Reads the journal from that offset and folds it in: a record of an
 ///    agent below its snapshot's `next_seq` is skipped, neither resolved,
 ///    decrypted nor counted in [`Recovered::replayed`]; it still advances
 ///    the store's applied offset. An agent's first folded record must be
@@ -250,10 +267,52 @@ async fn recover_without_store<A: Agent>(
     let watermark = loaded.watermark;
     let mut records = loaded.snapshots;
     records.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let ignored = check_versions::<A>(keys, name, partition, &records)?;
+    let mut ignored = check_versions::<A>(keys, name, partition, &records)?;
+    // Step 3: the older snapshots are migrated, all of them or none.
+    let mut opened: HashMap<String, Opened<A>> = HashMap::new();
+    let mut unmigrated = false;
+    if ignored.is_none() {
+        for (agent, record) in records.iter_mut() {
+            if !checked(keys, agent, record) || record.schema_version >= A::SCHEMA_VERSION {
+                continue;
+            }
+            // The payload moves to `open`; the record keeps its `next_seq`
+            // for `check_end`, and its cell is taken from `opened`.
+            let taken = SnapshotRecord {
+                payload: mem::take(&mut record.payload),
+                ..record.clone()
+            };
+            let agent_id = AgentId::from(agent.as_str());
+            match snapshots::open::<A>(blobs, keys, name, partition, &agent_id, taken).await? {
+                Opened::Unmigrated(why) => {
+                    ignored = Some(format!(
+                        "snapshot of agent {agent} has schema version {}, older than this \
+                         node's {}, and was not migrated ({}); all snapshots are ignored",
+                        record.schema_version,
+                        A::SCHEMA_VERSION,
+                        why.as_str()
+                    ));
+                    unmigrated = true;
+                    opened.clear();
+                    break;
+                }
+                cell => {
+                    opened.insert(agent.clone(), cell);
+                }
+            }
+        }
+    }
     let used = ignored.is_none() && !(records.is_empty() && watermark.is_none());
     let needed = if used { watermark.unwrap_or(0) } else { 0 };
     if start > needed {
+        if let (true, Some(reason)) = (unmigrated, &ignored) {
+            tracing::warn!(
+                agent_type = name,
+                partition,
+                %reason,
+                "snapshots ignored; the whole journal is needed and it is truncated"
+            );
+        }
         return Err(RuntimeError::Truncated {
             agent_type: name.to_owned(),
             partition,
@@ -299,24 +358,41 @@ async fn recover_without_store<A: Agent>(
         let agent_id = AgentId::from(agent.as_str());
         let key_id = record.key_id.clone();
         seed.covered.insert(agent_id.clone(), record.next_seq);
-        let cell =
-            match snapshots::open::<A>(blobs, keys, name, partition, &agent_id, record).await? {
-                Opened::Cell(cell) => {
-                    if let Some(key_id) = key_id {
-                        seed.key_ids.insert(agent_id.clone(), key_id);
-                    }
-                    cell
-                }
-                Opened::Erased(cell) => cell,
-                Opened::KeyMissing { next_seq, key_id } => {
-                    seed.keyless.insert(agent_id.clone());
+        let next = match opened.remove(&agent) {
+            Some(early) => early,
+            None => snapshots::open::<A>(blobs, keys, name, partition, &agent_id, record).await?,
+        };
+        let cell = match next {
+            Opened::Cell(cell) => {
+                if let Some(key_id) = key_id {
                     seed.key_ids.insert(agent_id.clone(), key_id);
-                    AgentCell {
-                        next_seq,
-                        ..AgentCell::default()
-                    }
                 }
-            };
+                cell
+            }
+            Opened::Erased(cell) => cell,
+            Opened::KeyMissing { next_seq, key_id } => {
+                seed.keyless.insert(agent_id.clone());
+                seed.key_ids.insert(agent_id.clone(), key_id);
+                AgentCell {
+                    next_seq,
+                    ..AgentCell::default()
+                }
+            }
+            // Unreachable: step 3 already opened every checked snapshot of
+            // an older schema version (its cell is taken from `opened`
+            // above); an unchecked one (an erased marker, or one naming a
+            // key its agent lacks) opens before any migration, and one at
+            // the node's version is never migrated, so neither comes back
+            // unmigrated. Kept as an error rather than a panic.
+            Opened::Unmigrated(why) => {
+                return Err(RuntimeError::Snapshot {
+                    agent_type: name.to_owned(),
+                    partition,
+                    agent,
+                    reason: format!("its state was not migrated ({})", why.as_str()),
+                });
+            }
+        };
         seed.cells.insert(agent_id, cell);
     }
     let (cells, key_ids, hollow) = (
@@ -353,7 +429,7 @@ async fn recover_without_store<A: Agent>(
 
 /// Checks that the journal of partition `partition` of agent type `name`,
 /// ending at `end`, reaches what the snapshots recovery uses show it
-/// reached ([`recover_without_store`], step 3), or fails with
+/// reached ([`recover_without_store`], step 4), or fails with
 /// [`RuntimeError::SnapshotsAhead`]:
 ///
 /// - `watermark`, the offset recovery reads from: it is never above the
@@ -392,8 +468,11 @@ fn check_end(
 /// Checks the versions of `records`, the snapshots of partition
 /// `partition` of agent type `name` in agent id order, against the node's
 /// ([`recover_without_store`], step 2). Erased markers and snapshots that
-/// name a key their agent does not hold in `keys` are not checked. Returns
-/// why the snapshots are ignored, if one is older.
+/// name a key their agent does not hold in `keys` are not checked
+/// ([`checked`]). Fails if one is of a newer schema version or format.
+/// Returns why the snapshots are ignored, if one is of an older format.
+/// An older schema version is not a reason to ignore them: such a snapshot
+/// is migrated (step 3).
 fn check_versions<A: Agent>(
     keys: &AgentKeys,
     name: &str,
@@ -401,12 +480,12 @@ fn check_versions<A: Agent>(
     records: &[(String, SnapshotRecord)],
 ) -> Result<Option<String>, RuntimeError> {
     let (node_schema, node_format) = (A::SCHEMA_VERSION, SNAPSHOT_FORMAT);
-    let checked = || {
-        records.iter().filter(|(agent, record)| {
-            !record.erased && !snapshots::key_missing(keys, agent, record)
-        })
+    let candidates = || {
+        records
+            .iter()
+            .filter(|(agent, record)| checked(keys, agent, record))
     };
-    if let Some((agent, record)) = checked()
+    if let Some((agent, record)) = candidates()
         .find(|(_, record)| record.schema_version > node_schema || record.format > node_format)
     {
         return Err(RuntimeError::SnapshotVersion {
@@ -419,8 +498,8 @@ fn check_versions<A: Agent>(
             node_format,
         });
     }
-    Ok(checked()
-        .find(|(_, record)| record.schema_version < node_schema || record.format < node_format)
+    Ok(candidates()
+        .find(|(_, record)| record.format < node_format)
         .map(|(agent, record)| {
             format!(
                 "snapshot of agent {agent} has schema version {} and format {}, older than \
@@ -428,6 +507,13 @@ fn check_versions<A: Agent>(
                 record.schema_version, record.format
             )
         }))
+}
+
+/// Whether `record`, the snapshot of `agent`, has its versions checked and
+/// its state migrated: it is neither an erased marker nor names a key its
+/// agent does not hold in `keys`.
+fn checked(keys: &AgentKeys, agent: &str, record: &SnapshotRecord) -> bool {
+    !record.erased && !snapshots::key_missing(keys, agent, record)
 }
 
 /// How much of the journal tail recovery resolves and folds at once.
@@ -1313,6 +1399,10 @@ mod tests {
 
     use crate::SnapshotPolicy;
     use crate::snapshots::Tracker;
+    use crate::test_support::{
+        V1, V2, V2_COUNTED_CALLS, V2BadMigration, V2Counted, V2NoMigration, V2NoMigrationFor7,
+        V2PanicMigration, V2State, V3, V3_MIGRATED_FROM, silence_boom,
+    };
 
     /// A journal partition in memory: its records, its start offset (the
     /// first one still stored) and its end; records every `from_offset`
@@ -2197,37 +2287,67 @@ mod tests {
         );
     }
 
+    /// Agents a, b and c written at V1 with adds of 1, 2 and 7 and
+    /// snapshotted, the watermark after them, then a tail of one add for a.
+    fn written_at_v1() -> Written<V1> {
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        w.step("c", add(7));
+        for agent in ["a", "b", "c"] {
+            w.snapshot(agent);
+        }
+        w.watermark = Some(w.next_offset);
+        w.step("a", add(3));
+        w
+    }
+
+    /// The cells a full replay of `w`'s journal gives as `A`.
+    fn replayed_as<A: Agent>(w: &Written<V1>) -> HashMap<AgentId, AgentCell<A>> {
+        fold::<A>(w.plain.clone()).unwrap().cells
+    }
+
+    /// Recovers `w`'s partition as `A`, with `w`'s keys, into an empty store;
+    /// returns the journal read, to see what was asked of it.
+    async fn recover_as<A: Agent>(w: &Written<V1>) -> (MemJournal, Recovered<A>) {
+        let journal = w.reader();
+        let rec = recover_from::<A>(&journal, &w.snapshot_read(), &w.keys, &store_of::<A>())
+            .await
+            .unwrap();
+        (journal, rec)
+    }
+
     #[tokio::test]
     async fn older_snapshot_makes_recovery_ignore_all_and_replay_everything() {
-        let older = Counter::SCHEMA_VERSION - 1;
-        let mut w = versioned("b", older, SNAPSHOT_FORMAT);
-        // Sealed and tampered: opening it would fail.
+        let mut w = written_at_v1();
+        // Sealed, tampered and at the node's version: opening it would fail.
         let key = truso_crypt::AgentKey::generate().unwrap();
         w.keys.insert("a".to_owned(), key);
         w.snapshot("a");
-        w.snapshots.get_mut("a").unwrap().payload[0] ^= 1;
-        let (journal, snaps) = (w.reader(), w.snapshot_read());
-        let rec = recover_from::<Counter>(&journal, &snaps, &w.keys, &store_of::<Counter>())
-            .await
-            .unwrap();
-        let reason = rec.ignored.clone().expect("ignored");
-        assert!(
-            reason.contains("agent b") && reason.contains(&older.to_string()),
-            "{reason}"
+        let a = w.snapshots.get_mut("a").unwrap();
+        a.payload[0] ^= 1;
+        a.schema_version = V2NoMigration::SCHEMA_VERSION;
+        let (journal, rec) = recover_as::<V2NoMigration>(&w).await;
+        assert_eq!(
+            rec.ignored.as_deref(),
+            Some(
+                "snapshot of agent b has schema version 1, older than this node's 2, and was \
+                 not migrated (no migration); all snapshots are ignored"
+            )
         );
-        assert_eq!(rec.watermark, Some(8));
+        assert_eq!(rec.watermark, w.watermark);
         assert_eq!(rec.from_snapshots, 0);
         assert_eq!(journal.asked(), [0]);
         assert_eq!(rec.replayed, w.journal.len());
-        assert_eq!(rec.cells, w.cells);
+        assert_eq!(rec.cells, replayed_as::<V2NoMigration>(&w));
         let every: HashSet<&AgentId> = w.cells.keys().collect();
         assert_eq!(rec.dirty.keys().collect::<HashSet<_>>(), every);
         // As today's full replay, the watermark and reason aside.
-        let today = recover_from::<Counter>(
+        let today = recover_from::<V2NoMigration>(
             &w.reader(),
             &MemSnapshots::none(),
             &w.keys,
-            &store_of::<Counter>(),
+            &store_of::<V2NoMigration>(),
         )
         .await
         .unwrap();
@@ -2247,6 +2367,230 @@ mod tests {
         .await
         .unwrap();
         assert!(rec.ignored.is_some());
+    }
+
+    #[tokio::test]
+    async fn older_snapshots_with_a_migration_recover_from_the_watermark() {
+        let w = written_at_v1();
+        let watermark = w.watermark.unwrap();
+        assert!(watermark > 0);
+        let (journal, rec) = recover_as::<V2>(&w).await;
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 3);
+        assert_eq!(journal.asked(), [watermark]);
+        assert_eq!(rec.dirty, w.expected_dirty());
+        assert_eq!(
+            rec.dirty.keys().collect::<Vec<_>>(),
+            [&AgentId::from("a")],
+            "only the agent with tail records is dirty"
+        );
+        assert_eq!(rec.cells, replayed_as::<V2>(&w));
+        assert_eq!(rec.cells[&AgentId::from("c")].state, V2State { total: 7 });
+    }
+
+    #[tokio::test]
+    async fn one_agent_without_a_migration_ignores_all_and_replays_everything() {
+        let w = written_at_v1();
+        let (journal, rec) = recover_as::<V2NoMigrationFor7>(&w).await;
+        let reason = rec.ignored.clone().expect("ignored");
+        assert!(
+            reason.contains("agent c") && reason.contains("no migration"),
+            "{reason}"
+        );
+        assert_eq!(rec.from_snapshots, 0);
+        assert_eq!(journal.asked(), [0]);
+        assert_eq!(rec.cells, replayed_as::<V2NoMigrationFor7>(&w));
+    }
+
+    #[tokio::test]
+    async fn migration_that_panics_or_does_not_decode_falls_back() {
+        let w = written_at_v1();
+        let (journal, rec) = {
+            let _quiet = silence_boom();
+            recover_as::<V2PanicMigration>(&w).await
+        };
+        let reason = rec.ignored.clone().expect("ignored");
+        assert!(reason.contains("the hook panicked"), "{reason}");
+        assert_eq!(journal.asked(), [0]);
+        assert_eq!(rec.cells, replayed_as::<V2PanicMigration>(&w));
+        let (journal, rec) = recover_as::<V2BadMigration>(&w).await;
+        let reason = rec.ignored.clone().expect("ignored");
+        assert!(
+            reason.contains("the migrated state does not decode"),
+            "{reason}"
+        );
+        assert_eq!(journal.asked(), [0]);
+        assert_eq!(rec.cells, replayed_as::<V2BadMigration>(&w));
+    }
+
+    #[tokio::test]
+    async fn unmigrated_snapshots_on_a_truncated_journal_fail_as_truncated() {
+        let w = written_at_v1();
+        let mut journal = w.reader();
+        journal.start = w.watermark.unwrap();
+        let err = recover_from::<V2NoMigration>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<V2NoMigration>(),
+        )
+        .await
+        .err()
+        .expect("truncated");
+        assert!(
+            matches!(err, RuntimeError::Truncated { needed: 0, start, .. }
+                if start == w.watermark.unwrap()),
+            "{err:?}"
+        );
+        assert!(journal.asked().is_empty(), "the journal was read");
+    }
+
+    #[tokio::test]
+    async fn migrated_snapshots_on_a_truncated_journal_recover() {
+        let w = written_at_v1();
+        let mut journal = w.reader();
+        journal.start = w.watermark.unwrap();
+        let rec = recover_from::<V2>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<V2>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.cells, replayed_as::<V2>(&w));
+    }
+
+    #[tokio::test]
+    async fn older_erased_markers_and_keyless_snapshots_are_exempt_from_migration() {
+        let mut w = Written::<V1>::new(keys_for(&["a", "c"]), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        w.step("c", add(3));
+        w.step("c", erase_order());
+        for agent in ["a", "b", "c"] {
+            w.snapshot(agent);
+        }
+        w.watermark = Some(w.next_offset);
+        assert!(w.snapshots["c"].erased);
+        assert!(
+            w.snapshots
+                .values()
+                .all(|record| record.schema_version == 1)
+        );
+        let mut held = w.keys.clone();
+        held.remove("a");
+        let (journal, snaps) = (w.reader(), w.snapshot_read());
+        let rec = recover_from::<V2Counted>(&journal, &snaps, &held, &store_of::<V2Counted>())
+            .await
+            .unwrap();
+        assert_eq!(V2_COUNTED_CALLS.load(Ordering::SeqCst), 1, "b only");
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 3);
+        assert_eq!(rec.keyless, HashSet::from([AgentId::from("a")]));
+        assert!(rec.cells[&AgentId::from("c")].erased);
+        assert_eq!(rec.cells[&AgentId::from("b")].state, V2State { total: 2 });
+    }
+
+    #[tokio::test]
+    async fn mixed_tail_after_an_older_snapshot() {
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.snapshot("a");
+        w.watermark = Some(w.next_offset);
+        w.step("a", add(2));
+        // Then a unit written by a V2 node.
+        let a = AgentId::from("a");
+        let cell = replayed_as::<V2>(&w).remove(&a).unwrap();
+        let out = step::<V2>(&a, &cell, add(4));
+        for env in out.journal {
+            w.journal.push((w.next_offset, env.clone()));
+            w.plain.push(env);
+            w.next_offset += 1;
+        }
+        w.next_offset += 1;
+        let tail: Vec<(u32, i32)> = w
+            .uncovered_from(w.watermark.unwrap())
+            .into_iter()
+            .map(|(_, env)| (env.schema_version, env.kind))
+            .filter(|(_, kind)| *kind == Kind::Event as i32)
+            .collect();
+        assert_eq!(
+            tail,
+            [(1, Kind::Event as i32), (2, Kind::Event as i32)],
+            "a V1 event then a V2 event"
+        );
+        let (_, rec) = recover_as::<V2>(&w).await;
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.cells, replayed_as::<V2>(&w));
+        assert_eq!(rec.cells[&a].state, V2State { total: 7 });
+    }
+
+    #[tokio::test]
+    async fn store_path_refuses_a_newer_record_in_the_tail_and_leaves_the_store_unchanged() {
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        let store = store_of::<V1>();
+        let first = recover_from::<V1>(&w.reader(), &MemSnapshots::none(), &w.keys, &store)
+            .await
+            .unwrap();
+        assert!(first.wiped.is_none(), "{:?}", first.wiped);
+        let restore = |end: i64| store.run(move |s| s.restore::<V1>(0, end, &HashSet::new()));
+        let before = restore(w.next_offset).await.unwrap();
+        assert!(before.from > 0, "the store holds the journal so far");
+        // A V1 unit for b, then a unit written by a V2 node for a.
+        w.step("b", add(3));
+        let a = AgentId::from("a");
+        let cell = replayed_as::<V2>(&w).remove(&a).unwrap();
+        let out = step::<V2>(&a, &cell, add(4));
+        for env in out.journal {
+            assert_eq!(env.schema_version, 2);
+            w.journal.push((w.next_offset, env));
+            w.next_offset += 1;
+        }
+        w.next_offset += 1;
+
+        let snapshots = MemSnapshots::none();
+        let err = recover_from::<V1>(&w.reader(), &snapshots, &w.keys, &store)
+            .await
+            .err()
+            .expect("the V2 record was folded");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Replay {
+                    agent,
+                    source: ReplayError::NewerSchema { found: 2, node: 1 },
+                    ..
+                } if agent == "a"
+            ),
+            "{err:?}"
+        );
+        // The store path: no snapshot was loaded, and the store holds what it
+        // held, the V1 record for b before the V2 ones not written either.
+        assert_eq!(snapshots.loads(), 0);
+        let after = restore(w.next_offset).await.unwrap();
+        assert!(after.wiped.is_none(), "{:?}", after.wiped);
+        assert_eq!(after.from, before.from);
+        assert_eq!(after.cells, before.cells);
+        assert_eq!(after.dirty, before.dirty);
+    }
+
+    #[tokio::test]
+    async fn snapshot_two_versions_behind_is_migrated_in_one_call() {
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        w.step("a", add(5));
+        w.snapshot("a");
+        w.watermark = Some(w.next_offset);
+        let (journal, rec) = recover_as::<V3>(&w).await;
+        assert_eq!(*V3_MIGRATED_FROM.lock().unwrap(), [1]);
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(journal.asked(), [w.watermark.unwrap()]);
+        assert_eq!(rec.from_snapshots, 1);
+        assert_eq!(rec.cells[&AgentId::from("a")].state, V2State { total: 5 });
+        assert_eq!(rec.cells, replayed_as::<V3>(&w));
     }
 
     #[tokio::test]

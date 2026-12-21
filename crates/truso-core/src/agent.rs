@@ -2,6 +2,7 @@
 
 use crate::ctx::Ctx;
 use crate::ids::CallId;
+use crate::schema::SchemaError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A durable, stateful agent: a pure decision function plus a deterministic fold.
@@ -13,7 +14,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub trait Agent: Send + Sync + 'static {
     /// Agent type name; the default for the topic name.
     const TYPE: &'static str;
-    /// Schema version of this agent's payloads, recorded on every journal record.
+    /// Schema version of this agent's events and state, recorded on every
+    /// journal record and snapshot. Raise it for every breaking change to
+    /// either, and handle the older versions in [`Agent::upcast_event`] and
+    /// [`Agent::migrate_state`].
     const SCHEMA_VERSION: u32 = 1;
     /// Agent state, rebuilt by folding events.
     type State: Serialize + DeserializeOwned + Default + Clone + Send;
@@ -43,6 +47,41 @@ pub trait Agent: Send + Sync + 'static {
     ) -> Decision<Self::Event> {
         let _ = (state, failure, ctx);
         Decision::Accept(vec![])
+    }
+
+    /// Rewrites the payload of an event written with schema version `from`
+    /// (always lower than [`Agent::SCHEMA_VERSION`]) into the current shape,
+    /// before it is decoded. When versions were skipped, the hook chains the
+    /// steps itself. Deterministic, no side effects; a panic is an upcast
+    /// error. The default returns the event unchanged.
+    ///
+    /// Return a [`SchemaError`] rather than panicking. Never `unwrap`,
+    /// `expect` or panic with text derived from the value (for example
+    /// `serde_json::from_value::<Old>(event).unwrap()`, whose message quotes
+    /// field values): the panic is caught, but the process's panic hook
+    /// still prints its message, which is plaintext for an encrypted type.
+    fn upcast_event(from: u32, event: serde_json::Value) -> Result<serde_json::Value, SchemaError> {
+        let _ = from;
+        Ok(event)
+    }
+
+    /// Converts state written with schema version `from` (always lower than
+    /// [`Agent::SCHEMA_VERSION`]) into the current shape. `Ok(None)`, the
+    /// default, means no migration: the state is discarded and rebuilt from
+    /// the journal. Deterministic, no side effects; a panic counts as not
+    /// migrated.
+    ///
+    /// Return a [`SchemaError`] rather than panicking. Never `unwrap`,
+    /// `expect` or panic with text derived from the value (for example
+    /// `serde_json::from_value::<Old>(state).unwrap()`, whose message quotes
+    /// field values): the panic is caught, but the process's panic hook
+    /// still prints its message, which is plaintext for an encrypted type.
+    fn migrate_state(
+        from: u32,
+        state: serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, SchemaError> {
+        let _ = (from, state);
+        Ok(None)
     }
 }
 

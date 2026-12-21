@@ -752,6 +752,7 @@ mod tests {
     use super::*;
     use crate::clock::TokioClock;
     use crate::dispatch::{Dispatcher, ToolSetup};
+    use crate::test_support::{BOOM, silence_boom};
     use truso_crypt::{Aad, EncHeader, open, open_text};
 
     /// The partition every test call is journaled in.
@@ -777,52 +778,6 @@ mod tests {
         Panic,
         /// Panics with [`BOOM`] when the call is made, before any future.
         PanicNow,
-    }
-
-    /// The message of every panic a [`Scripted`] tool raises.
-    const BOOM: &str = "tool boom";
-
-    /// A panic hook, as `panic::take_hook` returns it.
-    type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send>;
-
-    /// Silences panics with the message [`BOOM`] while held, passing every
-    /// other panic to the previous hook, which is restored on drop. Holders
-    /// are serialized: the hook is global to the test process.
-    struct BoomSilenced {
-        previous: Option<Arc<Hook>>,
-        _serial: std::sync::MutexGuard<'static, ()>,
-    }
-
-    fn silence_boom() -> BoomSilenced {
-        static HOOK: Mutex<()> = Mutex::new(());
-        let serial = HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = Arc::new(panic::take_hook());
-        let delegate = Arc::clone(&previous);
-        panic::set_hook(Box::new(move |info| {
-            let payload = info.payload();
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-            if message != Some(BOOM) {
-                delegate(info);
-            }
-        }));
-        BoomSilenced {
-            previous: Some(previous),
-            _serial: serial,
-        }
-    }
-
-    impl Drop for BoomSilenced {
-        fn drop(&mut self) {
-            let _ = panic::take_hook();
-            if let Some(Ok(hook)) = self.previous.take().map(Arc::try_unwrap) {
-                panic::set_hook(hook);
-            }
-        }
     }
 
     /// Counts one running call until dropped.
