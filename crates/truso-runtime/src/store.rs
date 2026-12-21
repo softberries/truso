@@ -131,6 +131,7 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         pending_calls: cell.pending_calls,
         unknown_calls: cell.unknown_calls,
         erased: cell.erased,
+        ..AgentCell::default()
     })
 }
 
@@ -158,6 +159,7 @@ pub(crate) fn decode_cell_at<A: Agent>(
             pending_calls: cell.pending_calls,
             unknown_calls: cell.unknown_calls,
             erased: cell.erased,
+            ..AgentCell::default()
         }),
     )
 }
@@ -1871,6 +1873,7 @@ mod tests {
                 pending_calls: BTreeMap::new(),
                 unknown_calls: BTreeSet::new(),
                 erased: false,
+                ..AgentCell::default()
             };
             let decoded = decode_cell::<Floats>(&encode_cell(&cell).unwrap()).unwrap();
             let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -1902,6 +1905,7 @@ mod tests {
             ]),
             unknown_calls: BTreeSet::from([CallId::from("a:7")]),
             erased: false,
+            ..AgentCell::default()
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
@@ -1926,6 +1930,7 @@ mod tests {
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
             erased: false,
+            ..AgentCell::default()
         };
         let bytes = encode_cell(&cell).unwrap();
         assert_eq!(
@@ -2774,6 +2779,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([unknown.clone()]),
             erased: false,
+            ..AgentCell::default()
         };
         let bytes = encode_cell(&cell).unwrap();
         let migrated = decode_cell_at::<V2>(&bytes, 1)

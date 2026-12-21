@@ -5,6 +5,9 @@ use crate::agent::{
     ToolRequest, ToolResult,
 };
 use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
+use crate::conversation::{
+    Compaction, ContextView, Conversation, ConversationCall, ConversationChange, Turn, ViewUpdate,
+};
 use crate::ctx::Ctx;
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
@@ -60,6 +63,8 @@ pub struct AgentCell<A: Agent> {
     /// Whether the agent was erased (an `Erased` record was folded). An
     /// erased cell folds no further record.
     pub erased: bool,
+    /// The agent's conversation; empty for an agent that never uses it.
+    pub conversation: Conversation,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -70,6 +75,7 @@ impl<A: Agent> Default for AgentCell<A> {
             pending_calls: BTreeMap::new(),
             unknown_calls: BTreeSet::new(),
             erased: false,
+            conversation: Conversation::default(),
         }
     }
 }
@@ -82,6 +88,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             pending_calls: self.pending_calls.clone(),
             unknown_calls: self.unknown_calls.clone(),
             erased: self.erased,
+            conversation: self.conversation.clone(),
         }
     }
 }
@@ -96,6 +103,7 @@ where
             && self.pending_calls == other.pending_calls
             && self.unknown_calls == other.unknown_calls
             && self.erased == other.erased
+            && self.conversation == other.conversation
     }
 }
 
@@ -110,6 +118,7 @@ where
             .field("pending_calls", &self.pending_calls)
             .field("unknown_calls", &self.unknown_calls)
             .field("erased", &self.erased)
+            .field("conversation", &self.conversation)
             .finish()
     }
 }
@@ -873,21 +882,42 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// Whether [`apply_journal`] reads the payload of a record of `kind`: true
-/// for `Event`, `LlmIntent` and `ToolIntent`, false for every other kind.
+/// for `Event`, `LlmIntent`, `ToolIntent`, `ConversationChanged`,
+/// `CompactionStarted` and `ContextViewUpdated`, false for every other kind.
 /// Recovery fetches a payload held in the blob store only for these kinds
 /// (decision 038); a record of another kind keeps its reference.
 pub fn replay_reads_payload(kind: Kind) -> bool {
-    matches!(kind, Kind::Event | Kind::LlmIntent | Kind::ToolIntent)
+    matches!(
+        kind,
+        Kind::Event
+            | Kind::LlmIntent
+            | Kind::ToolIntent
+            | Kind::ConversationChanged
+            | Kind::CompactionStarted
+            | Kind::ContextViewUpdated
+    )
 }
 
 /// Folds one journal record into the cell. Used after commit and on recovery.
 ///
-/// An `Erased` record resets the state to its default, drops pending and
-/// unknown calls and marks the cell erased; an erased cell folds no further
-/// record (`Unsupported`). A record with a schema version newer than
-/// `A::SCHEMA_VERSION` is refused (`NewerSchema`); an `Event` with an older
-/// one goes through [`Agent::upcast_event`] before it is decoded. On error
-/// the cell is left unchanged.
+/// A `ConversationChanged` record appends a turn (with the record's seq),
+/// retracts the last turns (no more than there are), records the input
+/// tokens of a conversation call or marks the conversation call. A
+/// `CompactionStarted` record marks the compaction in progress and makes its
+/// deferred call the conversation call. A `ContextViewUpdated` record sets
+/// the context view and drops the turns it covers. An `LlmResult` or
+/// `LlmFailed` record ends the conversation call and the compaction whose
+/// call it answers.
+///
+/// An `Erased` record resets the state and the conversation to their
+/// defaults, drops pending and unknown calls and marks the cell erased; an
+/// erased cell folds no further record (`Unsupported`).
+///
+/// A record with a schema version newer than `A::SCHEMA_VERSION` is refused
+/// (`NewerSchema`); an `Event` with an older one goes through
+/// [`Agent::upcast_event`] before it is decoded. A JSON payload that does not
+/// decode is [`ReplayError::Decode`], with a text naming no byte of it. On
+/// error the cell is left unchanged.
 pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     check_next::<A>(cell, env)?;
     let kind = Kind::try_from(env.kind)
@@ -907,11 +937,26 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.pending_calls
                 .insert(call_id, PendingCall::Llm(request));
         }
-        Kind::LlmResult
-        | Kind::LlmFailed
-        | Kind::ToolResult
-        | Kind::ToolFailed
-        | Kind::ToolRejected => {
+        Kind::LlmResult | Kind::LlmFailed => {
+            let call_id = record_call_id(env)?;
+            cell.pending_calls.remove(&call_id);
+            let conversation = &mut cell.conversation;
+            if conversation
+                .call
+                .as_ref()
+                .is_some_and(|call| call.call_id == call_id)
+            {
+                conversation.call = None;
+            }
+            if conversation
+                .compacting
+                .as_ref()
+                .is_some_and(|compaction| compaction.summary_call == call_id)
+            {
+                conversation.compacting = None;
+            }
+        }
+        Kind::ToolResult | Kind::ToolFailed | Kind::ToolRejected => {
             cell.pending_calls.remove(&record_call_id(env)?);
         }
         Kind::ToolIntent => {
@@ -944,7 +989,47 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.state = A::State::default();
             cell.pending_calls.clear();
             cell.unknown_calls.clear();
+            cell.conversation = Conversation::default();
             cell.erased = true;
+        }
+        Kind::ConversationChanged => {
+            let change: ConversationChange = decode_json(env, "conversation change")?;
+            let conversation = &mut cell.conversation;
+            match change {
+                ConversationChange::Append(message) => conversation.turns.push(Turn {
+                    seq: env.seq,
+                    message,
+                }),
+                ConversationChange::Retract(count) => {
+                    let count = usize::try_from(count).unwrap_or(usize::MAX);
+                    let keep = conversation.turns.len().saturating_sub(count);
+                    conversation.turns.truncate(keep);
+                }
+                ConversationChange::Usage(tokens) => conversation.last_input_tokens = tokens,
+                ConversationChange::Call(call) => conversation.call = Some(call),
+            }
+        }
+        Kind::CompactionStarted => {
+            let compaction: Compaction = decode_json(env, "compaction")?;
+            let conversation = &mut cell.conversation;
+            conversation.call = Some(ConversationCall {
+                call_id: compaction.deferred.call_id.clone(),
+                upto_seq: compaction.deferred.upto_seq,
+            });
+            conversation.compacting = Some(compaction);
+        }
+        Kind::ContextViewUpdated => {
+            let update: ViewUpdate = decode_json(env, "context view")?;
+            let conversation = &mut cell.conversation;
+            conversation
+                .turns
+                .retain(|turn| turn.seq > update.covers_up_to);
+            conversation.view = Some(ContextView {
+                version: update.version,
+                generator: update.generator,
+                covers_up_to: update.covers_up_to,
+                summary: update.summary,
+            });
         }
         Kind::InputReceived
         | Kind::InputRejected
@@ -960,9 +1045,10 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 }
 
 /// Folds one journal record into the cell without reading its payload or
-/// call id: an `Erased` record folds as in [`apply_journal`]; a record of
-/// any other known kind only advances `next_seq`. For records whose payload
-/// cannot be read.
+/// call id: an `Erased` record folds as in [`apply_journal`] (the state and
+/// the conversation reset); a record of any other known kind, the
+/// conversation kinds included, only advances `next_seq`. For records whose
+/// payload cannot be read.
 ///
 /// Fails as [`apply_journal`] does on a record of a newer schema version, a
 /// seq gap, a cell already erased, and an unknown or unspecified kind (the
@@ -1063,7 +1149,11 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
 
-    use crate::test_support::{BOOM, with_boom_silenced};
+    use crate::agent::Message;
+    use crate::conversation::{
+        ContextView, Conversation, ConversationCall, ConversationChange, Turn,
+    };
+    use crate::test_support::{BOOM, compaction, view_update, with_boom_silenced};
 
     struct Tally;
 
@@ -1335,7 +1425,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=17).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=20).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -1353,6 +1443,9 @@ mod tests {
         assert!(replay_reads_payload(Kind::Event));
         assert!(replay_reads_payload(Kind::LlmIntent));
         assert!(replay_reads_payload(Kind::ToolIntent));
+        assert!(replay_reads_payload(Kind::ConversationChanged));
+        assert!(replay_reads_payload(Kind::CompactionStarted));
+        assert!(replay_reads_payload(Kind::ContextViewUpdated));
     }
 
     #[test]
@@ -2688,6 +2781,221 @@ mod tests {
         for env in [unknown, unspecified] {
             let err = skip_journal(&mut cell, &env);
             assert!(matches!(err, Err(ReplayError::Unsupported(_))), "{err:?}");
+            assert_eq!(cell, before);
+        }
+    }
+
+    fn change(seq: u64, change: &ConversationChange) -> Envelope {
+        record(
+            seq,
+            Kind::ConversationChanged,
+            JsonCodec::NAME,
+            &serde_json::to_vec(change).unwrap(),
+        )
+    }
+
+    fn answer(seq: u64, kind: Kind, call_id: &str) -> Envelope {
+        let mut env = record(seq, kind, JsonCodec::NAME, b"");
+        env.call_id = Some(call_id.into());
+        env
+    }
+
+    fn fold_all(cell: &mut AgentCell<Tally>, records: &[Envelope]) {
+        for env in records {
+            apply_journal(cell, env).unwrap();
+        }
+    }
+
+    /// A cell whose conversation holds turns at seqs 1..=6.
+    fn talking_cell() -> AgentCell<Tally> {
+        let mut cell = AgentCell::<Tally>::default();
+        let records: Vec<_> = (1..=6)
+            .map(|seq| {
+                change(
+                    seq,
+                    &ConversationChange::Append(Message::user(format!("t{seq}"))),
+                )
+            })
+            .collect();
+        fold_all(&mut cell, &records);
+        cell
+    }
+
+    #[test]
+    fn appends_and_retracts_fold_into_turns() {
+        let (a, b, c) = (Message::user("a"), Message::user("b"), Message::user("c"));
+        let mut cell = AgentCell::<Tally>::default();
+        fold_all(
+            &mut cell,
+            &[
+                change(1, &ConversationChange::Append(a.clone())),
+                change(2, &ConversationChange::Append(b)),
+                change(3, &ConversationChange::Append(c)),
+                change(4, &ConversationChange::Retract(2)),
+            ],
+        );
+        assert_eq!(cell.conversation.turns, [Turn { seq: 1, message: a }]);
+        assert_eq!(cell.next_seq, 5);
+        fold_all(&mut cell, &[change(5, &ConversationChange::Retract(9))]);
+        assert!(cell.conversation.turns.is_empty());
+    }
+
+    #[test]
+    fn usage_and_call_fold() {
+        let mut cell = AgentCell::<Tally>::default();
+        let call = ConversationCall {
+            call_id: "acct-1:3".into(),
+            upto_seq: 1,
+        };
+        fold_all(&mut cell, &[change(1, &ConversationChange::Usage(70))]);
+        assert_eq!(cell.conversation.last_input_tokens, 70);
+        fold_all(
+            &mut cell,
+            &[change(2, &ConversationChange::Call(call.clone()))],
+        );
+        assert_eq!(cell.conversation.call, Some(call));
+        // An answer to another call leaves the conversation call outstanding.
+        fold_all(&mut cell, &[answer(3, Kind::LlmResult, "acct-1:9")]);
+        assert!(cell.conversation.call.is_some());
+        fold_all(&mut cell, &[answer(4, Kind::LlmResult, "acct-1:3")]);
+        assert_eq!(cell.conversation.call, None);
+        assert_eq!(cell.conversation.last_input_tokens, 70);
+        // A failure ends the call as a result does.
+        let call = ConversationCall {
+            call_id: "acct-1:6".into(),
+            upto_seq: 1,
+        };
+        fold_all(
+            &mut cell,
+            &[
+                change(5, &ConversationChange::Call(call)),
+                answer(6, Kind::LlmFailed, "acct-1:6"),
+            ],
+        );
+        assert_eq!(cell.conversation.call, None);
+    }
+
+    #[test]
+    fn compaction_folds_to_a_view() {
+        let mut cell = talking_cell();
+        let started = record(
+            7,
+            Kind::CompactionStarted,
+            JsonCodec::NAME,
+            &serde_json::to_vec(&compaction()).unwrap(),
+        );
+        fold_all(&mut cell, &[started]);
+        let call = cell.conversation.call.clone().unwrap();
+        assert_eq!(call.call_id, CallId::from("a:8"));
+        assert_eq!(call.upto_seq, 7);
+        assert_eq!(cell.conversation.compacting, Some(compaction()));
+        fold_all(&mut cell, &[answer(8, Kind::LlmResult, "a:9")]);
+        assert!(cell.conversation.compacting.is_none());
+        assert!(cell.conversation.call.is_some());
+        let updated = record(
+            9,
+            Kind::ContextViewUpdated,
+            JsonCodec::NAME,
+            &serde_json::to_vec(&view_update()).unwrap(),
+        );
+        fold_all(&mut cell, &[updated]);
+        let view = cell.conversation.view.clone().unwrap();
+        assert_eq!(
+            view,
+            ContextView {
+                version: 1,
+                generator: "rolling".into(),
+                covers_up_to: 5,
+                summary: "s".into(),
+            }
+        );
+        assert!(cell.conversation.turns.iter().all(|t| t.seq > 5));
+        assert_eq!(cell.conversation.turns.len(), 1);
+    }
+
+    #[test]
+    fn erased_resets_the_conversation() {
+        let mut cell = talking_cell();
+        fold_all(
+            &mut cell,
+            &[
+                record(
+                    7,
+                    Kind::CompactionStarted,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&compaction()).unwrap(),
+                ),
+                record(
+                    8,
+                    Kind::ContextViewUpdated,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&view_update()).unwrap(),
+                ),
+            ],
+        );
+        cell.pending_calls.insert(
+            CallId::from("a:8"),
+            PendingCall::Llm(LlmRequest::prompt("m", "q", 8)),
+        );
+        assert!(cell.conversation.view.is_some() && cell.conversation.compacting.is_some());
+        assert!(!cell.conversation.turns.is_empty());
+        fold_all(&mut cell, &[record(9, Kind::Erased, TEXT_CODEC, b"")]);
+        assert_eq!(cell.conversation, Conversation::default());
+        assert!(cell.pending_calls.is_empty());
+    }
+
+    #[test]
+    fn bad_conversation_payload_is_a_decode_error_without_content() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        for kind in [
+            Kind::ConversationChanged,
+            Kind::CompactionStarted,
+            Kind::ContextViewUpdated,
+        ] {
+            let env = record(7, kind, JsonCodec::NAME, br#"{"append":"SECRET-MARKER"}"#);
+            let err = apply_journal(&mut cell, &env);
+            assert!(
+                matches!(err, Err(ReplayError::Decode(_))),
+                "{kind:?}: {err:?}"
+            );
+            let text = err.unwrap_err().to_string();
+            assert!(!text.contains("SECRET-MARKER"), "{text}");
+            assert_eq!(cell, before);
+        }
+    }
+
+    #[test]
+    fn skip_journal_advances_over_the_new_kinds() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        for (n, kind) in [
+            Kind::ConversationChanged,
+            Kind::CompactionStarted,
+            Kind::ContextViewUpdated,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let env = record(cell.next_seq, kind, JsonCodec::NAME, b"\xff not json");
+            skip_journal(&mut cell, &env).unwrap();
+            assert_eq!(cell.next_seq, before.next_seq + n as u64 + 1);
+            assert_eq!(cell.conversation, before.conversation);
+        }
+    }
+
+    #[test]
+    fn unknown_kind_after_20_is_refused() {
+        let mut cell = talking_cell();
+        let before = cell.clone();
+        let mut env = record(cell.next_seq, Kind::Event, JsonCodec::NAME, b"{}");
+        env.kind = 21;
+        for fold in [apply_journal::<Tally>, skip_journal::<Tally>] {
+            let err = fold(&mut cell, &env);
+            assert!(
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 21"),
+                "{err:?}"
+            );
             assert_eq!(cell, before);
         }
     }

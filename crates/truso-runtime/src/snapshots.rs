@@ -617,6 +617,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([CallId::from("a:5")]),
             erased: false,
+            ..AgentCell::default()
         }
     }
 
@@ -1201,6 +1202,7 @@ mod tests {
             )]),
             unknown_calls: BTreeSet::from([CallId::from("a:5")]),
             erased: false,
+            ..AgentCell::default()
         }
     }
 

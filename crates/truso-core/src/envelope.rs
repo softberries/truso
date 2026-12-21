@@ -341,6 +341,114 @@ mod tests {
         );
     }
 
+    /// A conversation record shaped like [`golden_erased_envelope`]: kind
+    /// `kind`, seq `seq`, a JSON payload and, if given, a call id.
+    fn golden_conversation_envelope(
+        kind: Kind,
+        seq: u64,
+        payload: &str,
+        call_id: Option<&str>,
+    ) -> Envelope {
+        Envelope {
+            schema_version: 1,
+            agent_id: "agent-1".into(),
+            seq,
+            kind: kind as i32,
+            cause: Some(Cause {
+                topic: "truso.t.commands".into(),
+                partition: 3,
+                offset: 1_238,
+            }),
+            timestamp_ms: 1_700_000_000_000,
+            payload: payload.as_bytes().to_vec(),
+            payload_codec: "json".into(),
+            call_id: call_id.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    /// Payload of the golden `CompactionStarted` record.
+    const GOLDEN_COMPACTION_JSON: &str = r#"{"summary_call":"a:9","cut_seq":5,"generator":"rolling","deferred":{"call_id":"a:8","upto_seq":7,"request":{"model":"m","max_tokens":64}}}"#;
+    /// Payload of the golden `ContextViewUpdated` record.
+    const GOLDEN_VIEW_UPDATE_JSON: &str =
+        r#"{"version":1,"generator":"rolling","covers_up_to":5,"summary":"s","call_id":"a:9"}"#;
+
+    /// Wire bytes of a `ConversationChanged` record (seq 47, payload
+    /// `{"retract":2}`); holds the kind as `20 12`.
+    const GOLDEN_CONVERSATION_CHANGED_HEX: &str = concat!(
+        "080112076167656e742d31182f20122a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a0d7b2272657472616374223a327d5204",
+        "6a736f6e",
+    );
+    /// Wire bytes of a `CompactionStarted` record (seq 48, call id
+    /// `agent-1:47`); holds the kind as `20 13`.
+    const GOLDEN_COMPACTION_STARTED_HEX: &str = concat!(
+        "080112076167656e742d31183020132a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a8a017b2273756d6d6172795f63616c6c",
+        "223a22613a39222c226375745f736571223a352c2267656e657261746f72223a",
+        "22726f6c6c696e67222c226465666572726564223a7b2263616c6c5f6964223a",
+        "22613a38222c227570746f5f736571223a372c2272657175657374223a7b226d",
+        "6f64656c223a226d222c226d61785f746f6b656e73223a36347d7d7d52046a73",
+        "6f6e6a0a6167656e742d313a3437",
+    );
+    /// Wire bytes of a `ContextViewUpdated` record (seq 49); holds the kind
+    /// as `20 14`.
+    const GOLDEN_CONTEXT_VIEW_UPDATED_HEX: &str = concat!(
+        "080112076167656e742d31183120142a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a527b2276657273696f6e223a312c2267",
+        "656e657261746f72223a22726f6c6c696e67222c22636f766572735f75705f74",
+        "6f223a352c2273756d6d617279223a2273222c2263616c6c5f6964223a22613a",
+        "39227d52046a736f6e",
+    );
+
+    #[test]
+    fn conversation_kinds_round_trip_their_golden_bytes() {
+        let cases = [
+            (
+                golden_conversation_envelope(
+                    Kind::ConversationChanged,
+                    47,
+                    r#"{"retract":2}"#,
+                    None,
+                ),
+                GOLDEN_CONVERSATION_CHANGED_HEX,
+            ),
+            (
+                golden_conversation_envelope(
+                    Kind::CompactionStarted,
+                    48,
+                    GOLDEN_COMPACTION_JSON,
+                    Some("agent-1:47"),
+                ),
+                GOLDEN_COMPACTION_STARTED_HEX,
+            ),
+            (
+                golden_conversation_envelope(
+                    Kind::ContextViewUpdated,
+                    49,
+                    GOLDEN_VIEW_UPDATE_JSON,
+                    None,
+                ),
+                GOLDEN_CONTEXT_VIEW_UPDATED_HEX,
+            ),
+        ];
+        for (envelope, hex) in cases {
+            assert_eq!(Envelope::decode_from(&from_hex(hex)).unwrap(), envelope);
+            assert_eq!(to_hex(&envelope.encode_to_vec()), hex);
+        }
+        // The pinned payloads are the payload types' JSON.
+        let compaction: crate::Compaction = serde_json::from_str(GOLDEN_COMPACTION_JSON).unwrap();
+        assert_eq!(
+            serde_json::to_string(&compaction).unwrap(),
+            GOLDEN_COMPACTION_JSON
+        );
+        let update: crate::ViewUpdate = serde_json::from_str(GOLDEN_VIEW_UPDATE_JSON).unwrap();
+        assert_eq!(
+            serde_json::to_string(&update).unwrap(),
+            GOLDEN_VIEW_UPDATE_JSON
+        );
+    }
+
     #[test]
     fn kind_wire_values_are_pinned() {
         assert_eq!(Kind::Unspecified as i32, 0);
@@ -361,6 +469,9 @@ mod tests {
         assert_eq!(Kind::LateResult as i32, 15);
         assert_eq!(Kind::ToolRetry as i32, 16);
         assert_eq!(Kind::Erased as i32, 17);
+        assert_eq!(Kind::ConversationChanged as i32, 18);
+        assert_eq!(Kind::CompactionStarted as i32, 19);
+        assert_eq!(Kind::ContextViewUpdated as i32, 20);
     }
 
     #[test]

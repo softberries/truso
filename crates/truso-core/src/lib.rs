@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod codec;
+pub mod conversation;
 pub mod ctx;
 pub mod envelope;
 pub mod ids;
@@ -11,10 +12,14 @@ pub mod step;
 mod test_support;
 
 pub use agent::{
-    Agent, Block, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest, LlmResult,
-    Message, Role, StopReason, ToolOutcome, ToolRequest, ToolResult, ToolSpec, Usage,
+    Agent, Block, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
+    LlmResult, Message, Role, StopReason, ToolOutcome, ToolRequest, ToolResult, ToolSpec, Usage,
 };
 pub use codec::{Codec, CodecError, JsonCodec};
+pub use conversation::{
+    Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
+    Turn, ViewUpdate,
+};
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp};
