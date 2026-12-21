@@ -663,6 +663,71 @@ async fn erase_command_erases_the_agent() {
     node.stop().await;
 }
 
+/// The header value `key` of a stored command record, as text.
+fn header<'a>(rec: &'a truso_storage::CommandRecord, key: &str) -> Option<&'a str> {
+    rec.headers
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| std::str::from_utf8(v).unwrap())
+}
+
+#[tokio::test]
+async fn regenerate_command_sends_the_control_record() {
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name("cli-regen"));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let p = partition_for("acct-1", PARTITIONS);
+
+    let out = truso(f, &["regenerate", &name, "acct-1", "--generator", "other"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("regenerate command sent to {name}/acct-1 (partition {p}, offset 0)\n")
+    );
+    let out = truso(f, &["regenerate", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("regenerate command sent to {name}/acct-1 (partition {p}, offset 1)\n")
+    );
+
+    let records = timeout(T, storage.reader().read_commands(&name, p))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    let (with, without) = (records[0].as_ref().unwrap(), records[1].as_ref().unwrap());
+    for rec in [with, without] {
+        assert_eq!(rec.agent_id, "acct-1");
+        assert!(rec.payload.is_empty());
+        assert_eq!(
+            header(rec, headers::CONTROL),
+            Some(headers::CONTROL_REGENERATE)
+        );
+    }
+    assert_eq!(header(with, headers::GENERATOR), Some("other"));
+    assert_eq!(header(without, headers::GENERATOR), None);
+
+    let out = truso(f, &["regenerate", "no-such-type", "a"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("agent type no-such-type"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test]
+async fn regenerate_help_lists_the_outcomes() {
+    let out = run(&[], &["regenerate", "--help"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let help = stdout(&out);
+    assert!(help.contains("does not wait"), "{help}");
+    assert!(help.contains("context_view_updated"), "{help}");
+    assert!(help.contains("compaction_running"), "{help}");
+    assert!(help.contains("provider_failed"), "{help}");
+}
+
 #[tokio::test]
 async fn erase_help_says_it_is_asynchronous() {
     let out = run(&[], &["erase", "--help"]).await;
