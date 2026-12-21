@@ -5,7 +5,8 @@
 //!
 //! The first test shows that a node refuses what a newer node wrote and the
 //! newer node resumes where it left off; the second, that a call pending when
-//! the cluster is upgraded is resolved exactly once.
+//! the cluster is upgraded is resolved exactly once, the newer nodes reading
+//! the older events through the upcaster.
 //!
 //! Amounts and answers are made to be recognised: every amount is a number
 //! of seven digits that appears in no other text of a run, and every answer
@@ -253,11 +254,21 @@ async fn old_node_refuses_a_partition_with_newer_records_and_the_new_node_resume
     let agents = agents(10);
     let mut outputs = OutputCount::follow(run.storage.as_ref(), &run.versioned).await;
 
-    // Node A, schema version 1, accepts 50 commands.
+    // Node A, schema version 1, accepts 51 commands.
     let a = run.spawn("a", 1, &[]);
     send_adds(&mut run, &agents, 50).await;
     outputs
         .wait_for(50, "50 commands by node A", &mut run.cluster, &[&a])
+        .await;
+    // One more, in a later transaction: node A writes a transaction's state
+    // to its store before it takes the next commands, so once this output
+    // is out, A's store holds the records of the first 50 and A, started
+    // again on it, takes the store path. Killed between a commit and its
+    // store write with an empty store, A would recover from the snapshots
+    // instead, and refuse B's snapshot rather than B's journal records.
+    send_adds(&mut run, &agents, 1).await;
+    outputs
+        .wait_for(51, "one more command by node A", &mut run.cluster, &[&a])
         .await;
     let v1_records = run.journal(0).await.len();
 
@@ -267,7 +278,7 @@ async fn old_node_refuses_a_partition_with_newer_records_and_the_new_node_resume
     run.cluster.kill9(a);
     send_adds(&mut run, &agents, 50).await;
     outputs
-        .wait_for(100, "50 more commands by node B", &mut run.cluster, &[&b])
+        .wait_for(101, "50 more commands by node B", &mut run.cluster, &[&b])
         .await;
     wait_for_snapshot_at(&run, 2).await;
     let journal = run.journal(0).await;
@@ -293,9 +304,11 @@ async fn old_node_refuses_a_partition_with_newer_records_and_the_new_node_resume
         "node A exited with success after {:?}:\n{log}",
         started.elapsed()
     );
+    // Node A restarted on its own state directory: its store is valid, and
+    // the journal's tail refuses it, not a snapshot.
     assert!(
-        log.contains("newer than this node's") && log.contains("schema version 2"),
-        "node A's log does not name the newer schema version:\n{log}"
+        log.contains("journal record has schema version 2, newer than this node's 1"),
+        "node A's log does not refuse a journal record of schema version 2:\n{log}"
     );
     assert_no_payload(&log, &journal);
     assert_eq!(
@@ -308,11 +321,11 @@ async fn old_node_refuses_a_partition_with_newer_records_and_the_new_node_resume
     let b = run.spawn("b", 2, &[]);
     send_adds(&mut run, &agents, 10).await;
     outputs
-        .wait_for(110, "10 more commands by node B", &mut run.cluster, &[&b])
+        .wait_for(111, "10 more commands by node B", &mut run.cluster, &[&b])
         .await;
     run.report(&agents).await;
     outputs
-        .wait_for(120, "the reports of node B", &mut run.cluster, &[&b])
+        .wait_for(121, "the reports of node B", &mut run.cluster, &[&b])
         .await;
     assert_state_equals_sums(&run, &agents).await;
     run.assert_clean().await;
@@ -436,10 +449,12 @@ async fn mid_task_upgrade_resolves_pending_calls_once() {
     let llm_url = llm.url();
     let env = [("TRUSO_LLM_URL", llm_url.as_str())];
 
-    // Two V1 nodes accept `CALLS` questions and never get an answer.
+    // Two V1 nodes accept an `Add` and then a question for each of `CALLS`
+    // agents, and never get an answer.
     let n1 = run.spawn("n1", 1, &env);
     let n2 = run.spawn("n2", 1, &env);
     for (i, agent) in agents.iter().enumerate() {
+        run.add(agent, amount(i)).await;
         run.client
             .send_json(agent, &json!({"Ask": {"text": format!("q{i}")}}))
             .await;
@@ -474,24 +489,37 @@ async fn mid_task_upgrade_resolves_pending_calls_once() {
         "a call was answered before the upgrade"
     );
     assert!(records.iter().all(|env| env.schema_version == 1));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|env| env.kind() == Kind::Event)
+            .count(),
+        CALLS,
+        "one V1 event per agent, for its `Add`"
+    );
 
     // Two V2 nodes take over and the replies are released.
     released.store(true, Ordering::SeqCst);
     let v1 = run.spawn("n1", 2, &env);
     let v2 = run.spawn("n2", 2, &env);
+    // Counted from the first output: the `Add`s' come first.
     let mut outputs = OutputCount::follow(run.storage.as_ref(), &run.versioned).await;
     outputs
-        .wait_for(CALLS, "the answers", &mut run.cluster, &[&v1, &v2])
+        .wait_for(2 * CALLS, "the answers", &mut run.cluster, &[&v1, &v2])
         .await;
     run.report(&agents).await;
     outputs
-        .wait_for(2 * CALLS, "the reports", &mut run.cluster, &[&v1, &v2])
+        .wait_for(3 * CALLS, "the reports", &mut run.cluster, &[&v1, &v2])
         .await;
 
     // Each call has one result, and each agent holds its answer.
     let records = run.whole_journal().await;
     let mut results: BTreeMap<String, usize> = BTreeMap::new();
     for env in records.iter().filter(|env| env.kind() == Kind::LlmResult) {
+        assert_eq!(
+            env.schema_version, 2,
+            "a result written after the upgrade is not at schema version 2"
+        );
         *results
             .entry(env.call_id.clone().expect("a call id"))
             .or_default() += 1;
@@ -510,7 +538,7 @@ async fn mid_task_upgrade_resolves_pending_calls_once() {
         assert_eq!(
             last[agent],
             Reported {
-                total: 0,
+                total: amount(i),
                 answers: vec![format!("{ANSWER}q{i}")]
             },
             "{agent}"
