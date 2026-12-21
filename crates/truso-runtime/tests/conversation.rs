@@ -777,6 +777,19 @@ async fn summary_failure_sends_the_call_uncompacted_and_retries_later() {
     let request: LlmRequest = decode(intent);
     assert_eq!(request.messages, turns);
     assert_eq!(request.system.as_deref(), Some("Be brief."));
+    let failed = records
+        .iter()
+        .find(|e| {
+            e.kind() == Kind::LlmFailed
+                && e.call_id.as_deref() == Some(compaction.summary_call.as_str())
+        })
+        .expect("the summary failure was not recorded");
+    assert!(
+        failed.seq < intent.seq,
+        "the delayed call ({}) was sent before the summary failed ({})",
+        intent.seq,
+        failed.seq
+    );
 
     // The next `Say` compacts again.
     talk(&client, 4, 4, said).await;
