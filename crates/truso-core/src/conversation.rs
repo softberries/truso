@@ -46,7 +46,7 @@ pub struct ConversationCall {
 
 /// A conversation call delayed by a compaction: its request is fixed, and
 /// it is sent when the compaction ends.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeferredCall {
     /// Its call id.
     pub call_id: CallId,
@@ -58,7 +58,7 @@ pub struct DeferredCall {
 
 /// The cell's compaction in progress; also the payload of a
 /// `CompactionStarted` record.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Compaction {
     /// Call id of the summary call.
     pub summary_call: CallId,
@@ -181,6 +181,32 @@ impl fmt::Debug for ContextView {
     }
 }
 
+impl fmt::Debug for DeferredCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let request = &self.request;
+        f.debug_struct("DeferredCall")
+            .field("call_id", &self.call_id)
+            .field("upto_seq", &self.upto_seq)
+            .field("model_len", &request.model.len())
+            .field("system_len", &request.system.as_ref().map(String::len))
+            .field("tools", &request.tools.len())
+            .field("max_tokens", &request.max_tokens)
+            .field("params", &request.params.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for Compaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compaction")
+            .field("summary_call", &self.summary_call)
+            .field("cut_seq", &self.cut_seq)
+            .field("generator_len", &self.generator.len())
+            .field("deferred", &self.deferred)
+            .finish()
+    }
+}
+
 impl fmt::Debug for Conversation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Conversation")
@@ -221,7 +247,9 @@ impl fmt::Debug for ViewUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{compaction, view_update};
+    use crate::agent::ToolSpec;
+    use crate::step::AgentCell;
+    use crate::test_support::{Talk, compaction, view_update};
     use proptest::prelude::*;
 
     fn turn(seq: u64, role: Role, content: Vec<Block>) -> Turn {
@@ -432,13 +460,43 @@ mod tests {
             covers_up_to: 43,
             summary: MARK.into(),
         };
+        let compacting = Compaction {
+            summary_call: "a:50".into(),
+            cut_seq: 51,
+            generator: MARK.into(),
+            deferred: DeferredCall {
+                call_id: "a:52".into(),
+                upto_seq: 53,
+                request: ConverseRequest {
+                    model: "m".into(),
+                    system: Some(MARK.into()),
+                    tools: vec![ToolSpec {
+                        name: MARK.into(),
+                        description: MARK.into(),
+                        input_schema: serde_json::json!({ "title": MARK }),
+                    }],
+                    max_tokens: 54,
+                    params: serde_json::Map::from_iter([(MARK.into(), MARK.into())]),
+                },
+            },
+        };
         let conversation = Conversation {
             view: Some(view.clone()),
             turns: vec![turn.clone()],
             last_input_tokens: 44,
-            call: None,
-            compacting: None,
+            call: Some(ConversationCall {
+                call_id: "a:52".into(),
+                upto_seq: 53,
+            }),
+            compacting: Some(compacting.clone()),
         };
+        // A cell with no pending call: `AgentCell`'s `Debug` prints the
+        // requests of pending calls (a known, separate exposure).
+        let cell = AgentCell::<Talk> {
+            conversation: conversation.clone(),
+            ..AgentCell::default()
+        };
+        assert!(cell.pending_calls.is_empty());
         let update = ViewUpdate {
             version: 45,
             generator: MARK.into(),
@@ -449,7 +507,19 @@ mod tests {
         let printed = [
             (format!("{turn:?}"), vec!["41"]),
             (format!("{view:?}"), vec!["42", "43"]),
-            (format!("{conversation:?}"), vec!["41", "42", "43", "44"]),
+            (
+                format!("{compacting:?}"),
+                vec!["a:50", "51", "a:52", "53", "54"],
+            ),
+            (
+                format!("{:?}", compacting.deferred),
+                vec!["a:52", "53", "54"],
+            ),
+            (
+                format!("{conversation:?}"),
+                vec!["41", "42", "43", "44", "a:50", "51", "a:52", "53", "54"],
+            ),
+            (format!("{cell:?}"), vec!["41", "a:50", "a:52", "54"]),
             (format!("{update:?}"), vec!["45", "46", "a:47"]),
             (
                 format!("{:?}", ConversationChange::Append(Message::user(MARK))),
