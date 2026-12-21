@@ -749,7 +749,8 @@ async fn resolve_blob(
     })
 }
 
-/// The LLM and tool calls `cells` hold as pending, as effects to dispatch.
+/// The LLM calls, tool calls and regenerations `cells` hold as pending, as
+/// effects to dispatch.
 fn pending_calls<A: Agent>(
     cells: &HashMap<AgentId, AgentCell<A>>,
 ) -> Vec<(AgentId, EffectRequest)> {
@@ -767,6 +768,10 @@ fn pending_calls<A: Agent>(
                         call_id,
                         request: request.clone(),
                         retries: *retries,
+                    },
+                    PendingCall::Regenerate(regeneration) => EffectRequest::Regenerate {
+                        call_id,
+                        regeneration: regeneration.clone(),
                     },
                 };
                 (agent_id.clone(), effect)
@@ -1894,7 +1899,8 @@ mod tests {
                     input.codec = "json".into();
                     input
                 }
-                None => command(&MixedCmd::Add(n as i64)),
+                // `Mixed` never regenerates.
+                Some((_, PendingCall::Regenerate(_))) | None => command(&MixedCmd::Add(n as i64)),
             },
         }
     }

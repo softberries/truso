@@ -58,16 +58,33 @@ pub struct DeferredCall {
 
 /// The cell's compaction in progress; also the payload of a
 /// `CompactionStarted` record.
+///
+/// A record without `deferred` starts a regeneration: the existing view is
+/// rebuilt by `generator`, and `summary_call` is the regeneration's call.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Compaction {
-    /// Call id of the summary call.
+    /// Call id of the summary call, or of the regeneration.
     pub summary_call: CallId,
     /// Seq of the last turn the summary is to cover.
     pub cut_seq: u64,
     /// Name of the summariser.
     pub generator: String,
-    /// The conversation call the compaction delays.
-    pub deferred: DeferredCall,
+    /// The conversation call the compaction delays; `None` for a
+    /// regeneration, which delays no call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredCall>,
+}
+
+/// A regeneration in progress: the existing view, covering up to
+/// `cut_seq`, is being rebuilt by the summariser named `generator`. Held as
+/// the pending call of its `CompactionStarted` record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Regeneration {
+    /// Seq of the last turn the new summary covers: the view's
+    /// `covers_up_to` when the regeneration started.
+    pub cut_seq: u64,
+    /// Name of the summariser that writes the new summary.
+    pub generator: String,
 }
 
 /// The conversation of an agent, as folded from its journal. Empty for an
@@ -436,6 +453,18 @@ mod tests {
     }
 
     #[test]
+    fn compaction_without_deferred_wire() {
+        let regeneration = Compaction {
+            deferred: None,
+            ..compaction()
+        };
+        let wire = r#"{"summary_call":"a:9","cut_seq":5,"generator":"rolling"}"#;
+        assert_eq!(to_json(&regeneration), wire);
+        let back: Compaction = serde_json::from_str(wire).unwrap();
+        assert_eq!(back, regeneration);
+    }
+
+    #[test]
     fn conversation_without_fields_decodes_empty() {
         let empty: Conversation = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, Conversation::default());
@@ -464,7 +493,7 @@ mod tests {
             summary_call: "a:50".into(),
             cut_seq: 51,
             generator: MARK.into(),
-            deferred: DeferredCall {
+            deferred: Some(DeferredCall {
                 call_id: "a:52".into(),
                 upto_seq: 53,
                 request: ConverseRequest {
@@ -478,7 +507,7 @@ mod tests {
                     max_tokens: 54,
                     params: serde_json::Map::from_iter([(MARK.into(), MARK.into())]),
                 },
-            },
+            }),
         };
         let conversation = Conversation {
             view: Some(view.clone()),
@@ -512,7 +541,7 @@ mod tests {
                 vec!["a:50", "51", "a:52", "53", "54"],
             ),
             (
-                format!("{:?}", compacting.deferred),
+                format!("{:?}", compacting.deferred.as_ref().unwrap()),
                 vec!["a:52", "53", "54"],
             ),
             (

@@ -2831,7 +2831,7 @@ mod tests {
                 summary_call: CallId::from("a:10"),
                 cut_seq: 6,
                 generator: "rolling".into(),
-                deferred: DeferredCall {
+                deferred: Some(DeferredCall {
                     call_id: CallId::from("a:9"),
                     upto_seq: 8,
                     request: ConverseRequest {
@@ -2841,7 +2841,7 @@ mod tests {
                         max_tokens: 64,
                         params: serde_json::Map::new(),
                     },
-                },
+                }),
             }),
         }
     }

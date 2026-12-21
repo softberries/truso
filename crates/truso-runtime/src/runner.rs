@@ -1329,6 +1329,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 EffectRequest::Tool {
                     call_id, request, ..
                 } => ("tool", call_id, JsonCodec::encode(request).map(|r| r.len())),
+                EffectRequest::Regenerate {
+                    call_id,
+                    regeneration,
+                } => (
+                    "regenerate",
+                    call_id,
+                    JsonCodec::encode(regeneration).map(|r| r.len()),
+                ),
             };
             tracing::debug!(
                 node_id = cfg.node_id,

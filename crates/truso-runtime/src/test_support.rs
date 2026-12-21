@@ -370,5 +370,6 @@ pub(crate) fn policy(turns: usize, keep: usize) -> truso_core::ConversationPolic
         max_turns: Some(turns),
         keep_recent: keep,
         summariser: Arc::new(Scripted),
+        others: Vec::new(),
     }
 }

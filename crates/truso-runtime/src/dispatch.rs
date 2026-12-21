@@ -231,6 +231,8 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                 self.dispatch_tool(agent_id, partition, call);
                 return;
             }
+            // Not executed by this version: the regeneration stays pending.
+            EffectRequest::Regenerate { .. } => return,
         };
         let Some(llm) = self.llm.clone() else {
             if !self.reported_no_provider {

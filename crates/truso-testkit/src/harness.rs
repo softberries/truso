@@ -295,7 +295,7 @@ impl<A: Agent> AgentHarness<A> {
             .iter()
             .filter_map(|(call_id, pending)| match pending {
                 PendingCall::Llm(request) => Some((call_id.clone(), request.clone())),
-                PendingCall::Tool { .. } => None,
+                PendingCall::Tool { .. } | PendingCall::Regenerate(_) => None,
             })
             .collect()
     }
@@ -307,7 +307,7 @@ impl<A: Agent> AgentHarness<A> {
             .iter()
             .filter_map(|(call_id, pending)| match pending {
                 PendingCall::Tool { request, .. } => Some((call_id.clone(), request.clone())),
-                PendingCall::Llm(_) => None,
+                PendingCall::Llm(_) | PendingCall::Regenerate(_) => None,
             })
             .collect()
     }
@@ -730,6 +730,7 @@ mod tests {
             max_turns: Some(turns),
             keep_recent: keep,
             summariser: std::sync::Arc::new(Sum),
+            others: Vec::new(),
         }
     }
 

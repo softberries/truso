@@ -19,7 +19,7 @@ pub use agent::{
 pub use codec::{Codec, CodecError, JsonCodec};
 pub use conversation::{
     Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
-    Turn, ViewUpdate,
+    Regeneration, Turn, ViewUpdate,
 };
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};

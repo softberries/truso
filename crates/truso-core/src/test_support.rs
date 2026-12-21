@@ -38,7 +38,7 @@ pub(crate) fn compaction() -> crate::conversation::Compaction {
         summary_call: "a:9".into(),
         cut_seq: 5,
         generator: "rolling".into(),
-        deferred: DeferredCall {
+        deferred: Some(DeferredCall {
             call_id: "a:8".into(),
             upto_seq: 7,
             request: crate::agent::ConverseRequest {
@@ -48,7 +48,7 @@ pub(crate) fn compaction() -> crate::conversation::Compaction {
                 max_tokens: 64,
                 params: serde_json::Map::new(),
             },
-        },
+        }),
     }
 }
 
@@ -238,5 +238,37 @@ pub(crate) fn policy_with(
         max_turns: Some(turns),
         keep_recent: keep,
         summariser: Arc::new(scripted),
+        others: Vec::new(),
     }
+}
+
+/// Test summariser identical to [`Scripted::Plain`] apart from its name,
+/// `"other"`, and its rendering, `"[O] {summary}"`.
+pub(crate) struct Other;
+
+impl crate::summariser::Summariser for Other {
+    fn name(&self) -> &str {
+        "other"
+    }
+
+    fn request(
+        &self,
+        previous: Option<&str>,
+        turns: &[crate::agent::Message],
+    ) -> crate::LlmRequest {
+        Scripted::Plain.request(previous, turns)
+    }
+
+    fn summary(&self, output: &crate::LlmOutput) -> Option<String> {
+        Scripted::Plain.summary(output)
+    }
+
+    fn render(&self, summary: &str) -> String {
+        format!("[O] {summary}")
+    }
+}
+
+/// [`policy`] with [`Other`] registered as an extra summariser.
+pub(crate) fn policy2(turns: usize, keep: usize) -> crate::summariser::ConversationPolicy {
+    policy(turns, keep).with(Arc::new(Other))
 }

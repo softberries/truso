@@ -942,6 +942,7 @@ mod tests {
                 model: "sum".into(),
                 max_tokens: 256,
             }),
+            others: Vec::new(),
         };
         let mut h = AgentHarness::<ChatAgent>::new(AGENT).with_conversation(policy);
         let mut requests = Vec::new();

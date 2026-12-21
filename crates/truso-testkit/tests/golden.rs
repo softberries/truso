@@ -634,6 +634,7 @@ fn fixture_with_a_conversation_round_trips() {
         max_turns: Some(6),
         keep_recent: 2,
         summariser: Arc::new(Sum),
+        others: Vec::new(),
     });
     for n in 0..3 {
         h.send(format!("q{n}"));

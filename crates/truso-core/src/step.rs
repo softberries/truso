@@ -7,7 +7,7 @@ use crate::agent::{
 use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
 use crate::conversation::{
     Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
-    Turn, ViewUpdate, choose_cut,
+    Regeneration, Turn, ViewUpdate, choose_cut,
 };
 use crate::ctx::{ConversationDraft, Ctx, DraftOp};
 use crate::envelope::{Cause, Envelope, Kind};
@@ -48,6 +48,10 @@ pub enum PendingCall {
         /// records) since its intent.
         retries: u32,
     },
+    /// A regeneration of the context view, started by a `CompactionStarted`
+    /// record without a deferred call; answered by an `LlmResult` or
+    /// `LlmFailed`.
+    Regenerate(Regeneration),
 }
 
 /// The in-memory state of one agent instance, as folded from its journal.
@@ -79,6 +83,19 @@ impl<A: Agent> Default for AgentCell<A> {
             erased: false,
             conversation: Conversation::default(),
         }
+    }
+}
+
+impl<A: Agent> AgentCell<A> {
+    /// The regeneration in progress, if any: its call id and what it
+    /// rebuilds.
+    pub fn regenerating(&self) -> Option<(&CallId, &Regeneration)> {
+        self.pending_calls
+            .iter()
+            .find_map(|(call_id, pending)| match pending {
+                PendingCall::Regenerate(regeneration) => Some((call_id, regeneration)),
+                PendingCall::Llm(_) | PendingCall::Tool { .. } => None,
+            })
     }
 }
 
@@ -159,6 +176,12 @@ pub enum IncomingKind {
         /// as rejected with reason `not_encrypted`.
         allowed: bool,
     },
+    /// An order to rebuild the context view with the summariser named
+    /// `generator` (the policy's own summariser if `None`).
+    Regenerate {
+        /// Name of the summariser to use (`truso-generator` header).
+        generator: Option<String>,
+    },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
@@ -182,6 +205,14 @@ pub enum RejectReason {
     /// The agent called `converse` while a conversation call was
     /// outstanding, or twice in one decision.
     ConversationCallPending,
+    /// An order to regenerate a conversation that has no context view.
+    NoView,
+    /// An order to regenerate with a summariser the agent type's policy does
+    /// not have (or with no policy).
+    UnknownGenerator,
+    /// An order to regenerate while a compaction or a regeneration is in
+    /// progress.
+    CompactionRunning,
 }
 
 impl RejectReason {
@@ -194,6 +225,9 @@ impl RejectReason {
             RejectReason::Agent => "agent",
             RejectReason::NotEncrypted => "not_encrypted",
             RejectReason::ConversationCallPending => "conversation_call_pending",
+            RejectReason::NoView => "no_view",
+            RejectReason::UnknownGenerator => "unknown_generator",
+            RejectReason::CompactionRunning => "compaction_running",
         }
     }
 }
@@ -256,6 +290,16 @@ pub enum EffectRequest {
         /// effect was produced: 0 for its `ToolIntent`, `n` for its `n`-th
         /// `ToolRetry`.
         retries: u32,
+    },
+    /// Rebuild the context view; deliver the new summary call's output as an
+    /// `LlmResult` incoming record with `call_id`, or an `LlmFailed` one if
+    /// it cannot be built.
+    Regenerate {
+        /// Id of the regeneration, as recorded in its `CompactionStarted`
+        /// record.
+        call_id: CallId,
+        /// What to rebuild.
+        regeneration: Regeneration,
     },
 }
 
@@ -370,7 +414,10 @@ impl<'a> Records<'a> {
             | IncomingKind::ToolUnknown
             | IncomingKind::ToolRejected
             | IncomingKind::ToolRetry { .. } => self.incoming.call_id.clone(),
-            IncomingKind::Command | IncomingKind::Erase { .. } | IncomingKind::Unknown(_) => None,
+            IncomingKind::Command
+            | IncomingKind::Erase { .. }
+            | IncomingKind::Regenerate { .. }
+            | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
     }
@@ -498,6 +545,9 @@ enum Refusal {
     Retry(CallId, ToolRequest, u32),
     /// An order to erase the agent that is allowed.
     Erase,
+    /// An order to regenerate the context view with the named summariser;
+    /// whether it is accepted depends on the policy and the cell.
+    Regenerate(Option<String>),
     /// The record cannot be decoded: reason and detail.
     Rejected(RejectReason, String),
 }
@@ -545,6 +595,14 @@ enum Refusal {
 /// allowed erase order records only its `Erased` record, with an empty
 /// payload; one not allowed records only `InputRejected` with reason
 /// `not_encrypted`. Neither calls the agent.
+///
+/// Regeneration (only with a policy, [`step_with`]): an order to regenerate
+/// records `InputReceived` and `CompactionStarted` without a deferred call,
+/// and its effect is [`EffectRequest::Regenerate`]; or it is rejected with
+/// reason `unknown_generator`, `no_view` or `compaction_running`. Its
+/// outcome records `InputReceived`, the answer and, if the summary is
+/// usable, `ContextViewUpdated`. Neither calls the agent. While it is in
+/// progress a `converse` is not compacted.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
     step_with(agent_id, cell, incoming, None)
 }
@@ -601,6 +659,9 @@ pub fn step_with<A: Agent>(
             records.push_input(Kind::Erased, Vec::new(), TEXT_CODEC, None);
             return only(records.journal);
         }
+        Err(Refusal::Regenerate(generator)) => {
+            return start_regeneration(records, agent_id, cell, generator.as_deref(), policy);
+        }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
     let answer = Answer::of(&delivery, &incoming);
@@ -611,16 +672,38 @@ pub fn step_with<A: Agent>(
         Delivery::LlmFailure(failure) => Some(&failure.call_id),
         _ => None,
     };
+    let output = match &delivery {
+        Delivery::LlmResult(result) => Some(&result.output),
+        _ => None,
+    };
+    let regenerated = answered.and_then(|call_id| match cell.pending_calls.get(call_id) {
+        Some(PendingCall::Regenerate(regeneration)) => Some((call_id, regeneration)),
+        _ => None,
+    });
+    if let Some((call_id, regeneration)) = regenerated {
+        return finish_regeneration(
+            records,
+            answer,
+            output,
+            conversation,
+            (call_id, regeneration),
+            policy,
+        );
+    }
     let summarised = conversation
         .compacting
         .as_ref()
-        .filter(|compaction| answered == Some(&compaction.summary_call));
-    if let Some(compaction) = summarised {
-        let output = match &delivery {
-            Delivery::LlmResult(result) => Some(&result.output),
-            _ => None,
-        };
-        return finish_compaction(records, answer, output, conversation, compaction, policy);
+        .filter(|compaction| answered == Some(&compaction.summary_call))
+        .and_then(|compaction| Some((compaction, compaction.deferred.as_ref()?)));
+    if let Some((compaction, deferred)) = summarised {
+        return finish_compaction(
+            records,
+            answer,
+            output,
+            conversation,
+            (compaction, deferred),
+            policy,
+        );
     }
     let answers_call =
         answered.is_some() && answered == conversation.call.as_ref().map(|call| &call.call_id);
@@ -697,8 +780,9 @@ pub fn step_with<A: Agent>(
     // Seq of the first record after the intents of the decision's calls.
     let after_calls = first_intent_seq + ctx.calls.len() as u64;
     let tokens = usage.unwrap_or(conversation.last_input_tokens);
+    let regenerating = cell.regenerating().is_some();
     let started = policy
-        .filter(|policy| compaction_due(policy, tokens, &ops))
+        .filter(|policy| compaction_due(policy, tokens, &ops, regenerating))
         .and_then(|policy| {
             start_compaction(agent_id, conversation, &ops, &ctx, after_calls, policy)
         });
@@ -758,6 +842,9 @@ pub fn step_with<A: Agent>(
             ) => JsonCodec::encode(request)
                 .map(|bytes| (Kind::ToolIntent, bytes, call_id))
                 .map_err(|e| format!("tool request encoding failed: {e}")),
+            (EffectRequest::Regenerate { .. }, _) => {
+                unreachable!("an agent's calls are LLM and tool calls")
+            }
         };
         match encoded {
             Ok(encoded) => encoded_intents.push(encoded),
@@ -934,10 +1021,18 @@ fn resolve_conversation(
 }
 
 /// Whether the decision's `converse` (if it made one) is to be compacted
-/// under `policy`: the last conversation call read at least
-/// `max_input_tokens` (`tokens`), or the call would send more than
-/// `max_turns` turns.
-fn compaction_due(policy: &ConversationPolicy, tokens: u64, ops: &[DraftOp]) -> bool {
+/// under `policy`: no regeneration is in progress (`regenerating`), and the
+/// last conversation call read at least `max_input_tokens` (`tokens`), or
+/// the call would send more than `max_turns` turns.
+fn compaction_due(
+    policy: &ConversationPolicy,
+    tokens: u64,
+    ops: &[DraftOp],
+    regenerating: bool,
+) -> bool {
+    if regenerating {
+        return false;
+    }
     let Some(request_turns) = ops.iter().find_map(|op| match op {
         DraftOp::Converse { turns, .. } => Some(*turns),
         _ => None,
@@ -1004,11 +1099,11 @@ fn start_compaction(
             summary_call: CallId::derive(agent_id, after_calls),
             cut_seq: turns[cut - 1].seq,
             generator,
-            deferred: DeferredCall {
+            deferred: Some(DeferredCall {
                 call_id: call_id.clone(),
                 upto_seq: call.upto_seq(),
                 request: call.request.clone(),
-            },
+            }),
         },
         request,
     };
@@ -1023,14 +1118,16 @@ fn start_compaction(
 /// `LlmIntent` with the new summary and the turns after the cut; otherwise
 /// that `LlmIntent` alone, with the old view and every turn. Either way
 /// with the deferred call's id and only the turns up to its `upto_seq`.
+/// `started` is the compaction and its deferred call.
 fn finish_compaction(
     mut records: Records<'_>,
     answer: Option<Answer>,
     output: Option<&LlmOutput>,
     conversation: &Conversation,
-    compaction: &Compaction,
+    started: (&Compaction, &DeferredCall),
     policy: Option<&ConversationPolicy>,
 ) -> StepOutput {
+    let (compaction, deferred) = started;
     // A summariser other than the one that wrote the summary request does
     // not read its output.
     let same_summariser = |policy: &&ConversationPolicy| {
@@ -1047,7 +1144,6 @@ fn finish_compaction(
                 panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.summary(output)));
             Some((policy, summary.ok()??))
         });
-    let deferred = &compaction.deferred;
     // The view update, the rendered summary and the seq of the last turn
     // the summary covers.
     let (update, rendered, covered) = match usable {
@@ -1114,6 +1210,146 @@ fn finish_compaction(
     }
 }
 
+/// The step of an order to regenerate the context view with the summariser
+/// named `generator` (the policy's own if `None`); the agent is not called.
+/// Rejected (`InputRejected` alone) with reason `unknown_generator` without
+/// a policy or a summariser of that name, `no_view` without a view, and
+/// `compaction_running` while a compaction or a regeneration is in
+/// progress. Otherwise records `InputReceived`, then `CompactionStarted`
+/// without a deferred call, whose `summary_call` (also its envelope's call
+/// id) derives from the `InputReceived` seq and whose cut is the view's
+/// `covers_up_to`; the effect is the regeneration.
+fn start_regeneration<A: Agent>(
+    mut records: Records<'_>,
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+    generator: Option<&str>,
+    policy: Option<&ConversationPolicy>,
+) -> StepOutput {
+    // The summariser's name, if the policy has it; a panicking `name` is
+    // taken as an unknown summariser.
+    let name = policy.and_then(|policy| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            let name = generator.unwrap_or_else(|| policy.summariser.name());
+            policy.named(name).map(|_| name.to_owned())
+        }))
+        .ok()
+        .flatten()
+    });
+    let Some(generator) = name else {
+        let detail = "regenerate refused: the policy has no summariser of that name";
+        return rejected(records, RejectReason::UnknownGenerator, detail.to_owned());
+    };
+    let conversation = &cell.conversation;
+    let Some(view) = &conversation.view else {
+        let detail = "regenerate refused: the conversation has no context view";
+        return rejected(records, RejectReason::NoView, detail.to_owned());
+    };
+    if conversation.compacting.is_some() || cell.regenerating().is_some() {
+        let detail = "regenerate refused: a compaction or regeneration is in progress";
+        return rejected(records, RejectReason::CompactionRunning, detail.to_owned());
+    }
+    let incoming = records.incoming;
+    let input_seq = records.next_seq;
+    let call_id = CallId::derive(agent_id, input_seq);
+    let compaction = Compaction {
+        summary_call: call_id.clone(),
+        cut_seq: view.covers_up_to,
+        generator,
+        deferred: None,
+    };
+    let bytes = match JsonCodec::encode(&compaction) {
+        Ok(bytes) => bytes,
+        // Not reached: it holds only strings and numbers.
+        Err(e) => {
+            let detail = format!("compaction encoding failed: {e}");
+            return rejected(records, RejectReason::Agent, detail);
+        }
+    };
+    records.push_input(
+        Kind::InputReceived,
+        incoming.payload.clone(),
+        &incoming.codec,
+        None,
+    );
+    records.push(
+        Kind::CompactionStarted,
+        bytes,
+        JsonCodec::NAME,
+        Some(&call_id),
+        None,
+    );
+    StepOutput {
+        journal: records.journal,
+        outputs: Vec::new(),
+        effects: vec![EffectRequest::Regenerate {
+            call_id,
+            regeneration: Regeneration {
+                cut_seq: compaction.cut_seq,
+                generator: compaction.generator,
+            },
+        }],
+    }
+}
+
+/// The step of a regeneration's outcome (`output`, `None` for an
+/// `LlmFailed`); the agent is not called. Records `InputReceived`, the
+/// answer, then `ContextViewUpdated` if the summary is usable: a result,
+/// a view to replace, a policy with a summariser named as the
+/// regeneration's `generator`, and a summary that summariser finds in
+/// `output` (panics caught). The new view is the next version, covers up to
+/// the regeneration's `cut_seq` and names its `generator`. No effects.
+/// `regenerated` is the regeneration's call id and what it rebuilds.
+fn finish_regeneration(
+    mut records: Records<'_>,
+    answer: Option<Answer>,
+    output: Option<&LlmOutput>,
+    conversation: &Conversation,
+    regenerated: (&CallId, &Regeneration),
+    policy: Option<&ConversationPolicy>,
+) -> StepOutput {
+    let (call_id, regeneration) = regenerated;
+    let summary = policy.zip(output).and_then(|(policy, output)| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            policy.named(&regeneration.generator)?.summary(output)
+        }))
+        .ok()
+        .flatten()
+    });
+    let update = conversation
+        .view
+        .as_ref()
+        .zip(summary)
+        .map(|(view, summary)| ViewUpdate {
+            version: view.version + 1,
+            generator: regeneration.generator.clone(),
+            covers_up_to: regeneration.cut_seq,
+            summary,
+            call_id: call_id.clone(),
+        });
+    let encoded_update = match update.as_ref().map(JsonCodec::encode).transpose() {
+        Ok(encoded) => encoded,
+        // Not reached: it holds only strings and numbers.
+        Err(e) => {
+            let detail = format!("view update encoding failed: {e}");
+            return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+        }
+    };
+    records.push_input(
+        Kind::InputReceived,
+        Vec::new(),
+        &records.incoming.codec,
+        None,
+    );
+    if let Some(answer) = answer {
+        answer.push(&mut records);
+    }
+    if let Some(bytes) = encoded_update {
+        records.push(Kind::ContextViewUpdated, bytes, JsonCodec::NAME, None, None);
+    }
+    only(records.journal)
+}
+
 /// The view's summary as it goes into a conversation call's system text:
 /// rendered by the policy's summariser (`None` if it panics), or by
 /// [`render_summary`] without a policy. `None` without a view.
@@ -1150,6 +1386,7 @@ fn classify<A: Agent>(
             RejectReason::NotEncrypted,
             "erase refused: the agent has no key and its type is not encrypted".to_owned(),
         )),
+        IncomingKind::Regenerate { generator } => Err(Refusal::Regenerate(generator.clone())),
         IncomingKind::Unknown(name) => Err(Refusal::Rejected(
             RejectReason::UnknownKind,
             format!("<unsupported kind {name:?}>"),
@@ -1159,7 +1396,7 @@ fn classify<A: Agent>(
                 return Err(Refusal::UnknownCall);
             };
             match cell.pending_calls.get(call_id) {
-                Some(PendingCall::Llm(_)) => {}
+                Some(PendingCall::Llm(_) | PendingCall::Regenerate(_)) => {}
                 Some(PendingCall::Tool { .. }) => return Err(Refusal::KindMismatch),
                 None => return Err(not_pending(agent_id, cell.next_seq, call_id)),
             }
@@ -1189,7 +1426,9 @@ fn classify<A: Agent>(
                 Some(PendingCall::Tool { request, retries }) => {
                     classify_tool(incoming, call_id, request, *retries)
                 }
-                Some(PendingCall::Llm(_)) => Err(Refusal::KindMismatch),
+                Some(PendingCall::Llm(_) | PendingCall::Regenerate(_)) => {
+                    Err(Refusal::KindMismatch)
+                }
                 None if cell.unknown_calls.contains(call_id) => classify_late(incoming, call_id),
                 None => Err(not_pending(agent_id, cell.next_seq, call_id)),
             }
@@ -1225,6 +1464,7 @@ fn classify_tool<C>(
         IncomingKind::ToolRetry { .. } => ToolOutcome::Failed(RETRIES_EXHAUSTED.to_owned()),
         IncomingKind::Command
         | IncomingKind::Erase { .. }
+        | IncomingKind::Regenerate { .. }
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
         | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
@@ -1381,7 +1621,9 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 /// retracts the last turns (no more than there are), records the input
 /// tokens of a conversation call or marks the conversation call. A
 /// `CompactionStarted` record marks the compaction in progress and makes its
-/// deferred call the conversation call. A `ContextViewUpdated` record sets
+/// deferred call the conversation call; one without a deferred call starts a
+/// regeneration, a pending call ([`PendingCall::Regenerate`]) under its
+/// `summary_call`. A `ContextViewUpdated` record sets
 /// the context view and drops the turns it covers. An `LlmResult` or
 /// `LlmFailed` record ends the conversation call and the compaction whose
 /// call it answers.
@@ -1488,12 +1730,25 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         }
         Kind::CompactionStarted => {
             let compaction: Compaction = decode_json(env, "compaction")?;
-            let conversation = &mut cell.conversation;
-            conversation.call = Some(ConversationCall {
-                call_id: compaction.deferred.call_id.clone(),
-                upto_seq: compaction.deferred.upto_seq,
-            });
-            conversation.compacting = Some(compaction);
+            match &compaction.deferred {
+                Some(deferred) => {
+                    let conversation = &mut cell.conversation;
+                    conversation.call = Some(ConversationCall {
+                        call_id: deferred.call_id.clone(),
+                        upto_seq: deferred.upto_seq,
+                    });
+                    conversation.compacting = Some(compaction);
+                }
+                None => {
+                    cell.pending_calls.insert(
+                        compaction.summary_call,
+                        PendingCall::Regenerate(Regeneration {
+                            cut_seq: compaction.cut_seq,
+                            generator: compaction.generator,
+                        }),
+                    );
+                }
+            }
         }
         Kind::ContextViewUpdated => {
             let update: ViewUpdate = decode_json(env, "context view")?;
@@ -2970,7 +3225,9 @@ mod tests {
             .effects
             .iter()
             .map(|e| match e {
-                EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => call_id,
+                EffectRequest::Llm { call_id, .. }
+                | EffectRequest::Tool { call_id, .. }
+                | EffectRequest::Regenerate { call_id, .. } => call_id,
             })
             .collect();
         assert_eq!(effect_ids, ids.iter().collect::<Vec<_>>());
@@ -4083,9 +4340,12 @@ mod tests {
                 let deferred_id = CallId::derive(&id(), started.seq);
                 assert_eq!(started.call_id.as_deref(), Some(deferred_id.as_str()));
                 let compaction: Compaction = serde_json::from_slice(&started.payload).unwrap();
-                assert_eq!(compaction.deferred.call_id, deferred_id);
-                assert_eq!(compaction.deferred.upto_seq, out.journal[3].seq);
-                assert_eq!(compaction.deferred.request, req());
+                assert_eq!(compaction.deferred.as_ref().unwrap().call_id, deferred_id);
+                assert_eq!(
+                    compaction.deferred.as_ref().unwrap().upto_seq,
+                    out.journal[3].seq
+                );
+                assert_eq!(compaction.deferred.as_ref().unwrap().request, req());
                 assert_eq!(compaction.generator, "scripted");
                 assert_eq!(
                     change(&out.journal[3]),
@@ -4119,7 +4379,7 @@ mod tests {
                     conversation.call,
                     Some(ConversationCall {
                         call_id: deferred_id.clone(),
-                        upto_seq: compaction.deferred.upto_seq
+                        upto_seq: compaction.deferred.as_ref().unwrap().upto_seq
                     })
                 );
                 assert_eq!(conversation.compacting, Some(compaction));
@@ -4164,7 +4424,7 @@ mod tests {
                 assert_eq!(out.journal[2].call_id, None);
 
                 let deferred = &out.journal[3];
-                let deferred_id = &compaction.deferred.call_id;
+                let deferred_id = &compaction.deferred.as_ref().unwrap().call_id;
                 assert_eq!(deferred.call_id.as_deref(), Some(deferred_id.as_str()));
                 assert_ne!(CallId::derive(&id(), deferred.seq), *deferred_id);
                 let request = intent(deferred);
@@ -4246,7 +4506,7 @@ mod tests {
                         "{case}"
                     );
                     let deferred = &out.journal[2];
-                    let deferred_id = &compaction.deferred.call_id;
+                    let deferred_id = &compaction.deferred.as_ref().unwrap().call_id;
                     assert_eq!(deferred.call_id.as_deref(), Some(deferred_id.as_str()));
                     let request = intent(deferred);
                     assert_eq!(
@@ -4283,7 +4543,7 @@ mod tests {
                     Some(&policy(4, 2)),
                 );
                 let replies = live.cell.state.replies;
-                let deferred_id = compaction.deferred.call_id;
+                let deferred_id = compaction.deferred.as_ref().unwrap().call_id.clone();
                 let out = live.step(llm_result(&deferred_id, "r5", 70), Some(&policy(4, 2)));
                 assert_eq!(
                     kinds(&out),
@@ -4345,6 +4605,7 @@ mod tests {
                     max_turns: None,
                     keep_recent: 2,
                     summariser: Arc::new(Scripted::Plain),
+                    others: Vec::new(),
                 };
                 let mut live = Live::new();
                 live.round("1", 10, &tokens);
@@ -4421,7 +4682,7 @@ mod tests {
                     assert_eq!(request.system.as_deref(), Some("Be brief."));
                     assert_eq!(texts(&request.messages), ["4", "r4", "5"]);
                     live.step(
-                        llm_result(&compaction.deferred.call_id, "r5", 5),
+                        llm_result(&compaction.deferred.as_ref().unwrap().call_id, "r5", 5),
                         Some(&panicking),
                     );
                     let renders = policy_with(100, 2, Scripted::PanicRender);
@@ -4443,7 +4704,7 @@ mod tests {
                 let request = intent(&out.journal[2]);
                 assert_eq!(
                     out.journal[2].call_id,
-                    Some(compaction.deferred.call_id.to_string())
+                    Some(compaction.deferred.as_ref().unwrap().call_id.to_string())
                 );
                 assert_eq!(request.messages.len(), 9);
                 assert_eq!(request.system.as_deref(), Some("Be brief."));
@@ -4487,7 +4748,7 @@ mod tests {
                     Some(&renamed),
                 );
                 assert_eq!(kinds(&out), [InputReceived, LlmResult, LlmIntent]);
-                let deferred_id = &compaction.deferred.call_id;
+                let deferred_id = &compaction.deferred.as_ref().unwrap().call_id;
                 assert_eq!(
                     out.journal[2].call_id.as_deref(),
                     Some(deferred_id.as_str())
@@ -4519,7 +4780,7 @@ mod tests {
 
                 // `Talk::on_llm_failed` retracts one turn: its record shows
                 // the hook ran.
-                let deferred_id = compaction.deferred.call_id.clone();
+                let deferred_id = compaction.deferred.as_ref().unwrap().call_id.clone();
                 let out = live.step(llm_failed(deferred_id.as_str(), "down"), Some(&p));
                 assert_eq!(kinds(&out), [InputReceived, LlmFailed, ConversationChanged]);
                 assert_eq!(
@@ -4665,9 +4926,9 @@ mod tests {
 
             fn effect_id(effect: &EffectRequest) -> &CallId {
                 match effect {
-                    EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => {
-                        call_id
-                    }
+                    EffectRequest::Llm { call_id, .. }
+                    | EffectRequest::Tool { call_id, .. }
+                    | EffectRequest::Regenerate { call_id, .. } => call_id,
                 }
             }
 
@@ -4759,8 +5020,8 @@ mod tests {
                     let compaction: Compaction =
                         serde_json::from_slice(&out.journal[2].payload).unwrap();
                     assert_eq!(compaction.summary_call, summary_id);
-                    assert_eq!(compaction.deferred.call_id, converse_id);
-                    assert_eq!(compaction.deferred.upto_seq, first + 4);
+                    assert_eq!(compaction.deferred.as_ref().unwrap().call_id, converse_id);
+                    assert_eq!(compaction.deferred.as_ref().unwrap().upto_seq, first + 4);
                     assert_eq!(compaction.cut_seq, conversation.turns[1].seq);
                     let summary = intent(&out.journal[4]);
                     assert_eq!(texts(&summary.messages), ["None|1|r1"]);
@@ -4915,7 +5176,10 @@ mod tests {
                 live.step(talk(TalkCmd::Note("late".into())), Some(&p));
                 live.step(llm_result(&first.summary_call, "S1", 5), Some(&p));
                 live.assert_replays();
-                live.step(llm_result(&first.deferred.call_id, "r5", 10), Some(&p));
+                live.step(
+                    llm_result(&first.deferred.as_ref().unwrap().call_id, "r5", 10),
+                    Some(&p),
+                );
                 live.round("6", 10, &policy(100, 2));
                 // Turns 4 r4 5 late r5 6 r6 7: compacts again, folding in S1.
                 let out = live.step(say("7"), Some(&p));
@@ -4928,7 +5192,10 @@ mod tests {
                 let second = live.compacting();
                 live.step(llm_result(&second.summary_call, "S2", 5), Some(&p));
                 assert_eq!(live.cell.conversation.view.as_ref().unwrap().version, 2);
-                live.step(llm_result(&second.deferred.call_id, "r7", 10), Some(&p));
+                live.step(
+                    llm_result(&second.deferred.as_ref().unwrap().call_id, "r7", 10),
+                    Some(&p),
+                );
                 live.round("8", 10, &policy(100, 2));
                 let out = live.step(say("9"), Some(&p));
                 assert_eq!(out.journal[1].kind(), Kind::CompactionStarted);
@@ -4936,6 +5203,439 @@ mod tests {
                 live.step(llm_failed(third.summary_call.as_str(), "x"), Some(&p));
                 live.assert_replays();
                 assert_eq!(live.cell.conversation.view.as_ref().unwrap().summary, "S2");
+            }
+
+            /// Regeneration: the `regenerate` order, the pending
+            /// regeneration and its outcome.
+            mod regeneration {
+                use super::*;
+                use crate::conversation::Regeneration;
+                use crate::test_support::policy2;
+
+                /// An order to regenerate with `generator`.
+                fn regenerate(generator: Option<&str>) -> Incoming {
+                    Incoming {
+                        kind: IncomingKind::Regenerate {
+                            generator: generator.map(str::to_owned),
+                        },
+                        payload: Vec::new(),
+                        codec: TEXT_CODEC.into(),
+                        ..cmd("null")
+                    }
+                }
+
+                /// [`compacted`] with the summary `S1` and the deferred
+                /// call's reply `r5`: view version 1 covering up to the
+                /// returned seq, turns 4 r4 5 r5, no call pending.
+                fn viewed() -> (Live, u64) {
+                    let p = policy(4, 2);
+                    let (mut live, _) = compacted();
+                    let compaction = live.compacting();
+                    live.step(llm_result(&compaction.summary_call, "S1", 5), Some(&p));
+                    let deferred = compaction.deferred.as_ref().unwrap();
+                    live.step(llm_result(&deferred.call_id, "r5", 10), Some(&p));
+                    assert!(live.cell.pending_calls.is_empty());
+                    assert_eq!(live.cell.conversation.view.as_ref().unwrap().version, 1);
+                    assert_eq!(turn_texts(&live.cell), ["4", "r4", "5", "r5"]);
+                    (live, compaction.cut_seq)
+                }
+
+                /// The regeneration in progress.
+                fn regenerating(live: &Live) -> (CallId, Regeneration) {
+                    let (call, regeneration) = live.cell.regenerating().expect("a regeneration");
+                    (call.clone(), regeneration.clone())
+                }
+
+                fn assert_rejected(out: &StepOutput, reason: &str) {
+                    assert_eq!(kinds(out), [Kind::InputRejected], "{reason}");
+                    assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+                    assert!(out.effects.is_empty() && out.outputs.is_empty());
+                }
+
+                #[test]
+                fn regenerate_journals_a_start_and_one_effect() {
+                    use Kind::*;
+                    let (mut live, c) = viewed();
+                    let replies = live.cell.state.replies;
+                    let out = live.step(regenerate(None), Some(&policy(4, 2)));
+                    assert_eq!(kinds(&out), [InputReceived, CompactionStarted]);
+                    let input = &out.journal[0];
+                    assert_eq!(input.call_id, None);
+                    let call = CallId::derive(&id(), input.seq);
+                    let started = &out.journal[1];
+                    assert_eq!(started.call_id.as_deref(), Some(call.as_str()));
+                    let compaction: Compaction = serde_json::from_slice(&started.payload).unwrap();
+                    assert_eq!(
+                        compaction,
+                        Compaction {
+                            summary_call: call.clone(),
+                            cut_seq: c,
+                            generator: "scripted".into(),
+                            deferred: None,
+                        }
+                    );
+                    let regeneration = Regeneration {
+                        cut_seq: c,
+                        generator: "scripted".into(),
+                    };
+                    assert_eq!(
+                        out.effects,
+                        vec![EffectRequest::Regenerate {
+                            call_id: call.clone(),
+                            regeneration: regeneration.clone(),
+                        }]
+                    );
+                    assert!(out.outputs.is_empty());
+                    assert_eq!(live.cell.regenerating(), Some((&call, &regeneration)));
+                    let conversation = &live.cell.conversation;
+                    assert!(conversation.compacting.is_none() && conversation.call.is_none());
+                    assert_eq!(conversation.view.as_ref().unwrap().version, 1);
+                    assert_eq!(live.cell.state.replies, replies);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_with_named_generator() {
+                    let (mut live, c) = viewed();
+                    let out = live.step(regenerate(Some("other")), Some(&policy2(4, 2)));
+                    let compaction: Compaction =
+                        serde_json::from_slice(&out.journal[1].payload).unwrap();
+                    assert_eq!(compaction.generator, "other");
+                    assert_eq!(
+                        regenerating(&live).1,
+                        Regeneration {
+                            cut_seq: c,
+                            generator: "other".into()
+                        }
+                    );
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_without_view_is_rejected() {
+                    let mut live = Live::new();
+                    live.round("1", 10, &policy(100, 2));
+                    let out = live.step(regenerate(None), Some(&policy(4, 2)));
+                    assert_rejected(&out, "no_view");
+                    let out = live.step(regenerate(Some("other")), Some(&policy2(4, 2)));
+                    assert_rejected(&out, "no_view");
+                    assert!(live.cell.regenerating().is_none());
+                    assert_eq!(RejectReason::NoView.as_str(), "no_view");
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_unknown_generator_is_rejected() {
+                    let (mut live, _) = viewed();
+                    let out = live.step(regenerate(Some("nope")), Some(&policy2(4, 2)));
+                    assert_rejected(&out, "unknown_generator");
+                    let out = live.step(regenerate(Some("other")), Some(&policy(4, 2)));
+                    assert_rejected(&out, "unknown_generator");
+                    // Without a policy no summariser is known.
+                    let out = live.step(regenerate(None), None);
+                    assert_rejected(&out, "unknown_generator");
+                    let out = live.step(regenerate(Some("scripted")), None);
+                    assert_rejected(&out, "unknown_generator");
+                    assert!(live.cell.regenerating().is_none());
+                    // The generator is checked before the view.
+                    let out = Live::new().step(regenerate(Some("nope")), Some(&policy(4, 2)));
+                    assert_rejected(&out, "unknown_generator");
+                    assert_eq!(RejectReason::UnknownGenerator.as_str(), "unknown_generator");
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_during_compaction_is_rejected() {
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.round("6", 10, &policy(100, 2));
+                    let out = live.step(say("7"), Some(&p));
+                    assert_eq!(out.journal[1].kind(), Kind::CompactionStarted);
+                    let compacting = live.compacting();
+                    let out = live.step(regenerate(None), Some(&p));
+                    assert_rejected(&out, "compaction_running");
+                    assert!(live.cell.regenerating().is_none());
+                    assert_eq!(live.cell.conversation.compacting, Some(compacting));
+                    assert_eq!(
+                        RejectReason::CompactionRunning.as_str(),
+                        "compaction_running"
+                    );
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_during_regeneration_is_rejected() {
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(None), Some(&policy2(4, 2)));
+                    let first = regenerating(&live);
+                    let out = live.step(regenerate(Some("other")), Some(&policy2(4, 2)));
+                    assert_rejected(&out, "compaction_running");
+                    assert_eq!(regenerating(&live), first);
+                    assert_eq!(live.cell.pending_calls.len(), 1);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regeneration_result_updates_the_view() {
+                    use Kind::*;
+                    let p = policy(4, 2);
+                    let (mut live, c) = viewed();
+                    live.step(regenerate(None), Some(&p));
+                    let (call, _) = regenerating(&live);
+                    let turns = live.cell.conversation.turns.clone();
+                    let replies = live.cell.state.replies;
+                    let out = live.step(llm_result(&call, "NEW", 5), Some(&p));
+                    assert_eq!(kinds(&out), [InputReceived, LlmResult, ContextViewUpdated]);
+                    assert_eq!(out.journal[0].call_id.as_deref(), Some(call.as_str()));
+                    assert!(out.journal[0].payload.is_empty());
+                    assert_eq!(out.journal[1].call_id.as_deref(), Some(call.as_str()));
+                    let update: ViewUpdate =
+                        serde_json::from_slice(&out.journal[2].payload).unwrap();
+                    assert_eq!(
+                        update,
+                        ViewUpdate {
+                            version: 2,
+                            generator: "scripted".into(),
+                            covers_up_to: c,
+                            summary: "NEW".into(),
+                            call_id: call.clone(),
+                        }
+                    );
+                    assert!(out.effects.is_empty() && out.outputs.is_empty());
+                    let cell = &live.cell;
+                    assert_eq!(
+                        cell.conversation.view,
+                        Some(ContextView {
+                            version: 2,
+                            generator: "scripted".into(),
+                            covers_up_to: c,
+                            summary: "NEW".into(),
+                        })
+                    );
+                    assert_eq!(cell.conversation.turns, turns);
+                    assert_eq!(cell.state.replies, replies);
+                    assert!(cell.pending_calls.is_empty());
+                    assert!(cell.regenerating().is_none());
+                    live.assert_replays();
+                }
+
+                /// Regenerates with `start`, steps `answer` for it with
+                /// `finish`, and checks that the view did not change.
+                fn assert_view_left(
+                    start: (Option<&str>, &ConversationPolicy),
+                    answer: impl FnOnce(&CallId) -> Incoming,
+                    answer_kind: Kind,
+                    finish: Option<&ConversationPolicy>,
+                ) {
+                    let (mut live, _) = viewed();
+                    let view = live.cell.conversation.view.clone();
+                    live.step(regenerate(start.0), Some(start.1));
+                    let (call, _) = regenerating(&live);
+                    let out = live.step(answer(&call), finish);
+                    assert_eq!(kinds(&out), [Kind::InputReceived, answer_kind]);
+                    assert!(out.effects.is_empty() && out.outputs.is_empty());
+                    assert_eq!(live.cell.conversation.view, view);
+                    assert!(live.cell.pending_calls.is_empty());
+                    assert_eq!(count(&live.journal, Kind::ContextViewUpdated), 1);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regeneration_failure_leaves_view() {
+                    let p = policy(4, 2);
+                    assert_view_left(
+                        (None, &p),
+                        |call| llm_failed(call.as_str(), "provider_failed"),
+                        Kind::LlmFailed,
+                        Some(&p),
+                    );
+                }
+
+                #[test]
+                fn regeneration_unusable_result_leaves_view() {
+                    let p = policy(4, 2);
+                    assert_view_left(
+                        (None, &p),
+                        |call| llm_result(call, "", 5),
+                        Kind::LlmResult,
+                        Some(&p),
+                    );
+                    assert_view_left(
+                        (None, &p),
+                        |call| summary_output(call, "NEW", crate::StopReason::MaxTokens),
+                        Kind::LlmResult,
+                        Some(&p),
+                    );
+                }
+
+                #[test]
+                fn result_under_unregistered_generator_leaves_view() {
+                    let p2 = policy2(4, 2);
+                    let answer = |call: &CallId| llm_result(call, "NEW", 5);
+                    let p = policy(4, 2);
+                    assert_view_left((Some("other"), &p2), answer, Kind::LlmResult, Some(&p));
+                    assert_view_left((Some("other"), &p2), answer, Kind::LlmResult, None);
+                }
+
+                #[test]
+                fn duplicate_regeneration_result_is_ignored() {
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(None), Some(&p));
+                    let (call, _) = regenerating(&live);
+                    live.step(llm_result(&call, "NEW", 5), Some(&p));
+                    let out = live.step(llm_result(&call, "NEWER", 5), Some(&p));
+                    assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+                    assert!(out.effects.is_empty());
+                    let out = live.step(llm_failed(call.as_str(), "x"), Some(&p));
+                    assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+                    assert_eq!(count(&live.journal, Kind::ContextViewUpdated), 2);
+                    let view = live.cell.conversation.view.as_ref().unwrap();
+                    assert_eq!((view.version, view.summary.as_str()), (2, "NEW"));
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn converse_during_regeneration_is_not_compacted() {
+                    use Kind::*;
+                    let p = policy2(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(Some("other")), Some(&p));
+                    let (regeneration, _) = regenerating(&live);
+                    // Five turns are over the trigger of four.
+                    let out = live.step(say("6"), Some(&p));
+                    assert_eq!(
+                        kinds(&out),
+                        [
+                            InputReceived,
+                            LlmIntent,
+                            ConversationChanged,
+                            ConversationChanged
+                        ]
+                    );
+                    let request = intent(&out.journal[1]);
+                    assert_eq!(texts(&request.messages), ["4", "r4", "5", "r5", "6"]);
+                    assert_eq!(request.system.as_deref(), Some("Be brief.\n\n[S] S1"));
+                    assert!(live.cell.conversation.compacting.is_none());
+                    let call = live.call();
+                    live.step(llm_result(&call, "r6", 10), Some(&p));
+                    live.step(llm_result(&regeneration, "NEW", 5), Some(&p));
+                    let view = live.cell.conversation.view.clone().unwrap();
+                    assert_eq!((view.generator.as_str(), view.version), ("other", 2));
+
+                    // The regeneration over, the next converse compacts with
+                    // the policy's own summariser.
+                    let out = live.step(say("7"), Some(&p));
+                    assert_eq!(out.journal[1].kind(), CompactionStarted);
+                    assert_eq!(live.compacting().generator, "scripted");
+                    assert_eq!(
+                        texts(&intent(&out.journal[2]).messages),
+                        [r#"Some("NEW")|4|r4|5|r5"#]
+                    );
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn erase_during_regeneration() {
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(None), Some(&p));
+                    let (call, _) = regenerating(&live);
+                    let erase = Incoming {
+                        kind: IncomingKind::Erase { allowed: true },
+                        ..cmd("null")
+                    };
+                    let out = live.step(erase, Some(&p));
+                    assert_eq!(kinds(&out), [Kind::Erased]);
+                    assert!(live.cell.pending_calls.is_empty());
+                    assert!(live.cell.regenerating().is_none());
+                    assert_eq!(live.cell.conversation, Conversation::default());
+                    live.assert_replays();
+                    let out =
+                        step_with::<Talk>(&id(), &live.cell, llm_result(&call, "NEW", 5), Some(&p));
+                    assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+                    assert!(out.effects.is_empty());
+                }
+
+                #[test]
+                fn regeneration_replays() {
+                    let p = policy2(4, 2);
+                    // Success, with a conversation call in between.
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(Some("other")), Some(&p));
+                    live.assert_replays();
+                    let (regeneration, _) = regenerating(&live);
+                    live.step(say("6"), Some(&p));
+                    live.assert_replays();
+                    let call = live.call();
+                    live.step(llm_result(&call, "r6", 10), Some(&p));
+                    live.step(llm_result(&regeneration, "NEW", 5), Some(&p));
+                    assert_eq!(live.cell.conversation.view.as_ref().unwrap().version, 2);
+                    live.assert_replays();
+
+                    // Failure.
+                    let (mut live, _) = viewed();
+                    live.step(regenerate(None), Some(&p));
+                    let (regeneration, _) = regenerating(&live);
+                    live.step(llm_failed(regeneration.as_str(), "x"), Some(&p));
+                    assert_eq!(live.cell.conversation.view.as_ref().unwrap().version, 1);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn summariser_panic_in_regeneration_result() {
+                    with_boom_silenced(|| {
+                        let panicking = policy_with(4, 2, Scripted::PanicSummary);
+                        let (mut live, _) = viewed();
+                        let view = live.cell.conversation.view.clone();
+                        let out = live.step(regenerate(None), Some(&panicking));
+                        assert_eq!(out.effects.len(), 1);
+                        let (call, _) = regenerating(&live);
+                        let out = live.step(llm_result(&call, "NEW", 5), Some(&panicking));
+                        assert_eq!(kinds(&out), [Kind::InputReceived, Kind::LlmResult]);
+                        assert_eq!(live.cell.conversation.view, view);
+                        assert!(live.cell.pending_calls.is_empty());
+                        live.assert_replays();
+                    });
+                }
+
+                #[test]
+                fn debug_of_regeneration_prints_no_content() {
+                    const MARK: &str = "SECRET-MARKER";
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(talk(TalkCmd::Note(MARK.into())), Some(&p));
+                    live.step(regenerate(None), Some(&p));
+                    let (call, _) = regenerating(&live);
+                    live.step(llm_result(&call, MARK, 5), Some(&p));
+                    assert_eq!(live.cell.conversation.view.as_ref().unwrap().summary, MARK);
+
+                    // A second regeneration, with the marker in a turn and in
+                    // the summary of the view it rebuilds.
+                    let out = live.step(regenerate(None), Some(&p));
+                    let started: Compaction =
+                        serde_json::from_slice(&out.journal[1].payload).unwrap();
+                    assert!(
+                        live.cell
+                            .pending_calls
+                            .values()
+                            .all(|pending| matches!(pending, PendingCall::Regenerate(_)))
+                    );
+                    let during = format!("{:?}", live.cell);
+                    let (call, _) = regenerating(&live);
+                    let out = live.step(llm_result(&call, MARK, 5), Some(&p));
+                    let update: ViewUpdate =
+                        serde_json::from_slice(&out.journal[2].payload).unwrap();
+                    assert_eq!(update.summary, MARK);
+                    for text in [
+                        during,
+                        format!("{started:?}"),
+                        format!("{update:?}"),
+                        format!("{:?}", live.cell),
+                    ] {
+                        assert!(!text.contains(MARK), "{text}");
+                    }
+                }
             }
         }
     }

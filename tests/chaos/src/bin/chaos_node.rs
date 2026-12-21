@@ -846,6 +846,7 @@ mod talker {
                 model: SUMMARY_MODEL.to_owned(),
                 max_tokens: SUMMARY_MAX_TOKENS,
             }),
+            others: Vec::new(),
         }
     }
 

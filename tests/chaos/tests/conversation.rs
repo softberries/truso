@@ -326,7 +326,11 @@ fn assert_compactions(agent: &str, records: &[Envelope]) -> (usize, usize) {
         let deferred = start.call_id.as_deref().expect("the delayed call's id");
         let compaction: Compaction =
             serde_json::from_slice(&start.payload).expect("a compaction payload");
-        assert_eq!(compaction.deferred.call_id.as_str(), deferred, "{agent}");
+        assert_eq!(
+            compaction.deferred.as_ref().unwrap().call_id.as_str(),
+            deferred,
+            "{agent}"
+        );
         assert_eq!(
             calls(&[Kind::LlmIntent], deferred),
             1,

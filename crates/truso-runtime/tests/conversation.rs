@@ -136,6 +136,7 @@ fn policy() -> ConversationPolicy {
             model: SUM.into(),
             max_tokens: 256,
         }),
+        others: Vec::new(),
     }
 }
 
@@ -680,7 +681,7 @@ async fn crash_after_compaction_started_resolves_the_call_once() {
         count(&records, Kind::LlmResult, &compaction.summary_call),
         1
     );
-    let deferred = &compaction.deferred.call_id;
+    let deferred = &compaction.deferred.as_ref().unwrap().call_id;
     assert_eq!(count(&records, Kind::LlmIntent, deferred), 1);
     assert_eq!(count(&records, Kind::LlmResult, deferred), 1);
     assert_eq!(of_kind(&records, Kind::ContextViewUpdated).len(), 1);
@@ -705,7 +706,7 @@ async fn crash_after_the_summary_result_resolves_the_call_once() {
     llm.conv.held().await;
     stop(node).await;
     let compaction = the_compaction(&records);
-    let deferred = &compaction.deferred.call_id;
+    let deferred = &compaction.deferred.as_ref().unwrap().call_id;
     let records = agent_journal(&storage, &name).await;
     assert_eq!(
         count(&records, Kind::LlmResult, &compaction.summary_call),
@@ -757,7 +758,7 @@ async fn summary_failure_sends_the_call_uncompacted_and_retries_later() {
     assert!(of_kind(&records, Kind::ContextViewUpdated).is_empty());
 
     // The delayed call holds every turn up to its `upto_seq`.
-    let upto = compaction.deferred.upto_seq;
+    let upto = compaction.deferred.as_ref().unwrap().upto_seq;
     let turns: Vec<Message> = of_kind(&records, Kind::ConversationChanged)
         .into_iter()
         .filter(|e| e.seq <= upto)
@@ -771,7 +772,8 @@ async fn summary_failure_sends_the_call_uncompacted_and_retries_later() {
         .iter()
         .find(|e| {
             e.kind() == Kind::LlmIntent
-                && e.call_id.as_deref() == Some(compaction.deferred.call_id.as_str())
+                && e.call_id.as_deref()
+                    == Some(compaction.deferred.as_ref().unwrap().call_id.as_str())
         })
         .expect("the delayed call was not sent");
     let request: LlmRequest = decode(intent);
@@ -797,7 +799,7 @@ async fn summary_failure_sends_the_call_uncompacted_and_retries_later() {
     let records = agent_journal(&storage, &name).await;
     let all = compactions(&records);
     assert_eq!(all.len(), 2);
-    assert!(all[1].deferred.upto_seq > intent.seq);
+    assert!(all[1].deferred.as_ref().unwrap().upto_seq > intent.seq);
     assert_eq!(
         exactly_replies(&client, 4).await,
         (1..=4).map(echoed).collect::<Vec<_>>()

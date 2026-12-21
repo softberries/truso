@@ -52,6 +52,9 @@ pub struct ConversationPolicy {
     pub keep_recent: usize,
     /// Writes and renders the summary.
     pub summariser: Arc<dyn Summariser>,
+    /// Extra summarisers a regeneration may name; live compaction always
+    /// uses `summariser`. Empty by default.
+    pub others: Vec<Arc<dyn Summariser>>,
 }
 
 impl ConversationPolicy {
@@ -64,7 +67,23 @@ impl ConversationPolicy {
             max_turns: None,
             keep_recent: DEFAULT_KEEP_RECENT,
             summariser,
+            others: Vec::new(),
         }
+    }
+
+    /// The policy with `summariser` added to [`ConversationPolicy::others`].
+    pub fn with(mut self, summariser: Arc<dyn Summariser>) -> Self {
+        self.others.push(summariser);
+        self
+    }
+
+    /// The summariser named `name`: the policy's own summariser first, then
+    /// [`ConversationPolicy::others`] in order. Calls [`Summariser::name`],
+    /// which may panic: call it with panics caught.
+    pub fn named(&self, name: &str) -> Option<&Arc<dyn Summariser>> {
+        std::iter::once(&self.summariser)
+            .chain(&self.others)
+            .find(|summariser| summariser.name() == name)
     }
 }
 
@@ -75,6 +94,10 @@ impl fmt::Debug for ConversationPolicy {
             .field("max_turns", &self.max_turns)
             .field("keep_recent", &self.keep_recent)
             .field("summariser", &self.summariser.name())
+            .field(
+                "others",
+                &self.others.iter().map(|s| s.name()).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -165,7 +188,7 @@ fn transcript_turn(message: &Message) -> String {
 mod tests {
     use super::*;
     use crate::agent::Usage;
-    use crate::test_support::{Scripted, policy};
+    use crate::test_support::{Scripted, policy, policy2};
 
     fn rolling() -> RollingSummariser {
         RollingSummariser {
@@ -277,6 +300,20 @@ mod tests {
             render_summary("x"),
             "Summary of the earlier conversation:\nx"
         );
+    }
+
+    #[test]
+    fn named_finds_the_own_summariser_then_the_others() {
+        let p = policy2(4, 2);
+        assert_eq!(p.named("scripted").map(|s| s.name()), Some("scripted"));
+        assert_eq!(p.named("other").map(|s| s.name()), Some("other"));
+        assert!(p.named("rolling").is_none());
+        assert!(policy(4, 2).named("other").is_none());
+        // The own summariser wins over an extra one of the same name.
+        let shadowed = policy(4, 2).with(Arc::new(Scripted::PanicSummary));
+        let found = shadowed.named("scripted").unwrap();
+        assert!(Arc::ptr_eq(found, &shadowed.summariser));
+        assert!(format!("{p:?}").contains(r#"others: ["other"]"#), "{p:?}");
     }
 
     #[test]
