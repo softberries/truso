@@ -42,6 +42,10 @@ pub(crate) enum RegenError {
     KeyMissing,
     /// There are no turns to summarise.
     Nothing,
+    /// A payload the rebuild reads is in the blob store and no retry can
+    /// fetch it: missing, corrupt, over the limit, an invalid reference, or
+    /// a reference with no blob store configured.
+    Unreadable,
     /// A summary call failed after its retries.
     Provider,
 }
@@ -55,19 +59,21 @@ impl RegenError {
             RegenError::UnknownGenerator => "unknown_generator",
             RegenError::KeyMissing => "key_missing",
             RegenError::Nothing => "nothing_to_summarise",
+            RegenError::Unreadable => "journal_unreadable",
             RegenError::Provider => "provider_failed",
         }
     }
 }
 
-/// Why the records a regeneration rebuilds from could not be read: the
-/// regeneration then stays pending, as after a failed outcome send.
+/// Why the records a regeneration rebuilds from could not be read for now:
+/// the regeneration then stays pending, as after a failed outcome send, and
+/// runs again at the next recovery.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {
     /// The journal could not be read.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// A payload in the blob store could not be fetched.
+    /// The blob store is unavailable (after its retries) or misconfigured.
     #[error("a journal payload could not be fetched from the blob store: {0}")]
     Blob(#[from] BlobError),
 }
@@ -80,9 +86,12 @@ pub(crate) enum ReadError {
 ///
 /// The inner `Err` is the regeneration's failure: [`RegenError::Truncated`]
 /// if the journal's first stored offset is above 0 or the rebuild finds a
-/// gap, [`RegenError::KeyMissing`] if a record cannot be opened. The outer
-/// `Err` is a read that failed: the journal, or a blob (also a reference
-/// without a blob store).
+/// gap, [`RegenError::KeyMissing`] if a record cannot be opened,
+/// [`RegenError::Unreadable`] if a payload in the blob store cannot be
+/// fetched by any retry ([`blob_failure`]) or a record references a blob
+/// with no blob store configured. The outer `Err` is a read that may
+/// succeed later: the journal's, or a blob store unavailable after its
+/// retries or misconfigured.
 pub(crate) async fn read_turns(
     journal: &dyn JournalRead,
     blobs: Option<&dyn BlobStore>,
@@ -114,12 +123,11 @@ pub(crate) async fn read_turns(
         }
         if env.blob.is_some() {
             let Some(store) = blobs else {
-                return Err(ReadError::Blob(BlobError::Config(
-                    "a journal record holds a blob reference and no blob store is configured"
-                        .into(),
-                )));
+                return Ok(Err(RegenError::Unreadable));
             };
-            blobs::resolve(store, env).await?;
+            if let Err(error) = blobs::resolve(store, env).await {
+                return blob_failure(error).map(Err);
+            }
         }
         // A record that names another key, or does not open, cannot be
         // opened either way.
@@ -131,6 +139,24 @@ pub(crate) async fn read_turns(
         }
     }
     Ok(rebuild(&records, cut_seq))
+}
+
+/// What a failed fetch of a journal payload means for a regeneration: an
+/// `Err` (the call stays pending) for a store that may work later, or the
+/// regeneration's failure for a blob no retry can fetch.
+fn blob_failure(error: BlobError) -> Result<RegenError, ReadError> {
+    match error {
+        // Transient: `blobs::resolve` has already retried it.
+        BlobError::Unavailable(_) => Err(ReadError::Blob(error)),
+        // The store's own configuration: fixed by the operator, after which
+        // the next recovery runs the regeneration again.
+        BlobError::Config(_) => Err(ReadError::Blob(error)),
+        // The journal names bytes the store does not hold, or not as named.
+        BlobError::NotFound { .. }
+        | BlobError::Corrupt { .. }
+        | BlobError::TooLarge { .. }
+        | BlobError::InvalidRef(_) => Ok(RegenError::Unreadable),
+    }
 }
 
 /// The turns of a conversation up to `cut_seq`, folded from `records`: one
@@ -405,6 +431,7 @@ mod tests {
             (RegenError::UnknownGenerator, "unknown_generator"),
             (RegenError::KeyMissing, "key_missing"),
             (RegenError::Nothing, "nothing_to_summarise"),
+            (RegenError::Unreadable, "journal_unreadable"),
             (RegenError::Provider, "provider_failed"),
         ];
         for (error, reason) in all {

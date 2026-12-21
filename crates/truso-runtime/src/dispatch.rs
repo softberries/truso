@@ -1829,13 +1829,25 @@ mod tests {
         provider: Arc<dyn LlmProvider>,
         journal: Arc<Journal>,
     ) -> (Dispatcher<Recorded>, Arc<Recorded>) {
+        regen_dispatcher_with(provider, journal, None)
+    }
+
+    /// [`regen_dispatcher`] reading payloads from `blobs`'s store.
+    fn regen_dispatcher_with(
+        provider: Arc<dyn LlmProvider>,
+        journal: Arc<Journal>,
+        blobs: Option<Arc<dyn truso_blob::BlobStore>>,
+    ) -> (Dispatcher<Recorded>, Arc<Recorded>) {
         let sink = Arc::new(Recorded::default());
         let setup = ToolSetup {
             registry: ToolRegistry::default(),
             allowed: AllowList::All,
             clock: Arc::new(TestClock::default()),
             max_result: 1024,
-            blobs: None,
+            blobs: blobs.map(|store| Offload {
+                store,
+                threshold: 1 << 20,
+            }),
         };
         let regen = RegenSetup {
             journal,
@@ -2083,6 +2095,89 @@ mod tests {
         );
         for line in &lines {
             assert!(!line.contains(MARKER), "content logged: {line}");
+        }
+    }
+
+    /// [`talk_journal`] with agent a's turn `t3` (seq 4) offloaded to a
+    /// store of its own, which the dispatcher is not given.
+    async fn journal_with_a_blob() -> Arc<Journal> {
+        let mut records = talk_journal();
+        let store = truso_blob::ObjectBlobStore::memory();
+        let at = records
+            .iter()
+            .position(|env| env.agent_id == "a" && env.seq == 4)
+            .unwrap();
+        let opts = crate::blobs::BlobOptions { threshold: 0 };
+        crate::blobs::offload(&store, &opts, &mut records[at..=at])
+            .await
+            .unwrap();
+        assert!(records[at].blob.is_some());
+        Arc::new(Journal {
+            records,
+            ..Journal::default()
+        })
+    }
+
+    /// Runs regeneration `a:9` over [`journal_with_a_blob`] with `store` as
+    /// the dispatcher's blob store; what was sent and the provider's calls.
+    async fn regenerate_with_store(
+        store: Option<Arc<dyn truso_blob::BlobStore>>,
+    ) -> (Arc<Recorded>, u32) {
+        let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
+        let journal = journal_with_a_blob().await;
+        let (mut d, sink) = regen_dispatcher_with(provider.clone(), journal, store);
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        // Whatever happened, the call is free again.
+        assert!(d.in_flight.claim(&CallId::from("a:9")).is_some());
+        (sink, provider.calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn missing_blob_fails_the_regeneration() {
+        // A store that never held the blob.
+        let empty: Arc<dyn truso_blob::BlobStore> = Arc::new(truso_blob::ObjectBlobStore::memory());
+        let (sink, calls) = regenerate_with_store(Some(empty)).await;
+        assert_eq!(failed_reason(&sink), "journal_unreadable");
+        assert_eq!(calls, 0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_blob_fails_the_regeneration() {
+        for error in [
+            || truso_blob::BlobError::Corrupt {
+                hash: "00".into(),
+                reason: "size differs".into(),
+            },
+            || truso_blob::BlobError::TooLarge { size: 1 },
+            || truso_blob::BlobError::InvalidRef("bad".into()),
+        ] {
+            let store = Arc::new(crate::blobs::FailingStore::new(error));
+            let (sink, calls) = regenerate_with_store(Some(store.clone())).await;
+            assert_eq!(failed_reason(&sink), "journal_unreadable");
+            assert_eq!(calls, 0);
+            // Not retried: no retry fixes it.
+            assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_reference_without_a_store_fails_the_regeneration() {
+        let (sink, calls) = regenerate_with_store(None).await;
+        assert_eq!(failed_reason(&sink), "journal_unreadable");
+        assert_eq!(calls, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_blob_store_leaves_the_call_pending() {
+        for error in [
+            || truso_blob::BlobError::Unavailable("down".into()),
+            || truso_blob::BlobError::Config("no bucket".into()),
+        ] {
+            let store = Arc::new(crate::blobs::FailingStore::new(error));
+            let (sink, calls) = regenerate_with_store(Some(store.clone())).await;
+            assert!(sent(&sink).is_empty(), "{:?}", sent(&sink));
+            assert_eq!(calls, 0);
         }
     }
 }

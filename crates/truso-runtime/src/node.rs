@@ -54,15 +54,19 @@ pub struct AgentOptions {
     summarisers: Summarisers,
 }
 
-/// The extra summarisers of an agent type; `Debug` prints their names.
+/// The extra summarisers of an agent type; `Debug` prints their names
+/// (`<name panicked>` for one whose `name` panics).
 #[derive(Clone, Default)]
 struct Summarisers(Vec<Arc<dyn Summariser>>);
 
 impl std::fmt::Debug for Summarisers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list()
-            .entries(self.0.iter().map(|s| s.name()))
-            .finish()
+        // The summarisers' code: it may panic.
+        let name = |s: &Arc<dyn Summariser>| {
+            panic::catch_unwind(AssertUnwindSafe(|| s.name().to_owned()))
+                .unwrap_or_else(|_| "<name panicked>".to_owned())
+        };
+        f.debug_list().entries(self.0.iter().map(name)).finish()
     }
 }
 
@@ -936,6 +940,51 @@ mod tests {
             .storage(storage())
             .register::<Counter>(opts)
             .build()
+    }
+
+    /// A summariser whose `name` panics.
+    struct NamePanics;
+
+    impl Summariser for NamePanics {
+        fn name(&self) -> &str {
+            panic!("{}", crate::test_support::BOOM)
+        }
+
+        fn request(
+            &self,
+            previous: Option<&str>,
+            turns: &[truso_core::Message],
+        ) -> truso_core::LlmRequest {
+            rolling().request(previous, turns)
+        }
+
+        fn summary(&self, output: &truso_core::LlmOutput) -> Option<String> {
+            rolling().summary(output)
+        }
+
+        fn render(&self, summary: &str) -> String {
+            rolling().render(summary)
+        }
+    }
+
+    #[test]
+    fn options_debug_survives_a_panicking_summariser_name() {
+        let _silenced = crate::test_support::silence_boom();
+        let opts = AgentOptions::new(1)
+            .summariser(Arc::new(Named("other")))
+            .summariser(Arc::new(NamePanics));
+        let printed = format!("{opts:?}");
+        assert!(
+            printed.contains(r#"summarisers: ["other", "<name panicked>"]"#),
+            "{printed}"
+        );
+        // Build refuses it, without panicking.
+        let built = build_with(opts.conversation(ConversationPolicy::new(Arc::new(rolling()))));
+        assert!(
+            matches!(&built, Err(RuntimeError::Config(m)) if m.contains("whose name panics")),
+            "{:?}",
+            built.err()
+        );
     }
 
     #[test]
