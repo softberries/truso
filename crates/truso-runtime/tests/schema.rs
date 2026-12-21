@@ -2,8 +2,9 @@
 //! `TRUSO_TEST_STORAGE`, through the public API only. A node of one schema
 //! version writes the journal and snapshots; the node that follows runs
 //! another version of the same agent type on the same storage. "Without a
-//! store" is a fresh state directory; "with a store" is the directory of the
-//! node that stopped.
+//! store" is a fresh state directory; "on a V2 state directory" is the
+//! directory of the V2 node that stopped, whose store a V1 node wipes; "with
+//! its own store" is the V1 node's own directory, whose store it keeps.
 //!
 //! The tests try to break the claims: a newer node opens older snapshots
 //! through the state migration without replaying, and leaves them at their
@@ -19,6 +20,8 @@ use std::future::Future;
 use std::panic;
 use std::path::Path;
 use std::pin::Pin;
+#[cfg(feature = "redb")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
@@ -39,6 +42,8 @@ use truso_core::{
 };
 use truso_effects::{FakeLlm, LlmError, LlmProvider};
 use truso_runtime::{AgentOptions, Node, NodeBuilder, RuntimeError, SnapshotPolicy};
+#[cfg(feature = "redb")]
+use truso_state::{Entry, StateError, StateStore, WriteOp};
 use truso_storage::{SnapshotRecord, Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, StorageFixture};
 
@@ -909,14 +914,18 @@ async fn v2_node_without_a_migration_replays_everything() {
 
 /// A V2 node writes records for agents of both partitions (with snapshots
 /// if `snapshots`) and stops; a V1 node on a fresh state directory, or on
-/// the V2 node's if `with_store`, then ends with the error `check` accepts.
+/// the V2 node's if `on_v2_dir`, then ends with the error `check` accepts.
 /// The journal is as the V2 node left it, and a V2 node next resumes and
 /// accepts a command.
-async fn v1_refuses_v2(snapshots: bool, with_store: bool, check: fn(&RuntimeError)) {
+///
+/// On the V2 node's directory the V1 node does not use the store there: its
+/// identity names schema version 2, so it is wiped and the partition is
+/// recovered as without a store.
+async fn v1_refuses_v2(snapshots: bool, on_v2_dir: bool, check: fn(&RuntimeError)) {
     let prefix = format!(
         "schema-refuse-{}-{}",
         u8::from(snapshots),
-        u8::from(with_store)
+        u8::from(on_v2_dir)
     );
     let (storage, name, mut d) = setup(&prefix).await;
     let all = agents_per_partition("agent", 3);
@@ -934,7 +943,7 @@ async fn v1_refuses_v2(snapshots: bool, with_store: bool, check: fn(&RuntimeErro
     let snaps = snapshots_of(&storage, &name).await;
     assert_eq!(snaps.is_empty(), !snapshots, "{snaps:?}");
 
-    let dir = if with_store { &v2_dir } else { &other_dir };
+    let dir = if on_v2_dir { &v2_dir } else { &other_dir };
     let node = start::<V1>(&name, "v1", dir.path(), &Setup::snapshots()).await;
     let err = ended(node)
         .await
@@ -986,7 +995,7 @@ async fn v1_node_refuses_v2_records_without_a_store() {
 }
 
 #[tokio::test]
-async fn v1_node_refuses_v2_records_with_a_store() {
+async fn v1_node_refuses_v2_records_on_a_v2_state_directory() {
     v1_refuses_v2(false, true, assert_newer_record).await;
 }
 
@@ -996,8 +1005,120 @@ async fn v1_node_refuses_v2_snapshots_without_a_store() {
 }
 
 #[tokio::test]
-async fn v1_node_refuses_v2_snapshots_with_a_store() {
+async fn v1_node_refuses_v2_snapshots_on_a_v2_state_directory() {
     v1_refuses_v2(true, true, assert_newer_snapshot).await;
+}
+
+/// A redb store that counts the times it is cleared: a wipe clears it.
+#[cfg(feature = "redb")]
+struct Watched {
+    inner: truso_state::RedbStore,
+    clears: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "redb")]
+impl StateStore for Watched {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        self.inner.get(key)
+    }
+
+    fn write(&mut self, batch: Vec<WriteOp>) -> Result<(), StateError> {
+        self.inner.write(batch)
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+        self.inner.scan_prefix(prefix)
+    }
+
+    fn clear(&mut self) -> Result<(), StateError> {
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        self.inner.clear()
+    }
+}
+
+/// A V1 node writes on its state directory and stops; a V2 node writes more
+/// records for the same agents on another directory, without snapshots, and
+/// stops. The V1 node restarts on its own directory: its store is valid
+/// (identity V1, the last applied record in the journal), so recovery folds
+/// the journal's tail through the store's catch-up and meets a V2 record.
+#[cfg(feature = "redb")]
+#[tokio::test]
+async fn v1_node_with_its_own_store_refuses_newer_journal_records() {
+    let (storage, name, mut d) = setup("schema-refuse-own-store").await;
+    let all = agents_per_partition("agent", 3);
+    let (v1_dir, v2_dir) = (state_dir(), state_dir());
+    write_v1(
+        &mut d,
+        &name,
+        v1_dir.path(),
+        &Setup::journal_only(),
+        &all,
+        "",
+    )
+    .await;
+    let node = start::<V2>(&name, "v2", v2_dir.path(), &Setup::journal_only()).await;
+    d.adds(&all, 1, "").await;
+    d.assert_reports(&all).await;
+    stop(node).await;
+    let before = journal(&storage, &name).await;
+    assert!(snapshots_of(&storage, &name).await.is_empty());
+    for partition in &before {
+        assert!(
+            partition.iter().any(|(_, e)| e.schema_version == 2),
+            "a partition without a V2 record"
+        );
+    }
+
+    // The V1 node again, on its own stores, watched for a wipe.
+    let (opened, clears) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (root, counted, cleared) = (
+        v1_dir.path().to_path_buf(),
+        Arc::clone(&opened),
+        Arc::clone(&clears),
+    );
+    let node = Node::builder()
+        .storage(fixture().await.storage())
+        .node_id(node_id(&name, "v1-again"))
+        .store_factory(move |agent_type: &str, partition: i32| {
+            let dir = root.join(agent_type).join(partition.to_string());
+            let inner = truso_state::RedbStore::open(&dir)?;
+            counted.fetch_add(1, Ordering::SeqCst);
+            let store: Box<dyn StateStore> = Box::new(Watched {
+                inner,
+                clears: Arc::clone(&cleared),
+            });
+            Ok(store)
+        })
+        .register::<V1>(Setup::journal_only().options(&name))
+        .build()
+        .unwrap();
+    let (stop_tx, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    let err = ended(Running {
+        stop: stop_tx,
+        handle,
+    })
+    .await
+    .expect_err("the V1 node accepted records of schema version 2");
+    assert_newer_record(&err);
+    assert!(opened.load(Ordering::SeqCst) >= 1, "no store was opened");
+    assert_eq!(
+        clears.load(Ordering::SeqCst),
+        0,
+        "the store was wiped: recovery did not take the store path"
+    );
+    assert!(
+        Log::global().recovered(&name, "v1-again").is_empty(),
+        "a partition was recovered"
+    );
+    assert_eq!(
+        journal(&storage, &name).await,
+        before,
+        "the journal changed"
+    );
+    assert_checked(&storage, &name).await;
 }
 
 #[tokio::test]
@@ -1078,6 +1199,14 @@ async fn encrypted_type_upcasts_and_migrates_without_plaintext_in_logs() {
     let (v1_dir, v2_dir) = (state_dir(), state_dir());
     write_v1(&mut d, &name, v1_dir.path(), &setup_v1, &all, MARKER).await;
     let node = start::<V2>(&name, "v2", v2_dir.path(), &setup_v1).await;
+    // Opened through the migration, not a fallback to a full replay.
+    let recoveries = recovered(&name, "v2").await;
+    let from_snapshots: usize = recoveries.iter().map(|r| r.from_snapshots).sum();
+    assert_eq!(from_snapshots, all.len(), "{recoveries:?}");
+    assert!(
+        Log::global().lines(&name, "v2", IGNORED).is_empty(),
+        "snapshots were ignored"
+    );
     d.assert_reports(&all).await;
     stop(node).await;
     assert_checked(&storage, &name).await;
