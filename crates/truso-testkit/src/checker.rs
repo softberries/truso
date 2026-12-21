@@ -13,10 +13,12 @@
 //!   026 and 030): that `InputRejected` belongs to the step's `InputReceived`
 //!   and is not counted again.
 //! - **C3** Every `LlmResult` or `LlmFailed` answers an `LlmIntent` of the
-//!   same agent, and no intent has more than one of them (a result and a
-//!   failure count together). An intent with neither is allowed: the call may
-//!   still be pending. The `InputReceived` record of a result or failure (one
-//!   with a call id) has an empty payload: the output is in `LlmResult` only.
+//!   same agent, or the `CompactionStarted` without a deferred call that
+//!   starts a regeneration (its envelope's call id), and no intent has more
+//!   than one of them (a result and a failure count together). An intent
+//!   with neither is allowed: the call may still be pending. The
+//!   `InputReceived` record of a result or failure (one with a call id) has
+//!   an empty payload: the output is in `LlmResult` only.
 //!   C3 covers LLM calls only.
 //! - **C4** Every `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`,
 //!   `ToolRetry` and `LateResult` record has a `ToolIntent` of the same agent
@@ -56,7 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use truso_blob::{BlobError, BlobRef, BlobStore};
-use truso_core::{Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
+use truso_core::{Compaction, Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
 use truso_storage::{AgentKeys, CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
 use crate::tool_server::Invocation;
@@ -108,7 +110,8 @@ pub enum Violation {
         /// Number of dead-letter records found.
         count: usize,
     },
-    /// C3: an `LlmResult` or `LlmFailed` record has no `LlmIntent` with its call id.
+    /// C3: an `LlmResult` or `LlmFailed` record has no `LlmIntent`, nor a
+    /// `CompactionStarted` starting a regeneration, with its call id.
     ResultWithoutIntent {
         /// The agent.
         agent: String,
@@ -793,7 +796,8 @@ fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelo
         && earlier(2).is_some_and(|env| env.kind() == Kind::InputReceived)
 }
 
-/// C3: every `LlmResult` or `LlmFailed` has an intent, no intent has two of
+/// C3: every `LlmResult` or `LlmFailed` has an intent (an `LlmIntent`, or
+/// the `CompactionStarted` that starts a regeneration), no intent has two of
 /// them, and result inputs carry no payload.
 fn check_llm_results(journal: &[Envelope], opaque: &Opaque<'_>, violations: &mut Vec<Violation>) {
     let call = |env: &Envelope| {
@@ -804,7 +808,7 @@ fn check_llm_results(journal: &[Envelope], opaque: &Opaque<'_>, violations: &mut
     };
     let intents: BTreeSet<(String, String)> = journal
         .iter()
-        .filter(|e| e.kind() == Kind::LlmIntent)
+        .filter(|e| e.kind() == Kind::LlmIntent || starts_regeneration(e, opaque))
         .map(call)
         .collect();
     let mut results: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -839,6 +843,24 @@ fn check_llm_results(journal: &[Envelope], opaque: &Opaque<'_>, violations: &mut
                 seq: e.seq,
             }),
     );
+}
+
+/// Whether `env` is a `CompactionStarted` record that starts a regeneration,
+/// whose call (its envelope's call id) an `LlmResult` or `LlmFailed`
+/// answers: it has a call id and its payload is a compaction without a
+/// deferred call. A live compaction's summary call has its own
+/// `LlmIntent`. One whose payload the checks cannot read (opaque, or still
+/// a blob reference) counts, as only the structure of such records is
+/// checked.
+fn starts_regeneration(env: &Envelope, opaque: &Opaque<'_>) -> bool {
+    if env.kind() != Kind::CompactionStarted || env.call_id.is_none() {
+        return false;
+    }
+    if env.blob.is_some() || opaque.contains(&(env.agent_id.as_str(), env.seq)) {
+        return true;
+    }
+    serde_json::from_slice::<Compaction>(&env.payload)
+        .is_ok_and(|compaction| compaction.deferred.is_none())
 }
 
 /// C4: the records of every tool call, in journal order (seq order per agent).
@@ -1628,6 +1650,140 @@ mod tests {
                 call_id: "e:7".into()
             }]
         );
+    }
+
+    /// The payload of a `CompactionStarted` record for call `call_id`:
+    /// without a deferred call (a regeneration) unless `deferred`.
+    fn compaction(call_id: &str, deferred: bool) -> Vec<u8> {
+        let compaction = truso_core::Compaction {
+            summary_call: call_id.into(),
+            cut_seq: 1,
+            generator: "sum".into(),
+            deferred: deferred.then(|| truso_core::DeferredCall {
+                call_id: format!("{call_id}-deferred").as_str().into(),
+                upto_seq: 1,
+                request: truso_core::ConverseRequest {
+                    model: "m".into(),
+                    system: None,
+                    tools: Vec::new(),
+                    max_tokens: 1,
+                    params: serde_json::Map::new(),
+                },
+            }),
+        };
+        serde_json::to_vec(&compaction).unwrap()
+    }
+
+    /// A regeneration order as the runtime journals it: `InputReceived`,
+    /// then `CompactionStarted` without a deferred call, whose call id it
+    /// returns.
+    fn start_regeneration(b: &mut Builder, agent: &str) -> String {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"");
+        let call_id = format!("{agent}:{}", b.next_seq[agent] - 1);
+        let payload = compaction(&call_id, false);
+        b.record(
+            0,
+            o,
+            agent,
+            Kind::CompactionStarted,
+            Some(&call_id),
+            &payload,
+        );
+        call_id
+    }
+
+    /// The regeneration's outcome: `InputReceived`, `LlmResult` and
+    /// `ContextViewUpdated` if `ok`, else `InputReceived` and `LlmFailed`.
+    fn answer_regeneration(b: &mut Builder, agent: &str, call_id: &str, ok: bool) {
+        let (command_kind, kind) = if ok {
+            ("llm_result", Kind::LlmResult)
+        } else {
+            ("llm_failed", Kind::LlmFailed)
+        };
+        let r = b.command(0, agent, command_kind, Some(call_id));
+        b.record(0, r, agent, Kind::InputReceived, Some(call_id), b"");
+        b.record(0, r, agent, kind, Some(call_id), b"x");
+        if ok {
+            b.record(0, r, agent, Kind::ContextViewUpdated, None, b"{}");
+        }
+    }
+
+    #[test]
+    fn regenerations_answered_once_are_clean() {
+        let mut b = Builder::default();
+        let ok = start_regeneration(&mut b, "e");
+        answer_regeneration(&mut b, "e", &ok, true);
+        let failed = start_regeneration(&mut b, "e");
+        answer_regeneration(&mut b, "e", &failed, false);
+        // A late result for the failed regeneration is ignored.
+        let r = b.command(0, "e", "llm_result", Some(&failed));
+        b.record(0, r, "e", Kind::DuplicateResultIgnored, Some(&failed), b"x");
+        // A regeneration still running.
+        start_regeneration(&mut b, "e");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn detects_regeneration_answered_twice() {
+        let mut b = Builder::default();
+        let call_id = start_regeneration(&mut b, "e");
+        answer_regeneration(&mut b, "e", &call_id, true);
+        answer_regeneration(&mut b, "e", &call_id, false);
+        assert_eq!(
+            b.check().violations,
+            [Violation::IntentWithMultipleResults {
+                agent: "e".into(),
+                call_id,
+                count: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn compaction_with_a_deferred_call_opens_no_call() {
+        // A live compaction's summary call is opened by its `LlmIntent`:
+        // the `CompactionStarted` alone does not open it.
+        let mut b = Builder::default();
+        let o = b.command(0, "e", "command", None);
+        b.record(0, o, "e", Kind::InputReceived, None, b"{}");
+        let payload = compaction("e:2", true);
+        b.record(0, o, "e", Kind::CompactionStarted, Some("e:2"), &payload);
+        answer_regeneration(&mut b, "e", "e:2", true);
+        // Another agent's regeneration does not open this agent's call.
+        let other = start_regeneration(&mut b, "f");
+        let r = b.command(0, "e", "llm_result", Some(&other));
+        b.record(0, r, "e", Kind::InputReceived, Some(&other), b"");
+        b.record(0, r, "e", Kind::LlmResult, Some(&other), b"x");
+        assert_eq!(
+            b.check().violations,
+            [
+                Violation::ResultWithoutIntent {
+                    agent: "e".into(),
+                    call_id: "e:2".into()
+                },
+                Violation::ResultWithoutIntent {
+                    agent: "e".into(),
+                    call_id: other
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn regeneration_of_an_erased_agent_is_checked_without_its_payload() {
+        let mut b = Builder::default();
+        let call_id = start_regeneration(&mut b, "e");
+        answer_regeneration(&mut b, "e", &call_id, true);
+        // Sealed, then erased: the start's payload cannot be read.
+        seal_agent(&mut b, "e", &AgentKey::generate().unwrap());
+        erase(&mut b, 0, "e");
+        let start =
+            b.h.journal
+                .iter()
+                .find(|e| e.kind() == Kind::CompactionStarted);
+        assert!(start.unwrap().encryption.is_some());
+        b.check().assert_clean();
     }
 
     #[test]

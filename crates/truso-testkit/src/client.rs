@@ -59,6 +59,21 @@ impl CommandClient {
         self.sink.send(agent_id, &[], &control).await
     }
 
+    /// Orders the rebuild of `agent_id`'s context view: sends it an empty
+    /// command with the header `truso-control: regenerate` and, if
+    /// `generator` is given, `truso-generator: <generator>` (else the
+    /// conversation policy's own summariser is used). Returns the partition
+    /// and offset of the command.
+    pub async fn regenerate(
+        &self,
+        agent_id: &str,
+        generator: Option<&str>,
+    ) -> Result<(i32, i64), StorageError> {
+        let mut control = vec![(headers::CONTROL, headers::CONTROL_REGENERATE)];
+        control.extend(generator.map(|name| (headers::GENERATOR, name)));
+        self.sink.send(agent_id, &[], &control).await
+    }
+
     /// Reads committed outputs from the first, decoded from JSON, as
     /// `(agent id, seq, output)` in the order read. Returns once `expected`
     /// outputs are read or `timeout` has elapsed, whichever comes first, so
