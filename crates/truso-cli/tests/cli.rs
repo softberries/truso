@@ -723,9 +723,22 @@ async fn regenerate_help_lists_the_outcomes() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let help = stdout(&out);
     assert!(help.contains("does not wait"), "{help}");
-    assert!(help.contains("context_view_updated"), "{help}");
-    assert!(help.contains("compaction_running"), "{help}");
-    assert!(help.contains("provider_failed"), "{help}");
+    for kind in ["ContextViewUpdated", "LlmFailed", "InputRejected"] {
+        assert!(help.contains(kind), "{kind}: {help}");
+    }
+    for reason in [
+        "no_view",
+        "unknown_generator",
+        "compaction_running",
+        "journal_truncated",
+        "journal_unreadable",
+        "summary_unusable",
+        "key_missing",
+        "nothing_to_summarise",
+        "provider_failed",
+    ] {
+        assert!(help.contains(reason), "{reason}: {help}");
+    }
 }
 
 #[tokio::test]
