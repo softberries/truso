@@ -566,6 +566,50 @@ mod tests {
     }
 
     #[test]
+    fn conversation_records_are_sealed() {
+        let key = AgentKey::generate().unwrap();
+        let plain = vec![
+            record(
+                "a",
+                1,
+                Kind::ConversationChanged,
+                br#"{"append":{"role":"user","content":[{"type":"text","text":"SECRET-MARKER"}]}}"#,
+                None,
+            ),
+            record(
+                "a",
+                2,
+                Kind::CompactionStarted,
+                br#"{"summary_call":"a:9","cut_seq":1,"generator":"SECRET-MARKER","deferred":{"call_id":"a:8","upto_seq":1,"request":{"model":"m","max_tokens":64}}}"#,
+                None,
+            ),
+            record(
+                "a",
+                3,
+                Kind::ContextViewUpdated,
+                br#"{"version":1,"generator":"rolling","covers_up_to":1,"summary":"SECRET-MARKER","call_id":"a:9"}"#,
+                None,
+            ),
+        ];
+        let mark = b"SECRET-MARKER";
+        assert!(
+            plain
+                .iter()
+                .all(|env| env.payload.windows(mark.len()).any(|w| w == mark))
+        );
+        let mut journal = plain.clone();
+        encrypt_records(&key, &mut journal).unwrap();
+        for (sealed, plain) in journal.iter_mut().zip(&plain) {
+            let enc = sealed.encryption.as_ref().expect("encryption set");
+            assert_eq!(enc.key_id, key.id());
+            assert!(!sealed.payload.windows(mark.len()).any(|w| w == mark));
+            let opened = decrypt_record(&keys_of("a", &key), sealed).unwrap();
+            assert_eq!(opened, Opened::Decrypted);
+            assert_eq!(sealed, plain);
+        }
+    }
+
+    #[test]
     fn empty_payload_without_a_reason_stays_empty_without_encryption() {
         let key = AgentKey::generate().unwrap();
         let mut journal = vec![record("a", 1, Kind::LlmFailed, b"", None)];

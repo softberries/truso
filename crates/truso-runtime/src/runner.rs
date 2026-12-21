@@ -11,8 +11,9 @@ use futures::future::join_all;
 use tokio::sync::watch;
 use truso_blob::{BlobError, BlobStore};
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Cause, Codec, EffectRequest, Envelope, Incoming,
-    IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, apply_journal, step,
+    Agent, AgentCell, AgentId, CallId, Cause, Codec, ConversationPolicy, EffectRequest, Envelope,
+    Incoming, IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp,
+    apply_journal, step_with,
 };
 use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
@@ -91,6 +92,9 @@ pub(crate) struct RunnerConfig {
     /// When the agent type's agents are snapshotted; `None` writes only
     /// the erased markers of erases. See [`crate::AgentOptions::snapshots`].
     pub snapshots: Option<SnapshotPolicy>,
+    /// The agent type's conversation policy, passed to every step; `None`
+    /// compacts nothing. See [`crate::AgentOptions::conversation`].
+    pub conversation: Option<ConversationPolicy>,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -682,6 +686,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
             let clock = cfg.clock.as_ref();
+            let policy = cfg.conversation.as_ref();
             // Agent code runs here: `apply` and the state's `Clone` and
             // `Deserialize` while folding (`step` catches panics in `handle`
             // itself). The current cell is only read; on a panic the copy is
@@ -689,7 +694,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             let folded = panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut cell: AgentCell<A> = current.cloned().unwrap_or_default();
                 let started = clock.monotonic();
-                let out = step(&agent_id, &cell, input);
+                let out = step_with(&agent_id, &cell, input, policy);
                 let took = clock.monotonic().saturating_sub(started);
                 for env in &out.journal {
                     apply_journal(&mut cell, env)?;
@@ -2197,6 +2202,7 @@ mod tests {
     use std::sync::Mutex;
 
     use counter::Counter;
+    use truso_core::step;
     use truso_kafka::{KafkaConfig, KafkaStorage};
     use truso_state::{Entry, MemoryStore, StateError, StateStore, WriteOp};
     use truso_storage::ConsumerEvent;
@@ -2493,6 +2499,7 @@ mod tests {
             blob_options: BlobOptions::default(),
             encrypted: false,
             snapshots: Some(SnapshotPolicy::default()),
+            conversation: None,
         }
     }
 
@@ -3855,6 +3862,63 @@ mod tests {
             .rev()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_slice())
+    }
+
+    #[tokio::test]
+    async fn runner_steps_with_the_agent_types_conversation_policy() {
+        use crate::test_support::{Talk, TalkCmd, policy};
+        let mut config = test_config(
+            Arc::new(SystemClock::new()),
+            ToolRegistry::default(),
+            AllowList::All,
+        );
+        config.conversation = Some(policy(2, 1));
+        let (mut runner, p) = runner_with::<Talk>(
+            config,
+            FakeWriter::new([]),
+            Box::new(MemoryStore::default()),
+        );
+        let say = |offset, text: &str| {
+            let payload = serde_json::to_vec(&TalkCmd::Say(text.into())).unwrap();
+            command("a", p, offset, &payload)
+        };
+        runner
+            .process("t.commands", vec![say(0, "one")])
+            .await
+            .unwrap();
+        let a = AgentId::from("a");
+        let call = runner.parts[&p].cells[&a].conversation.call.clone();
+        let call = call.expect("a conversation call").call_id;
+        let output = truso_core::LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text {
+                    text: "reply".into(),
+                }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage::default(),
+            model: "fake".into(),
+            latency_ms: 3,
+        };
+        let mut result = command("a", p, 1, &serde_json::to_vec(&output).unwrap());
+        result.kind = headers::KIND_LLM_RESULT.into();
+        result.call_id = Some(call.to_string());
+        runner
+            .process("t.commands", vec![result, say(2, "two")])
+            .await
+            .unwrap();
+        // Three turns are over the policy's two: the call is compacted first.
+        let cell = &runner.parts[&p].cells[&a];
+        assert_eq!(cell.state.replies, 1);
+        assert!(cell.conversation.compacting.is_some());
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        assert!(log.dead.is_empty(), "{:?}", log.dead);
+        assert!(
+            log.journal
+                .iter()
+                .any(|env| env.kind() == truso_core::Kind::CompactionStarted)
+        );
     }
 
     #[tokio::test]

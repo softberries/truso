@@ -15,7 +15,7 @@ use truso_storage::{AgentKeys, JournalRead, SNAPSHOT_FORMAT, SnapshotRead, Snaps
 use crate::RuntimeError;
 use crate::blobs;
 use crate::crypt::decrypt_record;
-use crate::snapshots::{self, Dirty, Opened};
+use crate::snapshots::{self, Dirty, OLDEST_SNAPSHOT_FORMAT, Opened};
 use crate::store::{BlockingStore, CATCH_UP_BATCH, Restored};
 
 /// The state of one partition, as of the end of its journal.
@@ -69,7 +69,8 @@ pub(crate) struct Recovered<A: Agent> {
 /// `snapshots` ([`recover_without_store`]): the cells are built from them,
 /// those of an older schema version migrated, and the journal is read from
 /// the watermark; without snapshots or watermark, or when the snapshots are
-/// ignored (one of an older format, or one whose state was not migrated),
+/// ignored (one of a format older than any this node reads, or one whose
+/// state was not migrated),
 /// the whole journal is read.
 ///
 /// Records to fold whose payload is in the blob store are resolved from
@@ -213,9 +214,11 @@ fn limits() -> ChunkLimits {
 ///    marker nor names a key its agent does not hold ([`check_versions`]):
 ///    one newer than the node's ([`Agent::SCHEMA_VERSION`],
 ///    [`SNAPSHOT_FORMAT`]) fails with [`RuntimeError::SnapshotVersion`];
-///    else one of an older format makes recovery ignore every snapshot and
+///    else one of a format older than any the node reads (below
+///    [`OLDEST_SNAPSHOT_FORMAT`]) makes recovery ignore every snapshot and
 ///    replay the whole journal ([`Recovered::ignored`]), the watermark
-///    still reported.
+///    still reported. Formats 1 and 2 are both used: a format 1 payload
+///    opens with an empty conversation.
 /// 3. Unless they are ignored, opens those of the checked snapshots that
 ///    are of an older schema version than the node's, in agent id order,
 ///    migrating their state ([`snapshots::open`]). Migration is all or
@@ -469,10 +472,12 @@ fn check_end(
 /// `partition` of agent type `name` in agent id order, against the node's
 /// ([`recover_without_store`], step 2). Erased markers and snapshots that
 /// name a key their agent does not hold in `keys` are not checked
-/// ([`checked`]). Fails if one is of a newer schema version or format.
-/// Returns why the snapshots are ignored, if one is of an older format.
-/// An older schema version is not a reason to ignore them: such a snapshot
-/// is migrated (step 3).
+/// ([`checked`]). Fails if one is of a newer schema version or format
+/// (above [`SNAPSHOT_FORMAT`]). Returns why the snapshots are ignored, if
+/// one is of a format below [`OLDEST_SNAPSHOT_FORMAT`] (0, never written).
+/// A format from [`OLDEST_SNAPSHOT_FORMAT`] to [`SNAPSHOT_FORMAT`] is read,
+/// and an older schema version is not a reason to ignore them either: such
+/// a snapshot is migrated (step 3).
 fn check_versions<A: Agent>(
     keys: &AgentKeys,
     name: &str,
@@ -499,7 +504,7 @@ fn check_versions<A: Agent>(
         });
     }
     Ok(candidates()
-        .find(|(_, record)| record.format < node_format)
+        .find(|(_, record)| record.format < OLDEST_SNAPSHOT_FORMAT)
         .map(|(agent, record)| {
             format!(
                 "snapshot of agent {agent} has schema version {} and format {}, older than \
@@ -1403,6 +1408,7 @@ mod tests {
         V1, V2, V2_COUNTED_CALLS, V2BadMigration, V2Counted, V2NoMigration, V2NoMigrationFor7,
         V2PanicMigration, V2State, V3, V3_MIGRATED_FROM, silence_boom,
     };
+    use truso_core::{ConversationPolicy, step_with};
 
     /// A journal partition in memory: its records, its start offset (the
     /// first one still stored) and its end; records every `from_offset`
@@ -1577,6 +1583,8 @@ mod tests {
         keys: AgentKeys,
         tracker: Tracker,
         policy: Option<SnapshotPolicy>,
+        /// The agent type's conversation policy, `step_with`'s.
+        conversation: Option<ConversationPolicy>,
         /// The latest snapshot of each agent.
         snapshots: BTreeMap<String, SnapshotRecord>,
         /// How many snapshots of each agent were written.
@@ -1594,6 +1602,7 @@ mod tests {
                 keys,
                 tracker: Tracker::default(),
                 policy,
+                conversation: None,
                 snapshots: BTreeMap::new(),
                 taken: HashMap::new(),
                 watermark: None,
@@ -1605,7 +1614,7 @@ mod tests {
         fn step(&mut self, agent: &str, input: Incoming) {
             let agent_id = AgentId::from(agent);
             let mut working = self.cells.get(&agent_id).cloned().unwrap_or_default();
-            let out = step(&agent_id, &working, input);
+            let out = step_with(&agent_id, &working, input, self.conversation.as_ref());
             for env in &out.journal {
                 apply_journal(&mut working, env).unwrap();
             }
@@ -2287,6 +2296,156 @@ mod tests {
         );
     }
 
+    /// Agents a, b and c snapshotted at format 1, the watermark after
+    /// them, then a tail of one add for a.
+    fn written_at_format_1() -> Written<Counter> {
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        w.step("c", add(7));
+        for agent in ["a", "b", "c"] {
+            w.snapshot(agent);
+            w.snapshots.get_mut(agent).unwrap().format = 1;
+        }
+        w.watermark = Some(w.next_offset);
+        w.step("a", add(3));
+        w
+    }
+
+    #[tokio::test]
+    async fn format_1_snapshots_are_used_without_a_full_replay() {
+        let w = written_at_format_1();
+        let watermark = w.watermark.unwrap();
+        assert!(watermark > 0);
+        let journal = w.reader();
+        let rec = recover_from::<Counter>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 3);
+        assert_eq!(journal.asked(), [watermark]);
+        assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn format_1_snapshots_on_a_truncated_journal_recover() {
+        let w = written_at_format_1();
+        let mut journal = w.reader();
+        journal.start = w.watermark.unwrap();
+        let rec = recover_from::<Counter>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 3);
+        assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn format_3_snapshot_is_refused() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 3);
+        let err = recover_from::<Counter>(
+            &w.reader(),
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(
+            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 3, node_format: 2, .. }
+                if agent == "b"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_with_a_conversation_plus_tail_equals_full_replay() {
+        use crate::test_support::{Talk, policy};
+        let say = |text: &str| {
+            let payload = format!(r#"{{"Say":"{text}"}}"#);
+            incoming(IncomingKind::Command, payload.as_bytes(), None)
+        };
+        let reply = |call: &CallId, text: &str| {
+            incoming(IncomingKind::LlmResult, &answer(text), Some(call))
+        };
+        let mut w = Written::<Talk>::new(AgentKeys::new(), None);
+        w.conversation = Some(policy(2, 1));
+        let conversation =
+            |w: &Written<Talk>, agent: &str| w.cells[&AgentId::from(agent)].conversation.clone();
+        let outstanding = |w: &Written<Talk>, agent: &str| {
+            conversation(w, agent)
+                .call
+                .expect("a conversation call")
+                .call_id
+        };
+        let summary_call = |w: &Written<Talk>, agent: &str| {
+            conversation(w, agent)
+                .compacting
+                .expect("a compaction")
+                .summary_call
+        };
+        // Both agents talk until a third turn starts a compaction.
+        for agent in ["a", "b"] {
+            w.step(agent, say("one"));
+            let call = outstanding(&w, agent);
+            w.step(agent, reply(&call, "first reply"));
+            w.step(agent, say("two"));
+            assert!(conversation(&w, agent).compacting.is_some());
+        }
+        // b's compaction ends: the summary is accepted, the deferred call
+        // is sent and answered.
+        let call = summary_call(&w, "b");
+        w.step("b", reply(&call, "the summary"));
+        assert!(conversation(&w, "b").compacting.is_none());
+        assert!(conversation(&w, "b").view.is_some());
+        let call = outstanding(&w, "b");
+        w.step("b", reply(&call, "second reply"));
+        // a is snapshotted mid-compaction, b after it.
+        w.snapshot("a");
+        w.snapshot("b");
+        w.watermark = Some(w.next_offset);
+        // The tail: a's compaction ends, b talks on.
+        let call = summary_call(&w, "a");
+        w.step("a", reply(&call, "a summary"));
+        let call = outstanding(&w, "a");
+        w.step("a", reply(&call, "second reply"));
+        w.step("b", say("three"));
+        let call = outstanding(&w, "b");
+        w.step("b", reply(&call, "third reply"));
+
+        let journal = w.reader();
+        let rec = recover_from::<Talk>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Talk>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 2);
+        assert_eq!(journal.asked(), [w.watermark.unwrap()]);
+        let replayed = fold::<Talk>(w.plain.clone()).unwrap().cells;
+        assert_eq!(rec.cells, replayed);
+        assert_eq!(rec.cells, w.cells);
+        for agent in ["a", "b"] {
+            let cell = &rec.cells[&AgentId::from(agent)];
+            assert!(cell.conversation.view.is_some(), "{agent}");
+            assert!(!cell.conversation.turns.is_empty(), "{agent}");
+        }
+    }
+
     /// Agents a, b and c written at V1 with adds of 1, 2 and 7 and
     /// snapshotted, the watermark after them, then a tail of one add for a.
     fn written_at_v1() -> Written<V1> {
@@ -2356,8 +2515,8 @@ mod tests {
             (today.replayed, &today.dirty, &today.key_ids, &today.keyless)
         );
         assert_eq!(rec.cells, today.cells);
-        // An older format too.
-        let w = versioned("a", Counter::SCHEMA_VERSION, SNAPSHOT_FORMAT - 1);
+        // A format older than any this node reads too.
+        let w = versioned("a", Counter::SCHEMA_VERSION, OLDEST_SNAPSHOT_FORMAT - 1);
         let rec = recover_from::<Counter>(
             &w.reader(),
             &w.snapshot_read(),
@@ -2622,7 +2781,7 @@ mod tests {
         assert!(rec.cells[&AgentId::from("c")].erased);
         assert_eq!(rec.cells[&AgentId::from("b")], w.cells[&AgentId::from("b")]);
         // Older ones are exempt too.
-        w.snapshots.get_mut("a").unwrap().format = format - 1;
+        w.snapshots.get_mut("a").unwrap().format = OLDEST_SNAPSHOT_FORMAT - 1;
         w.snapshots.get_mut("c").unwrap().schema_version = schema - 1;
         let rec = recover_from::<Counter>(
             &w.reader(),
@@ -2802,7 +2961,7 @@ mod tests {
         // Ignored snapshots (an older version) are not checked: the whole
         // journal is replayed, whatever they claim.
         let mut old = w.snapshot_read();
-        old.loaded.snapshots[0].1.format = SNAPSHOT_FORMAT - 1;
+        old.loaded.snapshots[0].1.format = OLDEST_SNAPSHOT_FORMAT - 1;
         let rec = recover_from::<Counter>(
             &cut_at(&w, 3),
             &old,
