@@ -87,7 +87,10 @@
 //! and makes a conversation call, rejected with `busy` while one is
 //! outstanding; each reply is appended and emitted as
 //! `{"said": "<t>", "reply": "<text>"}`, `<t>` being the last user turn.
-//! The fake LLM answers the summary calls too.
+//! The fake LLM answers the summary calls too. `TRUSO_SUMMARY_GATE` names
+//! a file: while it exists, the fake LLM holds every call to model `sum`
+//! (it checks every 10 ms), so a test can keep the summary calls a node
+//! sends in flight, and with them the compactions they belong to.
 //!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
@@ -180,6 +183,9 @@ struct Args {
     /// Base URL of an Anthropic Messages API fake; the fake LLM if unset.
     #[arg(long, env = "TRUSO_LLM_URL")]
     llm_url: Option<String>,
+    /// A file whose existence holds the fake LLM's summary calls.
+    #[arg(long, env = "TRUSO_SUMMARY_GATE")]
+    summary_gate: Option<PathBuf>,
     /// Directory of a local blob store shared by every node; none if unset.
     #[arg(long, env = "TRUSO_BLOB_DIR")]
     blob_dir: Option<PathBuf>,
@@ -223,7 +229,10 @@ async fn main() -> anyhow::Result<()> {
         Some(url) => builder.llm(Arc::new(
             AnthropicProvider::new(FAKE_API_KEY)?.base_url(url)?,
         )),
-        None => builder.llm(Arc::new(FakeLlm::new())),
+        None => match &args.summary_gate {
+            Some(gate) => builder.llm(Arc::new(talker::GatedLlm::new(gate.clone()))),
+            None => builder.llm(Arc::new(FakeLlm::new())),
+        },
     };
     if let Some(dir) = &args.blob_dir {
         builder = builder.blob_store(Arc::new(ObjectBlobStore::local(dir)?));
@@ -739,13 +748,18 @@ mod versioned {
 /// An agent that keeps its conversation in the runtime and records no
 /// events of its own, for the conversation chaos tests.
 mod talker {
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use serde::{Deserialize, Serialize};
     use truso_core::{
-        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Message, Role,
-        RollingSummariser,
+        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, LlmOutput, LlmRequest,
+        Message, Role, RollingSummariser,
     };
+    use truso_effects::{FakeLlm, LlmError, LlmProvider};
 
     /// The model of the conversation calls; the fake LLM ignores it.
     const MODEL: &str = "claude-opus-5-5";
@@ -755,6 +769,41 @@ mod talker {
     const MAX_TOKENS: u32 = 64;
     /// Most tokens a summary call asks for.
     const SUMMARY_MAX_TOKENS: u32 = 256;
+    /// How often a held summary call looks at its gate.
+    const GATE_POLL: Duration = Duration::from_millis(10);
+
+    /// The fake LLM, holding every call to the summary model while the
+    /// gate file exists.
+    pub struct GatedLlm {
+        inner: FakeLlm,
+        gate: PathBuf,
+    }
+
+    impl GatedLlm {
+        /// A fake LLM whose summary calls wait while `gate` exists.
+        pub fn new(gate: PathBuf) -> Self {
+            GatedLlm {
+                inner: FakeLlm::new(),
+                gate,
+            }
+        }
+    }
+
+    impl LlmProvider for GatedLlm {
+        fn complete<'a>(
+            &'a self,
+            req: &'a LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
+            Box::pin(async move {
+                if req.model == SUMMARY_MODEL {
+                    while self.gate.exists() {
+                        tokio::time::sleep(GATE_POLL).await;
+                    }
+                }
+                self.inner.complete(req).await
+            })
+        }
+    }
 
     /// The talker agent.
     pub struct Talker;

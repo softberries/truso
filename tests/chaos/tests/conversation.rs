@@ -6,9 +6,11 @@
 //! The first test drives the chaos node's `talker` agent (see
 //! `chaos_node.rs`), which compacts past 4 turns: every `Say` must get
 //! exactly one reply, and every compaction must send its delayed call once
-//! and write its view right after the summary's result. The nodes' logs
-//! must show that a kill hit a compaction in flight: a node that opened a
-//! partition found a summary call pending and sent it again. The next two show
+//! and write its view right after the summary's result. Each kill lands
+//! inside a compaction by construction: the test holds the nodes' summary
+//! calls (the chaos node's `TRUSO_SUMMARY_GATE`) and kills a node that sent
+//! one while they were held; the nodes' logs must then show at least one
+//! summary call per kill found pending and sent again. The next two show
 //! that the previous node fails closed on what this one writes: it exits on
 //! the first conversation record (kind 18) or on a snapshot of format 2,
 //! writes nothing and logs no turn, and this node then resumes. The last
@@ -220,6 +222,10 @@ const AGENTS: usize = 200;
 const KILLS: usize = 4;
 /// Kills happen within this share of the `Say`s sent.
 const KILL_SHARE: f64 = 0.9;
+/// Kill points are placed within this share of the `Say`s sent: lower
+/// than [`KILL_SHARE`], because a kill waits for a held summary call after
+/// its point ([`victim_in_compaction`]) while other `Say`s go on being sent.
+const KILL_POINT_SHARE: f64 = 0.8;
 
 /// Sends each talker of `agents` its [`SAYS`] `Say`s, each once the reply to
 /// its previous one is committed, until all are sent; counts them in
@@ -366,6 +372,59 @@ fn assert_compactions(agent: &str, records: &[Envelope]) -> (usize, usize) {
     (started.len(), versions.len())
 }
 
+/// While the summary gate is closed: waits until a node of `live` sends a
+/// summary call of agent type `name` and returns its index (a random one
+/// of those that did, if several did in the same look). That call is held
+/// until the gate opens, and its `CompactionStarted` was committed before
+/// it was sent, so killing that node now kills it inside a compaction.
+/// Only lines that start after the gate was closed count.
+///
+/// # Panics
+///
+/// If a node exits, or none sends a summary call within `T`.
+async fn victim_in_compaction(
+    cluster: &mut ProcessCluster,
+    live: &[(NodeHandle, String)],
+    name: &str,
+    rng: &mut Rng,
+    kill: usize,
+) -> usize {
+    let dir = cluster.log_dir().to_owned();
+    let path = |n: &NodeHandle| dir.join(format!("node-{}.log", n.id()));
+    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len() as usize);
+    let from: Vec<usize> = live.iter().map(|(n, _)| len(&path(n))).collect();
+    let deadline = Instant::now() + T;
+    loop {
+        let mut sending = Vec::new();
+        for (i, (node, _)) in live.iter().enumerate() {
+            if let Some(status) = cluster.exit_status(node) {
+                panic!("node {} exited ({status}) before kill {kill}", node.id());
+            }
+            let bytes = std::fs::read(path(node)).expect("read node log");
+            let new = String::from_utf8_lossy(&bytes[from[i].min(bytes.len())..]).into_owned();
+            // The first line may have started before the gate closed.
+            let lines = new.split_once('\n').map_or("", |(_, rest)| rest);
+            let sent_one = lines.lines().any(|l| {
+                l.contains(DISPATCHING)
+                    && l.contains("origin=Committed")
+                    && l.contains(&format!("model: \"{SUMMARY_MODEL}\""))
+                    && field(l, "agent_type") == Some(name)
+            });
+            if sent_one {
+                sending.push(i);
+            }
+        }
+        if !sending.is_empty() {
+            return sending[rng.range(0, sending.len() as u64) as usize];
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kill {kill}: no node sent a summary call within {T:?} of the gate closing"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn talkers_survive_kills_during_compaction() {
     let _one = ONE_AT_A_TIME.lock().await;
@@ -381,7 +440,7 @@ async fn talkers_survive_kills_during_compaction() {
     )
     .await;
     let talkers: Vec<String> = (0..agents).map(|a| format!("talker-{a}")).collect();
-    let slot = total as f64 * KILL_SHARE / kills as f64;
+    let slot = total as f64 * KILL_POINT_SHARE / kills as f64;
     let kill_points: Vec<usize> = (0..kills)
         .map(|i| ((i as f64 + rng.range(0, 1000) as f64 / 1000.0) * slot) as usize)
         .collect();
@@ -395,6 +454,8 @@ async fn talkers_survive_kills_during_compaction() {
     eprintln!("node logs in {}", cluster.log_dir().display());
     let partitions = KILL_PARTITIONS.to_string();
     let liveness = LIVENESS.as_millis().to_string();
+    let gate = cluster.log_dir().join("summary-gate");
+    let gate_env = gate.to_str().expect("UTF-8 log dir").to_owned();
     let spawn = |cluster: &mut ProcessCluster, label: &str| -> (NodeHandle, String) {
         let dir = cluster.state_dir(label);
         let dir = dir.to_str().expect("UTF-8 state dir").to_owned();
@@ -406,6 +467,7 @@ async fn talkers_survive_kills_during_compaction() {
             ("TRUSO_LIVENESS_TIMEOUT_MS", liveness.as_str()),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", dir.as_str()),
+            ("TRUSO_SUMMARY_GATE", gate_env.as_str()),
             // `dispatching effect` lines.
             ("RUST_LOG", "info,truso_runtime::runner=debug"),
         ]);
@@ -425,9 +487,12 @@ async fn talkers_survive_kills_during_compaction() {
         Arc::clone(&sent),
     ));
 
-    // Each kill: wait for its point, kill a random node and start its
-    // replacement, on the killed node's state directory after an odd
-    // numbered kill and on a fresh one after an even numbered kill.
+    // Each kill: wait for its point, then hold the summary calls and kill
+    // a node that sends one while they are held ([`victim_in_compaction`]),
+    // so that the kill lands inside a compaction; then let the summaries
+    // go and start the replacement, on the killed node's state directory
+    // after an odd numbered kill and on a fresh one after an even numbered
+    // kill.
     for (i, point) in kill_points.iter().enumerate() {
         let kill = i + 1;
         let deadline = Instant::now() + T;
@@ -450,9 +515,12 @@ async fn talkers_survive_kills_during_compaction() {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let (victim, label) = live.swap_remove(rng.range(0, live.len() as u64) as usize);
+        std::fs::write(&gate, b"").expect("close the summary gate");
+        let index = victim_in_compaction(&mut cluster, &live, &name, &mut rng, kill).await;
+        let (victim, label) = live.swap_remove(index);
         let node = victim.id();
         cluster.kill9(victim);
+        std::fs::remove_file(&gate).expect("open the summary gate");
         let at = sent.load(Ordering::Relaxed);
         assert!(
             (at as f64) < total as f64 * KILL_SHARE,
@@ -560,8 +628,9 @@ async fn talkers_survive_kills_during_compaction() {
          calls, {other} other conversation calls"
     );
     assert!(
-        summaries > 0,
-        "no node found a summary call pending: no kill hit a compaction in flight; seed {}",
+        summaries > 0 && summaries >= kills,
+        "{summaries} summary calls found pending after {kills} kills: a kill did not land \
+         inside a compaction; seed {}",
         rng.seed
     );
     for label in &labels {
