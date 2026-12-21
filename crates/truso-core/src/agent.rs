@@ -54,6 +54,12 @@ pub trait Agent: Send + Sync + 'static {
     /// before it is decoded. When versions were skipped, the hook chains the
     /// steps itself. Deterministic, no side effects; a panic is an upcast
     /// error. The default returns the event unchanged.
+    ///
+    /// Return a [`SchemaError`] rather than panicking. Never `unwrap`,
+    /// `expect` or panic with text derived from the value (for example
+    /// `serde_json::from_value::<Old>(event).unwrap()`, whose message quotes
+    /// field values): the panic is caught, but the process's panic hook
+    /// still prints its message, which is plaintext for an encrypted type.
     fn upcast_event(from: u32, event: serde_json::Value) -> Result<serde_json::Value, SchemaError> {
         let _ = from;
         Ok(event)
@@ -64,6 +70,12 @@ pub trait Agent: Send + Sync + 'static {
     /// default, means no migration: the state is discarded and rebuilt from
     /// the journal. Deterministic, no side effects; a panic counts as not
     /// migrated.
+    ///
+    /// Return a [`SchemaError`] rather than panicking. Never `unwrap`,
+    /// `expect` or panic with text derived from the value (for example
+    /// `serde_json::from_value::<Old>(state).unwrap()`, whose message quotes
+    /// field values): the panic is caught, but the process's panic hook
+    /// still prints its message, which is plaintext for an encrypted type.
     fn migrate_state(
         from: u32,
         state: serde_json::Value,

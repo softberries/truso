@@ -964,9 +964,9 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 /// any other known kind only advances `next_seq`. For records whose payload
 /// cannot be read.
 ///
-/// Fails as [`apply_journal`] on a newer schema version, a seq gap, on a cell already erased and on
-/// an unknown or unspecified kind (the kind is not encrypted). On error the
-/// cell is left unchanged.
+/// Fails as [`apply_journal`] does on a record of a newer schema version, a
+/// seq gap, a cell already erased, and an unknown or unspecified kind (the
+/// kind is not encrypted). On error the cell is left unchanged.
 pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     check_next::<A>(cell, env)?;
     match Kind::try_from(env.kind) {
@@ -1043,8 +1043,11 @@ fn decode_upcast<A: Agent>(env: &Envelope) -> Result<A::Event, ReplayError> {
             from,
             reason: e.reason(),
         })?;
-    // The upcast value is not a slice: its length is not reported.
-    serde_json::from_value(upcast).map_err(|e| CodecError::Decode(json_decode_fault(&e, 0)).into())
+    // The upcast value is not a slice: its length is not reported. The text
+    // says the decode failed after the upcast, not on the stored payload.
+    serde_json::from_value(upcast).map_err(|e| {
+        CodecError::Decode(format!("after the upcast: {}", json_decode_fault(&e, 0))).into()
+    })
 }
 
 /// The call id of a record of an LLM or tool call.
@@ -2882,6 +2885,7 @@ mod schema_tests {
         let mut cell = AgentCell::<V2WrongShape>::default();
         let err = apply_journal(&mut cell, &record_v(1, 1, Kind::Event, V1_EVENT)).unwrap_err();
         assert!(matches!(err, ReplayError::Decode(_)), "{err:?}");
+        assert!(err.to_string().contains("after the upcast"), "{err}");
         assert!(!err.to_string().contains("SECRET-MARKER"), "{err}");
         assert!(!format!("{err:?}").contains("SECRET-MARKER"), "{err:?}");
     }
@@ -2941,20 +2945,25 @@ mod schema_tests {
         n: u128,
     }
 
+    /// The state of [`BigAgent`]: the last `n` folded, whole.
+    #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+    struct BigState {
+        n: u128,
+    }
+
     struct BigAgent<const VERSION: u32>;
 
     impl<const VERSION: u32> Agent for BigAgent<VERSION> {
         const TYPE: &'static str = "big";
         const SCHEMA_VERSION: u32 = VERSION;
-        type State = Total;
+        type State = BigState;
         type Command = ();
         type Event = Big;
-        fn handle(_: &Total, _: Input<()>, _: &mut Ctx) -> Decision<Big> {
+        fn handle(_: &BigState, _: Input<()>, _: &mut Ctx) -> Decision<Big> {
             Decision::Accept(vec![])
         }
-        fn apply(state: &mut Total, event: &Big) {
-            // Keeps the low bits: u128::MAX folds to -1 and any other value differs.
-            state.total = event.n as i64;
+        fn apply(state: &mut BigState, event: &Big) {
+            state.n = event.n;
         }
     }
 
@@ -2973,7 +2982,7 @@ mod schema_tests {
             &record_v(2, 1, Kind::Event, payload.as_bytes()),
         )
         .unwrap();
-        assert_eq!(current.state.total, u128::MAX as i64);
+        assert_eq!(current.state.n, u128::MAX);
 
         let mut old = AgentCell::<BigAgent<2>>::default();
         let result = apply_journal(&mut old, &record_v(1, 1, Kind::Event, payload.as_bytes()));

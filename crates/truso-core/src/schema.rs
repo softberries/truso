@@ -9,6 +9,10 @@ use std::panic::{self, AssertUnwindSafe};
 /// Built only from a `&'static str`: the hooks see plaintext, and an owned
 /// message could carry payload content into logs. Its `Debug` and `Display`
 /// output is the reason alone.
+///
+/// A hook returns this rather than panicking: a caught panic still has its
+/// message printed by the process's panic hook, so a hook must never
+/// `unwrap`, `expect` or panic with text derived from the value it was given.
 #[derive(Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct SchemaError(&'static str);
