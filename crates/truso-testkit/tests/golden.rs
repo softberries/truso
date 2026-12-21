@@ -3,10 +3,10 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
 use truso_core::{
     Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Kind, LlmOutput, LlmRequest,
     Message, NotMigrated, ReplayError, SchemaError, Summariser,
@@ -648,6 +648,7 @@ fn fixture_with_a_conversation_round_trips() {
         .unwrap();
     h.resolve_llm(&summary.0, "S");
     assert!(h.view().is_some(), "the fixture holds a compaction");
+    assert!(!h.conversation().is_empty(), "the snapshot holds turns");
 
     let dir = tempfile::tempdir().unwrap();
     h.save_fixture(dir.path()).unwrap();

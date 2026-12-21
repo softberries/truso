@@ -460,7 +460,10 @@ mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use truso_core::{Agent, Ctx, Decision, Input, Kind, ToolRequest};
+    use truso_core::{
+        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Kind, Summariser,
+        ToolRequest,
+    };
 
     struct Clocky;
 
@@ -654,8 +657,6 @@ mod tests {
 
     // ---- Conversation ----------------------------------------------------
 
-    use truso_core::{ConversationPolicy, ConverseRequest, Summariser};
-
     /// Talks through the runtime-kept conversation: `Say` appends a user
     /// turn and asks the model, a result is appended as a turn.
     struct Talker;
@@ -791,5 +792,28 @@ mod tests {
     #[should_panic(expected = "keep_recent")]
     fn with_conversation_refuses_keep_recent_0() {
         let _ = AgentHarness::<Talker>::new("t").with_conversation(policy(4, 0));
+    }
+
+    #[test]
+    fn check_catches_a_snapshot_with_another_conversation() {
+        let mut h = AgentHarness::<Talker>::new("t").with_conversation(policy(6, 2));
+        for n in 0..3 {
+            round(&mut h, n);
+        }
+        h.send("q3".into());
+        let (summary, _) = h.pending_llm().remove(0);
+        h.resolve_llm(&summary, "S");
+        assert!(h.view().is_some() && !h.conversation().is_empty());
+
+        // The snapshot is written from the cell, the expected state from
+        // the cell's state: only the conversation differs from the replay.
+        h.cell.conversation.turns.pop();
+        let dir = tempfile::tempdir().unwrap();
+        h.save_fixture(dir.path()).unwrap();
+        let result = GoldenFixture::load(dir.path()).unwrap().check::<Talker>();
+        assert!(
+            matches!(result, Err(GoldenError::StateDiffers { which: "snapshot" })),
+            "{result:?}"
+        );
     }
 }
