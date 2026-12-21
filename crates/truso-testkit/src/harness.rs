@@ -4,9 +4,9 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 use truso_core::{
-    Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, Envelope, Incoming, IncomingKind,
-    JsonCodec, LlmOutput, LlmRequest, Message, PendingCall, Role, StepOutput, StopReason,
-    TEXT_CODEC, Timestamp, ToolRequest, Usage, apply_journal, step,
+    Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, ContextView, ConversationPolicy,
+    Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest, Message, PendingCall, Role,
+    StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage, apply_journal, step_with,
 };
 
 use crate::golden::{self, GoldenError, GoldenFixture, JOURNAL};
@@ -34,6 +34,7 @@ pub struct AgentHarness<A: Agent> {
     outputs: Vec<Vec<u8>>,
     now: Timestamp,
     next_offset: i64,
+    policy: Option<ConversationPolicy>,
 }
 
 impl<A: Agent> AgentHarness<A> {
@@ -46,7 +47,41 @@ impl<A: Agent> AgentHarness<A> {
             outputs: Vec::new(),
             now: Timestamp::from_millis(START_MS),
             next_offset: 0,
+            policy: None,
         }
+    }
+
+    /// The harness with `policy` as the agent type's conversation policy,
+    /// so the conversation is compacted as the runtime would. The summary
+    /// call shows in [`AgentHarness::pending_llm`]; answer it with
+    /// [`AgentHarness::resolve_llm`] or [`AgentHarness::fail_llm`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `policy.keep_recent` is 0, as `NodeBuilder::build` refuses it.
+    pub fn with_conversation(mut self, policy: ConversationPolicy) -> Self {
+        assert!(
+            policy.keep_recent >= 1,
+            "a conversation policy's keep_recent must be at least 1"
+        );
+        self.policy = Some(policy);
+        self
+    }
+
+    /// The turns kept verbatim, oldest first: those the current view does
+    /// not cover.
+    pub fn conversation(&self) -> Vec<Message> {
+        self.cell
+            .conversation
+            .turns
+            .iter()
+            .map(|turn| turn.message.clone())
+            .collect()
+    }
+
+    /// The current context view, if a compaction has produced one.
+    pub fn view(&self) -> Option<ContextView> {
+        self.cell.conversation.view.clone()
     }
 
     /// Encodes `cmd` as JSON, runs it through the agent and applies the result.
@@ -295,6 +330,11 @@ impl<A: Agent> AgentHarness<A> {
             replayed.unknown_calls, self.cell.unknown_calls,
             "replayed unknown calls differ"
         );
+        // Compared with `==` so a failure does not print the turns.
+        assert!(
+            replayed.conversation == self.cell.conversation,
+            "replayed conversation differs"
+        );
     }
 
     /// Saves the journal and the cell as a golden fixture in `dir`, created
@@ -347,6 +387,7 @@ impl<A: Agent> AgentHarness<A> {
             outputs: Vec::new(),
             now,
             next_offset,
+            policy: None,
         })
     }
 
@@ -389,8 +430,13 @@ impl<A: Agent> AgentHarness<A> {
             timestamp: self.now,
         };
         self.next_offset += 1;
-        let out = step::<A>(&self.agent_id, &self.cell, incoming.clone());
-        let again = step::<A>(&self.agent_id, &self.cell, incoming);
+        let out = step_with::<A>(
+            &self.agent_id,
+            &self.cell,
+            incoming.clone(),
+            self.policy.as_ref(),
+        );
+        let again = step_with::<A>(&self.agent_id, &self.cell, incoming, self.policy.as_ref());
         assert!(
             out == again,
             "handle is not deterministic: two runs on the same input differ\nfirst:  {out:?}\nsecond: {again:?}"
@@ -604,5 +650,146 @@ mod tests {
         assert_eq!(kinds.last(), Some(&Kind::DuplicateResultIgnored));
         assert!(kinds.contains(&Kind::ToolRetry) && kinds.contains(&Kind::LateResult));
         h.assert_replay_matches();
+    }
+
+    // ---- Conversation ----------------------------------------------------
+
+    use truso_core::{ConversationPolicy, ConverseRequest, Summariser};
+
+    /// Talks through the runtime-kept conversation: `Say` appends a user
+    /// turn and asks the model, a result is appended as a turn.
+    struct Talker;
+
+    impl Agent for Talker {
+        const TYPE: &'static str = "talker";
+        type State = u32;
+        type Command = String;
+        type Event = ();
+
+        fn handle(_: &u32, input: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+            match input {
+                Input::Command(text) => {
+                    ctx.append(Message::user(text));
+                    ctx.converse(ConverseRequest {
+                        model: "m".into(),
+                        system: None,
+                        tools: vec![],
+                        max_tokens: 64,
+                        params: serde_json::Map::new(),
+                    });
+                    Decision::Accept(vec![])
+                }
+                Input::LlmResult(result) => {
+                    ctx.append(result.output.message);
+                    Decision::Accept(vec![()])
+                }
+                _ => Decision::Reject("unexpected input".into()),
+            }
+        }
+
+        fn apply(state: &mut u32, _: &()) {
+            *state += 1;
+        }
+    }
+
+    /// Summariser that asks model `sum` and renders `[S] {summary}`.
+    struct Sum;
+
+    impl Summariser for Sum {
+        fn name(&self) -> &str {
+            "sum"
+        }
+
+        fn request(&self, previous: Option<&str>, turns: &[Message]) -> LlmRequest {
+            let texts: Vec<String> = turns.iter().map(Message::text).collect();
+            LlmRequest::prompt("sum", format!("{previous:?}|{}", texts.join("|")), 32)
+        }
+
+        fn summary(&self, output: &LlmOutput) -> Option<String> {
+            Some(output.message.text()).filter(|text| !text.is_empty())
+        }
+
+        fn render(&self, summary: &str) -> String {
+            format!("[S] {summary}")
+        }
+    }
+
+    fn policy(turns: usize, keep: usize) -> ConversationPolicy {
+        ConversationPolicy {
+            max_input_tokens: None,
+            max_turns: Some(turns),
+            keep_recent: keep,
+            summariser: std::sync::Arc::new(Sum),
+        }
+    }
+
+    /// One `Say` and the model's reply `r{n}`.
+    fn round(h: &mut AgentHarness<Talker>, n: usize) {
+        h.send(format!("q{n}"));
+        let (call, _) = h.pending_llm().remove(0);
+        h.resolve_llm(&call, &format!("r{n}"));
+    }
+
+    #[test]
+    fn conversation_and_view_follow_a_compaction() {
+        let mut h = AgentHarness::<Talker>::new("t").with_conversation(policy(6, 2));
+        assert_eq!(h.view(), None);
+        for n in 0..3 {
+            round(&mut h, n);
+        }
+        assert_eq!(h.conversation().len(), 6);
+        h.send("q3".into());
+        // The conversation call waits behind the summary call.
+        let pending = h.pending_llm();
+        assert_eq!(pending.len(), 1, "only the summary call is out");
+        assert_eq!(pending[0].1.model, "sum");
+        h.resolve_llm(&pending[0].0, "S");
+        let after = h.pending_llm();
+        assert_eq!(after.len(), 1, "the delayed call is sent");
+        assert_eq!(after[0].1.model, "m");
+        assert!(
+            after[0]
+                .1
+                .system
+                .as_deref()
+                .is_some_and(|s| s.contains("[S] S")),
+            "the delayed call reads the rendered summary"
+        );
+        let view = h.view().unwrap();
+        assert_eq!((view.version, view.summary.as_str()), (1, "S"));
+        let kept = h
+            .cell
+            .conversation
+            .turns
+            .iter()
+            .filter(|turn| turn.seq > view.covers_up_to)
+            .count();
+        assert_eq!(h.conversation().len(), kept);
+        assert!(h.conversation().len() < 7, "the conversation was cut");
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn assert_replay_matches_catches_a_conversation_difference() {
+        let mut h = AgentHarness::<Talker>::new("t");
+        h.send("SECRET-MARKER".into());
+        h.cell.conversation.turns.pop();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.assert_replay_matches();
+        }));
+        let payload = caught.expect_err("a difference is caught");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("a text panic");
+        assert!(message.contains("conversation"), "{message}");
+        assert!(!message.contains("SECRET-MARKER"), "{message}");
+    }
+
+    #[test]
+    #[should_panic(expected = "keep_recent")]
+    fn with_conversation_refuses_keep_recent_0() {
+        let _ = AgentHarness::<Talker>::new("t").with_conversation(policy(4, 0));
     }
 }
