@@ -40,9 +40,15 @@ pub struct ConversationPolicy {
     /// input tokens.
     pub max_input_tokens: Option<u64>,
     /// Compact when a conversation call would send more than this many
-    /// turns.
+    /// turns. Must be above `keep_recent`: a compaction leaves about
+    /// `keep_recent` turns, so the distance between the two is how many
+    /// turns pass between compactions (a round of a plain chat adds two,
+    /// the user's turn and the reply). At or below `keep_recent` every
+    /// conversation call would compact again.
     pub max_turns: Option<usize>,
-    /// How many of the latest turns a compaction keeps verbatim.
+    /// How many of the latest turns a compaction keeps verbatim; at least
+    /// 1, and below `max_turns` if that is set (see there: the distance
+    /// between them is how many turns pass between compactions).
     pub keep_recent: usize,
     /// Writes and renders the summary.
     pub summariser: Arc<dyn Summariser>,

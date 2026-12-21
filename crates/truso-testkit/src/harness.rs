@@ -58,12 +58,21 @@ impl<A: Agent> AgentHarness<A> {
     ///
     /// # Panics
     ///
-    /// Panics if `policy.keep_recent` is 0, as `NodeBuilder::build` refuses it.
+    /// Panics if `policy.keep_recent` is 0, or `policy.max_turns` is set
+    /// and not above `keep_recent`, as `NodeBuilder::build` refuses them.
     pub fn with_conversation(mut self, policy: ConversationPolicy) -> Self {
         assert!(
             policy.keep_recent >= 1,
             "a conversation policy's keep_recent must be at least 1"
         );
+        if let Some(max_turns) = policy.max_turns {
+            assert!(
+                max_turns > policy.keep_recent,
+                "a conversation policy with max_turns = {max_turns} and keep_recent = {}: \
+                 max_turns must be above keep_recent",
+                policy.keep_recent
+            );
+        }
         self.policy = Some(policy);
         self
     }
@@ -792,6 +801,18 @@ mod tests {
     #[should_panic(expected = "keep_recent")]
     fn with_conversation_refuses_keep_recent_0() {
         let _ = AgentHarness::<Talker>::new("t").with_conversation(policy(4, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "max_turns = 2 and keep_recent = 2")]
+    fn with_conversation_refuses_max_turns_at_keep_recent() {
+        let _ = AgentHarness::<Talker>::new("t").with_conversation(policy(2, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "max_turns = 1 and keep_recent = 2")]
+    fn with_conversation_refuses_max_turns_below_keep_recent() {
+        let _ = AgentHarness::<Talker>::new("t").with_conversation(policy(1, 2));
     }
 
     #[test]

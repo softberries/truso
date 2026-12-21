@@ -89,7 +89,8 @@ struct Args {
     /// turns.
     #[arg(long, env = "TRUSO_MAX_TURNS", default_value_t = 200)]
     max_turns: usize,
-    /// How many of the latest turns a compaction keeps verbatim; at least 1.
+    /// How many of the latest turns a compaction keeps verbatim; at least 1
+    /// and below `--max-turns`.
     #[arg(long, env = "TRUSO_KEEP_RECENT", default_value_t = DEFAULT_KEEP_RECENT)]
     keep_recent: usize,
 }
