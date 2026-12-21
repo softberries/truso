@@ -390,6 +390,101 @@ fn save_fixture_does_not_overwrite_a_journal() {
 }
 
 #[test]
+fn save_fixture_refuses_a_stray_state_file_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("state.json"), "{}\n").unwrap();
+    let mut h = AgentHarness::<V1>::new("acct-1");
+    h.send(Cmd::Add { amount: 2 });
+    assert!(matches!(
+        h.save_fixture(dir.path()),
+        Err(GoldenError::Exists { file: "state.json" })
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("state.json")).unwrap(),
+        "{}\n"
+    );
+    assert!(!dir.path().join("journal.b64").exists());
+    assert!(!dir.path().join("snapshots.b64").exists());
+
+    // A stray snapshots file, likewise.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("snapshots.b64"), "").unwrap();
+    assert!(matches!(
+        h.save_fixture(dir.path()),
+        Err(GoldenError::Exists {
+            file: "snapshots.b64"
+        })
+    ));
+    assert!(!dir.path().join("journal.b64").exists());
+    assert!(!dir.path().join("state.json").exists());
+}
+
+#[test]
+fn fixture_with_crlf_line_endings_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    save_v1(dir.path());
+    for file in ["journal.b64", "snapshots.b64"] {
+        let path = dir.path().join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\r'));
+        fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+    }
+    load(dir.path()).check::<V1>().unwrap();
+}
+
+#[test]
+fn fixture_without_a_snapshots_file_checks_the_replay_only() {
+    let dir = tempfile::tempdir().unwrap();
+    save_v1(dir.path());
+    fs::remove_file(dir.path().join("snapshots.b64")).unwrap();
+    load(dir.path()).check::<V1>().unwrap();
+    // Only the replay is compared: a migration off by one goes unseen.
+    load(dir.path())
+        .write_expected_state::<V2OffByOne>()
+        .unwrap();
+    load(dir.path()).check::<V2OffByOne>().unwrap();
+    // And the replay still is.
+    fs::write(dir.path().join("state.json"), "{\"total\": 6}\n").unwrap();
+    assert!(matches!(
+        load(dir.path()).check::<V2>(),
+        Err(GoldenError::StateDiffers { which: "replay" })
+    ));
+}
+
+#[test]
+fn snapshot_in_the_middle_of_the_journal_is_checked_with_its_tail() {
+    // The snapshot after 2 adds; the journal and state after 4.
+    let (early, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut h = AgentHarness::<V1>::new("acct-1");
+    h.send(Cmd::Add { amount: 2 }).send(Cmd::Add { amount: 3 });
+    h.save_fixture(early.path()).unwrap();
+    h.send(Cmd::Add { amount: 4 }).send(Cmd::Add { amount: 5 });
+    h.save_fixture(dir.path()).unwrap();
+    let snapshot = fs::read(early.path().join("snapshots.b64")).unwrap();
+    assert_ne!(
+        fs::read(dir.path().join("snapshots.b64")).unwrap(),
+        snapshot,
+        "the snapshots differ"
+    );
+    fs::write(dir.path().join("snapshots.b64"), &snapshot).unwrap();
+
+    load(dir.path()).check::<V1>().unwrap();
+    load(dir.path()).write_expected_state::<V2>().unwrap();
+    load(dir.path()).check::<V2>().unwrap();
+    let state: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state, json!({"total": 14}));
+
+    load(dir.path())
+        .write_expected_state::<V2OffByOne>()
+        .unwrap();
+    assert!(matches!(
+        load(dir.path()).check::<V2OffByOne>(),
+        Err(GoldenError::StateDiffers { which: "snapshot" })
+    ));
+}
+
+#[test]
 fn harness_continues_from_a_v1_fixture_with_a_pending_call() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = AgentHarness::<V1>::new("acct-1");

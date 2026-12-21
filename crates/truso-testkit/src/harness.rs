@@ -303,8 +303,11 @@ impl<A: Agent> AgentHarness<A> {
     /// `state.json` (see [`GoldenFixture`]). Run it once with the version
     /// to keep, then check the files in.
     ///
-    /// Refuses with [`GoldenError::Exists`], writing nothing, if `dir`
-    /// holds a `journal.b64`: a fixture is never overwritten.
+    /// Refuses with [`GoldenError::Exists`] naming the file, writing
+    /// nothing, if `dir` holds any of `journal.b64`, `snapshots.b64` and
+    /// `state.json`: a fixture is never overwritten. If a write fails after
+    /// that, the files this call created are removed (best effort), so a
+    /// retry is possible.
     pub fn save_fixture(&self, dir: impl AsRef<Path>) -> Result<(), GoldenError> {
         let files = golden::render(&self.agent_id, &self.journal, &self.cell)?;
         golden::save(dir.as_ref(), files)

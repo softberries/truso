@@ -2,15 +2,15 @@
 //! version of the agent wrote them, kept in a directory so that the current
 //! version's tests can check it still reads them.
 //!
-//! A fixture directory holds three files, each ending with a newline:
+//! A fixture directory holds up to three files, each ending with a newline:
 //!
 //! - `journal.b64`: one line per journal record, in journal order, the
 //!   standard base64 of its Protobuf bytes.
-//! - `snapshots.b64`: one line per snapshot, six tab-separated fields: the
-//!   base64 of the agent id, the schema version, the snapshot format,
-//!   `next_seq`, the base64 of the payload (empty for an erased marker) and
-//!   whether it is an erased marker (`0` or `1`). Snapshots are plain:
-//!   unsealed and inline.
+//! - `snapshots.b64`, if snapshots exist (a missing file means none): one
+//!   line per snapshot, six tab-separated fields: the base64 of the agent
+//!   id, the schema version, the snapshot format, `next_seq`, the base64 of
+//!   the payload (empty for an erased marker) and whether it is an erased
+//!   marker (`0` or `1`). Snapshots are plain: unsealed and inline.
 //! - `state.json`: the agent's state, as pretty JSON, after the journal.
 
 use std::fs;
@@ -122,20 +122,26 @@ pub struct GoldenFixture {
 }
 
 impl GoldenFixture {
-    /// Loads the fixture in `dir`. `journal.b64` and `snapshots.b64` must
-    /// exist; `state.json` may be missing ([`GoldenFixture::check`] then
-    /// fails, [`GoldenFixture::write_expected_state`] writes it). A file
-    /// that cannot be read is [`GoldenError::Io`]; a line not in the
+    /// Loads the fixture in `dir`. `journal.b64` must exist; a missing
+    /// `snapshots.b64` means no snapshots ([`GoldenFixture::check`] then
+    /// checks the replay only); `state.json` may be missing
+    /// ([`GoldenFixture::check`] then fails,
+    /// [`GoldenFixture::write_expected_state`] writes it). A file that
+    /// cannot be read (for `snapshots.b64` and `state.json`, for a reason
+    /// other than not existing) is [`GoldenError::Io`]; a line not in the
     /// format, or a `state.json` that is not JSON, is
-    /// [`GoldenError::Malformed`]. Only a trailing empty line is ignored.
+    /// [`GoldenError::Malformed`]. Only a trailing empty line is ignored;
+    /// lines may end with `\r\n`.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, GoldenError> {
         let dir = dir.as_ref().to_path_buf();
-        let journal = lines(&dir, JOURNAL)?
+        let journal = lines(&dir, JOURNAL, false)?
+            .unwrap_or_default()
             .into_iter()
             .enumerate()
             .map(|(i, line)| journal_record(line).map_err(|what| malformed(JOURNAL, i + 1, what)))
             .collect::<Result<_, _>>()?;
-        let snapshots = lines(&dir, SNAPSHOTS)?
+        let snapshots = lines(&dir, SNAPSHOTS, true)?
+            .unwrap_or_default()
             .into_iter()
             .enumerate()
             .map(|(i, line)| snapshot(line).map_err(|what| malformed(SNAPSHOTS, i + 1, what)))
@@ -174,7 +180,9 @@ impl GoldenFixture {
     /// not migrated, [`GoldenError::NotMigrated`]; a snapshot that does not
     /// open, [`GoldenError::Malformed`]; no `state.json`,
     /// [`GoldenError::MissingExpectedState`]; a difference,
-    /// [`GoldenError::StateDiffers`].
+    /// [`GoldenError::StateDiffers`]. A state `serde_json::Value` cannot
+    /// hold (an integer beyond `u64` and `i64`, such as a large `u128`) is
+    /// [`GoldenError::Encode`].
     pub fn check<A: Agent>(&self) -> Result<(), GoldenError> {
         let replayed = self.replay::<A>()?;
         let expected = self
@@ -293,37 +301,76 @@ pub(crate) fn render<A: Agent>(
 }
 
 /// Writes the fixture files `files`, as [`render`] gives them, to `dir`,
-/// which is created if needed. Refuses with [`GoldenError::Exists`],
-/// writing nothing, if `journal.b64` exists.
+/// which is created if needed. Refuses with [`GoldenError::Exists`] naming
+/// the file, writing nothing, if any of `journal.b64`, `snapshots.b64` and
+/// `state.json` exists. If a write fails after that, the files this call
+/// created are removed (best effort), so that a retry is possible.
 pub(crate) fn save(dir: &Path, files: [String; 3]) -> Result<(), GoldenError> {
-    let io = |file| move |source| GoldenError::Io { file, source };
-    fs::create_dir_all(dir).map_err(io("."))?;
-    let [journal, snapshots, state] = files;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join(JOURNAL))
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => GoldenError::Exists { file: JOURNAL },
-            _ => GoldenError::Io {
-                file: JOURNAL,
-                source: e,
-            },
-        })?;
-    file.write_all(journal.as_bytes()).map_err(io(JOURNAL))?;
-    fs::write(dir.join(SNAPSHOTS), snapshots).map_err(io(SNAPSHOTS))?;
-    fs::write(dir.join(STATE), state).map_err(io(STATE))
+    fs::create_dir_all(dir).map_err(|source| GoldenError::Io { file: ".", source })?;
+    let names = [JOURNAL, SNAPSHOTS, STATE];
+    for file in names {
+        match fs::symlink_metadata(dir.join(file)) {
+            Ok(_) => return Err(GoldenError::Exists { file }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(GoldenError::Io { file, source }),
+        }
+    }
+    let mut created: Vec<&'static str> = Vec::new();
+    for (file, text) in names.into_iter().zip(files) {
+        if let Err(e) = write_new(dir, file, &text, &mut created) {
+            for file in created {
+                let _ = fs::remove_file(dir.join(file));
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
-/// The lines of `file` in `dir`, a trailing empty line dropped.
-fn lines(dir: &Path, file: &'static str) -> Result<Vec<String>, GoldenError> {
-    let bytes = fs::read(dir.join(file)).map_err(|source| GoldenError::Io { file, source })?;
+/// Creates `file` in `dir`, failing if it exists, and writes `text` to it;
+/// adds `file` to `created` once it is created.
+fn write_new(
+    dir: &Path,
+    file: &'static str,
+    text: &str,
+    created: &mut Vec<&'static str>,
+) -> Result<(), GoldenError> {
+    let mut handle = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(file))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => GoldenError::Exists { file },
+            _ => GoldenError::Io { file, source: e },
+        })?;
+    created.push(file);
+    handle
+        .write_all(text.as_bytes())
+        .map_err(|source| GoldenError::Io { file, source })
+}
+
+/// The lines of `file` in `dir`, a trailing empty line dropped and one
+/// trailing `\r` stripped from each line (a checkout with CRLF line
+/// endings). `None` if `optional` and the file does not exist.
+fn lines(
+    dir: &Path,
+    file: &'static str,
+    optional: bool,
+) -> Result<Option<Vec<String>>, GoldenError> {
+    let bytes = match fs::read(dir.join(file)) {
+        Ok(bytes) => bytes,
+        Err(e) if optional && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(GoldenError::Io { file, source }),
+    };
     let text = String::from_utf8(bytes).map_err(|_| malformed(file, 0, "not UTF-8"))?;
-    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect();
     if lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
-    Ok(lines)
+    Ok(Some(lines))
 }
 
 /// The journal record on a line of `journal.b64`.
