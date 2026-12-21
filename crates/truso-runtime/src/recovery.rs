@@ -507,9 +507,9 @@ fn check_versions<A: Agent>(
         .find(|(_, record)| record.format < OLDEST_SNAPSHOT_FORMAT)
         .map(|(agent, record)| {
             format!(
-                "snapshot of agent {agent} has schema version {} and format {}, older than \
-                 this node's schema version {node_schema} and format {node_format}",
-                record.schema_version, record.format
+                "snapshot of agent {agent} has format {}, older than format \
+                 {OLDEST_SNAPSHOT_FORMAT}, the oldest this node reads",
+                record.format
             )
         }))
 }
@@ -2525,7 +2525,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(rec.ignored.is_some());
+        assert_eq!(
+            rec.ignored.as_deref(),
+            Some(
+                "snapshot of agent a has format 0, older than format 1, the oldest this node reads"
+            )
+        );
     }
 
     #[tokio::test]
