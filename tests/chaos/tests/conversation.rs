@@ -16,7 +16,8 @@
 //! and write at most one view, and another node must run again a
 //! regeneration the killed node held. The next two show
 //! that the previous node fails closed on what this one writes: it exits on
-//! the first conversation record (kind 18) or on a snapshot of format 2,
+//! the first conversation record (kind 18) or on a snapshot of this node's
+//! format ([`SNAPSHOT_FORMAT`]),
 //! writes nothing and logs no turn, and this node then resumes. The last
 //! shows the upgrade path: this node opens the previous node's format 1
 //! snapshots instead of replaying the whole journal.
@@ -45,7 +46,7 @@ use tokio::task::JoinSet;
 use truso_core::{
     Agent, AgentCell, Compaction, Ctx, Decision, Envelope, Input, Kind, ViewUpdate, apply_journal,
 };
-use truso_storage::{PartitionSnapshots, Storage, partition_for};
+use truso_storage::{PartitionSnapshots, SNAPSHOT_FORMAT, Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
@@ -1487,21 +1488,26 @@ async fn previous_node_refuses_conversation_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn previous_node_refuses_format_2_snapshots() {
+async fn previous_node_refuses_current_format_snapshots() {
     let _one = ONE_AT_A_TIME.lock().await;
-    // A snapshot of every talker, all of format 2, and a watermark: the
-    // previous node checks the snapshots' versions before it reads the
-    // journal.
+    // A snapshot of every talker, all of this node's format, and a
+    // watermark: the previous node checks the snapshots' versions before it
+    // reads the journal.
     previous_node_refuses(
         "conv-prev-format",
         "1:10",
         |snaps| {
             snaps.snapshots.len() == REFUSAL_AGENTS
-                && snaps.snapshots.iter().all(|(_, r)| r.format == 2)
+                && snaps
+                    .snapshots
+                    .iter()
+                    .all(|(_, r)| r.format == SNAPSHOT_FORMAT)
                 && snaps.watermark.is_some()
         },
-        "has schema version 1 and format 2, newer than this node's schema version 1 and \
-         format 1",
+        &format!(
+            "has schema version 1 and format {SNAPSHOT_FORMAT}, newer than this node's schema \
+             version 1 and format 1"
+        ),
     )
     .await;
 }
