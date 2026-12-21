@@ -49,6 +49,7 @@ pub mod golden;
 mod node;
 mod partition;
 mod recovery;
+mod regenerate;
 mod runner;
 mod signal;
 mod snapshots;

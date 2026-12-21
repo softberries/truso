@@ -217,7 +217,7 @@ fn limits() -> ChunkLimits {
 ///    else one of a format older than any the node reads (below
 ///    [`OLDEST_SNAPSHOT_FORMAT`]) makes recovery ignore every snapshot and
 ///    replay the whole journal ([`Recovered::ignored`]), the watermark
-///    still reported. Formats 1 and 2 are both used: a format 1 payload
+///    still reported. Formats 1 to 3 are all used: a format 1 payload
 ///    opens with an empty conversation.
 /// 3. Unless they are ignored, opens those of the checked snapshots that
 ///    are of an older schema version than the node's, in agent id order,
@@ -2357,8 +2357,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn format_3_snapshot_is_refused() {
-        let w = versioned("b", Counter::SCHEMA_VERSION, 3);
+    async fn format_4_snapshot_is_refused() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 4);
         let err = recover_from::<Counter>(
             &w.reader(),
             &w.snapshot_read(),
@@ -2369,10 +2369,92 @@ mod tests {
         .err()
         .expect("refused");
         assert!(
-            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 3, node_format: 2, .. }
+            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 4, node_format: 3, .. }
                 if agent == "b"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn format_2_snapshot_is_read() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 2);
+        let journal = w.reader();
+        let rec = recover_from::<Counter>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 2);
+        assert_eq!(journal.asked(), [w.watermark.unwrap()]);
+        assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn pending_regeneration_is_redispatched_after_recovery() {
+        use crate::test_support::{Talk, policy};
+        let say = |text: &str| {
+            let payload = format!(r#"{{"Say":"{text}"}}"#);
+            incoming(IncomingKind::Command, payload.as_bytes(), None)
+        };
+        let reply = |call: &CallId, text: &str| {
+            incoming(IncomingKind::LlmResult, &answer(text), Some(call))
+        };
+        let mut w = Written::<Talk>::new(AgentKeys::new(), None);
+        w.conversation = Some(policy(2, 1));
+        let cell = |w: &Written<Talk>| w.cells[&AgentId::from("a")].clone();
+        let outstanding = |w: &Written<Talk>| {
+            cell(w)
+                .conversation
+                .call
+                .expect("a conversation call")
+                .call_id
+        };
+        // Talk until a compaction writes a view.
+        w.step("a", say("one"));
+        let call = outstanding(&w);
+        w.step("a", reply(&call, "first reply"));
+        w.step("a", say("two"));
+        let compaction = cell(&w).conversation.compacting.expect("a compaction");
+        w.step("a", reply(&compaction.summary_call, "the summary"));
+        let call = outstanding(&w);
+        w.step("a", reply(&call, "second reply"));
+        assert!(cell(&w).conversation.view.is_some());
+        // The regeneration starts; its cell is snapshotted while it runs.
+        let regenerate = IncomingKind::Regenerate { generator: None };
+        w.step("a", incoming(regenerate, b"", None));
+        let (call_id, regeneration) = {
+            let cell = cell(&w);
+            let (call_id, regeneration) = cell.regenerating().expect("a regeneration");
+            (call_id.clone(), regeneration.clone())
+        };
+        w.snapshot("a");
+        assert_eq!(w.snapshots["a"].format, SNAPSHOT_FORMAT);
+        w.watermark = Some(w.next_offset);
+        let expected = vec![(
+            AgentId::from("a"),
+            EffectRequest::Regenerate {
+                call_id,
+                regeneration,
+            },
+        )];
+
+        // From the snapshot, and from the whole journal.
+        let rec = recover_from::<Talk>(
+            &w.reader(),
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Talk>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.from_snapshots, 1);
+        assert_eq!(rec.cells, w.cells);
+        assert_eq!(rec.pending, expected);
+        assert_eq!(fold::<Talk>(w.plain.clone()).unwrap().pending, expected);
     }
 
     #[tokio::test]

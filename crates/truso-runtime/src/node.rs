@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use truso_blob::BlobStore;
-use truso_core::{Agent, ConversationPolicy};
+use truso_core::{Agent, ConversationPolicy, Summariser};
 use truso_effects::{AllowList, LlmProvider, Tool, ToolRegistry};
 use truso_state::{StateError, StateStore, StoreKind};
 use truso_storage::Storage;
@@ -50,6 +51,19 @@ pub struct AgentOptions {
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
     conversation: Option<ConversationPolicy>,
+    summarisers: Summarisers,
+}
+
+/// The extra summarisers of an agent type; `Debug` prints their names.
+#[derive(Clone, Default)]
+struct Summarisers(Vec<Arc<dyn Summariser>>);
+
+impl std::fmt::Debug for Summarisers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|s| s.name()))
+            .finish()
+    }
 }
 
 impl AgentOptions {
@@ -65,6 +79,7 @@ impl AgentOptions {
             encrypted: false,
             snapshots: Some(SnapshotPolicy::default()),
             conversation: None,
+            summarisers: Summarisers::default(),
         }
     }
 
@@ -152,6 +167,19 @@ impl AgentOptions {
         self.conversation = Some(policy);
         self
     }
+
+    /// Registers `summariser` as one a regeneration of the agent type may
+    /// name (header `truso-generator`), besides the conversation policy's
+    /// own; live compaction always uses the policy's own. At
+    /// [`NodeBuilder::build`] the summarisers registered here are added to
+    /// the policy's [`ConversationPolicy::others`], in order; it fails if
+    /// one is registered without a [conversation
+    /// policy](AgentOptions::conversation), or if two summarisers of the
+    /// type, the policy's own and its others included, share a name.
+    pub fn summariser(mut self, summariser: Arc<dyn Summariser>) -> Self {
+        self.summarisers.0.push(summariser);
+        self
+    }
 }
 
 /// One registered agent type.
@@ -164,7 +192,47 @@ struct Registration {
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
     conversation: Option<ConversationPolicy>,
+    /// Summarisers to add to `conversation`'s others at build.
+    summarisers: Vec<Arc<dyn Summariser>>,
     start: StartFn,
+}
+
+impl Registration {
+    /// Adds the summarisers registered with [`AgentOptions::summariser`] to
+    /// the conversation policy's others. Fails if one is registered without
+    /// a policy, or if two of the policy's summarisers (its own, its others
+    /// and the added ones) share a name.
+    fn merge_summarisers(&mut self) -> Result<(), RuntimeError> {
+        let added = std::mem::take(&mut self.summarisers);
+        let Some(policy) = &mut self.conversation else {
+            if added.is_empty() {
+                return Ok(());
+            }
+            return Err(RuntimeError::Config(format!(
+                "agent type {:?} registers a summariser without a conversation policy",
+                self.name
+            )));
+        };
+        policy.others.extend(added);
+        let mut names = HashSet::new();
+        for summariser in std::iter::once(&policy.summariser).chain(&policy.others) {
+            // The summarisers' code: it may panic.
+            let name = panic::catch_unwind(AssertUnwindSafe(|| summariser.name().to_owned()))
+                .map_err(|_| {
+                    RuntimeError::Config(format!(
+                        "agent type {:?} has a summariser whose name panics",
+                        self.name
+                    ))
+                })?;
+            if let Some(name) = names.replace(name) {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} has two summarisers named {name:?}",
+                    self.name
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Builds a [`Node`].
@@ -300,6 +368,7 @@ impl NodeBuilder {
             encrypted: opts.encrypted,
             snapshots: opts.snapshots,
             conversation: opts.conversation,
+            summarisers: opts.summarisers.0,
             start: start_runner::<A>,
         });
         self
@@ -309,8 +378,10 @@ impl NodeBuilder {
     /// registered, two registrations share a name, a tool cannot be
     /// registered (a duplicate name or a schema that does not compile), an
     /// allow-list names a tool that is not registered, a snapshot policy's
-    /// `every` is 0, or a conversation policy's `keep_recent` is 0 or its
-    /// `max_turns` is set and not above `keep_recent`.
+    /// `every` is 0, a conversation policy's `keep_recent` is 0 or its
+    /// `max_turns` is set and not above `keep_recent`, a summariser is
+    /// registered ([`AgentOptions::summariser`]) without a conversation
+    /// policy, or two summarisers of an agent type share a name.
     pub fn build(self) -> Result<Node, RuntimeError> {
         let storage = self
             .storage
@@ -353,13 +424,17 @@ impl NodeBuilder {
                 )));
             }
         }
+        let mut agents = self.agents;
+        for a in &mut agents {
+            a.merge_summarisers()?;
+        }
         let mut tools = ToolRegistry::default();
         for tool in self.tools {
             tools
                 .register(tool)
                 .map_err(|e| RuntimeError::Config(e.to_string()))?;
         }
-        for a in &self.agents {
+        for a in &agents {
             if let AllowList::Only(names) = &a.allowed
                 && let Some(missing) = names.iter().find(|n| !tools.contains(n))
             {
@@ -388,7 +463,7 @@ impl NodeBuilder {
             clock: self.clock,
             llm: self.llm,
             tools,
-            agents: self.agents,
+            agents,
             store,
             blobs: self.blobs,
             blob_options: self.blob_options,
@@ -822,6 +897,104 @@ mod tests {
         let node = build(4, 3).unwrap();
         let kept = node.agents[0].conversation.as_ref().expect("a policy");
         assert_eq!((kept.max_turns, kept.keep_recent), (Some(4), 3));
+    }
+
+    /// A summariser named `name`, otherwise the rolling one.
+    struct Named(&'static str);
+
+    impl Summariser for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn request(
+            &self,
+            previous: Option<&str>,
+            turns: &[truso_core::Message],
+        ) -> truso_core::LlmRequest {
+            rolling().request(previous, turns)
+        }
+
+        fn summary(&self, output: &truso_core::LlmOutput) -> Option<String> {
+            rolling().summary(output)
+        }
+
+        fn render(&self, summary: &str) -> String {
+            rolling().render(summary)
+        }
+    }
+
+    fn rolling() -> truso_core::RollingSummariser {
+        truso_core::RollingSummariser {
+            model: "m".into(),
+            max_tokens: 64,
+        }
+    }
+
+    fn build_with(opts: AgentOptions) -> Result<Node, RuntimeError> {
+        Node::builder()
+            .storage(storage())
+            .register::<Counter>(opts)
+            .build()
+    }
+
+    #[test]
+    fn summariser_without_a_policy_is_refused() {
+        let built = build_with(AgentOptions::new(1).summariser(Arc::new(Named("other"))));
+        assert!(
+            matches!(&built, Err(RuntimeError::Config(m)) if m == "agent type \"counter\" \
+                registers a summariser without a conversation policy"),
+            "{:?}",
+            built.err()
+        );
+    }
+
+    #[test]
+    fn duplicate_summariser_name_is_refused() {
+        let policy = || ConversationPolicy::new(Arc::new(rolling()));
+        let refused = |opts: AgentOptions, name: &str| {
+            let built = build_with(opts);
+            let expected = format!("agent type \"counter\" has two summarisers named {name:?}");
+            assert!(
+                matches!(&built, Err(RuntimeError::Config(m)) if *m == expected),
+                "{:?}",
+                built.err()
+            );
+        };
+        // Two registered, one named as the policy's own, one as one of its
+        // others.
+        refused(
+            AgentOptions::new(1)
+                .conversation(policy())
+                .summariser(Arc::new(Named("other")))
+                .summariser(Arc::new(Named("other"))),
+            "other",
+        );
+        refused(
+            AgentOptions::new(1)
+                .summariser(Arc::new(Named("rolling")))
+                .conversation(policy()),
+            "rolling",
+        );
+        refused(
+            AgentOptions::new(1)
+                .conversation(policy().with(Arc::new(Named("other"))))
+                .summariser(Arc::new(Named("other"))),
+            "other",
+        );
+        // Distinct names: merged into the policy's others, in order, after
+        // its own others.
+        let node = build_with(
+            AgentOptions::new(1)
+                .summariser(Arc::new(Named("second")))
+                .conversation(policy().with(Arc::new(Named("first"))))
+                .summariser(Arc::new(Named("third"))),
+        )
+        .unwrap();
+        let kept = node.agents[0].conversation.as_ref().expect("a policy");
+        let names: Vec<&str> = kept.others.iter().map(|s| s.name()).collect();
+        assert_eq!(names, ["first", "second", "third"]);
+        assert!(kept.named("third").is_some());
     }
 
     #[test]

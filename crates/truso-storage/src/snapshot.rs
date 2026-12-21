@@ -13,8 +13,10 @@ use crate::StorageError;
 
 /// The [`SnapshotRecord::format`] this version writes: the layout of the
 /// payload. Format 2 adds the conversation to the payload; format 1
-/// payloads read as format 2 with an empty one.
-pub const SNAPSHOT_FORMAT: u32 = 2;
+/// payloads read as format 2 with an empty one. Format 3 adds the pending
+/// regeneration; format 1 and 2 payloads hold none, so they read as format
+/// 3 unchanged.
+pub const SNAPSHOT_FORMAT: u32 = 3;
 
 /// The first byte of an encoded [`SnapshotRecord`].
 const WIRE_VERSION: u8 = 1;
@@ -283,8 +285,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_format_is_2() {
-        assert_eq!(SNAPSHOT_FORMAT, 2);
+    fn snapshot_format_is_3() {
+        assert_eq!(SNAPSHOT_FORMAT, 3);
     }
 
     #[test]

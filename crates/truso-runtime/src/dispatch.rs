@@ -31,6 +31,12 @@
 //!
 //! Tool calls run by their tool's declared semantics; see [`crate::tools`].
 //!
+//! A regeneration runs as an LLM call does, with the same provider, and
+//! is cancelled with its partition: it reads the agent's journal, rebuilds
+//! the turns and summarises them in chunks ([`crate::regenerate`]), then
+//! sends one `llm_result`, or an `llm_failed` whose reason is a fixed
+//! string ([`RegenError::reason`]), never a provider's text.
+//!
 //! A call of an encrypted agent type is dispatched with its agent's key,
 //! captured at dispatch, if it has one: its outcome's payload and reason
 //! are sealed before offload and send, and a `truso-enc` header names the
@@ -45,29 +51,32 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use truso_core::{
-    AgentId, CallId, Codec, EffectRequest, JsonCodec, LlmOutput, LlmRequest, ToolRequest,
+    AgentId, CallId, Codec, ConversationPolicy, EffectRequest, JsonCodec, LlmOutput, LlmRequest,
+    Regeneration, ToolRequest,
 };
 use truso_effects::{
     AllowList, LlmError, LlmProvider, Semantics, ToolCall, ToolRegistry, truncate_reason,
 };
-use truso_storage::{CommandSink, Storage, StorageError, headers};
+use truso_storage::{CommandSink, JournalRead, Storage, StorageError, headers};
 
 use crate::RuntimeError;
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::crypt::{self, Secrecy, Shown};
+use crate::regenerate::{self, RegenError};
 use crate::tools::{self, Origin, ToolExecutor};
 
 /// Attempts at one LLM call while it fails with a transient error.
 const MAX_LLM_ATTEMPTS: u32 = 5;
 /// Pause after the first transient failure; doubled after each further one.
-const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+pub(crate) const LLM_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Longest wait before a retry that a provider's requested delay
 /// (`retry_after`) can impose: 60 s.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -84,6 +93,8 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
     llm: Option<LlmExecutor<S>>,
     /// What tool calls run with.
     tool_exec: Arc<ToolExecutor<S>>,
+    /// What regenerations run with.
+    regen: Arc<RegenSetup>,
     /// The node's tools.
     tools: ToolRegistry,
     /// The tools the agent type may call.
@@ -128,7 +139,9 @@ impl<S: ?Sized> Clone for LlmExecutor<S> {
 
 impl Dispatcher {
     /// A dispatcher for agent type `agent_type` on node `node_id`, sending
-    /// outcomes to its commands in `storage`; tool calls run with `tools`.
+    /// outcomes to its commands in `storage`; tool calls run with `tools`,
+    /// and regenerations read the journal of `storage` and summarise with
+    /// the summarisers of `policy`, the agent type's conversation policy.
     /// The command sink is always created: a node without tools still sends
     /// the rejection of a tool call.
     pub fn new(
@@ -137,12 +150,28 @@ impl Dispatcher {
         agent_type: &str,
         provider: Option<Arc<dyn LlmProvider>>,
         tools: ToolSetup,
+        policy: Option<ConversationPolicy>,
     ) -> Result<Self, RuntimeError> {
         let sink = storage.command_sink(agent_type)?;
+        let regen = RegenSetup {
+            journal: storage.reader(),
+            policy,
+        };
         Ok(Dispatcher::with_sink(
-            node_id, agent_type, provider, sink, tools,
+            node_id, agent_type, provider, sink, tools, regen,
         ))
     }
+}
+
+/// What a dispatcher runs regenerations with; the blob store they read
+/// payloads from is that of [`ToolSetup::blobs`].
+pub(crate) struct RegenSetup {
+    /// Reads the journal a regeneration rebuilds the turns from.
+    pub journal: Arc<dyn JournalRead>,
+    /// The agent type's conversation policy: the summarisers a regeneration
+    /// may name, and `keep_recent`, the turns per summary call. `None`
+    /// knows no summariser.
+    pub policy: Option<ConversationPolicy>,
 }
 
 /// What a dispatcher runs LLM and tool calls with.
@@ -170,6 +199,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
         provider: Option<Arc<dyn LlmProvider>>,
         sink: Arc<S>,
         tools: ToolSetup,
+        regen: RegenSetup,
     ) -> Self {
         let llm = provider.map(|provider| LlmExecutor {
             provider,
@@ -188,6 +218,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             agent_type: agent_type.to_owned(),
             llm,
             tool_exec,
+            regen: Arc::new(regen),
             tools: tools.registry,
             allowed: tools.allowed,
             in_flight: InFlight::default(),
@@ -214,8 +245,8 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
         secrecy: Secrecy,
     ) {
         self.reap();
-        let (call_id, request) = match effect {
-            EffectRequest::Llm { call_id, request } => (call_id, request),
+        let (call_id, job) = match effect {
+            EffectRequest::Llm { call_id, request } => (call_id, Job::Llm(request)),
             EffectRequest::Tool {
                 call_id,
                 request,
@@ -231,8 +262,10 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                 self.dispatch_tool(agent_id, partition, call);
                 return;
             }
-            // Not executed by this version: the regeneration stays pending.
-            EffectRequest::Regenerate { .. } => return,
+            EffectRequest::Regenerate {
+                call_id,
+                regeneration,
+            } => (call_id, Job::Regenerate(regeneration)),
         };
         let Some(llm) = self.llm.clone() else {
             if !self.reported_no_provider {
@@ -243,7 +276,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                     partition,
                     agent = %agent_id,
                     %call_id,
-                    "no LLM provider configured; LLM calls stay pending"
+                    "no LLM provider configured; LLM calls and regenerations stay pending"
                 );
             }
             return;
@@ -259,22 +292,54 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             );
             return;
         };
-        let span = tracing::info_span!(
-            "llm_call",
-            node_id = self.node_id,
-            agent_type = self.agent_type,
-            partition,
-            agent = %agent_id,
-            %call_id
-        );
         let agent_id = agent_id.clone();
-        self.tasks.entry(partition).or_default().spawn(
-            async move {
-                let _guard = guard;
-                run_llm_call(&llm, &agent_id, partition, &call_id, &request, &secrecy).await;
+        let tasks = self.tasks.entry(partition).or_default();
+        match job {
+            Job::Llm(request) => {
+                let span = tracing::info_span!(
+                    "llm_call",
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    partition,
+                    agent = %agent_id,
+                    %call_id
+                );
+                tasks.spawn(
+                    async move {
+                        let _guard = guard;
+                        run_llm_call(&llm, &agent_id, partition, &call_id, &request, &secrecy)
+                            .await;
+                    }
+                    .instrument(span),
+                );
             }
-            .instrument(span),
-        );
+            Job::Regenerate(regeneration) => {
+                // The summariser's name, like a tool's, is not logged for an
+                // encrypted type.
+                let span = tracing::info_span!(
+                    "regeneration",
+                    node_id = self.node_id,
+                    agent_type = self.agent_type,
+                    partition,
+                    agent = %agent_id,
+                    %call_id,
+                    generator = (!secrecy.hidden).then_some(regeneration.generator.as_str())
+                );
+                let job = RegenJob {
+                    llm,
+                    setup: Arc::clone(&self.regen),
+                    agent_type: self.agent_type.clone(),
+                };
+                tasks.spawn(
+                    async move {
+                        let _guard = guard;
+                        let call = (agent_id, partition, call_id);
+                        run_regeneration(&job, &call, &regeneration, &secrecy).await;
+                    }
+                    .instrument(span),
+                );
+            }
+        }
     }
 
     /// Starts tool call `call` of `agent_id`: checks it against the
@@ -433,6 +498,25 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
     }
 }
 
+/// What an LLM-provider task of [`Dispatcher::dispatch`] runs.
+enum Job {
+    /// An LLM call with this request.
+    Llm(LlmRequest),
+    /// A regeneration ([`run_regeneration`]).
+    Regenerate(Regeneration),
+}
+
+/// What a regeneration task needs.
+struct RegenJob<S: ?Sized> {
+    /// The provider, the sink, the clock and the blob store (read for the
+    /// journal's payloads, written for a large outcome).
+    llm: LlmExecutor<S>,
+    /// The journal and the policy.
+    setup: Arc<RegenSetup>,
+    /// Agent type name: its journal is read.
+    agent_type: String,
+}
+
 /// A tool call to dispatch: the effect's fields, how it came to be
 /// dispatched and how its outcome and log lines are protected.
 struct ToolDispatch {
@@ -504,18 +588,120 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
     .await;
 }
 
+/// Runs regeneration `regeneration`, call `call` (agent id, commands
+/// partition, call id), and sends its outcome to the agent as an LLM call's
+/// is ([`send_outcome`], protected as `secrecy` says): an `llm_result` with
+/// the last summary call's output, or an `llm_failed` whose reason is the
+/// fixed string of its [`RegenError`].
+///
+/// The summariser is the policy's of the regeneration's name; none is
+/// [`RegenError::UnknownGenerator`], before anything is read. The turns are
+/// read from the agent's journal partition ([`regenerate::read_turns`],
+/// opened with `secrecy.key`) and summarised `keep_recent` turns per call
+/// ([`regenerate::summarise`]); its log lines never show a provider error's
+/// text, whatever the type. If the journal or a blob cannot be read, the
+/// failure is logged and nothing is sent: the call stays pending and is run
+/// again at the next recovery, as after a failed send.
+async fn run_regeneration<S: OutcomeSink + ?Sized>(
+    job: &RegenJob<S>,
+    call: &(AgentId, i32, CallId),
+    regeneration: &Regeneration,
+    secrecy: &Secrecy,
+) {
+    let (agent_id, partition, call_id) = call;
+    let llm = &job.llm;
+    let policy = job.setup.policy.as_ref();
+    // `name` is the summarisers' code: it may panic.
+    let named = policy.and_then(|policy| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            policy.named(&regeneration.generator).cloned()
+        }))
+        .ok()
+        .flatten()
+        .map(|summariser| (policy, summariser))
+    });
+    let outcome = match named {
+        None => Err(RegenError::UnknownGenerator),
+        Some((policy, summariser)) => {
+            let read = regenerate::read_turns(
+                job.setup.journal.as_ref(),
+                llm.blobs.as_ref().map(|blobs| blobs.store.as_ref()),
+                &job.agent_type,
+                *partition,
+                agent_id,
+                regeneration.cut_seq,
+                secrecy.key.as_ref(),
+            )
+            .await;
+            match read {
+                Ok(Ok(turns)) => {
+                    regenerate::summarise(
+                        llm.provider.as_ref(),
+                        summariser.as_ref(),
+                        &turns,
+                        policy.keep_recent,
+                        llm.clock.as_ref(),
+                        true,
+                    )
+                    .await
+                }
+                Ok(Err(failed)) => Err(failed),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "reading the journal of a regeneration failed; the regeneration stays pending"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    send_outcome(
+        llm.sink.as_ref(),
+        llm.blobs.as_ref(),
+        agent_id,
+        *partition,
+        call_id,
+        outcome,
+        secrecy,
+    )
+    .await;
+}
+
+/// Why a call failed, as its `llm_failed` outcome tells the agent.
+enum Failure {
+    /// The provider's error: its text, cut to size, is the reason.
+    Llm(LlmError),
+    /// A regeneration's failure: its fixed reason ([`RegenError::reason`]),
+    /// never content.
+    Regen(RegenError),
+}
+
+impl From<LlmError> for Failure {
+    fn from(e: LlmError) -> Self {
+        Failure::Llm(e)
+    }
+}
+
+impl From<RegenError> for Failure {
+    fn from(e: RegenError) -> Self {
+        Failure::Regen(e)
+    }
+}
+
 /// The kind of an LLM error, which a log line of an encrypted call shows
 /// in place of its text.
-fn llm_error_kind(e: &LlmError) -> &'static str {
+pub(crate) fn llm_error_kind(e: &LlmError) -> &'static str {
     match e {
         LlmError::Transient { .. } => "transient",
         LlmError::Permanent(_) => "permanent",
     }
 }
 
-/// Sends the outcome of call `call_id` to `sink`. A failure's reason is cut
-/// to [`tools::MAX_OUTCOME_REASON`] bytes, so the outcome is never too large
-/// for its reason. With `secrecy.key`, the payload (even empty) and the
+/// Sends the outcome of call `call_id` to `sink`. A failure's reason is the
+/// provider error's text cut to [`tools::MAX_OUTCOME_REASON`] bytes, so the
+/// outcome is never too large for its reason, or a regeneration's fixed
+/// reason. With `secrecy.key`, the payload (even empty) and the
 /// reason are then sealed ([`crypt::seal_outcome`]) and a `truso-enc`
 /// header names the key; if sealing fails, nothing is sent and the call
 /// stays pending. With `secrecy.hidden` the failure is logged by kind and
@@ -529,16 +715,31 @@ async fn send_outcome(
     agent_id: &AgentId,
     partition: i32,
     call_id: &CallId,
-    outcome: Result<LlmOutput, LlmError>,
+    outcome: Result<LlmOutput, impl Into<Failure>>,
     secrecy: &Secrecy,
 ) {
-    let outcome = outcome.and_then(|output| {
-        JsonCodec::encode(&output)
-            .map_err(|e| LlmError::Permanent(format!("LLM output encoding failed: {e}")))
+    let outcome = outcome.map_err(Into::into).and_then(|output| {
+        JsonCodec::encode(&output).map_err(|e| {
+            Failure::Llm(LlmError::Permanent(format!(
+                "LLM output encoding failed: {e}"
+            )))
+        })
     });
     let (kind, mut payload, mut reason) = match outcome {
         Ok(payload) => (headers::KIND_LLM_RESULT, payload, None),
-        Err(e) => {
+        Err(Failure::Regen(failed)) => {
+            let reason = failed.reason();
+            tracing::warn!(
+                reason,
+                "regeneration failed; sending the failure to the agent"
+            );
+            (
+                headers::KIND_LLM_FAILED,
+                Vec::new(),
+                Some(reason.to_owned()),
+            )
+        }
+        Err(Failure::Llm(e)) => {
             let text = e.to_string();
             let error = Shown {
                 hidden: secrecy.hidden,
@@ -615,7 +816,7 @@ async fn send_outcome(
 /// time on `clock`. Returns the last error if a permanent error occurs or
 /// every attempt fails. With `hidden` (an encrypted call) a retry's log line
 /// shows the error's length, not its text.
-async fn complete_with_retry(
+pub(crate) async fn complete_with_retry(
     provider: &dyn LlmProvider,
     req: &LlmRequest,
     backoff: Duration,
@@ -1393,7 +1594,7 @@ mod tests {
             max_result: tools::max_result(&storage),
             blobs: None,
         };
-        let mut d = Dispatcher::new(&storage, "node-1", "t", Some(provider), setup).unwrap();
+        let mut d = Dispatcher::new(&storage, "node-1", "t", Some(provider), setup, None).unwrap();
         let call = |id: &str| EffectRequest::Llm {
             call_id: CallId::from(id),
             request: req(),
@@ -1471,5 +1672,417 @@ mod tests {
         in_flight.overtaken(&a, 3);
         drop(guard);
         assert_eq!(in_flight.claim(&a).unwrap().release(), 0);
+    }
+
+    // ---- Regenerations -----------------------------------------------------
+
+    /// A journal partition in memory: `records` from offset `start` on.
+    /// Counts the reads; a read waits for a permit of `gate` if set; with
+    /// `fails`, every read fails.
+    #[derive(Default)]
+    struct Journal {
+        records: Vec<truso_core::Envelope>,
+        start: i64,
+        fails: bool,
+        gate: Option<tokio::sync::Semaphore>,
+        reads: AtomicU32,
+    }
+
+    impl JournalRead for Journal {
+        fn read_partition<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+            from_offset: i64,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<(i64, truso_core::Envelope)>, StorageError>>
+        {
+            Box::pin(async move {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if self.fails {
+                    return Err(StorageError::Fatal("journal down".into()));
+                }
+                if from_offset < self.start {
+                    return Err(StorageError::Config("below the start".into()));
+                }
+                Ok((self.start..)
+                    .zip(self.records.iter().cloned())
+                    .filter(|(offset, _)| *offset >= from_offset)
+                    .collect())
+            })
+        }
+
+        fn offsets<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<(i64, i64), StorageError>> {
+            let end = self.start + i64::try_from(self.records.len()).unwrap();
+            let offsets = if self.fails {
+                Err(StorageError::Fatal("journal down".into()))
+            } else {
+                Ok((self.start, end))
+            };
+            Box::pin(async move { offsets })
+        }
+
+        fn read_commands<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<
+            'a,
+            Result<
+                Vec<Result<truso_storage::CommandRecord, truso_storage::DeadRecord>>,
+                StorageError,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_dead<'a>(
+            &'a self,
+            _agent_type: &'a str,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<truso_storage::DeadRecord>, StorageError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn read_outputs<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<truso_storage::OutputMessage>, StorageError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn committed_offsets<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partitions: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<Vec<Option<i64>>, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// A record of `agent` at `seq` of `kind` holding `payload`.
+    fn journal_record(
+        agent: &str,
+        seq: u64,
+        kind: truso_core::Kind,
+        payload: Vec<u8>,
+    ) -> truso_core::Envelope {
+        truso_core::Envelope {
+            agent_id: agent.into(),
+            seq,
+            kind: kind as i32,
+            payload,
+            payload_codec: "json".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The turn `text` appended by agent `agent` at `seq`.
+    fn turn(agent: &str, seq: u64, text: &str) -> truso_core::Envelope {
+        let change = truso_core::ConversationChange::Append(truso_core::Message::user(text));
+        let payload = serde_json::to_vec(&change).unwrap();
+        journal_record(agent, seq, truso_core::Kind::ConversationChanged, payload)
+    }
+
+    /// Agent a's journal: an input, then turns `t1` to `t5` at seqs 2 to 6
+    /// and `late` at 7, interleaved with agent b's records.
+    fn talk_journal() -> Vec<truso_core::Envelope> {
+        let input = |agent: &str, seq| {
+            journal_record(agent, seq, truso_core::Kind::InputReceived, b"{}".to_vec())
+        };
+        vec![
+            input("a", 1),
+            turn("a", 2, "t1"),
+            input("b", 1),
+            turn("a", 3, "t2"),
+            turn("b", 2, "b1"),
+            turn("a", 4, "t3"),
+            turn("a", 5, "t4"),
+            turn("a", 6, "t5"),
+            turn("a", 7, "late"),
+        ]
+    }
+
+    /// The regeneration `a:9` of agent a, covering up to seq 6, by
+    /// `generator`.
+    fn regeneration(generator: &str) -> EffectRequest {
+        EffectRequest::Regenerate {
+            call_id: CallId::from("a:9"),
+            regeneration: truso_core::Regeneration {
+                cut_seq: 6,
+                generator: generator.into(),
+            },
+        }
+    }
+
+    /// A dispatcher of `provider` reading `journal`, with a policy keeping 2
+    /// turns (so summarising 2 turns per call) by summariser `scripted`.
+    fn regen_dispatcher(
+        provider: Arc<dyn LlmProvider>,
+        journal: Arc<Journal>,
+    ) -> (Dispatcher<Recorded>, Arc<Recorded>) {
+        let sink = Arc::new(Recorded::default());
+        let setup = ToolSetup {
+            registry: ToolRegistry::default(),
+            allowed: AllowList::All,
+            clock: Arc::new(TestClock::default()),
+            max_result: 1024,
+            blobs: None,
+        };
+        let regen = RegenSetup {
+            journal,
+            policy: Some(crate::test_support::policy(4, 2)),
+        };
+        let d = Dispatcher::with_sink(
+            "node-1",
+            "t",
+            Some(provider),
+            Arc::clone(&sink),
+            setup,
+            regen,
+        );
+        (d, sink)
+    }
+
+    /// Dispatches `effect` for agent a in partition 1 with `secrecy`.
+    fn dispatch_for_a(d: &mut Dispatcher<Recorded>, effect: EffectRequest, secrecy: Secrecy) {
+        let origin = Origin::Committed { at: Duration::ZERO };
+        d.dispatch(&AgentId::from("a"), 1, effect, origin, secrecy);
+    }
+
+    /// Waits until every call task of `d` has ended.
+    async fn settle(d: &mut Dispatcher<Recorded>) {
+        for tasks in d.tasks.values_mut() {
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap();
+            }
+        }
+    }
+
+    fn sent(sink: &Recorded) -> Vec<SentRecord> {
+        sink.0.lock().unwrap().clone()
+    }
+
+    /// The one outcome sent: an `llm_failed` of call `a:9`; its reason.
+    fn failed_reason(sink: &Recorded) -> String {
+        let sent = sent(sink);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let record = &sent[0];
+        assert_eq!((record.0, record.1.as_str()), (1, "a"));
+        assert_eq!(
+            header(record, headers::KIND),
+            Some(headers::KIND_LLM_FAILED)
+        );
+        assert_eq!(header(record, headers::CALL_ID), Some("a:9"));
+        header(record, headers::REASON).unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn regeneration_sends_one_result() {
+        let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        // t1 to t5, two per call: three calls.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 1);
+        let sent = sent(&sink);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let record = &sent[0];
+        assert_eq!((record.0, record.1.as_str()), (1, "a"));
+        assert_eq!(
+            header(record, headers::KIND),
+            Some(headers::KIND_LLM_RESULT)
+        );
+        assert_eq!(header(record, headers::CALL_ID), Some("a:9"));
+        assert_eq!(header(record, headers::REASON), None);
+        let output: LlmOutput = serde_json::from_slice(&record.2).unwrap();
+        assert_eq!(output, self::output("S3"));
+        // The call is free again.
+        assert!(d.in_flight.claim(&CallId::from("a:9")).is_some());
+    }
+
+    #[tokio::test]
+    async fn effect_fails_for_unregistered_generator() {
+        let provider = Arc::new(Scripted::new([ok("S1")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
+        dispatch_for_a(&mut d, regeneration("other"), Secrecy::default());
+        settle(&mut d).await;
+        assert_eq!(failed_reason(&sink), "unknown_generator");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn truncated_journal_fails_the_regeneration() {
+        let provider = Arc::new(Scripted::new([ok("S1")]));
+        // The first stored offset is above 0: reading from 0 is refused.
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            start: 2,
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), journal);
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        assert_eq!(failed_reason(&sink), "journal_truncated");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+        // A journal from offset 0 with a gap in the agent's seqs too.
+        let mut records = talk_journal();
+        records.remove(3);
+        let journal = Arc::new(Journal {
+            records,
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), journal);
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        assert_eq!(failed_reason(&sink), "journal_truncated");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_dispatch_of_the_same_call_is_not_run() {
+        let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while journal.reads.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the regeneration did not start");
+        // Dispatched again while it runs (a recovery, say): not started.
+        let recovered = Origin::Recovered {
+            opened_at: Duration::ZERO,
+        };
+        d.dispatch(
+            &AgentId::from("a"),
+            1,
+            regeneration("scripted"),
+            recovered,
+            Secrecy::default(),
+        );
+        journal.gate.as_ref().unwrap().add_permits(2);
+        settle(&mut d).await;
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(sent(&sink).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn storage_error_leaves_the_call_pending() {
+        let provider = Arc::new(Scripted::new([ok("S1")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            fails: true,
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), journal);
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        assert!(sent(&sink).is_empty());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        // Free to be dispatched again, at the next recovery.
+        assert!(d.in_flight.claim(&CallId::from("a:9")).is_some());
+    }
+
+    #[tokio::test]
+    async fn encrypted_turns_need_the_agent_key_and_are_never_logged() {
+        let key = AgentKey::generate().unwrap();
+        let mut records = talk_journal();
+        for env in &mut records {
+            if env.agent_id == "a" && env.seq == 4 {
+                *env = turn("a", 4, &format!("secret {MARKER}"));
+            }
+        }
+        // Each agent's records sealed with its own key.
+        let other = AgentKey::generate().unwrap();
+        for env in &mut records {
+            let k = if env.agent_id == "a" { &key } else { &other };
+            crate::crypt::encrypt_records(k, std::slice::from_mut(env)).unwrap();
+        }
+        let run = |secrecy: Secrecy| {
+            let records = records.clone();
+            async move {
+                let (lines, _guard) = crate::crypt::captured::Lines::capture();
+                let provider = Arc::new(Scripted::new([
+                    Err(transient_err(&format!("echo {MARKER}"), None)),
+                    ok("S1"),
+                    ok("S2"),
+                    ok("S3"),
+                ]));
+                let journal = Arc::new(Journal {
+                    records,
+                    ..Journal::default()
+                });
+                let (mut d, sink) = regen_dispatcher(provider, journal);
+                dispatch_for_a(&mut d, regeneration("scripted"), secrecy);
+                settle(&mut d).await;
+                (lines.all(), sent(&sink))
+            }
+        };
+        // Without the key: nothing is opened, the failure is sealed by
+        // nobody (there is no key to seal it with).
+        let (lines, sent) = run(Secrecy {
+            key: None,
+            hidden: true,
+        })
+        .await;
+        let sink = Recorded(Mutex::new(sent));
+        assert_eq!(failed_reason(&sink), "key_missing");
+        for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
+        // With it: the turns are opened, the result sealed with it.
+        let (lines, sent) = run(Secrecy {
+            key: Some(key.clone()),
+            hidden: true,
+        })
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let record = &sent[0];
+        assert_eq!(
+            header(record, headers::KIND),
+            Some(headers::KIND_LLM_RESULT)
+        );
+        let enc = EncHeader::parse(header(record, headers::ENC).expect("truso-enc")).unwrap();
+        let aad = Aad::Outcome {
+            agent_id: "a",
+            call_id: "a:9",
+        };
+        let plain = open(&key, &aad, &enc.nonce, &record.2).unwrap();
+        let output: LlmOutput = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(output, self::output("S3"));
+        assert!(
+            lines.iter().any(|l| l.contains("transient")),
+            "no retry logged: {lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
     }
 }

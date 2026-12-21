@@ -373,3 +373,17 @@ pub(crate) fn policy(turns: usize, keep: usize) -> truso_core::ConversationPolic
         others: Vec::new(),
     }
 }
+
+/// What a dispatcher that never regenerates runs regenerations with: the
+/// journal of a cluster that is never reached, and no policy.
+pub(crate) fn no_regen() -> crate::dispatch::RegenSetup {
+    use truso_storage::Storage as _;
+    let storage = truso_kafka::KafkaStorage::new(truso_kafka::KafkaConfig {
+        bootstrap_servers: "127.0.0.1:9".into(),
+        overrides: Vec::new(),
+    });
+    crate::dispatch::RegenSetup {
+        journal: storage.reader(),
+        policy: None,
+    }
+}
