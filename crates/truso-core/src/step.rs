@@ -1017,8 +1017,9 @@ fn start_compaction(
 
 /// The step of the summary call's outcome (`output`, `None` for an
 /// `LlmFailed`); the agent is not called. Records `InputReceived`, the
-/// answer, then, if the summary is usable (a policy whose summariser finds
-/// one in `output`), `ContextViewUpdated` and the deferred call's
+/// answer, then, if the summary is usable (a policy whose summariser is
+/// named as the compaction's `generator` and finds one in `output`),
+/// `ContextViewUpdated` and the deferred call's
 /// `LlmIntent` with the new summary and the turns after the cut; otherwise
 /// that `LlmIntent` alone, with the old view and every turn. Either way
 /// with the deferred call's id and only the turns up to its `upto_seq`.
@@ -1030,10 +1031,22 @@ fn finish_compaction(
     compaction: &Compaction,
     policy: Option<&ConversationPolicy>,
 ) -> StepOutput {
-    let usable = policy.zip(output).and_then(|(policy, output)| {
-        let summary = panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.summary(output)));
-        Some((policy, summary.ok()??))
-    });
+    // A summariser other than the one that wrote the summary request does
+    // not read its output.
+    let same_summariser = |policy: &&ConversationPolicy| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            policy.summariser.name() == compaction.generator
+        }))
+        .unwrap_or(false)
+    };
+    let usable = policy
+        .filter(same_summariser)
+        .zip(output)
+        .and_then(|(policy, output)| {
+            let summary =
+                panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.summary(output)));
+            Some((policy, summary.ok()??))
+        });
     let deferred = &compaction.deferred;
     // The view update, the rendered summary and the seq of the last turn
     // the summary covers.
@@ -4436,6 +4449,445 @@ mod tests {
                 assert_eq!(request.system.as_deref(), Some("Be brief."));
                 assert_eq!(live.cell.conversation.view, None);
                 live.assert_replays();
+            }
+
+            /// [`Scripted`] under another name.
+            struct Renamed;
+
+            impl crate::summariser::Summariser for Renamed {
+                fn name(&self) -> &str {
+                    "renamed"
+                }
+
+                fn request(&self, previous: Option<&str>, turns: &[Message]) -> LlmRequest {
+                    Scripted::Plain.request(previous, turns)
+                }
+
+                fn summary(&self, output: &crate::LlmOutput) -> Option<String> {
+                    Scripted::Plain.summary(output)
+                }
+
+                fn render(&self, summary: &str) -> String {
+                    Scripted::Plain.render(summary)
+                }
+            }
+
+            #[test]
+            fn summary_result_under_another_summariser_is_unusable() {
+                use Kind::*;
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                assert_eq!(compaction.generator, "scripted");
+                let renamed = ConversationPolicy {
+                    summariser: Arc::new(Renamed),
+                    ..policy(4, 2)
+                };
+                let out = live.step(
+                    llm_result(&compaction.summary_call, "S1", 5),
+                    Some(&renamed),
+                );
+                assert_eq!(kinds(&out), [InputReceived, LlmResult, LlmIntent]);
+                let deferred_id = &compaction.deferred.call_id;
+                assert_eq!(
+                    out.journal[2].call_id.as_deref(),
+                    Some(deferred_id.as_str())
+                );
+                let request = intent(&out.journal[2]);
+                assert_eq!(request.messages.len(), 9);
+                assert_eq!(request.system.as_deref(), Some("Be brief."));
+                assert_eq!(
+                    out.effects,
+                    vec![EffectRequest::Llm {
+                        call_id: deferred_id.clone(),
+                        request
+                    }]
+                );
+                assert_eq!(live.cell.conversation.view, None);
+                assert!(live.cell.conversation.compacting.is_none());
+                live.assert_replays();
+            }
+
+            #[test]
+            fn deferred_call_failing_after_a_usable_summary_reaches_the_agent_once() {
+                use Kind::*;
+                let p = policy(4, 2);
+                let (mut live, _) = compacted();
+                let compaction = live.compacting();
+                live.step(llm_result(&compaction.summary_call, "S1", 5), Some(&p));
+                let view = live.cell.conversation.view.clone().expect("a view");
+                assert_eq!(turn_texts(&live.cell), ["4", "r4", "5"]);
+
+                // `Talk::on_llm_failed` retracts one turn: its record shows
+                // the hook ran.
+                let deferred_id = compaction.deferred.call_id.clone();
+                let out = live.step(llm_failed(deferred_id.as_str(), "down"), Some(&p));
+                assert_eq!(kinds(&out), [InputReceived, LlmFailed, ConversationChanged]);
+                assert_eq!(
+                    out.journal[1].call_id.as_deref(),
+                    Some(deferred_id.as_str())
+                );
+                assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+                assert!(out.effects.is_empty());
+                assert_eq!(live.cell.conversation.call, None);
+                assert!(live.cell.pending_calls.is_empty());
+                assert_eq!(live.cell.conversation.view.as_ref(), Some(&view));
+                assert_eq!(turn_texts(&live.cell), ["4", "r4"]);
+
+                // A second failure is a duplicate: the hook does not run again.
+                let out = live.step(llm_failed(deferred_id.as_str(), "down"), Some(&p));
+                assert_eq!(kinds(&out), [DuplicateResultIgnored]);
+                assert_eq!(turn_texts(&live.cell), ["4", "r4"]);
+
+                // A later converse is accepted and reads the view.
+                let out = live.step(say("6"), Some(&p));
+                assert_eq!(
+                    kinds(&out),
+                    [
+                        InputReceived,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged
+                    ]
+                );
+                let request = intent(&out.journal[1]);
+                assert_eq!(request.system.as_deref(), Some("Be brief.\n\n[S] S1"));
+                assert_eq!(texts(&request.messages), ["4", "r4", "6"]);
+                assert_eq!(live.cell.conversation.view, Some(view));
+                live.assert_replays();
+            }
+
+            /// Commands of [`Mix`].
+            #[derive(Serialize, Deserialize)]
+            enum MixCmd {
+                /// `append(user(text))`, then `converse(req())`.
+                Say(String),
+                /// `call_tool`, `append(user(text))`, `converse(req())`,
+                /// `call_llm`, then `append(user("after"))`.
+                Mixed(String),
+            }
+
+            /// State of [`Mix`].
+            #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+            struct MixState {
+                /// The call id of its last `converse`.
+                conversed: Option<CallId>,
+                /// The call ids of its `call_tool` and `call_llm`.
+                called: Vec<CallId>,
+                /// The results it was handed: `"tool <id>"`, `"llm <id>"`
+                /// or `"reply <id>"` (the result of its `converse`).
+                resolved: Vec<String>,
+            }
+
+            /// Events of [`Mix`].
+            #[derive(Serialize, Deserialize)]
+            enum MixEvent {
+                Conversed(CallId),
+                Called(CallId),
+                Resolved(String),
+            }
+
+            /// Test agent making a `converse` alongside other calls.
+            struct Mix;
+
+            impl Agent for Mix {
+                const TYPE: &'static str = "mix";
+                type State = MixState;
+                type Command = MixCmd;
+                type Event = MixEvent;
+
+                fn handle(
+                    state: &MixState,
+                    input: Input<MixCmd>,
+                    ctx: &mut Ctx,
+                ) -> Decision<MixEvent> {
+                    Decision::Accept(match input {
+                        Input::Command(MixCmd::Say(text)) => {
+                            ctx.append(Message::user(text));
+                            vec![MixEvent::Conversed(ctx.converse(req()))]
+                        }
+                        Input::Command(MixCmd::Mixed(text)) => {
+                            let tool = ctx.call_tool("lookup", &serde_json::json!({ "n": 1 }));
+                            ctx.append(Message::user(text));
+                            let conversed = ctx.converse(req());
+                            let llm = ctx.call_llm(LlmRequest::prompt("plain", "p", 16));
+                            ctx.append(Message::user("after"));
+                            vec![
+                                MixEvent::Called(tool),
+                                MixEvent::Conversed(conversed),
+                                MixEvent::Called(llm),
+                            ]
+                        }
+                        Input::LlmResult(r) if state.conversed.as_ref() == Some(&r.call_id) => {
+                            let resolved = format!("reply {}", r.call_id);
+                            ctx.append(r.output.message);
+                            vec![MixEvent::Resolved(resolved)]
+                        }
+                        Input::LlmResult(r) => {
+                            vec![MixEvent::Resolved(format!("llm {}", r.call_id))]
+                        }
+                        Input::ToolResult(r) => {
+                            vec![MixEvent::Resolved(format!("tool {}", r.call_id))]
+                        }
+                        Input::LateResult(_) => {
+                            return Decision::Reject("mix takes no late result".into());
+                        }
+                    })
+                }
+
+                fn apply(state: &mut MixState, event: &MixEvent) {
+                    match event {
+                        MixEvent::Conversed(id) => state.conversed = Some(id.clone()),
+                        MixEvent::Called(id) => state.called.push(id.clone()),
+                        MixEvent::Resolved(what) => state.resolved.push(what.clone()),
+                    }
+                }
+            }
+
+            /// Steps `incoming` on `cell` under `policy`, folds the records
+            /// into `cell` and adds them to `journal`.
+            fn step_mix(
+                cell: &mut AgentCell<Mix>,
+                journal: &mut Vec<Envelope>,
+                incoming: Incoming,
+                policy: Option<&ConversationPolicy>,
+            ) -> StepOutput {
+                let out = step_with::<Mix>(&id(), cell, incoming, policy);
+                for env in &out.journal {
+                    apply_journal(cell, env).unwrap();
+                    journal.push(env.clone());
+                }
+                out
+            }
+
+            fn mix(command: MixCmd) -> Incoming {
+                cmd(&serde_json::to_string(&command).unwrap())
+            }
+
+            fn effect_id(effect: &EffectRequest) -> &CallId {
+                match effect {
+                    EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => {
+                        call_id
+                    }
+                }
+            }
+
+            /// A `converse` made between a tool call and an LLM call, with
+            /// `policy` (compacting or not): the record layout, call ids
+            /// derived from the seqs of their own slot records, the fold of
+            /// the records equal to the live step, and each result handed
+            /// to the agent for the right call.
+            fn converse_among_other_calls(policy: Option<&ConversationPolicy>) {
+                use Kind::*;
+                let compacting = policy.is_some();
+                let mut cell = AgentCell::<Mix>::default();
+                let mut journal = Vec::new();
+                // History: 1 r1 2 r2, never compacted (3 turns at most).
+                for text in ["1", "2"] {
+                    step_mix(
+                        &mut cell,
+                        &mut journal,
+                        mix(MixCmd::Say(text.into())),
+                        policy,
+                    );
+                    let call = cell.conversation.call.clone().unwrap().call_id;
+                    let reply = llm_result(&call, &format!("r{text}"), 10);
+                    step_mix(&mut cell, &mut journal, reply, policy);
+                }
+                assert!(journal.iter().all(|env| env.kind() != CompactionStarted));
+                assert!(cell.pending_calls.is_empty());
+                let history = cell.state.resolved.len();
+
+                // The decision: tool, converse (5 turns), LLM.
+                let at = cell.next_seq;
+                let out = step_mix(
+                    &mut cell,
+                    &mut journal,
+                    mix(MixCmd::Mixed("q".into())),
+                    policy,
+                );
+                let first = at + 1;
+                let derive = |seq: u64| CallId::derive(&id(), seq);
+                let (tool_id, converse_id, llm_id) =
+                    (derive(first), derive(first + 1), derive(first + 2));
+                let expected = if compacting {
+                    vec![
+                        InputReceived,
+                        ToolIntent,
+                        CompactionStarted,
+                        LlmIntent,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged,
+                        Event,
+                        Event,
+                        Event,
+                    ]
+                } else {
+                    vec![
+                        InputReceived,
+                        ToolIntent,
+                        LlmIntent,
+                        LlmIntent,
+                        ConversationChanged,
+                        ConversationChanged,
+                        ConversationChanged,
+                        Event,
+                        Event,
+                        Event,
+                    ]
+                };
+                assert_eq!(kinds(&out), expected);
+                assert_eq!(seqs(&out), (at..at + 10).collect::<Vec<_>>());
+                // Every slot record names the call derived from its own seq.
+                for env in &out.journal {
+                    if matches!(env.kind(), ToolIntent | LlmIntent | CompactionStarted) {
+                        assert_eq!(env.call_id.as_ref(), Some(&derive(env.seq).to_string()));
+                    } else {
+                        assert_eq!(env.call_id, None, "{:?}", env.kind());
+                    }
+                }
+                assert_eq!(
+                    cell.state.called,
+                    [tool_id.clone(), llm_id.clone()],
+                    "the agent got the ids of its calls"
+                );
+                assert_eq!(cell.state.conversed.as_ref(), Some(&converse_id));
+                assert_eq!(intent(&out.journal[3]).model, "plain");
+                let conversation = &cell.conversation;
+                let summary_id = derive(first + 3);
+                let (effect_ids, upto) = if compacting {
+                    let compaction: Compaction =
+                        serde_json::from_slice(&out.journal[2].payload).unwrap();
+                    assert_eq!(compaction.summary_call, summary_id);
+                    assert_eq!(compaction.deferred.call_id, converse_id);
+                    assert_eq!(compaction.deferred.upto_seq, first + 4);
+                    assert_eq!(compaction.cut_seq, conversation.turns[1].seq);
+                    let summary = intent(&out.journal[4]);
+                    assert_eq!(texts(&summary.messages), ["None|1|r1"]);
+                    assert_eq!(
+                        change(&out.journal[5]),
+                        ConversationChange::Append(Message::user("q"))
+                    );
+                    assert_eq!(out.journal[5].seq, first + 4);
+                    assert_eq!(conversation.compacting.as_ref(), Some(&compaction));
+                    (vec![&tool_id, &llm_id, &summary_id], first + 4)
+                } else {
+                    let request = intent(&out.journal[2]);
+                    assert_eq!(texts(&request.messages), ["1", "r1", "2", "r2", "q"]);
+                    assert_eq!(
+                        change(&out.journal[4]),
+                        ConversationChange::Append(Message::user("q"))
+                    );
+                    assert_eq!(out.journal[4].seq, first + 3);
+                    assert_eq!(
+                        change(&out.journal[5]),
+                        ConversationChange::Call(ConversationCall {
+                            call_id: converse_id.clone(),
+                            upto_seq: first + 3,
+                        })
+                    );
+                    assert!(matches!(
+                        &out.effects[1],
+                        EffectRequest::Llm { request: sent, .. } if *sent == request
+                    ));
+                    (vec![&tool_id, &converse_id, &llm_id], first + 3)
+                };
+                assert_eq!(
+                    out.effects.iter().map(effect_id).collect::<Vec<_>>(),
+                    effect_ids
+                );
+                assert!(matches!(&out.effects[0], EffectRequest::Tool { .. }));
+                assert_eq!(
+                    conversation.call,
+                    Some(ConversationCall {
+                        call_id: converse_id.clone(),
+                        upto_seq: upto,
+                    })
+                );
+                assert_eq!(turn_texts(&cell), ["1", "r1", "2", "r2", "q", "after"]);
+                let pending: Vec<&CallId> = cell.pending_calls.keys().collect();
+                let mut sent = effect_ids.clone();
+                sent.sort();
+                assert_eq!(pending, sent, "the pending calls are the effects");
+                let replay = |journal: &[Envelope]| {
+                    let mut replayed = AgentCell::<Mix>::default();
+                    for env in journal {
+                        apply_journal(&mut replayed, env).unwrap();
+                    }
+                    replayed
+                };
+                assert_eq!(replay(&journal), cell);
+
+                // The results, out of call order.
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    llm_result(&llm_id, "plain", 99),
+                    policy,
+                );
+                assert_eq!(
+                    cell.conversation.last_input_tokens, 10,
+                    "not a conversation reply"
+                );
+                if compacting {
+                    let out = step_mix(
+                        &mut cell,
+                        &mut journal,
+                        llm_result(&summary_id, "S", 5),
+                        policy,
+                    );
+                    assert_eq!(
+                        kinds(&out),
+                        [InputReceived, LlmResult, ContextViewUpdated, LlmIntent]
+                    );
+                    assert_eq!(
+                        out.journal[3].call_id.as_ref(),
+                        Some(&converse_id.to_string())
+                    );
+                    let deferred = intent(&out.journal[3]);
+                    assert_eq!(texts(&deferred.messages), ["2", "r2", "q"]);
+                    assert_eq!(deferred.system.as_deref(), Some("Be brief.\n\n[S] S"));
+                    assert_eq!(
+                        cell.state.resolved[history..],
+                        [format!("llm {llm_id}")],
+                        "the agent saw the summary"
+                    );
+                }
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    tool_ok(tool_id.as_str(), r#"{"ok":true}"#),
+                    policy,
+                );
+                step_mix(
+                    &mut cell,
+                    &mut journal,
+                    llm_result(&converse_id, "rq", 70),
+                    policy,
+                );
+                assert_eq!(
+                    cell.state.resolved[history..],
+                    [
+                        format!("llm {llm_id}"),
+                        format!("tool {tool_id}"),
+                        format!("reply {converse_id}"),
+                    ]
+                );
+                assert!(cell.pending_calls.is_empty());
+                assert_eq!(cell.conversation.call, None);
+                assert_eq!(cell.conversation.last_input_tokens, 70);
+                assert_eq!(turn_texts(&cell).last().map(String::as_str), Some("rq"));
+                assert_eq!(replay(&journal), cell);
+            }
+
+            #[test]
+            fn converse_among_other_calls_without_a_policy() {
+                converse_among_other_calls(None);
+            }
+
+            #[test]
+            fn converse_among_other_calls_compacted() {
+                converse_among_other_calls(Some(&policy(4, 2)));
             }
 
             #[test]
