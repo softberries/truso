@@ -8,6 +8,7 @@ pub mod envelope;
 pub mod ids;
 pub mod schema;
 pub mod step;
+pub mod summariser;
 #[cfg(test)]
 mod test_support;
 
@@ -27,5 +28,6 @@ pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
     RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,
-    skip_journal, step,
+    skip_journal, step, step_with,
 };
+pub use summariser::{ConversationPolicy, DEFAULT_KEEP_RECENT, Summariser, render_summary};

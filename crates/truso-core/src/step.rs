@@ -1,16 +1,17 @@
 //! The pure processing step and journal folding.
 
 use crate::agent::{
-    Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, ToolOutcome,
+    Agent, Decision, Input, LateResult, LlmFailure, LlmRequest, LlmResult, Message, ToolOutcome,
     ToolRequest, ToolResult,
 };
 use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
 use crate::conversation::{
     Compaction, ContextView, Conversation, ConversationCall, ConversationChange, Turn, ViewUpdate,
 };
-use crate::ctx::Ctx;
+use crate::ctx::{ConversationDraft, Ctx, DraftOp};
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
+use crate::summariser::{ConversationPolicy, render_summary};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -177,6 +178,9 @@ pub enum RejectReason {
     /// An order to erase an agent that has no key, of a type that is not
     /// encrypted.
     NotEncrypted,
+    /// The agent called `converse` while a conversation call was
+    /// outstanding, or twice in one decision.
+    ConversationCallPending,
 }
 
 impl RejectReason {
@@ -188,6 +192,7 @@ impl RejectReason {
             RejectReason::DecodeFailed => "decode_failed",
             RejectReason::Agent => "agent",
             RejectReason::NotEncrypted => "not_encrypted",
+            RejectReason::ConversationCallPending => "conversation_call_pending",
         }
     }
 }
@@ -499,10 +504,21 @@ enum Refusal {
 /// Runs one input through the agent and returns the records to commit.
 ///
 /// Pure: does not mutate the cell, reads no clock, and never panics outward
-/// (a panic in the agent becomes an `InputRejected` record). Record order is
-/// `InputReceived`, [answer], (`LlmIntent` | `ToolIntent`)* in call order,
-/// `Event`*, `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
+/// (a panic in the agent becomes an `InputRejected` record). Record order of
+/// an accepted decision is `InputReceived`, \[answer\], \[`ConversationChanged`
+/// `{"usage": n}`\], (`LlmIntent` | `ToolIntent`)* in call order (a
+/// `converse` is an `LlmIntent` in its slot), `ConversationChanged`* in the
+/// order of the agent's `append`, `retract` and `converse` calls (a
+/// `converse` writes `{"call": {call_id, upto_seq}}`), `Event`*,
+/// `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
 /// `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`, `LateResult`.
+/// The usage record holds the `usage.input_tokens` of the conversation
+/// call's result, when the input is that result. A `converse`'s request
+/// holds the turns as they were at the call, and the summary of older turns,
+/// rendered by [`render_summary`], after its system text. A `retract` that
+/// removes nothing writes no record. A decision that calls `converse` while a
+/// conversation call is outstanding, or twice, is rejected with reason
+/// `conversation_call_pending`, as an agent rejection.
 /// The `InputReceived` record of an outcome carries the call id and an empty
 /// payload; a result is in the answer record. A `tool_retry` below
 /// [`MAX_TOOL_RETRIES`] records `InputReceived`, `ToolRetry` and runs the
@@ -512,6 +528,21 @@ enum Refusal {
 /// payload; one not allowed records only `InputRejected` with reason
 /// `not_encrypted`. Neither calls the agent.
 pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incoming) -> StepOutput {
+    step_with(agent_id, cell, incoming, None)
+}
+
+/// `step` with the agent type's conversation policy; `step(a, c, i)` is `step_with(a, c, i, None)`.
+///
+/// With a policy, the summary of older turns is rendered into a
+/// conversation call's system text by the policy's
+/// [`Summariser::render`](crate::Summariser::render) (left out if it
+/// panics) instead of [`render_summary`].
+pub fn step_with<A: Agent>(
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+    incoming: Incoming,
+    policy: Option<&ConversationPolicy>,
+) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, &incoming, cell.next_seq);
 
     let delivery = match classify::<A>(agent_id, cell, &incoming) {
@@ -553,13 +584,40 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
     let answer = Answer::of(&delivery, &incoming);
+    let conversation = &cell.conversation;
+    // The input tokens of the conversation call's result, if the input is it.
+    let usage = match (&delivery, &conversation.call) {
+        (Delivery::LlmResult(result), Some(call)) if result.call_id == call.call_id => {
+            Some(result.output.usage.input_tokens)
+        }
+        _ => None,
+    };
+    let answers_call = matches!(
+        incoming.kind,
+        IncomingKind::LlmResult | IncomingKind::LlmFailed
+    ) && conversation.call.as_ref().map(|call| &call.call_id)
+        == incoming.call_id.as_ref();
+    // An outstanding call the input does not answer: its turns stay.
+    let (floor, busy) = match &conversation.call {
+        Some(call) if !answers_call => {
+            let protected = conversation.turns.iter();
+            (
+                protected.filter(|turn| turn.seq <= call.upto_seq).count(),
+                true,
+            )
+        }
+        _ => (0, false),
+    };
+    let draft = ConversationDraft::new(turn_messages(conversation), floor, busy);
 
-    let first_intent_seq = cell.next_seq + 1 + u64::from(answer.is_some());
+    let first_intent_seq =
+        cell.next_seq + 1 + u64::from(answer.is_some()) + u64::from(usage.is_some());
     let mut ctx = Ctx::new(
         agent_id,
         incoming.timestamp,
         cell.next_seq,
         first_intent_seq,
+        draft,
     );
     // Agent code (handle, on_llm_failed, and the Serialize impls of its
     // events) runs inside catch_unwind.
@@ -581,18 +639,47 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     }));
     let encoded_events = match decision {
         Ok(Ok(encoded)) => encoded,
-        Ok(Err(detail)) => return rejected_by_agent(records, answer, detail),
+        Ok(Err(detail)) => return rejected_by_agent(records, answer, RejectReason::Agent, detail),
         Err(panic) => {
             return rejected_by_agent(
                 records,
                 answer,
+                RejectReason::Agent,
                 format!("agent panicked: {}", panic_message(&*panic)),
             );
         }
     };
-    if let Some(detail) = ctx.encode_error.take() {
-        return rejected_by_agent(records, answer, detail);
+    if ctx.conversation.refused {
+        return rejected_by_agent(
+            records,
+            answer,
+            RejectReason::ConversationCallPending,
+            "a conversation call is outstanding".to_owned(),
+        );
     }
+    if let Some(detail) = ctx.encode_error.take() {
+        return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+    }
+
+    let first_change_seq = first_intent_seq + ctx.calls.len() as u64;
+    let changes = resolve_conversation(conversation, &mut ctx, first_change_seq, policy);
+    let encoded = usage
+        .map(|tokens| JsonCodec::encode(&ConversationChange::Usage(tokens)))
+        .transpose()
+        .and_then(|usage| {
+            let changes = changes
+                .iter()
+                .map(JsonCodec::encode)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((usage, changes))
+        });
+    let (encoded_usage, encoded_changes) = match encoded {
+        Ok(encoded) => encoded,
+        Err(e) => {
+            let detail = format!("conversation change encoding failed: {e}");
+            return rejected_by_agent(records, answer, RejectReason::Agent, detail);
+        }
+    };
 
     let mut encoded_intents = Vec::with_capacity(ctx.calls.len());
     for call in &ctx.calls {
@@ -606,7 +693,7 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         };
         match encoded {
             Ok(encoded) => encoded_intents.push(encoded),
-            Err(detail) => return rejected_by_agent(records, answer, detail),
+            Err(detail) => return rejected_by_agent(records, answer, RejectReason::Agent, detail),
         }
     }
     let input_payload = if answer.is_some() {
@@ -618,12 +705,19 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
     if let Some(answer) = answer {
         answer.push(&mut records);
     }
+    if let Some(bytes) = encoded_usage {
+        push_change(&mut records, bytes);
+    }
     for (call, (kind, bytes)) in ctx.calls.iter().zip(encoded_intents) {
         let call_id = match call {
             EffectRequest::Llm { call_id, .. } | EffectRequest::Tool { call_id, .. } => call_id,
         };
         let seq = records.push(kind, bytes, JsonCodec::NAME, Some(call_id), None);
         debug_assert_eq!(*call_id, CallId::derive(agent_id, seq));
+    }
+    debug_assert_eq!(records.next_seq, first_change_seq);
+    for bytes in encoded_changes {
+        push_change(&mut records, bytes);
     }
     let effects = ctx.calls;
     for bytes in encoded_events {
@@ -649,6 +743,98 @@ pub fn step<A: Agent>(agent_id: &AgentId, cell: &AgentCell<A>, incoming: Incomin
         journal: records.journal,
         outputs,
         effects,
+    }
+}
+
+/// The messages of the conversation's turns, oldest first.
+fn turn_messages(conversation: &Conversation) -> Vec<Message> {
+    conversation
+        .turns
+        .iter()
+        .map(|turn| turn.message.clone())
+        .collect()
+}
+
+/// Appends a `ConversationChanged` record holding `bytes`.
+fn push_change(records: &mut Records<'_>, bytes: Vec<u8>) {
+    records.push(
+        Kind::ConversationChanged,
+        bytes,
+        JsonCodec::NAME,
+        None,
+        None,
+    );
+}
+
+/// The `ConversationChanged` payloads of the decision's `append`, `retract`
+/// and `converse` calls, in call order; the first takes seq
+/// `first_change_seq`. Fills each `converse`'s placeholder in `ctx.calls`
+/// with its request: the turns at the call (a turn appended in this
+/// decision has the seq of its `Append` record) and the rendered summary.
+///
+/// The turns at a call are the first ones of the decision's final turns: a
+/// `retract` after a `converse` cannot reach them.
+fn resolve_conversation(
+    conversation: &Conversation,
+    ctx: &mut Ctx,
+    first_change_seq: u64,
+    policy: Option<&ConversationPolicy>,
+) -> Vec<ConversationChange> {
+    let ops = std::mem::take(&mut ctx.conversation.ops);
+    // The seqs of the working turns, as the ops change them.
+    let mut seqs: Vec<u64> = conversation.turns.iter().map(|turn| turn.seq).collect();
+    let mut rendered = None;
+    let mut changes = Vec::with_capacity(ops.len());
+    for (seq, op) in (first_change_seq..).zip(ops) {
+        let change = match op {
+            DraftOp::Append(message) => {
+                seqs.push(seq);
+                ConversationChange::Append(message)
+            }
+            DraftOp::Retract(count) => {
+                let removed = usize::try_from(count).unwrap_or(usize::MAX);
+                seqs.truncate(seqs.len().saturating_sub(removed));
+                ConversationChange::Retract(count)
+            }
+            DraftOp::Converse {
+                index,
+                turns,
+                request,
+            } => {
+                debug_assert_eq!(turns, seqs.len());
+                let upto_seq = turns.checked_sub(1).map_or(0, |last| seqs[last]);
+                let rendered =
+                    rendered.get_or_insert_with(|| render_view(conversation.view.as_ref(), policy));
+                let messages = ctx.conversation.turns[..turns].to_vec();
+                let EffectRequest::Llm {
+                    call_id,
+                    request: placeholder,
+                } = &mut ctx.calls[index]
+                else {
+                    unreachable!("a converse slot holds an LLM call");
+                };
+                *placeholder = request.fill(rendered.as_deref(), messages);
+                ConversationChange::Call(ConversationCall {
+                    call_id: call_id.clone(),
+                    upto_seq,
+                })
+            }
+        };
+        changes.push(change);
+    }
+    changes
+}
+
+/// The view's summary as it goes into a conversation call's system text:
+/// rendered by the policy's summariser (`None` if it panics), or by
+/// [`render_summary`] without a policy. `None` without a view.
+fn render_view(view: Option<&ContextView>, policy: Option<&ConversationPolicy>) -> Option<String> {
+    let summary = &view?.summary;
+    match policy {
+        Some(policy) => {
+            panic::catch_unwind(AssertUnwindSafe(|| policy.summariser.render(summary))).ok()
+        }
+        None => Some(render_summary(summary)),
     }
 }
 
@@ -834,14 +1020,16 @@ fn result_rejected(mut records: Records<'_>, reason: &str) -> StepOutput {
 /// the `InputRejected` payload. The answer to a pending call resolves it
 /// whatever the agent decides (decisions 026 and 030): `InputReceived` and
 /// the answer record are recorded first, then `InputRejected`, and no
-/// records of the agent's.
+/// records of the agent's (no conversation usage either). `reason` is
+/// [`RejectReason::Agent`] or [`RejectReason::ConversationCallPending`].
 fn rejected_by_agent(
     mut records: Records<'_>,
     answer: Option<Answer>,
+    reason: RejectReason,
     detail: String,
 ) -> StepOutput {
     let Some(answer) = answer else {
-        return rejected(records, RejectReason::Agent, detail);
+        return rejected(records, reason, detail);
     };
     records.push_input(
         Kind::InputReceived,
@@ -854,7 +1042,7 @@ fn rejected_by_agent(
         Kind::InputRejected,
         detail.into_bytes(),
         TEXT_CODEC,
-        Some(RejectReason::Agent.as_str()),
+        Some(reason.as_str()),
     );
     only(records.journal)
 }
@@ -2997,6 +3185,494 @@ mod tests {
                 "{err:?}"
             );
             assert_eq!(cell, before);
+        }
+    }
+
+    /// The runtime-kept conversation: `Ctx::append`, `retract`, `converse`
+    /// and the records `step_with` writes for them.
+    mod conversation {
+        use super::*;
+        use crate::summariser::render_summary;
+        use crate::test_support::{Talk, TalkCmd, policy, req};
+
+        fn run_talk(cell: &AgentCell<Talk>, incoming: Incoming) -> (StepOutput, AgentCell<Talk>) {
+            run(cell, incoming)
+        }
+
+        fn run<A: Agent>(cell: &AgentCell<A>, incoming: Incoming) -> (StepOutput, AgentCell<A>) {
+            let out = step_with::<A>(&id(), cell, incoming, None);
+            let mut next = cell.clone();
+            for env in &out.journal {
+                apply_journal(&mut next, env).unwrap();
+            }
+            (out, next)
+        }
+
+        fn talk(command: TalkCmd) -> Incoming {
+            cmd(&serde_json::to_string(&command).unwrap())
+        }
+
+        fn say(text: &str) -> Incoming {
+            talk(TalkCmd::Say(text.into()))
+        }
+
+        /// The output of a conversation call that answered `text`, having
+        /// read `input_tokens` tokens.
+        fn reply_output(text: &str, input_tokens: u64) -> crate::LlmOutput {
+            let mut output = output(text);
+            output.usage.input_tokens = input_tokens;
+            output
+        }
+
+        fn llm_result(call_id: &CallId, text: &str, input_tokens: u64) -> Incoming {
+            Incoming {
+                payload: serde_json::to_vec(&reply_output(text, input_tokens)).unwrap(),
+                ..super::llm_result(call_id.as_str(), text)
+            }
+        }
+
+        fn change(env: &Envelope) -> ConversationChange {
+            assert_eq!(env.kind(), Kind::ConversationChanged);
+            serde_json::from_slice(&env.payload).unwrap()
+        }
+
+        fn intent(env: &Envelope) -> LlmRequest {
+            assert_eq!(env.kind(), Kind::LlmIntent);
+            serde_json::from_slice(&env.payload).unwrap()
+        }
+
+        fn turn_texts<A: Agent>(cell: &AgentCell<A>) -> Vec<String> {
+            cell.conversation
+                .turns
+                .iter()
+                .map(|turn| turn.message.text())
+                .collect()
+        }
+
+        fn rejection_reason(out: &StepOutput) -> Option<&str> {
+            out.journal
+                .iter()
+                .find(|env| env.kind() == Kind::InputRejected)
+                .and_then(|env| env.reason.as_deref())
+        }
+
+        /// One operation of an [`Ops`] command.
+        #[derive(Serialize, Deserialize)]
+        enum Op {
+            Append(String),
+            Retract(usize),
+            Converse,
+        }
+
+        /// Runs the conversation operations of its command and records
+        /// `ctx.conversation().len()` after each one; rejects every result.
+        struct Ops;
+
+        impl Agent for Ops {
+            const TYPE: &'static str = "ops";
+            type State = ();
+            type Command = Vec<Op>;
+            type Event = usize;
+
+            fn handle(_: &(), input: Input<Vec<Op>>, ctx: &mut Ctx) -> Decision<usize> {
+                let Input::Command(ops) = input else {
+                    return Decision::Reject("ops rejects results".into());
+                };
+                let mut lens = Vec::new();
+                for op in ops {
+                    match op {
+                        Op::Append(text) => ctx.append(Message::user(text)),
+                        Op::Retract(n) => ctx.retract(n),
+                        Op::Converse => {
+                            ctx.converse(req());
+                        }
+                    }
+                    lens.push(ctx.conversation().len());
+                }
+                Decision::Accept(lens)
+            }
+
+            fn apply(_: &mut (), _: &usize) {}
+        }
+
+        fn ops(ops: &[Op]) -> Incoming {
+            cmd(&serde_json::to_string(ops).unwrap())
+        }
+
+        fn events(out: &StepOutput) -> Vec<usize> {
+            out.journal
+                .iter()
+                .filter(|env| env.kind() == Kind::Event)
+                .map(|env| serde_json::from_slice(&env.payload).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn say_journals_intent_then_turn_then_call_marker() {
+            use Kind::*;
+            let (out, cell) = run_talk(&AgentCell::default(), say("hi"));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmIntent,
+                    ConversationChanged,
+                    ConversationChanged
+                ]
+            );
+            let call_id = CallId::derive(&id(), 2);
+            assert_eq!(out.journal[1].call_id.as_deref(), Some(call_id.as_str()));
+            assert_eq!(
+                change(&out.journal[2]),
+                ConversationChange::Append(Message::user("hi"))
+            );
+            assert_eq!(
+                change(&out.journal[3]),
+                ConversationChange::Call(ConversationCall {
+                    call_id: call_id.clone(),
+                    upto_seq: 3
+                })
+            );
+            assert_eq!(out.journal[2].call_id, None);
+            assert_eq!(out.journal[3].call_id, None);
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("hi")]);
+            assert_eq!(intent(&out.journal[1]).system.as_deref(), Some("Be brief."));
+            assert_eq!(
+                out.effects,
+                vec![EffectRequest::Llm {
+                    call_id: call_id.clone(),
+                    request: intent(&out.journal[1]),
+                }]
+            );
+            assert_eq!(cell.conversation.call.clone().unwrap().upto_seq, 3);
+            assert_eq!(turn_texts(&cell), ["hi"]);
+        }
+
+        #[test]
+        fn turns_appended_after_converse_are_not_in_the_request() {
+            let (out, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Converse, Op::Append("b".into())]),
+            );
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("a")]);
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+            let append_a = out.journal[2].seq;
+            assert_eq!(
+                change(&out.journal[2]),
+                ConversationChange::Append(Message::user("a"))
+            );
+            assert_eq!(cell.conversation.call.unwrap().upto_seq, append_a);
+        }
+
+        #[test]
+        fn reply_appends_and_records_usage_first() {
+            use Kind::*;
+            let (_, cell) = run_talk(&AgentCell::default(), say("hi"));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run_talk(&cell, llm_result(&call, "yo", 70));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmResult,
+                    ConversationChanged,
+                    ConversationChanged,
+                    Event
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Usage(70));
+            assert_eq!(
+                change(&out.journal[3]),
+                ConversationChange::Append(reply_output("yo", 70).message)
+            );
+            assert_eq!(cell.conversation.call, None);
+            assert_eq!(cell.conversation.last_input_tokens, 70);
+            assert_eq!(turn_texts(&cell), ["hi", "yo"]);
+            assert_eq!(cell.state.replies, 1);
+        }
+
+        #[test]
+        fn usage_of_zero_is_recorded_and_counted_before_the_intents() {
+            use Kind::*;
+            /// Converses on every input, appending the reply first.
+            struct Chain;
+            impl Agent for Chain {
+                const TYPE: &'static str = "chain";
+                type State = ();
+                type Command = String;
+                type Event = ();
+                fn handle(_: &(), input: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+                    match input {
+                        Input::Command(text) => ctx.append(Message::user(text)),
+                        Input::LlmResult(result) => ctx.append(result.output.message),
+                        _ => return Decision::Reject("chain takes no tool outcome".into()),
+                    }
+                    ctx.converse(req());
+                    Decision::Accept(vec![])
+                }
+                fn apply(_: &mut (), _: &()) {}
+            }
+            let (_, cell) = run(&AgentCell::<Chain>::default(), cmd(r#""hi""#));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run(&cell, llm_result(&call, "yo", 0));
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    LlmResult,
+                    ConversationChanged,
+                    LlmIntent,
+                    ConversationChanged,
+                    ConversationChanged
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Usage(0));
+            let next = CallId::derive(&id(), out.journal[3].seq);
+            assert_eq!(out.journal[3].call_id.as_deref(), Some(next.as_str()));
+            assert_eq!(
+                intent(&out.journal[3]).messages,
+                vec![Message::user("hi"), reply_output("yo", 0).message]
+            );
+            assert_eq!(
+                change(&out.journal[5]),
+                ConversationChange::Call(ConversationCall {
+                    call_id: next,
+                    upto_seq: out.journal[4].seq
+                })
+            );
+            assert_eq!(cell.conversation.last_input_tokens, 0);
+        }
+
+        #[test]
+        fn rejected_reply_records_no_usage() {
+            use Kind::*;
+            let (_, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Converse]),
+            );
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run(&cell, llm_result(&call, "yo", 70));
+            assert_eq!(kinds(&out), [InputReceived, LlmResult, InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("agent"));
+            assert_eq!(cell.conversation.last_input_tokens, 0);
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn converse_twice_is_rejected() {
+            let (out, cell) = run_talk(&AgentCell::default(), talk(TalkCmd::SayTwice("a".into())));
+            assert_eq!(kinds(&out), [Kind::InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("conversation_call_pending"));
+            assert_eq!(
+                out.journal[0].payload,
+                b"a conversation call is outstanding".to_vec()
+            );
+            assert!(out.effects.is_empty());
+            assert!(cell.conversation.turns.is_empty());
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn converse_while_outstanding_is_rejected() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            assert!(cell.conversation.call.is_some());
+            let (out, after) = run_talk(&cell, say("b"));
+            assert_eq!(kinds(&out), [Kind::InputRejected]);
+            assert_eq!(rejection_reason(&out), Some("conversation_call_pending"));
+            assert!(out.effects.is_empty());
+            assert_eq!(turn_texts(&after), ["a"]);
+            assert_eq!(after.conversation.call, cell.conversation.call);
+        }
+
+        #[test]
+        fn retract_cannot_reach_turns_of_an_outstanding_call() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            let (_, cell) = run_talk(&cell, talk(TalkCmd::Note("b".into())));
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+            let (out, cell) = run_talk(&cell, talk(TalkCmd::Undo(5)));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::ConversationChanged]
+            );
+            assert_eq!(change(&out.journal[1]), ConversationChange::Retract(1));
+            assert_eq!(turn_texts(&cell), ["a"]);
+        }
+
+        #[test]
+        fn retract_after_converse_in_the_same_decision_keeps_the_request_turns() {
+            let (out, cell) = run_talk(
+                &AgentCell::default(),
+                talk(TalkCmd::SayThenUndo("a".into(), 3)),
+            );
+            let changes: Vec<_> = out
+                .journal
+                .iter()
+                .filter(|env| env.kind() == Kind::ConversationChanged)
+                .map(change)
+                .collect();
+            assert!(
+                !changes
+                    .iter()
+                    .any(|c| matches!(c, ConversationChange::Retract(_))),
+                "{changes:?}"
+            );
+            assert_eq!(turn_texts(&cell), ["a"]);
+            assert_eq!(intent(&out.journal[1]).messages, vec![Message::user("a")]);
+        }
+
+        #[test]
+        fn failed_conversation_call_may_retract_its_turns() {
+            let (_, cell) = run_talk(&AgentCell::default(), say("a"));
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, cell) = run_talk(&cell, llm_failed(call.as_str(), "down"));
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::LlmFailed,
+                    Kind::ConversationChanged
+                ]
+            );
+            assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+            assert!(cell.conversation.turns.is_empty());
+            assert_eq!(cell.conversation.call, None);
+        }
+
+        #[test]
+        fn reply_with_a_view_renders_it_into_system() {
+            let mut cell = AgentCell::<Talk>::default();
+            let update = ViewUpdate {
+                version: 1,
+                generator: "scripted".into(),
+                covers_up_to: 0,
+                summary: "old".into(),
+                call_id: "acct-1:9".into(),
+            };
+            apply_journal(
+                &mut cell,
+                &record(
+                    1,
+                    Kind::ContextViewUpdated,
+                    JsonCodec::NAME,
+                    &serde_json::to_vec(&update).unwrap(),
+                ),
+            )
+            .unwrap();
+
+            let with_policy = step_with::<Talk>(&id(), &cell, say("x"), Some(&policy(100, 2)));
+            assert_eq!(
+                intent(&with_policy.journal[1]).system.as_deref(),
+                Some("Be brief.\n\n[S] old")
+            );
+            assert_eq!(
+                intent(&with_policy.journal[1]).messages,
+                vec![Message::user("x")]
+            );
+
+            let (without, _) = run_talk(&cell, say("x"));
+            let system = intent(&without.journal[1]).system.unwrap();
+            assert!(system.ends_with(&render_summary("old")), "{system}");
+            assert!(system.starts_with("Be brief.\n\n"), "{system}");
+        }
+
+        #[test]
+        fn converse_with_an_empty_conversation_sends_no_messages() {
+            let empty_call = |out: &StepOutput| {
+                let intent = intent(&out.journal[1]);
+                assert!(intent.messages.is_empty());
+                let call = change(
+                    out.journal
+                        .iter()
+                        .rfind(|env| env.kind() == Kind::ConversationChanged)
+                        .unwrap(),
+                );
+                assert_eq!(
+                    call,
+                    ConversationChange::Call(ConversationCall {
+                        call_id: CallId::derive(&id(), out.journal[1].seq),
+                        upto_seq: 0
+                    })
+                );
+            };
+            let (out, _) = run(&AgentCell::<Ops>::default(), ops(&[Op::Converse]));
+            empty_call(&out);
+
+            let (out, cell) = run(
+                &AgentCell::<Ops>::default(),
+                ops(&[Op::Append("a".into()), Op::Retract(1), Op::Converse]),
+            );
+            empty_call(&out);
+            assert!(cell.conversation.turns.is_empty());
+
+            let (_, cell) = run(&AgentCell::<Ops>::default(), ops(&[Op::Append("a".into())]));
+            let (out, cell) = run(&cell, ops(&[Op::Retract(5), Op::Converse]));
+            empty_call(&out);
+            assert_eq!(change(&out.journal[2]), ConversationChange::Retract(1));
+            assert!(cell.conversation.turns.is_empty());
+        }
+
+        #[test]
+        fn ctx_conversation_reflects_the_decision_so_far() {
+            let (_, cell) = run(&AgentCell::<Ops>::default(), ops(&[Op::Append("a".into())]));
+            let (out, cell) = run(
+                &cell,
+                ops(&[
+                    Op::Append("b".into()),
+                    Op::Append("c".into()),
+                    Op::Retract(1),
+                ]),
+            );
+            assert_eq!(events(&out), [2, 3, 2]);
+            assert_eq!(turn_texts(&cell), ["a", "b"]);
+        }
+
+        #[test]
+        fn ctx_debug_holds_no_turn_text() {
+            const MARK: &str = "SECRET-MARKER";
+            let draft = ConversationDraft::new(vec![Message::user(MARK)], 1, true);
+            let mut ctx = Ctx::new(&id(), Timestamp::from_millis(0), 1, 2, draft);
+            ctx.append(Message::user(MARK));
+            let printed = format!("{ctx:?}");
+            assert!(!printed.contains(MARK), "{printed}");
+            assert!(printed.contains("turns: 2"), "{printed}");
+        }
+
+        #[test]
+        fn conversation_busy_tells_whether_a_call_is_outstanding() {
+            /// Records `conversation_busy()` before anything else.
+            struct Probe;
+            impl Agent for Probe {
+                const TYPE: &'static str = "probe";
+                type State = ();
+                type Command = Vec<Op>;
+                type Event = bool;
+                fn handle(_: &(), input: Input<Vec<Op>>, ctx: &mut Ctx) -> Decision<bool> {
+                    let busy = ctx.conversation_busy();
+                    if let Input::Command(ops) = input {
+                        for op in ops {
+                            if let Op::Converse = op {
+                                ctx.converse(req());
+                            }
+                        }
+                    }
+                    Decision::Accept(vec![busy, ctx.conversation_busy()])
+                }
+                fn apply(_: &mut (), _: &bool) {}
+            }
+            let busy = |out: &StepOutput| -> Vec<bool> {
+                out.journal
+                    .iter()
+                    .filter(|env| env.kind() == Kind::Event)
+                    .map(|env| serde_json::from_slice(&env.payload).unwrap())
+                    .collect()
+            };
+            let (out, cell) = run(&AgentCell::<Probe>::default(), ops(&[Op::Converse]));
+            assert_eq!(busy(&out), [false, true]);
+            let call = cell.conversation.call.clone().unwrap().call_id;
+            let (out, _) = run(&cell, ops(&[]));
+            assert_eq!(busy(&out), [true, true]);
+            let (out, _) = run(&cell, llm_result(&call, "yo", 1));
+            assert_eq!(busy(&out), [false, false]);
         }
     }
 }

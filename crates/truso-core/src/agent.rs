@@ -176,7 +176,7 @@ impl ConverseRequest {
     /// The `LlmRequest` sent: `messages`, and `system` followed by
     /// `rendered` (joined by `"\n\n"`; `rendered` alone if `system` is
     /// `None`).
-    pub fn fill(&self, rendered: Option<&str>, messages: Vec<Message>) -> LlmRequest {
+    pub(crate) fn fill(&self, rendered: Option<&str>, messages: Vec<Message>) -> LlmRequest {
         let system = match (&self.system, rendered) {
             (Some(system), Some(rendered)) => Some(format!("{system}\n\n{rendered}")),
             (Some(system), None) => Some(system.clone()),
