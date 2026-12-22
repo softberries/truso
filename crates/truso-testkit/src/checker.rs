@@ -37,6 +37,17 @@
 //! - **C6** Every `OutputEmitted` record has exactly one output record with the
 //!   same agent, seq and payload, and every output record has its `OutputEmitted`.
 //!
+//! - **C7** Timers and waits, per agent in seq order. A `TimerFired` record
+//!   names a timer the agent holds with that due time (scheduled, and not
+//!   cancelled, replaced or fired since), once. A `WaitClosed` record closes
+//!   a wait that is open, once. A `WaitOpened` record has an `OutputEmitted`
+//!   record of its step whose payload names its wait. A firing or timeout
+//!   the agent rejects is journaled as `InputReceived`, `TimerFired` or
+//!   `WaitClosed` (timed out), `InputRejected`: one input (C2). An agent
+//!   whose records the checker cannot read is skipped, as below. Violations
+//!   name the agent, the seq and the kind of record, never a timer id (its
+//!   length only) or a payload.
+//!
 //! A journal record that holds a blob reference in place of its payload
 //! (decision 038) is reported as [`Violation::UnresolvedBlob`] unless the
 //! history is checked with the blob store
@@ -269,6 +280,62 @@ pub enum Violation {
         /// The seq of the record.
         seq: u64,
     },
+    /// C7: a `TimerFired` record names a timer (id and due time) the agent
+    /// does not hold: it was never scheduled, was cancelled, or was
+    /// scheduled with another due time. The id is not printed.
+    TimerFiredWithoutSchedule {
+        /// The agent.
+        agent: String,
+        /// The seq of the record.
+        seq: u64,
+        /// The length of the timer's id in bytes.
+        id_len: usize,
+        /// The due time the record names.
+        due: i64,
+    },
+    /// C7: a `TimerFired` record names a timer the agent already fired and
+    /// did not schedule again: a firing was journaled twice. The id is not
+    /// printed.
+    TimerFiredTwice {
+        /// The agent.
+        agent: String,
+        /// The seq of the second record.
+        seq: u64,
+        /// The length of the timer's id in bytes.
+        id_len: usize,
+        /// The due time the record names.
+        due: i64,
+    },
+    /// C7: a `WaitClosed` record closes a wait that was never opened by a
+    /// `WaitOpened` record of the agent.
+    WaitClosedWithoutOpen {
+        /// The agent.
+        agent: String,
+        /// The seq of the record.
+        seq: u64,
+        /// The wait's id.
+        wait: String,
+    },
+    /// C7: a `WaitClosed` record closes a wait that an earlier `WaitClosed`
+    /// record closed.
+    WaitClosedTwice {
+        /// The agent.
+        agent: String,
+        /// The seq of the second record.
+        seq: u64,
+        /// The wait's id.
+        wait: String,
+    },
+    /// C7: a `WaitOpened` record has no `OutputEmitted` record of the same
+    /// step whose payload carries its wait id: the human was never asked.
+    WaitOpenedWithoutRequest {
+        /// The agent.
+        agent: String,
+        /// The seq of the record.
+        seq: u64,
+        /// The wait's id.
+        wait: String,
+    },
     /// A record that carries `encryption`, of an agent that is not erased,
     /// does not open: the agent has no key, a key with another id, or the
     /// payload or reason does not authenticate. The checks that read its
@@ -305,12 +372,12 @@ impl CheckReport {
 }
 
 /// Reads an agent type's committed history from storage and checks C1, C2,
-/// C3, C4 and C6; checks C5 against a tool server's log.
+/// C3, C4, C6 and C7; checks C5 against a tool server's log.
 pub struct JournalChecker;
 
 impl JournalChecker {
     /// Reads commands, journal, outputs, dead-letter records and keys for
-    /// `name` and checks C1, C2, C3, C4, C6, sealed records opened first
+    /// `name` and checks C1, C2, C3, C4, C6, C7, sealed records opened first
     /// (see the module documentation for encryption and erase).
     ///
     /// Reads committed records only. Run it once the history is quiet:
@@ -649,6 +716,7 @@ fn check_history(history: &History) -> CheckReport {
     check_inputs(history, &journal, &mut violations);
     check_llm_results(&journal, &opaque, &mut violations);
     check_tool_calls(&journal, &mut violations);
+    check_timers_and_waits(&journal, &opaque, &mut violations);
     check_outputs(history, &journal, &opaque, &mut violations);
     CheckReport { violations }
 }
@@ -772,7 +840,9 @@ fn check_inputs(history: &History, journal: &[Envelope], violations: &mut Vec<Vi
 
 /// Whether `rejected`, an `InputRejected` record, ends the step of an
 /// answer the agent rejected or panicked on: the agent's two records before
-/// it are `InputReceived` and an answer record, both with its cause.
+/// it are `InputReceived` and an answer record, both with its cause. A
+/// `TimerFired` record and a `WaitClosed` record that timed a wait out are
+/// answers.
 fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelope>) -> bool {
     let earlier = |back: u64| {
         let seq = rejected.seq.checked_sub(back)?;
@@ -780,17 +850,20 @@ fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelo
             .get(&(rejected.agent_id.as_str(), seq))
             .filter(|env| env.cause == rejected.cause)
     };
-    let is_answer = |env: &Envelope| {
-        matches!(
-            env.kind(),
-            Kind::LlmResult
-                | Kind::LlmFailed
-                | Kind::ToolResult
-                | Kind::ToolFailed
-                | Kind::ToolUnknown
-                | Kind::ToolRejected
-                | Kind::LateResult
-        )
+    let is_answer = |env: &Envelope| match env.kind() {
+        Kind::LlmResult
+        | Kind::LlmFailed
+        | Kind::ToolResult
+        | Kind::ToolFailed
+        | Kind::ToolUnknown
+        | Kind::ToolRejected
+        | Kind::LateResult
+        | Kind::TimerFired => true,
+        // A rejected step closes a wait only when it is a timeout. The
+        // payload may be sealed or erased: then the record before an
+        // `InputRejected` of its own cause can only be a timeout's.
+        Kind::WaitClosed => payload_field(&env.payload, "how").is_none_or(|how| how == "timed_out"),
+        _ => false,
     };
     earlier(1).is_some_and(|env| is_answer(env))
         && earlier(2).is_some_and(|env| env.kind() == Kind::InputReceived)
@@ -861,6 +934,152 @@ fn starts_regeneration(env: &Envelope, opaque: &Opaque<'_>) -> bool {
     }
     serde_json::from_slice::<Compaction>(&env.payload)
         .is_ok_and(|compaction| compaction.deferred.is_none())
+}
+
+/// C7: timers and waits, per agent in seq order. A `TimerFired` record names
+/// a timer the agent holds (scheduled and neither cancelled, fired nor
+/// replaced since) and a `WaitClosed` record a wait that is open, once; a
+/// `WaitOpened` record has its request, an `OutputEmitted` record of the
+/// same step (same cause) whose payload names the wait. An agent with a
+/// record the checks cannot read among these and its outputs (erased,
+/// undecryptable, or an unresolved blob) is skipped: its state cannot be
+/// followed.
+fn check_timers_and_waits(
+    journal: &[Envelope],
+    opaque: &Opaque<'_>,
+    violations: &mut Vec<Violation>,
+) {
+    let relevant = |kind: Kind| {
+        matches!(
+            kind,
+            Kind::TimerScheduled
+                | Kind::TimerCancelled
+                | Kind::TimerFired
+                | Kind::WaitOpened
+                | Kind::WaitClosed
+                | Kind::OutputEmitted
+        )
+    };
+    let unreadable =
+        |env: &Envelope| env.blob.is_some() || opaque.contains(&(env.agent_id.as_str(), env.seq));
+    let skipped: BTreeSet<&str> = journal
+        .iter()
+        .filter(|e| relevant(e.kind()) && unreadable(e))
+        .map(|e| e.agent_id.as_str())
+        .collect();
+    // The waits each step's outputs carry, by (agent, cause).
+    /// An agent and the command a step was caused by.
+    type Step = (String, Option<(i32, i64)>);
+    let step_of = |env: &Envelope| -> Step {
+        let cause = env.cause.as_ref();
+        (env.agent_id.clone(), cause.map(|c| (c.partition, c.offset)))
+    };
+    let mut requests: BTreeMap<Step, BTreeSet<String>> = BTreeMap::new();
+    for env in journal.iter().filter(|e| e.kind() == Kind::OutputEmitted) {
+        if let Some(wait) = payload_field(&env.payload, "wait") {
+            requests.entry(step_of(env)).or_default().insert(wait);
+        }
+    }
+    /// What the checks know of one agent.
+    #[derive(Default)]
+    struct Held {
+        /// Timers held, by id.
+        timers: BTreeMap<String, i64>,
+        /// Timers fired and not scheduled since, with their due times.
+        fired: BTreeSet<(String, i64)>,
+        /// Waits open.
+        open: BTreeSet<String>,
+        /// Waits closed.
+        closed: BTreeSet<String>,
+    }
+    let mut agents: BTreeMap<&str, Held> = BTreeMap::new();
+    for env in journal {
+        let agent = env.agent_id.as_str();
+        if skipped.contains(agent) {
+            continue;
+        }
+        let held = agents.entry(agent).or_default();
+        let field = |name: &str| payload_field(&env.payload, name);
+        let due =
+            || serde_json::from_slice::<serde_json::Value>(&env.payload).ok()?["due"].as_i64();
+        match env.kind() {
+            Kind::TimerScheduled => {
+                if let (Some(id), Some(due)) = (field("id"), due()) {
+                    held.fired.retain(|(fired, _)| *fired != id);
+                    held.timers.insert(id, due);
+                }
+            }
+            Kind::TimerCancelled => {
+                if let Some(id) = field("id") {
+                    held.timers.remove(&id);
+                }
+            }
+            Kind::TimerFired => {
+                let (Some(id), Some(due)) = (field("id"), due()) else {
+                    continue;
+                };
+                if held.timers.get(&id) == Some(&due) {
+                    held.timers.remove(&id);
+                    held.fired.insert((id, due));
+                } else if held.fired.contains(&(id.clone(), due)) {
+                    violations.push(Violation::TimerFiredTwice {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        id_len: id.len(),
+                        due,
+                    });
+                } else {
+                    violations.push(Violation::TimerFiredWithoutSchedule {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        id_len: id.len(),
+                        due,
+                    });
+                }
+            }
+            Kind::WaitOpened => {
+                let Some(wait) = field("wait") else { continue };
+                let asked = requests
+                    .get(&step_of(env))
+                    .is_some_and(|waits| waits.contains(&wait));
+                if !asked {
+                    violations.push(Violation::WaitOpenedWithoutRequest {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait: wait.clone(),
+                    });
+                }
+                held.closed.remove(&wait);
+                held.open.insert(wait);
+            }
+            Kind::WaitClosed => {
+                let Some(wait) = field("wait") else { continue };
+                if held.open.remove(&wait) {
+                    held.closed.insert(wait);
+                } else if held.closed.contains(&wait) {
+                    violations.push(Violation::WaitClosedTwice {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait,
+                    });
+                } else {
+                    violations.push(Violation::WaitClosedWithoutOpen {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait,
+                    });
+                }
+            }
+            Kind::Erased => *held = Held::default(),
+            _ => {}
+        }
+    }
+}
+
+/// The string field `name` of a JSON object payload, if it has one.
+fn payload_field(payload: &[u8], name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    value.get(name)?.as_str().map(str::to_owned)
 }
 
 /// C4: the records of every tool call, in journal order (seq order per agent).
@@ -2593,5 +2812,299 @@ mod tests {
                 seq: b_seq
             }]
         );
+    }
+
+    /// A command that schedules the timer `id`, due `due`: `InputReceived`
+    /// and `TimerScheduled`.
+    fn schedule(b: &mut Builder, agent: &str, id: &str, due: i64) {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let payload = format!("{{\"id\":\"{id}\",\"due\":{due}}}");
+        b.record(0, o, agent, Kind::TimerScheduled, None, payload.as_bytes());
+    }
+
+    /// The firing of the timer `id`: `InputReceived`, `TimerFired`, then
+    /// the handler's `Event`, or `InputRejected` if `rejected`.
+    fn fire(b: &mut Builder, agent: &str, id: &str, due: i64, rejected: bool) {
+        let o = b.command(0, agent, "timer_fired", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"");
+        let payload = format!("{{\"id\":\"{id}\",\"due\":{due}}}");
+        b.record(0, o, agent, Kind::TimerFired, None, payload.as_bytes());
+        let (kind, payload) = if rejected {
+            (Kind::InputRejected, &b"agent"[..])
+        } else {
+            (Kind::Event, &b"{}"[..])
+        };
+        b.record(0, o, agent, kind, None, payload);
+    }
+
+    /// A command that opens `wait`: `InputReceived`, its request as an
+    /// output, `WaitOpened`.
+    fn open_wait(b: &mut Builder, agent: &str, wait: &str, due: Option<i64>) {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let request = format!("{{\"wait\":\"{wait}\",\"request\":\"q\"}}");
+        b.output(0, o, agent, request.as_bytes());
+        let opened = match due {
+            Some(due) => format!("{{\"wait\":\"{wait}\",\"due\":{due}}}"),
+            None => format!("{{\"wait\":\"{wait}\"}}"),
+        };
+        b.record(0, o, agent, Kind::WaitOpened, None, opened.as_bytes());
+    }
+
+    fn closed(wait: &str, how: &str) -> Vec<u8> {
+        format!("{{\"wait\":\"{wait}\",\"how\":\"{how}\"}}").into_bytes()
+    }
+
+    /// An accepted reply: `InputReceived`, an event, `WaitClosed` answered.
+    fn answer(b: &mut Builder, agent: &str, wait: &str) {
+        let o = b.command(0, agent, "human_input", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{\"ok\":true}");
+        b.record(0, o, agent, Kind::Event, None, b"{}");
+        let payload = closed(wait, "answered");
+        b.record(0, o, agent, Kind::WaitClosed, None, &payload);
+    }
+
+    /// A timeout: `InputReceived`, `WaitClosed` timed out, then an event,
+    /// or `InputRejected` if `rejected`.
+    fn time_out(b: &mut Builder, agent: &str, wait: &str, rejected: bool) {
+        let o = b.command(0, agent, "wait_timed_out", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"");
+        let payload = closed(wait, "timed_out");
+        b.record(0, o, agent, Kind::WaitClosed, None, &payload);
+        let kind = if rejected {
+            Kind::InputRejected
+        } else {
+            Kind::Event
+        };
+        b.record(0, o, agent, kind, None, b"x");
+    }
+
+    #[test]
+    fn timers_fired_once_are_clean() {
+        let mut b = clean();
+        schedule(&mut b, "a", "t1", 100);
+        schedule(&mut b, "a", "t2", 200);
+        fire(&mut b, "a", "t1", 100, false);
+        // A scheduled timer replaced by another due time fires once, at
+        // the new one; a cancelled one never fires.
+        schedule(&mut b, "a", "t2", 300);
+        fire(&mut b, "a", "t2", 300, false);
+        // A timer fired and scheduled again fires again.
+        schedule(&mut b, "a", "t1", 400);
+        fire(&mut b, "a", "t1", 400, false);
+        // A timer still pending is allowed.
+        schedule(&mut b, "a", "t3", 500);
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn cancelled_timer_is_not_held() {
+        let mut b = clean();
+        schedule(&mut b, "a", "t1", 100);
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        b.record(0, o, "a", Kind::TimerCancelled, None, b"{\"id\":\"t1\"}");
+        fire(&mut b, "a", "t1", 100, false);
+        assert_eq!(
+            b.check().violations,
+            [Violation::TimerFiredWithoutSchedule {
+                agent: "a".into(),
+                seq: 15,
+                id_len: 2,
+                due: 100
+            }]
+        );
+    }
+
+    #[test]
+    fn timer_fired_twice_is_flagged() {
+        let mut b = clean();
+        schedule(&mut b, "a", "t1", 100);
+        fire(&mut b, "a", "t1", 100, false);
+        fire(&mut b, "a", "t1", 100, false);
+        let violations = b.check().violations;
+        assert_eq!(
+            violations,
+            [Violation::TimerFiredTwice {
+                agent: "a".into(),
+                seq: 16,
+                id_len: 2,
+                due: 100
+            }]
+        );
+    }
+
+    #[test]
+    fn firing_without_a_schedule_is_flagged() {
+        let mut b = clean();
+        fire(&mut b, "a", "t1", 100, false);
+        // Held with another due time is not held.
+        schedule(&mut b, "b", "t1", 100);
+        fire(&mut b, "b", "t1", 999, false);
+        let violations = b.check().violations;
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(matches!(
+            &violations[0],
+            Violation::TimerFiredWithoutSchedule { agent, due: 100, .. } if agent == "a"
+        ));
+        assert!(matches!(
+            &violations[1],
+            Violation::TimerFiredWithoutSchedule { agent, due: 999, .. } if agent == "b"
+        ));
+    }
+
+    #[test]
+    fn rejected_firing_is_clean() {
+        let mut b = clean();
+        schedule(&mut b, "a", "t1", 100);
+        // The handler rejects: InputReceived, TimerFired, InputRejected is
+        // one input, and the timer is consumed.
+        fire(&mut b, "a", "t1", 100, true);
+        // A stale firing is a lone InputRejected.
+        let o = b.command(0, "a", "timer_fired", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"timer_not_pending");
+        // Rejected timeouts and replies likewise.
+        open_wait(&mut b, "a", "a:w1", Some(50));
+        time_out(&mut b, "a", "a:w1", true);
+        let o = b.command(0, "a", "wait_timed_out", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"wait_not_open");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn waits_closed_once_are_clean() {
+        let mut b = clean();
+        open_wait(&mut b, "a", "a:w1", None);
+        open_wait(&mut b, "a", "a:w2", Some(50));
+        open_wait(&mut b, "a", "a:w3", None);
+        answer(&mut b, "a", "a:w1");
+        time_out(&mut b, "a", "a:w2", false);
+        // Closed by the agent in a step that also writes other records.
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let payload = closed("a:w3", "closed");
+        b.record(0, o, "a", Kind::WaitClosed, None, &payload);
+        // A wait opened and closed in one step.
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        b.output(0, o, "a", b"{\"wait\":\"a:w4\",\"request\":1}");
+        b.record(0, o, "a", Kind::WaitOpened, None, b"{\"wait\":\"a:w4\"}");
+        let payload = closed("a:w4", "closed");
+        b.record(0, o, "a", Kind::WaitClosed, None, &payload);
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn rejected_reply_is_clean() {
+        let mut b = clean();
+        open_wait(&mut b, "a", "a:w1", None);
+        // A rejected reply journals what a rejected command does (a lone
+        // InputRejected) and leaves the wait open; a later reply answers it.
+        let o = b.command(0, "a", "human_input", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"agent");
+        // A reply to a wait that is not open is a lone InputRejected.
+        let o = b.command(0, "a", "human_input", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"wait_not_open");
+        answer(&mut b, "a", "a:w1");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn wait_closed_twice_is_flagged() {
+        let mut b = clean();
+        open_wait(&mut b, "a", "a:w1", None);
+        answer(&mut b, "a", "a:w1");
+        answer(&mut b, "a", "a:w1");
+        assert_eq!(
+            b.check().violations,
+            [Violation::WaitClosedTwice {
+                agent: "a".into(),
+                seq: 18,
+                wait: "a:w1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn wait_closed_without_open_is_flagged() {
+        let mut b = clean();
+        answer(&mut b, "a", "a:w9");
+        assert_eq!(
+            b.check().violations,
+            [Violation::WaitClosedWithoutOpen {
+                agent: "a".into(),
+                seq: 12,
+                wait: "a:w9".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn wait_opened_without_its_request_is_flagged() {
+        let mut b = clean();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        // An output of the step that names another wait is not its request.
+        b.output(0, o, "a", b"{\"wait\":\"a:w2\",\"request\":1}");
+        b.record(0, o, "a", Kind::WaitOpened, None, b"{\"wait\":\"a:w1\"}");
+        assert_eq!(
+            b.check().violations,
+            [Violation::WaitOpenedWithoutRequest {
+                agent: "a".into(),
+                seq: 12,
+                wait: "a:w1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn timers_and_waits_of_unreadable_agents_are_skipped() {
+        let key = AgentKey::generate().unwrap();
+        // Sealed with no key: undecryptable, but no timer or wait finding.
+        let mut b = clean();
+        fire(&mut b, "a", "t1", 100, false);
+        answer(&mut b, "a", "a:w9");
+        seal_agent(&mut b, "a", &key);
+        let violations = b.check().violations;
+        assert!(
+            violations
+                .iter()
+                .all(|v| matches!(v, Violation::Undecryptable { .. })),
+            "{violations:?}"
+        );
+        // Erased: structure only.
+        let mut b = clean();
+        fire(&mut b, "a", "t1", 100, false);
+        answer(&mut b, "a", "a:w9");
+        seal_agent(&mut b, "a", &key);
+        erase(&mut b, 0, "a");
+        b.check().assert_clean();
+        // Sealed and keyed: the rules run on the plaintext.
+        let mut b = clean();
+        fire(&mut b, "a", "t1", 100, false);
+        seal_agent(&mut b, "a", &key);
+        b.h.keys.insert("a".into(), key);
+        assert!(matches!(
+            b.check().violations[..],
+            [Violation::TimerFiredWithoutSchedule { .. }]
+        ));
+    }
+
+    #[test]
+    fn erase_drops_timers_and_waits() {
+        let mut b = clean();
+        schedule(&mut b, "a", "t1", 100);
+        open_wait(&mut b, "a", "a:w1", None);
+        erase(&mut b, 0, "a");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn violations_name_no_timer_id_or_request() {
+        let mut b = clean();
+        fire(&mut b, "a", "SECRET-TIMER-ID", 100, false);
+        let text = format!("{:?}", b.check().violations);
+        assert!(!text.contains("SECRET"), "{text}");
     }
 }

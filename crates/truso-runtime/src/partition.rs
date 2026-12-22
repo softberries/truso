@@ -12,6 +12,7 @@ use crate::recovery::{Recovered, recover};
 use crate::runner::{RunnerConfig, Writer};
 use crate::snapshots::Tracker;
 use crate::store::{BlockingStore, PartitionStore};
+use crate::timers::Wheel;
 
 /// An owned partition: its writer, the agents it holds and its local state
 /// store. The writer is a [`Writer`] except in unit tests of the runner.
@@ -37,6 +38,9 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// about each straggler whose snapshot the forced pass could not write;
     /// see [`crate::SnapshotPolicy::max_lag`].
     pub blocked_warned: HashMap<AgentId, Duration>,
+    /// When the timers and wait timeouts of `cells` come due, as of the last
+    /// committed transaction; erased and quarantined agents hold nothing.
+    pub wheel: Wheel,
 }
 
 impl<A: Agent> PartitionState<A> {
@@ -137,7 +141,9 @@ impl<A: Agent, W> PartitionState<A, W> {
     /// Its quarantined agents are computed from `recovered` and `keys`
     /// ([`quarantine`]); each is reported once, with an error log line that
     /// names it by ids only and the metric `truso_key_missing_total`. Their
-    /// pending effects are not returned.
+    /// pending effects are not returned, and their timers and waits are not
+    /// in its wheel, which holds those of every other agent not erased, due
+    /// times already passed included.
     pub fn from_recovered(
         writer: W,
         store: BlockingStore,
@@ -177,6 +183,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             .into_iter()
             .filter(|(agent_id, _)| !quarantined.contains(agent_id))
             .collect();
+        let wheel = Wheel::rebuild(&cells, &quarantined);
         let state = PartitionState {
             writer,
             cells,
@@ -185,6 +192,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             quarantined,
             tracker: Tracker::new(dirty, end, watermark),
             blocked_warned: HashMap::new(),
+            wheel,
         };
         (state, pending)
     }

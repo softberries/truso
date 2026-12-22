@@ -1,12 +1,13 @@
 //! The in-memory agent harness.
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, ContextView, ConversationPolicy,
     Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest, Message, PendingCall,
-    Regeneration, Role, StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage,
+    Regeneration, Role, StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage, WaitId,
     apply_journal, step_with,
 };
 
@@ -25,7 +26,11 @@ const HARNESS_TOPIC: &str = "harness";
 /// [`AgentHarness::regenerate`]) with [`AgentHarness::resolve_llm`] or
 /// [`AgentHarness::fail_llm`], and [`AgentHarness::resolve_tool`],
 /// [`AgentHarness::fail_tool`], [`AgentHarness::unknown_tool`],
-/// [`AgentHarness::reject_tool`] or [`AgentHarness::retry_tool`].
+/// [`AgentHarness::reject_tool`] or [`AgentHarness::retry_tool`]. Timers and
+/// waits are not run either: the test moves the clock
+/// ([`AgentHarness::advance`]) and delivers what came due
+/// ([`AgentHarness::fire_due`], [`AgentHarness::fire_timer`],
+/// [`AgentHarness::time_out`]) or a reply ([`AgentHarness::reply`]).
 ///
 /// All methods that deliver an input panic if `handle` is not deterministic,
 /// because they run `step` twice on the same input and compare the outputs.
@@ -289,6 +294,129 @@ impl<A: Agent> AgentHarness<A> {
             .map(|(call_id, regeneration)| (call_id.clone(), regeneration.clone()))
     }
 
+    /// The timers the agent holds, as `(id, due time)` in id order.
+    pub fn pending_timers(&self) -> Vec<(String, Timestamp)> {
+        self.cell
+            .timers
+            .iter()
+            .map(|(id, due)| (id.clone(), *due))
+            .collect()
+    }
+
+    /// The waits the agent has open, as `(wait, due time of its timeout if
+    /// it has one)` in wait id order.
+    pub fn open_waits(&self) -> Vec<(WaitId, Option<Timestamp>)> {
+        self.cell
+            .waits
+            .iter()
+            .map(|(wait, due)| (wait.clone(), *due))
+            .collect()
+    }
+
+    /// Delivers the firing of the timer `id`, with the due time the agent
+    /// holds it with, whatever the harness's clock says. The timer is
+    /// consumed, whether the agent accepts the firing or not.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the agent holds no timer `id` (the message does not repeat
+    /// the id), or the step is not deterministic.
+    pub fn fire_timer(&mut self, id: &str) -> &mut Self {
+        let due = *self
+            .cell
+            .timers
+            .get(id)
+            .expect("fire_timer: the agent holds no timer with this id");
+        self.deliver_firing(id, due)
+    }
+
+    /// Delivers the firing of a timer `id` with due time `due` even if the
+    /// agent holds no such timer, as a repeated or late firing of the
+    /// runtime would arrive. The agent is not called: the input is
+    /// journaled as rejected with reason `timer_not_pending`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the step is not deterministic.
+    pub fn fire_stale_timer(&mut self, id: &str, due: Timestamp) -> &mut Self {
+        self.deliver_firing(id, due)
+    }
+
+    /// Delivers `reply`, encoded as JSON, to the wait `wait`. If the wait
+    /// is open and the agent accepts it, the wait is closed as answered; if
+    /// the agent rejects it, or the wait is not open, it is journaled as
+    /// rejected and an open wait stays open.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reply` cannot be encoded as JSON or the step is not
+    /// deterministic.
+    pub fn reply<T: Serialize>(&mut self, wait: &WaitId, reply: &T) -> &mut Self {
+        let payload = JsonCodec::encode(reply).expect("reply must be encodable as JSON");
+        let kind = IncomingKind::HumanInput { wait: wait.clone() };
+        self.deliver(kind, payload, JsonCodec::NAME, None, None)
+    }
+
+    /// Delivers the timeout of the open wait `wait`, with the due time it
+    /// was opened with, whatever the harness's clock says. The wait is
+    /// closed, whether the agent accepts the timeout or not.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `wait` is not open or has no timeout, or the step is not
+    /// deterministic.
+    pub fn time_out(&mut self, wait: &WaitId) -> &mut Self {
+        let due = self
+            .cell
+            .waits
+            .get(wait)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("time_out: wait {wait} is not open or has no timeout"));
+        self.deliver_timeout(wait, due)
+    }
+
+    /// Delivers every timer firing and wait timeout whose due time is at or
+    /// before the harness's clock ([`AgentHarness::advance`]), ordered by
+    /// due time, then by id. What came due is found once, before the first
+    /// delivery: one that a handler cancels or closes meanwhile is not
+    /// delivered, and one it schedules is left for the next call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a step is not deterministic.
+    pub fn fire_due(&mut self) -> &mut Self {
+        /// What came due.
+        enum Due {
+            Timer(String),
+            Wait(WaitId),
+        }
+        let mut due: Vec<(Timestamp, String, Due)> = Vec::new();
+        for (id, at) in &self.cell.timers {
+            if *at <= self.now {
+                due.push((*at, id.clone(), Due::Timer(id.clone())));
+            }
+        }
+        for (wait, at) in &self.cell.waits {
+            if let Some(at) = at.filter(|at| *at <= self.now) {
+                due.push((at, wait.0.clone(), Due::Wait(wait.clone())));
+            }
+        }
+        due.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (at, _, item) in due {
+            match item {
+                Due::Timer(id) if self.cell.timers.get(&id) == Some(&at) => {
+                    self.deliver_firing(&id, at);
+                }
+                Due::Wait(wait) if self.cell.waits.get(&wait) == Some(&Some(at)) => {
+                    self.deliver_timeout(&wait, at);
+                }
+                Due::Timer(_) | Due::Wait(_) => {}
+            }
+        }
+        self
+    }
+
     /// Moves the timestamp given to later steps forward by `by` (millisecond resolution).
     pub fn advance(&mut self, by: Duration) -> &mut Self {
         let ms = i64::try_from(by.as_millis()).expect("duration fits in i64 milliseconds");
@@ -444,6 +572,24 @@ impl<A: Agent> AgentHarness<A> {
             Some(call_id.clone()),
             reason.map(str::to_owned),
         )
+    }
+
+    /// Delivers a timer firing, with an empty payload.
+    fn deliver_firing(&mut self, id: &str, due: Timestamp) -> &mut Self {
+        let kind = IncomingKind::TimerFired {
+            id: id.to_owned(),
+            due,
+        };
+        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
+    }
+
+    /// Delivers a wait timeout, with an empty payload.
+    fn deliver_timeout(&mut self, wait: &WaitId, due: Timestamp) -> &mut Self {
+        let kind = IncomingKind::WaitTimedOut {
+            wait: wait.clone(),
+            due,
+        };
+        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
     }
 
     fn deliver(
@@ -987,5 +1133,152 @@ mod tests {
             matches!(result, Err(GoldenError::StateDiffers { which: "snapshot" })),
             "{result:?}"
         );
+    }
+
+    /// Schedules timers and opens waits on command, logs what it receives.
+    struct Clockwork;
+
+    #[derive(Serialize, Deserialize)]
+    enum ClockCmd {
+        Set { id: String, after_ms: u64 },
+        Ask { timeout_ms: Option<u64> },
+    }
+
+    impl Agent for Clockwork {
+        const TYPE: &'static str = "clockwork";
+        type State = Vec<String>;
+        type Command = ClockCmd;
+        type Event = String;
+
+        fn handle(_: &Vec<String>, input: Input<ClockCmd>, ctx: &mut Ctx) -> Decision<String> {
+            match input {
+                Input::Command(ClockCmd::Set { id, after_ms }) => {
+                    ctx.schedule(&id, Duration::from_millis(after_ms));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(ClockCmd::Ask { timeout_ms }) => {
+                    ctx.await_human(&"q", timeout_ms.map(Duration::from_millis));
+                    Decision::Accept(vec![])
+                }
+                Input::TimerFired(fired) => Decision::Accept(vec![format!("fired {}", fired.id)]),
+                Input::HumanInput(input) if input.reply == serde_json::json!({ "ok": false }) => {
+                    Decision::Reject("refused".into())
+                }
+                Input::HumanInput(input) => {
+                    Decision::Accept(vec![format!("answered {}", input.wait)])
+                }
+                Input::WaitTimedOut(out) => {
+                    Decision::Accept(vec![format!("timed out {}", out.wait)])
+                }
+                _ => Decision::Reject("unexpected".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    fn set(h: &mut AgentHarness<Clockwork>, id: &str, after_ms: u64) {
+        h.send(ClockCmd::Set {
+            id: id.into(),
+            after_ms,
+        });
+    }
+
+    fn ask(h: &mut AgentHarness<Clockwork>, timeout_ms: Option<u64>) -> WaitId {
+        h.send(ClockCmd::Ask { timeout_ms });
+        h.open_waits().last().unwrap().0.clone()
+    }
+
+    #[test]
+    fn harness_fires_due_timers_in_order() {
+        let mut h = AgentHarness::<Clockwork>::new("a");
+        set(&mut h, "b", 200);
+        set(&mut h, "c", 100);
+        set(&mut h, "a", 100);
+        assert_eq!(h.pending_timers().len(), 3);
+        h.advance(Duration::from_millis(150)).fire_due();
+        assert_eq!(h.state(), &["fired a", "fired c"]);
+        assert_eq!(h.pending_timers().len(), 1);
+        h.advance(Duration::from_millis(100)).fire_due();
+        assert_eq!(h.state(), &["fired a", "fired c", "fired b"]);
+        assert!(h.pending_timers().is_empty());
+        // The consumed timer cannot fire again, and a stale firing is only
+        // journaled.
+        h.fire_stale_timer("b", Timestamp::from_millis(START_MS + 200));
+        let last = h.journal().last().unwrap();
+        assert_eq!(last.kind(), truso_core::Kind::InputRejected);
+        assert_eq!(h.state().len(), 3);
+    }
+
+    #[test]
+    fn harness_reply_and_time_out() {
+        let mut h = AgentHarness::<Clockwork>::new("a");
+        let open = ask(&mut h, None);
+        let timed = ask(&mut h, Some(1_000));
+        assert_eq!((open.0.as_str(), timed.0.as_str()), ("a:w1", "a:w2"));
+        assert_eq!(h.open_waits().len(), 2);
+
+        // A refused reply leaves the wait open.
+        h.reply(&open, &serde_json::json!({ "ok": false }));
+        assert_eq!(h.open_waits().len(), 2);
+        h.reply(&open, &serde_json::json!({ "ok": true }));
+        assert_eq!(h.state(), &["answered a:w1"]);
+        assert_eq!(
+            h.open_waits(),
+            [(
+                timed.clone(),
+                Some(Timestamp::from_millis(START_MS + 1_000))
+            )]
+        );
+
+        h.time_out(&timed);
+        assert_eq!(h.state(), &["answered a:w1", "timed out a:w2"]);
+        assert!(h.open_waits().is_empty());
+        // A reply to a closed wait is rejected without calling the agent.
+        h.reply(&timed, &serde_json::json!(1));
+        assert_eq!(h.state().len(), 2);
+        assert_eq!(
+            h.journal().last().unwrap().kind(),
+            truso_core::Kind::InputRejected
+        );
+    }
+
+    #[test]
+    fn advance_then_fire_due_fires_only_what_is_due() {
+        let mut h = AgentHarness::<Clockwork>::new("a");
+        set(&mut h, "t", 1_000);
+        let wait = ask(&mut h, Some(5_000));
+        let before = h.journal().len();
+        h.fire_due();
+        assert_eq!(h.journal().len(), before, "nothing is due yet");
+
+        h.advance(Duration::from_millis(1_000)).fire_due();
+        assert_eq!(h.state(), &["fired t"]);
+        assert_eq!(h.open_waits().len(), 1);
+
+        h.advance(Duration::from_millis(3_999)).fire_due();
+        assert_eq!(h.state(), &["fired t"]);
+        h.advance(Duration::from_millis(1)).fire_due();
+        assert_eq!(
+            h.state(),
+            &["fired t".to_owned(), format!("timed out {wait}")]
+        );
+        assert!(h.open_waits().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "the agent holds no timer")]
+    fn fire_timer_panics_for_a_timer_not_held() {
+        AgentHarness::<Clockwork>::new("a").fire_timer("x");
+    }
+
+    #[test]
+    #[should_panic(expected = "has no timeout")]
+    fn time_out_panics_for_a_wait_without_a_timeout() {
+        let mut h = AgentHarness::<Clockwork>::new("a");
+        let wait = ask(&mut h, None);
+        h.time_out(&wait);
     }
 }

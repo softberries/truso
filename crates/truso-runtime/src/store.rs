@@ -15,7 +15,7 @@
 //! | `m/identity` | JSON `{ "agent_type", "partition", "schema_version" }` |
 //! | `m/applied` | next journal offset to apply, `i64` big-endian |
 //! | `m/last` | JSON `{ "offset", "agent_id", "seq" }` of the last journal record applied; absent while none is |
-//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased", "conversation" }`; `conversation` is left out while it is empty |
+//! | `c/<agent_id>` | JSON `{ "state", "next_seq", "pending_calls", "unknown_calls", "erased", "conversation", "timers", "waits", "next_wait" }`; `conversation`, `timers` and `waits` are left out while empty, `next_wait` while 1 |
 //! | `i/<agent_id>/<seq, 20 digits zero-padded>` | journal offset of that record, `i64` big-endian |
 //! | `k/<agent_id>` | id of the key the agent's encrypted records name, UTF-8; absent for an agent with none, and for an erased agent |
 //! | `q/<agent_id>` | empty; present for an agent whose records were folded without their payloads (its key was missing): its cell is hollow. Removed when the agent is erased |
@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Conversation, Envelope, NotMigrated, PendingCall,
-    apply_journal, migrated_state, skip_journal,
+    Agent, AgentCell, AgentId, CallId, Conversation, Envelope, NotMigrated, PendingCall, Timestamp,
+    WaitId, apply_journal, migrated_state, skip_journal,
 };
 use truso_state::{StateError, StateStore, WriteOp};
 use truso_storage::StorageError;
@@ -44,8 +44,9 @@ use crate::snapshots::{Dirty, add_record};
 /// adds whether the agent was erased and the key ids (`k/`); format 5 adds
 /// the dirty agents (`d/`) and the last written watermark (`m/watermark`);
 /// format 6 adds the conversation; format 7 adds the pending regeneration
-/// ([`PendingCall::Regenerate`]).
-const FORMAT: u32 = 7;
+/// ([`PendingCall::Regenerate`]); format 8 adds the timers, the open waits
+/// and the wait counter.
+const FORMAT: u32 = 8;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
@@ -90,8 +91,9 @@ impl LastApplied {
     }
 }
 
-/// A cell as stored, borrowed for encoding. An empty conversation is left
-/// out, so the cell of an agent that never uses it encodes as before.
+/// A cell as stored, borrowed for encoding. An empty conversation, no
+/// timers, no open waits and a wait counter of 1 are left out, so the cell
+/// of an agent that never uses them encodes as before.
 #[derive(Serialize)]
 struct CellRef<'a, S> {
     state: &'a S,
@@ -101,10 +103,19 @@ struct CellRef<'a, S> {
     erased: bool,
     #[serde(skip_serializing_if = "Conversation::is_empty")]
     conversation: &'a Conversation,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    timers: &'a BTreeMap<String, Timestamp>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    waits: &'a BTreeMap<WaitId, Option<Timestamp>>,
+    #[serde(skip_serializing_if = "is_first_wait")]
+    next_wait: u64,
 }
 
 /// A cell as stored, decoded. A payload without a conversation (a snapshot
-/// of format 1, or an agent that never used it) decodes with an empty one.
+/// of format 1, or an agent that never used it) decodes with an empty one;
+/// one without timers, waits or wait counter (written before format 8 of the
+/// store and 4 of snapshots, or an agent that never used them) with none
+/// and a counter of 1.
 #[derive(Deserialize)]
 struct StoredCell<S> {
     state: S,
@@ -114,6 +125,22 @@ struct StoredCell<S> {
     erased: bool,
     #[serde(default)]
     conversation: Conversation,
+    #[serde(default)]
+    timers: BTreeMap<String, Timestamp>,
+    #[serde(default)]
+    waits: BTreeMap<WaitId, Option<Timestamp>>,
+    #[serde(default = "first_wait")]
+    next_wait: u64,
+}
+
+/// The wait counter of an agent that never opened a wait.
+fn first_wait() -> u64 {
+    1
+}
+
+/// Whether `next_wait` is the counter of an agent that never opened a wait.
+fn is_first_wait(next_wait: &u64) -> bool {
+    *next_wait == first_wait()
 }
 
 /// Encodes a cell as stored under `c/<agent_id>`.
@@ -128,6 +155,9 @@ pub(crate) fn encode_cell<A: Agent>(cell: &AgentCell<A>) -> Result<Vec<u8>, serd
         unknown_calls: &cell.unknown_calls,
         erased: cell.erased,
         conversation: &cell.conversation,
+        timers: &cell.timers,
+        waits: &cell.waits,
+        next_wait: cell.next_wait,
     })
 }
 
@@ -141,6 +171,9 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         unknown_calls: cell.unknown_calls,
         erased: cell.erased,
         conversation: cell.conversation,
+        timers: cell.timers,
+        waits: cell.waits,
+        next_wait: cell.next_wait,
     })
 }
 
@@ -150,8 +183,8 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
 /// At the node's version ([`Agent::SCHEMA_VERSION`]) it decodes as
 /// [`decode_cell`] does. Below it, the cell is decoded with its state as a
 /// [`serde_json::Value`], which [`migrated_state`] migrates; `next_seq`, the
-/// pending and unknown calls, `erased` and the conversation are kept as
-/// decoded. The inner
+/// pending and unknown calls, `erased`, the conversation, the timers, the
+/// waits and the wait counter are kept as decoded. The inner
 /// `Err` says why the state was not migrated. Never called with `written`
 /// above the node's version: recovery refuses such a snapshot first.
 pub(crate) fn decode_cell_at<A: Agent>(
@@ -170,6 +203,9 @@ pub(crate) fn decode_cell_at<A: Agent>(
             unknown_calls: cell.unknown_calls,
             erased: cell.erased,
             conversation: cell.conversation,
+            timers: cell.timers,
+            waits: cell.waits,
+            next_wait: cell.next_wait,
         }),
     )
 }
@@ -2907,6 +2943,9 @@ mod tests {
             unknown_calls: BTreeSet::from([unknown.clone()]),
             erased: false,
             conversation: busy_conversation(),
+            timers: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            next_wait: 1,
         };
         let bytes = encode_cell(&cell).unwrap();
         let migrated = decode_cell_at::<V2>(&bytes, 1)
@@ -2924,8 +2963,118 @@ mod tests {
     }
 
     #[test]
-    fn format_is_7_and_a_pending_regeneration_round_trips() {
-        assert_eq!(FORMAT, 7);
+    fn format_7_store_is_wiped() {
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(1), true);
+        let live = sim.cells.clone();
+        sim.disk.put(KEY_FORMAT, &7_u32.to_be_bytes());
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let reason = restored.wiped.expect("a format 7 store is wiped");
+        assert!(reason.starts_with("format"), "{reason}");
+        assert!(restored.cells.is_empty());
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_eq!(sim.cells, live);
+        assert_eq!(
+            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+            FORMAT.to_be_bytes()
+        );
+    }
+
+    /// The cell of [`cell_without_timers_encodes_as_before`], as format 7
+    /// encoded it.
+    const FORMAT_7_CELL: &str = r#"{"state":{"value":3},"next_seq":11,"pending_calls":{"a:10":{"Regenerate":{"cut_seq":4,"generator":"other"}}},"unknown_calls":["a:5"],"erased":false,"conversation":{"view":{"version":2,"generator":"rolling","covers_up_to":4,"summary":"earlier"},"turns":[{"seq":6,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}},{"seq":8,"message":{"role":"user","content":[{"type":"text","text":"again"}]}}],"last_input_tokens":1234,"call":{"call_id":"a:7","upto_seq":6},"compacting":{"summary_call":"a:10","cut_seq":6,"generator":"rolling","deferred":{"call_id":"a:9","upto_seq":8,"request":{"model":"m","system":"Be brief.","max_tokens":64}}}}}"#;
+
+    #[test]
+    fn cell_without_timers_encodes_as_before() {
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 3 },
+            next_seq: 11,
+            pending_calls: BTreeMap::from([(
+                CallId::from("a:10"),
+                PendingCall::Regenerate(truso_core::Regeneration {
+                    cut_seq: 4,
+                    generator: "other".into(),
+                }),
+            )]),
+            unknown_calls: BTreeSet::from([CallId::from("a:5")]),
+            conversation: busy_conversation(),
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), FORMAT_7_CELL);
+        assert_eq!(
+            decode_cell::<Counter>(FORMAT_7_CELL.as_bytes()).unwrap(),
+            cell
+        );
+    }
+
+    #[test]
+    fn format_is_8_and_timers_and_waits_round_trip() {
+        assert_eq!(FORMAT, 8);
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 3 },
+            next_seq: 11,
+            timers: BTreeMap::from([
+                (
+                    "remind".to_owned(),
+                    truso_core::Timestamp::from_millis(1_000),
+                ),
+                ("x".to_owned(), truso_core::Timestamp::from_millis(-5)),
+            ]),
+            waits: BTreeMap::from([
+                (
+                    truso_core::WaitId("a:w1".into()),
+                    Some(truso_core::Timestamp::from_millis(2_000)),
+                ),
+                (truso_core::WaitId("a:w3".into()), None),
+            ]),
+            next_wait: 4,
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert_eq!(decode_cell::<Counter>(&bytes).unwrap(), cell);
+        assert_eq!(
+            decode_cell_at::<Counter>(&bytes, Counter::SCHEMA_VERSION)
+                .unwrap()
+                .unwrap(),
+            cell
+        );
+        // The counter alone is kept too.
+        let counted = AgentCell::<Counter> {
+            next_wait: 2,
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&counted).unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(r#""next_wait":2"#)
+        );
+        assert_eq!(decode_cell::<Counter>(&bytes).unwrap(), counted);
+        // A migrated cell keeps them as well.
+        use crate::test_support::{V1, V1State, V2};
+        let old = AgentCell::<V1> {
+            state: V1State { value: 5 },
+            timers: cell.timers.clone(),
+            waits: cell.waits.clone(),
+            next_wait: 4,
+            ..AgentCell::default()
+        };
+        let migrated = decode_cell_at::<V2>(&encode_cell(&old).unwrap(), 1)
+            .unwrap()
+            .unwrap_or_else(|why| panic!("not migrated: {}", why.as_str()));
+        assert_eq!(
+            (migrated.timers, migrated.waits, migrated.next_wait),
+            (cell.timers, cell.waits, 4)
+        );
+    }
+
+    #[test]
+    fn pending_regeneration_round_trips() {
         let regeneration = truso_core::Regeneration {
             cut_seq: 4,
             generator: "other".into(),

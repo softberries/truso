@@ -7,8 +7,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use assignment::owned;
 use tokio::sync::OnceCell;
 use truso_testkit::{NodeHandle, ProcessCluster, StorageFixture};
+
+#[path = "common/assignment.rs"]
+mod assignment;
 
 /// Partitions of both agent types.
 const PARTITIONS: i32 = 4;
@@ -26,10 +30,6 @@ const EXIT_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 /// The node binary.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
-/// Message of the runner's line for partitions given to a node.
-const ASSIGNED: &str = "partitions assigned";
-/// Message of the runner's line for partitions taken from a node.
-const REVOKED: &str = "partitions revoked";
 /// Member rows of one agent type, in the schema the nodes use (`truso`).
 const MEMBERS: &str = "SELECT count(*) FROM truso.members WHERE agent_type = :'agent_type'";
 
@@ -52,30 +52,6 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         rest.split(' ').next()?
     };
     Some(value.trim_matches('"'))
-}
-
-/// The partitions of `agent_type` that `log` says its node holds now.
-fn owned(log: &str, agent_type: &str) -> BTreeSet<i32> {
-    let mut owned = BTreeSet::new();
-    for line in log.lines() {
-        if field(line, "agent_type") != Some(agent_type) {
-            continue;
-        }
-        let assigned = line.contains(ASSIGNED);
-        if !assigned && !line.contains(REVOKED) {
-            continue;
-        }
-        let list = field(line, "partitions").unwrap_or_else(|| panic!("no partitions: {line:?}"));
-        for p in list.split(',').filter(|p| !p.trim().is_empty()) {
-            let p: i32 = p.trim().parse().expect("partition number");
-            if assigned {
-                owned.insert(p);
-            } else {
-                owned.remove(&p);
-            }
-        }
-    }
-    owned
 }
 
 /// Waits up to `timeout` until `done` holds for what each of `nodes` owns

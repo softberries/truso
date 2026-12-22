@@ -151,10 +151,10 @@ mod tests {
     }
 
     #[test]
-    fn restore_reads_formats_1_to_3_and_refuses_0() {
+    fn restore_reads_formats_1_to_4_and_refuses_0() {
         let id = AgentId::from("a");
         let plain = snapshot_record(&id, &v1_cell(5)).unwrap();
-        for format in [1, 2, 3] {
+        for format in [1, 2, 3, 4] {
             let record = SnapshotRecord {
                 format,
                 ..plain.clone()
@@ -170,12 +170,12 @@ mod tests {
             refused(record),
             "snapshot format 0 is older than any this node reads"
         );
-        let record = SnapshotRecord { format: 4, ..plain };
+        let record = SnapshotRecord { format: 5, ..plain };
         assert!(matches!(
             restore::<V1>(&id, record),
             Err(RuntimeError::SnapshotVersion {
-                found_format: 4,
-                node_format: 3,
+                found_format: 5,
+                node_format: 4,
                 ..
             })
         ));

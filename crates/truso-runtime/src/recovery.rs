@@ -2357,8 +2357,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn format_4_snapshot_is_refused() {
-        let w = versioned("b", Counter::SCHEMA_VERSION, 4);
+    async fn format_5_snapshot_is_refused() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 5);
         let err = recover_from::<Counter>(
             &w.reader(),
             &w.snapshot_read(),
@@ -2369,7 +2369,7 @@ mod tests {
         .err()
         .expect("refused");
         assert!(
-            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 4, node_format: 3, .. }
+            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 5, node_format: 4, .. }
                 if agent == "b"),
             "{err:?}"
         );
@@ -2378,6 +2378,24 @@ mod tests {
     #[tokio::test]
     async fn format_2_snapshot_is_read() {
         let w = versioned("b", Counter::SCHEMA_VERSION, 2);
+        let journal = w.reader();
+        let rec = recover_from::<Counter>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 2);
+        assert_eq!(journal.asked(), [w.watermark.unwrap()]);
+        assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn format_3_snapshot_is_read() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 3);
         let journal = w.reader();
         let rec = recover_from::<Counter>(
             &journal,

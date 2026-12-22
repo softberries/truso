@@ -28,21 +28,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use assignment::owned;
 use common::{
     Follower, OutputCount, Step, all_outputs, assert_store_trusted, assert_store_used, field,
     fixture, setup, store,
 };
 use counter::{Cmd, Output};
 use counter_values::last_values;
+use env_usize::env_usize;
 use rng::Rng;
+use settled::is_settled;
 use takeover::takeover_bound;
 use tokio::task::JoinSet;
 use truso_storage::{Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
+#[path = "common/assignment.rs"]
+mod assignment;
 mod common;
 mod counter_values;
+#[path = "common/env_usize.rs"]
+mod env_usize;
 mod rng;
+#[path = "common/settled.rs"]
+mod settled;
 mod takeover;
 
 /// Partitions of both agent types' topics.
@@ -75,49 +84,11 @@ const WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(200);
 /// The node binary: `chaos_node`, built with the runtime's fail points.
 const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
-/// Message of the runner's line for partitions given to a node.
-const ASSIGNED: &str = "partitions assigned";
-/// Message of the runner's line for partitions taken from a node.
-const REVOKED: &str = "partitions revoked";
-
-/// `name` from the environment as a number, else `default`.
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|e| panic!("{name}={v:?} is not a number: {e}"))
-    })
-}
 
 /// A running node and the state directory it opened.
 struct Live {
     handle: NodeHandle,
     state_dir: String,
-}
-
-/// The partitions of `agent_type` that `log` says its node owns now: those
-/// assigned and not revoked since (the group uses cooperative assignment, so
-/// each line names only the partitions that changed hands).
-fn owned(log: &str, agent_type: &str) -> BTreeSet<i32> {
-    let mut owned = BTreeSet::new();
-    for line in log.lines() {
-        if field(line, "agent_type") != Some(agent_type) {
-            continue;
-        }
-        let assigned = line.contains(ASSIGNED);
-        if !assigned && !line.contains(REVOKED) {
-            continue;
-        }
-        let list = field(line, "partitions").unwrap_or_else(|| panic!("no partitions: {line:?}"));
-        for p in list.split(',').filter(|p| !p.trim().is_empty()) {
-            let p: i32 = p.trim().parse().expect("partition number");
-            if assigned {
-                owned.insert(p);
-            } else {
-                owned.remove(&p);
-            }
-        }
-    }
-    owned
 }
 
 /// Waits until every live node owns at least one partition of `agent_type`
@@ -133,8 +104,7 @@ async fn wait_settled(cluster: &ProcessCluster, live: &[Live], agent_type: &str)
             .iter()
             .map(|n| owned(&cluster.log(&n.handle), agent_type))
             .collect();
-        let all: BTreeSet<i32> = owned.iter().flatten().copied().collect();
-        if owned.iter().all(|o| !o.is_empty()) && all.len() == PARTITIONS as usize {
+        if is_settled(&owned, PARTITIONS) {
             return;
         }
         assert!(

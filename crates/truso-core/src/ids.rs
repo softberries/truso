@@ -13,6 +13,12 @@ pub struct AgentId(String);
 #[serde(transparent)]
 pub struct CallId(String);
 
+/// Identifier of a human wait (`Ctx::await_human`): `"<agent>:w<n>"`, `n`
+/// counted per agent from 1. Not content: an agent id and a number.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WaitId(pub String);
+
 /// Milliseconds since the Unix epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -29,6 +35,18 @@ impl CallId {
     /// Derives the call id `"<agent>:<seq>"`.
     pub fn derive(agent: &AgentId, seq: u64) -> CallId {
         CallId(format!("{}:{seq}", agent.0))
+    }
+
+    /// The id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl WaitId {
+    /// Derives the wait id `"<agent>:w<n>"`.
+    pub fn derive(agent: &AgentId, n: u64) -> WaitId {
+        WaitId(format!("{}:w{n}", agent.0))
     }
 
     /// The id as a string slice.
@@ -85,6 +103,12 @@ impl fmt::Display for CallId {
     }
 }
 
+impl fmt::Display for WaitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
@@ -101,6 +125,13 @@ mod tests {
             CallId::derive(&AgentId::from("acct-1"), 7).to_string(),
             "acct-1:7"
         );
+    }
+
+    #[test]
+    fn wait_id_is_derived() {
+        let wait = WaitId::derive(&AgentId::from("acct-1"), 3);
+        assert_eq!(wait.to_string(), "acct-1:w3");
+        assert_eq!(serde_json::to_string(&wait).unwrap(), "\"acct-1:w3\"");
     }
 
     #[test]

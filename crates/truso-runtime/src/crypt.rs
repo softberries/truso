@@ -481,6 +481,31 @@ mod tests {
         );
     }
 
+    /// A firing carries no content, so it is never sealed: with an empty
+    /// payload and no `truso-enc` header it passes as it is, whether or not
+    /// its agent holds a key.
+    #[test]
+    fn firing_of_an_agent_with_a_key_passes_unsealed() {
+        let mut rec = command_of(b"", None, None);
+        rec.kind = headers::KIND_TIMER_FIRED.into();
+        rec.call_id = None;
+        rec.headers = vec![
+            (headers::TIMER_ID.to_owned(), b"t".to_vec()),
+            (headers::DUE.to_owned(), b"10".to_vec()),
+        ];
+        let keys = AgentKeys::from([("a".to_owned(), AgentKey::generate().unwrap())]);
+        for keys in [&keys, &AgentKeys::new()] {
+            let opened = open_command(keys, &rec, Vec::new()).unwrap();
+            assert_eq!(
+                opened,
+                OpenedCommand {
+                    payload: Vec::new(),
+                    reason: None,
+                }
+            );
+        }
+    }
+
     #[test]
     fn header_with_a_plaintext_reason_is_bad_encryption() {
         let key = AgentKey::generate().unwrap();

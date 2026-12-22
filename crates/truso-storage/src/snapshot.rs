@@ -15,8 +15,10 @@ use crate::StorageError;
 /// payload. Format 2 adds the conversation to the payload; format 1
 /// payloads read as format 2 with an empty one. Format 3 adds the pending
 /// regeneration; format 1 and 2 payloads hold none, so they read as format
-/// 3 unchanged.
-pub const SNAPSHOT_FORMAT: u32 = 3;
+/// 3 unchanged. Format 4 adds the timers, the open waits and the wait
+/// counter; payloads of formats 1 to 3 hold none, so they read as format 4
+/// with none and a counter of 1.
+pub const SNAPSHOT_FORMAT: u32 = 4;
 
 /// The first byte of an encoded [`SnapshotRecord`].
 const WIRE_VERSION: u8 = 1;
@@ -285,8 +287,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_format_is_3() {
-        assert_eq!(SNAPSHOT_FORMAT, 3);
+    fn snapshot_format_is_4() {
+        assert_eq!(SNAPSHOT_FORMAT, 4);
     }
 
     #[test]
