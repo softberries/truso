@@ -3108,7 +3108,7 @@ mod tests {
             kind: kind.into(),
             codec: codec.into(),
             call_id: Some("a:2".into()),
-            command_id: Some("cmd-1".into()),
+            command_id: None,
             reason: None,
             partition: 3,
             offset: 41,
@@ -3138,7 +3138,9 @@ mod tests {
 
     #[test]
     fn command_record_maps_to_incoming() {
-        let i = incoming("truso.t.commands", &record("command", "json"), false);
+        let mut rec = record("command", "json");
+        rec.command_id = Some("cmd-1".into());
+        let i = incoming("truso.t.commands", &rec, false);
         assert_eq!(i.kind, IncomingKind::Command);
         assert_eq!(i.codec, "json");
         assert_eq!(i.payload, b"p");

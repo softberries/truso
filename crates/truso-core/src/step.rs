@@ -819,8 +819,9 @@ enum Refusal {
 /// `InputRejected` with reason `wait_not_open`; a reply that is not JSON,
 /// with `decode_failed`. Neither calls the agent.
 ///
-/// Command ids: an input that would reach the agent and carries a command id
-/// is checked first. An id that is empty, too long or holds a control
+/// Command ids: the id of an input that would record `InputReceived` (one
+/// that reaches the agent, or an accepted order to retry or regenerate) is
+/// checked first; any other input keeps its outcome. An id that is empty, too long or holds a control
 /// character records only `InputRejected` with reason `command_id_invalid`;
 /// one remembered less than [`Agent::DEDUPE_WINDOW`] ago, only
 /// `InputRejected` with reason `duplicate_command`. Neither calls the agent.
@@ -869,6 +870,9 @@ pub fn step_with<A: Agent>(
         Err(Refusal::UnknownCall) => return result_rejected(records, UNKNOWN_CALL),
         Err(Refusal::KindMismatch) => return result_rejected(records, KIND_MISMATCH),
         Err(Refusal::Retry(call_id, request, retries)) => {
+            if let Err((reason, detail)) = check_command_id(cell, &incoming) {
+                return rejected(records, reason, detail);
+            }
             records.push_input(Kind::InputReceived, Vec::new(), &incoming.codec, None);
             records.push(
                 Kind::ToolRetry,
@@ -1567,7 +1571,8 @@ fn finish_compaction(
 /// Rejected (`InputRejected` alone) with reason `unknown_generator` without
 /// a policy or a summariser of that name, `no_view` without a view, and
 /// `compaction_running` while a compaction or a regeneration is in
-/// progress. Otherwise records `InputReceived`, then `CompactionStarted`
+/// progress, then as [`check_command_id`] refuses its command id. Otherwise
+/// records `InputReceived`, then `CompactionStarted`
 /// without a deferred call, whose `summary_call` (also its envelope's call
 /// id) derives from the `InputReceived` seq and whose cut is the view's
 /// `covers_up_to`; the effect is the regeneration.
@@ -1602,6 +1607,9 @@ fn start_regeneration<A: Agent>(
         return rejected(records, RejectReason::CompactionRunning, detail.to_owned());
     }
     let incoming = records.incoming;
+    if let Err((reason, detail)) = check_command_id(cell, incoming) {
+        return rejected(records, reason, detail);
+    }
     let input_seq = records.next_seq;
     let call_id = CallId::derive(agent_id, input_seq);
     let compaction = Compaction {
@@ -5481,6 +5489,26 @@ mod tests {
         }
 
         #[test]
+        fn retry_order_is_checked_and_remembered() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Use":"lookup"}"#, "x", T);
+            let before = run.cell.pending_calls.clone();
+            let retry = |ordinal, id| with_id(tool_retry(TOOL_CALL, Some(ordinal)), id, T + 1);
+            assert_rejected(&run.step(retry(1, "x")), "duplicate_command");
+            assert_rejected(&run.step(retry(1, "bad\n")), "command_id_invalid");
+            assert_eq!(run.cell.pending_calls, before);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            let out = run.step(retry(1, "y"));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::ToolRetry]);
+            assert_eq!(out.effects.len(), 1);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T), ("y", T + 1)]));
+            // A stray order journals no `InputReceived`: its id is not checked.
+            let out = run.step(retry(1, "bad\n"));
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+            assert_eq!(run.cell.seen.len(), 2);
+        }
+
+        #[test]
         fn duplicate_debug_and_detail_hide_the_id() {
             let mut run = Run::<Tally>::new();
             run.send(r#"{"Add":2}"#, "SECRET-ID", T);
@@ -7067,6 +7095,29 @@ mod tests {
                     assert!(conversation.compacting.is_none() && conversation.call.is_none());
                     assert_eq!(conversation.view.as_ref().unwrap().version, 1);
                     assert_eq!(live.cell.state.replies, replies);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_order_id_is_checked_and_remembered() {
+                    let with_id = |incoming: Incoming, id: &str| Incoming {
+                        command_id: Some(id.to_owned()),
+                        ..incoming
+                    };
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(with_id(talk(TalkCmd::Note("6".into())), "x"), Some(&p));
+                    let order = |id| with_id(regenerate(None), id);
+                    assert_rejected(&live.step(order("x"), Some(&p)), "duplicate_command");
+                    assert_rejected(&live.step(order("bad\n"), Some(&p)), "command_id_invalid");
+                    assert_eq!(live.cell.regenerating(), None);
+                    assert_eq!(live.cell.seen.len(), 1);
+                    // An order refused for another reason keeps that reason.
+                    let unknown = with_id(regenerate(Some("nobody")), "bad\n");
+                    assert_rejected(&live.step(unknown, Some(&p)), "unknown_generator");
+                    let out = live.step(order("y"), Some(&p));
+                    assert_eq!(kinds(&out), [Kind::InputReceived, Kind::CompactionStarted]);
+                    assert!(live.cell.seen.contains_key("y"));
                     live.assert_replays();
                 }
 
