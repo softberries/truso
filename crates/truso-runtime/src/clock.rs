@@ -2,7 +2,11 @@
 //!
 //! Agents never read this clock: `Ctx::now` is the command record's broker
 //! timestamp. The runtime reads it only for its own timing (for example how
-//! long a recovery or a step took), so tests can substitute a controlled clock.
+//! long a recovery or a step took, and when a timer is due), so tests can
+//! substitute a controlled clock. Of the runtime's waits, only the runner's
+//! wait for its next event, batch deadline or wake time ([`Clock::sleep`])
+//! follows this clock; other waits (retry backoffs, timeouts) use tokio's
+//! time directly.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,9 +23,10 @@ pub trait Clock: Send + Sync + 'static {
     fn monotonic(&self) -> Duration;
 
     /// Resolves once [`Clock::monotonic`] has advanced by `by` from the
-    /// call; at once for a zero `by`. Every wait of the runtime on its own
-    /// time goes through here, so a clock that a test moves by hand also
-    /// moves those waits.
+    /// call; at once for a zero `by`. The runner waits for its next batch
+    /// deadline or wake time with it (`batch::next`), so a clock that a
+    /// test moves by hand moves that wait; no other wait of the runtime
+    /// goes through here.
     fn sleep(&self, by: Duration) -> BoxFuture<'_, ()>;
 }
 
@@ -116,7 +121,8 @@ impl Clock for TestClock {
 /// A clock for the runtime's unit tests under tokio's paused time: its
 /// monotonic time is tokio's, counted from the clock's creation, so it moves
 /// with `tokio::time::advance` and with every sleep the paused runtime skips.
-/// Its wall-clock time is always the epoch.
+/// Its wall-clock time stays fixed at the epoch, however far tokio's time
+/// moves.
 #[cfg(test)]
 pub(crate) struct TokioClock(tokio::time::Instant);
 
@@ -130,6 +136,7 @@ impl TokioClock {
 
 #[cfg(test)]
 impl Clock for TokioClock {
+    /// Always the epoch: unlike its monotonic time, it stays fixed.
     fn now(&self) -> Timestamp {
         Timestamp::from_millis(0)
     }

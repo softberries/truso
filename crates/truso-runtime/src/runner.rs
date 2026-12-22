@@ -7899,13 +7899,38 @@ mod tests {
     /// A record sent to a [`SentSink`]: partition, key, payload, headers.
     type Sent = (i32, String, Vec<u8>, Vec<(String, String)>);
 
-    /// A command sink that keeps what it is sent.
+    /// A command sink that keeps what it is sent, in the order its sends
+    /// complete. A send of a firing whose timer id has a delay in the
+    /// second field completes that long (tokio time) after it starts; one
+    /// whose timer id is in the third fails and stores nothing.
     #[derive(Clone, Default)]
-    struct SentSink(Arc<Mutex<Vec<Sent>>>);
+    struct SentSink(
+        Arc<Mutex<Vec<Sent>>>,
+        Arc<Mutex<HashMap<String, Duration>>>,
+        Arc<Mutex<HashSet<String>>>,
+    );
 
     impl SentSink {
         fn all(&self) -> Vec<Sent> {
             self.0.lock().unwrap().clone()
+        }
+
+        /// Makes the send of a firing of timer `id` take `delay`.
+        fn delay(&self, id: &str, delay: Duration) {
+            self.1.lock().unwrap().insert(id.to_owned(), delay);
+        }
+
+        /// The timer ids of the firings sent, in the order stored.
+        fn timer_ids(&self) -> Vec<String> {
+            self.all()
+                .into_iter()
+                .filter_map(|(_, _, _, headers)| {
+                    headers
+                        .into_iter()
+                        .find(|(k, _)| k == headers::TIMER_ID)
+                        .map(|(_, v)| v)
+                })
+                .collect()
         }
     }
 
@@ -7926,14 +7951,30 @@ mod tests {
             payload: &'a [u8],
             headers: &'a [(&'a str, &'a str)],
         ) -> truso_storage::BoxFuture<'a, Result<(i32, i64), StorageError>> {
-            let headers = headers
+            let headers: Vec<(String, String)> = headers
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            let mut sent = self.0.lock().unwrap();
-            sent.push((partition, agent_id.to_owned(), payload.to_vec(), headers));
-            let offset = sent.len() as i64;
-            Box::pin(async move { Ok((partition, offset)) })
+            let delay = headers
+                .iter()
+                .find(|(k, _)| k == headers::TIMER_ID)
+                .and_then(|(_, id)| self.1.lock().unwrap().get(id).copied());
+            let fails = headers
+                .iter()
+                .find(|(k, _)| k == headers::TIMER_ID)
+                .is_some_and(|(_, id)| self.2.lock().unwrap().contains(id));
+            let record = (partition, agent_id.to_owned(), payload.to_vec(), headers);
+            Box::pin(async move {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                if fails {
+                    return Err(StorageError::Fatal("refused".into()));
+                }
+                let mut sent = self.0.lock().unwrap();
+                sent.push(record);
+                Ok((partition, sent.len() as i64))
+            })
         }
 
         fn send_raw<'a>(
@@ -8112,6 +8153,74 @@ mod tests {
         };
         assert_eq!(next.unwrap().unwrap(), Next::Wake);
         assert_eq!(sent(&sink).await, [timer_fired(p, "t", "5000")]);
+    }
+
+    /// Overdue timers t1, t2, t3 whose sends would complete in reverse
+    /// order if they ran at once: storage gets them in due order.
+    #[tokio::test(start_paused = true)]
+    async fn firings_of_a_partition_are_stored_in_due_order() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        for (offset, (id, after_ms)) in [("t1", 10), ("t2", 20), ("t3", 30)].iter().enumerate() {
+            let rec = set(p, offset as i64, 0, id, *after_ms);
+            runner.process("t.commands", vec![rec]).await.unwrap();
+        }
+        sink.delay("t1", Duration::from_millis(300));
+        sink.delay("t2", Duration::from_millis(200));
+        sink.delay("t3", Duration::from_millis(100));
+        clock.advance(Duration::from_millis(30));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sink.timer_ids(), ["t1", "t2", "t3"]);
+    }
+
+    /// A firing of a later pass does not overtake one of an earlier pass
+    /// still being sent.
+    #[tokio::test(start_paused = true)]
+    async fn later_pass_does_not_overtake_an_earlier_one() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        runner
+            .process("t.commands", vec![set(p, 0, 0, "slow", 10)])
+            .await
+            .unwrap();
+        runner
+            .process("t.commands", vec![set(p, 1, 0, "fast", 20)])
+            .await
+            .unwrap();
+        sink.delay("slow", Duration::from_millis(500));
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            sink.timer_ids().is_empty(),
+            "the slow send is still running"
+        );
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sink.timer_ids(), ["slow", "fast"]);
+    }
+
+    /// A failed send does not hold up the firings queued after it.
+    #[tokio::test(start_paused = true)]
+    async fn failed_firing_send_does_not_block_the_next() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        runner
+            .process("t.commands", vec![set(p, 0, 0, "bad", 10)])
+            .await
+            .unwrap();
+        runner
+            .process("t.commands", vec![set(p, 1, 0, "good", 10)])
+            .await
+            .unwrap();
+        sink.2.lock().unwrap().insert("bad".into());
+        sink.delay("bad", Duration::from_millis(100));
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sink.timer_ids(), ["good"]);
     }
 
     #[tokio::test]
