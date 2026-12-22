@@ -217,8 +217,8 @@ fn limits() -> ChunkLimits {
 ///    else one of a format older than any the node reads (below
 ///    [`OLDEST_SNAPSHOT_FORMAT`]) makes recovery ignore every snapshot and
 ///    replay the whole journal ([`Recovered::ignored`]), the watermark
-///    still reported. Formats 1 to 3 are all used: a format 1 payload
-///    opens with an empty conversation.
+///    still reported. Formats 1 to 5 are all used: a payload
+///    opens with nothing for what its format does not hold.
 /// 3. Unless they are ignored, opens those of the checked snapshots that
 ///    are of an older schema version than the node's, in agent id order,
 ///    migrating their state ([`snapshots::open`]). Migration is all or
@@ -2357,8 +2357,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn format_5_snapshot_is_refused() {
-        let w = versioned("b", Counter::SCHEMA_VERSION, 5);
+    async fn format_6_snapshot_is_refused() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 6);
         let err = recover_from::<Counter>(
             &w.reader(),
             &w.snapshot_read(),
@@ -2369,7 +2369,7 @@ mod tests {
         .err()
         .expect("refused");
         assert!(
-            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 5, node_format: 4, .. }
+            matches!(&err, RuntimeError::SnapshotVersion { agent, found_format: 6, node_format: 5, .. }
                 if agent == "b"),
             "{err:?}"
         );
@@ -2396,6 +2396,24 @@ mod tests {
     #[tokio::test]
     async fn format_3_snapshot_is_read() {
         let w = versioned("b", Counter::SCHEMA_VERSION, 3);
+        let journal = w.reader();
+        let rec = recover_from::<Counter>(
+            &journal,
+            &w.snapshot_read(),
+            &AgentKeys::new(),
+            &store_of::<Counter>(),
+        )
+        .await
+        .unwrap();
+        assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
+        assert_eq!(rec.from_snapshots, 2);
+        assert_eq!(journal.asked(), [w.watermark.unwrap()]);
+        assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn format_4_snapshot_is_read() {
+        let w = versioned("b", Counter::SCHEMA_VERSION, 4);
         let journal = w.reader();
         let rec = recover_from::<Counter>(
             &journal,

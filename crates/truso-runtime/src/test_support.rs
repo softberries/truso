@@ -1,13 +1,19 @@
 //! Helpers shared by the unit tests of this crate: a panic silencer, the
-//! schema-evolution test agents and a conversation test agent.
+//! schema-evolution test agents, a conversation test agent and a storage of
+//! agent types.
 
+use std::collections::HashMap;
 use std::panic;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use truso_core::{Agent, Ctx, Decision, Input, SchemaError};
+use truso_storage::{
+    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
+    SnapshotRead, Storage, StorageError,
+};
 
 /// The message of every panic a test raises on purpose.
 pub(crate) const BOOM: &str = "test boom";
@@ -377,7 +383,6 @@ pub(crate) fn policy(turns: usize, keep: usize) -> truso_core::ConversationPolic
 /// What a dispatcher that never regenerates runs regenerations with: the
 /// journal of a cluster that is never reached, and no policy.
 pub(crate) fn no_regen() -> crate::dispatch::RegenSetup {
-    use truso_storage::Storage as _;
     let storage = truso_kafka::KafkaStorage::new(truso_kafka::KafkaConfig {
         bootstrap_servers: "127.0.0.1:9".into(),
         overrides: Vec::new(),
@@ -385,5 +390,109 @@ pub(crate) fn no_regen() -> crate::dispatch::RegenSetup {
     crate::dispatch::RegenSetup {
         journal: storage.reader(),
         policy: None,
+    }
+}
+
+// ---- Message targets -------------------------------------------------------
+
+/// A storage that knows which agent types are set up and nothing else: every
+/// method but [`Storage::find_partitions`] panics.
+#[derive(Default)]
+pub(crate) struct TypesStorage {
+    /// The partition count of each agent type set up.
+    types: Mutex<HashMap<String, i32>>,
+    /// Whether lookups fail.
+    failing: AtomicBool,
+    /// Every agent type looked up, in order.
+    lookups: Mutex<Vec<String>>,
+}
+
+impl TypesStorage {
+    /// A storage with `types` set up, each with its partition count.
+    pub(crate) fn new(types: &[(&str, i32)]) -> Self {
+        let storage = TypesStorage::default();
+        for (name, partitions) in types {
+            storage.set_up(name, *partitions);
+        }
+        storage
+    }
+
+    /// Sets agent type `name` up with `partitions` partitions.
+    pub(crate) fn set_up(&self, name: &str, partitions: i32) {
+        self.types
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), partitions);
+    }
+
+    /// Makes every later lookup fail, or succeed again.
+    pub(crate) fn fail(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// The agent types looked up so far, failed lookups included.
+    pub(crate) fn lookups(&self) -> Vec<String> {
+        self.lookups.lock().unwrap().clone()
+    }
+}
+
+impl Storage for TypesStorage {
+    fn find_partitions<'a>(
+        &'a self,
+        agent_type: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i32>, StorageError>> {
+        Box::pin(async move {
+            self.lookups.lock().unwrap().push(agent_type.to_owned());
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(StorageError::Fatal("storage is down".into()));
+            }
+            Ok(self.types.lock().unwrap().get(agent_type).copied())
+        })
+    }
+
+    fn ensure<'a>(&'a self, _: &'a str, _: i32) -> BoxFuture<'a, Result<(), StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn partition_count<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i32, StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn commands<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn command_sink(&self, _: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
+        unreachable!("only lookups")
+    }
+
+    fn reader(&self) -> Arc<dyn JournalRead> {
+        unreachable!("only lookups")
+    }
+
+    fn owners(&self) -> Arc<dyn OwnerMap> {
+        unreachable!("only lookups")
+    }
+
+    fn outputs<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn max_record_bytes(&self) -> usize {
+        unreachable!("only lookups")
+    }
+
+    fn keys(&self) -> Arc<dyn KeyRead> {
+        unreachable!("only lookups")
+    }
+
+    fn snapshots(&self) -> Arc<dyn SnapshotRead> {
+        unreachable!("only lookups")
     }
 }

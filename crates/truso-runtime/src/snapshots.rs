@@ -18,8 +18,9 @@ use crate::store::{decode_cell_at, encode_cell};
 
 /// The oldest snapshot format this node reads: format 1 payloads read with
 /// an empty conversation, format 1 and 2 payloads with no pending
-/// regeneration. A snapshot of an older format makes
-/// recovery ignore the partition's snapshots.
+/// regeneration, format 1 to 3 payloads with no timers or waits, format 1 to
+/// 4 payloads with no asks or remembered command ids. A snapshot of an older
+/// format makes recovery ignore the partition's snapshots.
 pub(crate) const OLDEST_SNAPSHOT_FORMAT: u32 = 1;
 
 /// The most snapshots one unit of work puts for the forced pass: more

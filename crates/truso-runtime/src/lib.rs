@@ -54,6 +54,7 @@ mod runner;
 mod signal;
 mod snapshots;
 mod store;
+mod targets;
 #[cfg(test)]
 mod test_support;
 mod timers;

@@ -591,6 +591,39 @@ mod tests {
     }
 
     #[test]
+    fn message_sent_is_sealed_and_peer_is_not() {
+        let key = AgentKey::generate().unwrap();
+        let peer = truso_core::Peer {
+            agent_type: "ledger".into(),
+            agent_id: "l-1".into(),
+            ask: Some("l-1:w1".into()),
+            outcome: None,
+        };
+        let sent =
+            br#"{"to":{"type":"ledger","id":"l-1"},"what":"message","body":"SECRET-MARKER"}"#;
+        let plain = vec![
+            Envelope {
+                peer: Some(peer.clone()),
+                ..record("a", 1, Kind::InputReceived, b"\"SECRET-MARKER\"", None)
+            },
+            record("a", 2, Kind::MessageSent, sent, None),
+        ];
+        let mut journal = plain.clone();
+        encrypt_records(&key, &mut journal).unwrap();
+        for env in &journal {
+            assert!(env.encryption.is_some(), "{:?}", env.kind());
+            let bytes = env.encode_to_vec();
+            assert!(!bytes.windows(13).any(|w| w == b"SECRET-MARKER"));
+        }
+        assert_eq!(journal[0].peer, Some(peer));
+        let keys = keys_of("a", &key);
+        for env in &mut journal {
+            assert_eq!(decrypt_record(&keys, env).unwrap(), Opened::Decrypted);
+        }
+        assert_eq!(journal, plain);
+    }
+
+    #[test]
     fn conversation_records_are_sealed() {
         let key = AgentKey::generate().unwrap();
         let plain = vec![
