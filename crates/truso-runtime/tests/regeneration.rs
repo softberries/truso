@@ -588,7 +588,10 @@ async fn regeneration_survives_restart() {
     let turns = turns_upto(&records, last.covers_up_to);
     assert_chunks(&sum_requests(&fresh, 0), &turns, "the summary");
 
-    // The old node's held call, released, changes nothing.
+    // The old node's task was aborted with its partition when it stopped:
+    // releasing its held call sends nothing, so nothing changes. That a late
+    // outcome would be ignored is not exercised here; it rests on the core
+    // test `duplicate_regeneration_result_is_ignored`.
     llm.sum.release();
     let len = agent_journal(&storage, &name).await.len();
     assert_quiet(&storage, &name, len).await;
