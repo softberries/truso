@@ -1266,7 +1266,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     }
 
     /// When the next timer or wait timeout of an owned partition comes due,
-    /// or a firing not consumed is to be sent again, in [`Clock::monotonic`]
+    /// or a firing not consumed is to be looked at again
+    /// ([`crate::timers::Wheel::next_resend`]), in [`Clock::monotonic`]
     /// time; `None` if there is none. A due time is wall-clock time: it is
     /// turned into monotonic time with the clock's current readings, so it
     /// is recomputed at each poll; one already passed is now.
@@ -8223,6 +8224,72 @@ mod tests {
         assert_eq!(sink.timer_ids(), ["good"]);
     }
 
+    /// While one send is slow, later passes queue nothing twice, however
+    /// long it takes: storage gets one copy of each firing. The resend
+    /// interval of a firing starts when its send ends.
+    #[tokio::test(start_paused = true)]
+    async fn slow_send_queues_no_firing_twice() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        for (offset, id) in ["a-slow", "b", "c"].iter().enumerate() {
+            let rec = set(p, offset as i64, 0, id, 10);
+            runner.process("t.commands", vec![rec]).await.unwrap();
+        }
+        sink.delay("a-slow", Duration::from_secs(1));
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        assert!(sent(&sink).await.is_empty());
+        for _ in 0..2 {
+            clock.advance(Duration::from_secs(31));
+            runner.fire_due();
+            assert!(sent(&sink).await.is_empty());
+            let wake = runner.timer_wake().unwrap();
+            assert!(wake > clock.monotonic(), "the runner would spin");
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sink.timer_ids(), ["a-slow", "b", "c"]);
+
+        // The sends ended now: nothing is sent again before 30 s from here.
+        runner.fire_due();
+        let ended = clock.monotonic();
+        assert_eq!(runner.timer_wake(), Some(ended + Duration::from_secs(30)));
+        clock.advance(Duration::from_secs(30) - Duration::from_millis(1));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sink.timer_ids().len(), 3);
+        clock.advance(Duration::from_millis(1));
+        runner.fire_due();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(sink.timer_ids(), ["a-slow", "b", "c", "a-slow", "b", "c"]);
+    }
+
+    /// Neither the send in flight nor a queued firing is stored once the
+    /// partition is released or fenced.
+    #[tokio::test(start_paused = true)]
+    async fn queued_firings_are_dropped_with_their_partition() {
+        for fence in [false, true] {
+            let clock = TestClock::default();
+            let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+            for (offset, id) in ["a-slow", "b-fast"].iter().enumerate() {
+                let rec = set(p, offset as i64, 0, id, 10);
+                runner.process("t.commands", vec![rec]).await.unwrap();
+            }
+            sink.delay("a-slow", Duration::from_secs(1));
+            clock.advance(Duration::from_millis(10));
+            runner.fire_due();
+            assert!(sent(&sink).await.is_empty());
+            if fence {
+                runner.mark_fenced(p).await;
+            } else {
+                runner.release(p).await;
+            }
+            clock.advance(Duration::from_secs(60));
+            runner.fire_due();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(sink.all().is_empty(), "fence: {fence}");
+        }
+    }
+
     #[tokio::test]
     async fn unconsumed_firing_is_resent_after_30s() {
         let clock = TestClock::default();
@@ -8360,6 +8427,11 @@ mod tests {
         clock.advance(Duration::from_millis(10));
         runner.fire_due();
         assert_eq!(sent(&sink).await.len(), 1);
+        // The resend fails.
+        sink.2.lock().unwrap().insert(ID.into());
+        clock.advance(Duration::from_secs(30));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await.len(), 1);
         let mut rec = with_headers(
             headers::KIND_TIMER_FIRED,
             b"",
@@ -8379,6 +8451,11 @@ mod tests {
         assert!(
             all.iter().any(|line| line.contains("sending its firing")),
             "the firing is logged: {all:#?}"
+        );
+        assert!(
+            all.iter()
+                .any(|line| line.contains("sending a firing failed")),
+            "the failed send is logged: {all:#?}"
         );
         for line in &all {
             assert!(!line.contains(ID), "{line}");

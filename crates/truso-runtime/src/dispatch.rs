@@ -121,7 +121,23 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
     /// Where firings go: the agent type's commands.
     sink: Arc<S>,
     /// The queue of each partition's firing sender task ([`Dispatcher::fire`]).
-    firers: HashMap<i32, mpsc::UnboundedSender<Firing>>,
+    firers: HashMap<i32, mpsc::UnboundedSender<QueuedFiring>>,
+    /// Times the end of each firing's send.
+    clock: Arc<dyn Clock>,
+}
+
+/// A firing in a sender task's queue or being sent. Dropping it ends its
+/// send ([`crate::timers::Sending`]), however it goes: sent, failed, or
+/// lost with its sender task.
+struct QueuedFiring {
+    firing: Firing,
+    clock: Arc<dyn Clock>,
+}
+
+impl Drop for QueuedFiring {
+    fn drop(&mut self) {
+        self.firing.sending.end(self.clock.monotonic());
+    }
 }
 
 /// What an LLM call task needs.
@@ -216,6 +232,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             clock: Arc::clone(&tools.clock),
             blobs: tools.blobs.clone(),
         });
+        let clock = Arc::clone(&tools.clock);
         let tool_exec = Arc::new(ToolExecutor::new(
             Arc::clone(&sink),
             tools.clock,
@@ -237,6 +254,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             reported_no_provider: false,
             sink,
             firers: HashMap::new(),
+            clock,
         }
     }
 
@@ -253,9 +271,14 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
     /// passes too. Losing the partition cancels the task and drops what is
     /// queued. A failed send is logged at debug level, by agent and due
     /// time, and left to the wheel's resend; the next firing is sent after
-    /// it.
+    /// it. The wheel is told when each send ended, and returns a firing
+    /// again only after that, so the queue holds each firing at most once.
     pub fn fire(&mut self, partition: i32, firing: Firing) {
         self.reap();
+        let firing = QueuedFiring {
+            firing,
+            clock: Arc::clone(&self.clock),
+        };
         let firing = match self.firers.get(&partition) {
             Some(queue) => match queue.send(firing) {
                 Ok(()) => return,
@@ -502,9 +525,14 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
     /// with the calls at recovery. `AtMostOnce` calls run on and send their
     /// outcome (decision 034).
     pub async fn cancel_partition(&mut self, partition: i32) {
-        // Its firing sender task, if any, is in the set; queued firings go
-        // with it.
-        let firer = self.firers.remove(&partition).is_some();
+        // Finished tasks go first, so only running ones are counted. The
+        // firing sender task, unless it panicked (its queue is closed then),
+        // is in the set but is no call; queued firings go with it.
+        self.reap();
+        let firer = self
+            .firers
+            .remove(&partition)
+            .is_some_and(|queue| !queue.is_closed());
         let Some(mut tasks) = self.tasks.remove(&partition) else {
             return;
         };
@@ -619,9 +647,10 @@ async fn send_firings<S: OutcomeSink + ?Sized>(
     node_id: &str,
     agent_type: &str,
     partition: i32,
-    mut queued: mpsc::UnboundedReceiver<Firing>,
+    mut queued: mpsc::UnboundedReceiver<QueuedFiring>,
 ) {
-    while let Some(firing) = queued.recv().await {
+    while let Some(queued) = queued.recv().await {
+        let firing = &queued.firing;
         let span = tracing::debug_span!(
             "firing",
             node_id,
@@ -630,7 +659,7 @@ async fn send_firings<S: OutcomeSink + ?Sized>(
             agent = %firing.agent_id,
             due = firing.due.as_millis(),
         );
-        send_firing(sink, partition, &firing).instrument(span).await;
+        send_firing(sink, partition, firing).instrument(span).await;
     }
 }
 
@@ -1751,6 +1780,84 @@ mod tests {
         // A partition with no calls: nothing to do.
         d.cancel_partition(3).await;
         assert_eq!(running(), 1);
+    }
+
+    /// The count of cancelled calls leaves out the firing sender task, and
+    /// is not one too low when that task panicked before.
+    #[tokio::test]
+    async fn cancelled_calls_are_counted_without_the_firing_sender() {
+        /// A sink whose sends panic, or never end.
+        struct Broken {
+            panics: bool,
+        }
+        impl OutcomeSink for Broken {
+            async fn send(
+                &self,
+                _partition: i32,
+                _agent_id: &str,
+                _payload: &[u8],
+                _headers: &[(&str, &str)],
+            ) -> Result<(), StorageError> {
+                assert!(!self.panics, "the sink is broken");
+                std::future::pending().await
+            }
+        }
+        for panics in [false, true] {
+            let (lines, _guard) = crate::crypt::captured::Lines::capture();
+            let storage = KafkaStorage::new(KafkaConfig {
+                bootstrap_servers: "127.0.0.1:9".into(),
+                overrides: Vec::new(),
+            });
+            let setup = ToolSetup {
+                registry: ToolRegistry::default(),
+                allowed: AllowList::All,
+                clock: Arc::new(TestClock::default()),
+                max_result: tools::max_result(&storage),
+                blobs: None,
+            };
+            let regen = RegenSetup {
+                journal: storage.reader(),
+                policy: None,
+            };
+            let provider: Arc<dyn LlmProvider> = Arc::new(Hanging::default());
+            let sink = Arc::new(Broken { panics });
+            let mut d = Dispatcher::with_sink("node-1", "t", Some(provider), sink, setup, regen);
+            let sending = crate::timers::Sending::default();
+            d.fire(
+                1,
+                Firing {
+                    agent_id: AgentId::from("a"),
+                    due: truso_core::Timestamp::from_millis(5),
+                    what: What::Timer("t".into()),
+                    sending: sending.clone(),
+                },
+            );
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            // A sender task that panicked ended its firing's send.
+            let ended = crate::timers::Sending::default();
+            ended.end(Duration::ZERO);
+            assert_eq!(sending == ended, panics);
+            // Also collects the task that panicked.
+            d.dispatch(
+                &AgentId::from("a"),
+                1,
+                EffectRequest::Llm {
+                    call_id: CallId::from("a:2"),
+                    request: req(),
+                },
+                Origin::Committed { at: Duration::ZERO },
+                Secrecy::default(),
+            );
+            d.cancel_partition(1).await;
+            let all = lines.all();
+            assert!(
+                all.iter()
+                    .any(|l| l.contains("lost cancelled") && l.contains("cancelled=1")),
+                "panics: {panics}: {all:#?}"
+            );
+        }
     }
 
     #[test]
