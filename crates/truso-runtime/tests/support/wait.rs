@@ -1,0 +1,575 @@
+//! Helpers of the node tests of timers and human waits (`waits.rs`): the
+//! [`Sleeper`] agent, test nodes on a shared [`ManualClock`] with batching
+//! off ([`Setup`], [`start`], [`stop`]), the output and journal readers.
+//!
+//! Included by path from `waits.rs` only, so that every item here is used
+//! and the other test crates do not build it.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::sync::{OnceCell, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use truso_core::{Agent, AgentCell, Ctx, Decision, Envelope, Input, Kind, WaitId, apply_journal};
+use truso_runtime::{AgentOptions, BatchOptions, Clock, Node, RuntimeError, SnapshotPolicy};
+use truso_storage::{Storage, headers, partition_for};
+use truso_testkit::{CommandClient, JournalChecker, ManualClock, StorageFixture};
+
+use crate::support::{Log, Recovery, node_id};
+
+static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
+
+/// The storage fixture of the test process, started on first use.
+async fn fixture() -> &'static StorageFixture {
+    STORAGE.get_or_init(StorageFixture::start).await
+}
+
+/// On Kafka, the group session timeout of every node: the broker's
+/// minimum, so a partition moves soon after its owner leaves.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
+/// Partition count of the agent type in these tests.
+pub const PARTITIONS: i32 = 2;
+/// Upper bound on any wait for a node or the backend; rebalances wait for
+/// every member to rejoin.
+pub const T: Duration = Duration::from_secs(120);
+/// How long a test waits, in real time, for something that must not come.
+pub const QUIET: Duration = Duration::from_secs(2);
+/// The agent every test talks to.
+pub const AGENT: &str = "sleeper";
+/// One day.
+pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Batching off: one command per transaction and no batch deadline, so no
+/// batch waits on the manual clock.
+const NO_BATCH: BatchOptions = BatchOptions {
+    max_commands: 1,
+    max_wait: Duration::ZERO,
+};
+
+// ---- The agent -------------------------------------------------------------
+
+/// A command of [`Sleeper`].
+#[derive(Serialize, Deserialize)]
+pub enum Cmd {
+    /// Asks a human `question`, with a timeout if `timeout_ms` is given.
+    Ask {
+        /// The wait's request.
+        question: String,
+        /// The wait's timeout, in milliseconds.
+        timeout_ms: Option<u64>,
+    },
+    /// Schedules (or reschedules) the timer `id`, due in `after_ms`.
+    Timer {
+        /// The timer's id.
+        id: String,
+        /// Its delay, in milliseconds.
+        after_ms: u64,
+    },
+    /// Cancels the timer `id`.
+    Cancel {
+        /// The timer's id.
+        id: String,
+    },
+}
+
+/// How many firings, answers and timeouts [`Sleeper`] accepted.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+pub struct Counts {
+    /// Timers fired.
+    pub fired: u32,
+    /// Replies accepted.
+    pub answered: u32,
+    /// Waits timed out.
+    pub timed_out: u32,
+}
+
+/// What [`Sleeper`] records: one of the inputs it counts.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub enum Ev {
+    /// A timer fired.
+    Fired,
+    /// A reply was accepted.
+    Answered,
+    /// A wait timed out.
+    TimedOut,
+}
+
+/// What [`Sleeper`] emits for each firing, accepted reply and timeout.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Note {
+    /// `"fired"`, `"answered"` or `"timed_out"`.
+    pub what: String,
+    /// The timer id or the wait id.
+    pub id: String,
+    /// The due time of a firing or a timeout, in milliseconds.
+    pub due: Option<i64>,
+    /// The reply, for an answer.
+    pub reply: Option<Value>,
+    /// The counts once this input is recorded.
+    pub counts: Counts,
+}
+
+/// Test agent: `Ask` opens a wait, `Timer` schedules a timer, `Cancel`
+/// cancels one. Each timer firing, accepted reply and timeout is counted
+/// and emitted as a [`Note`]. A reply that is a string starting with
+/// `"refuse"` is rejected, which leaves the wait open.
+pub struct Sleeper;
+
+impl Sleeper {
+    /// Records `ev` and emits its [`Note`].
+    fn note(
+        state: &Counts,
+        ctx: &mut Ctx,
+        ev: Ev,
+        id: String,
+        due: Option<i64>,
+        reply: Option<Value>,
+    ) -> Decision<Ev> {
+        let mut counts = *state;
+        Sleeper::apply(&mut counts, &ev);
+        let what = match ev {
+            Ev::Fired => "fired",
+            Ev::Answered => "answered",
+            Ev::TimedOut => "timed_out",
+        };
+        ctx.emit(&Note {
+            what: what.into(),
+            id,
+            due,
+            reply,
+            counts,
+        });
+        Decision::Accept(vec![ev])
+    }
+}
+
+impl Agent for Sleeper {
+    const TYPE: &'static str = "sleeper";
+    type State = Counts;
+    type Command = Cmd;
+    type Event = Ev;
+
+    fn handle(state: &Counts, input: Input<Cmd>, ctx: &mut Ctx) -> Decision<Ev> {
+        match input {
+            Input::Command(Cmd::Ask {
+                question,
+                timeout_ms,
+            }) => {
+                ctx.await_human(&question, timeout_ms.map(Duration::from_millis));
+                Decision::Accept(vec![])
+            }
+            Input::Command(Cmd::Timer { id, after_ms }) => {
+                ctx.schedule(&id, Duration::from_millis(after_ms));
+                Decision::Accept(vec![])
+            }
+            Input::Command(Cmd::Cancel { id }) => {
+                ctx.cancel(&id);
+                Decision::Accept(vec![])
+            }
+            Input::TimerFired(fired) => {
+                let due = Some(fired.due.as_millis());
+                Sleeper::note(state, ctx, Ev::Fired, fired.id, due, None)
+            }
+            Input::HumanInput(input) => {
+                if input
+                    .reply
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("refuse"))
+                {
+                    return Decision::Reject("refused".into());
+                }
+                let reply = Some(input.reply);
+                Sleeper::note(state, ctx, Ev::Answered, input.wait.0, None, reply)
+            }
+            Input::WaitTimedOut(out) => {
+                let due = Some(out.due.as_millis());
+                Sleeper::note(state, ctx, Ev::TimedOut, out.wait.0, due, None)
+            }
+            _ => Decision::Reject("unexpected input".into()),
+        }
+    }
+
+    fn apply(state: &mut Counts, event: &Ev) {
+        match event {
+            Ev::Fired => state.fired += 1,
+            Ev::Answered => state.answered += 1,
+            Ev::TimedOut => state.timed_out += 1,
+        }
+    }
+}
+
+// ---- Nodes -----------------------------------------------------------------
+
+/// A node running in a spawned task.
+pub struct Running {
+    stop: oneshot::Sender<()>,
+    handle: JoinHandle<Result<(), RuntimeError>>,
+}
+
+/// How a test node runs [`Sleeper`].
+#[derive(Clone, Copy, Default)]
+pub struct Setup {
+    /// Whether the agent type is encrypted.
+    pub encrypted: bool,
+    /// The snapshot policy, if any.
+    pub snapshots: Option<SnapshotPolicy>,
+}
+
+impl Setup {
+    /// No encryption, no snapshots.
+    pub fn plain() -> Setup {
+        Setup::default()
+    }
+
+    /// The agent type is encrypted.
+    pub fn encrypted(mut self) -> Setup {
+        self.encrypted = true;
+        self
+    }
+
+    /// Snapshots are taken by `policy`.
+    pub fn snapshots(mut self, policy: SnapshotPolicy) -> Setup {
+        self.snapshots = Some(policy);
+        self
+    }
+}
+
+/// Starts node `label` running [`Sleeper`] as agent type `name` on `clock`,
+/// batching off, its state stores in `dir`, with its own storage clients.
+pub fn start(name: &str, label: &str, dir: &Path, setup: &Setup, clock: &ManualClock) -> Running {
+    let opts = AgentOptions::new(PARTITIONS)
+        .name(name)
+        .encrypted(setup.encrypted)
+        .snapshots(setup.snapshots)
+        .batch(NO_BATCH);
+    let storage = STORAGE
+        .get()
+        .expect("the fixture is started")
+        .storage_with_liveness_timeout(LIVENESS_TIMEOUT);
+    let node = Node::builder()
+        .storage(storage)
+        .node_id(node_id(name, label))
+        .state_dir(dir)
+        .clock(clock.clone())
+        .register::<Sleeper>(opts)
+        .build()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    Running { stop, handle }
+}
+
+/// Stops `node` and waits until its run has ended cleanly.
+pub async fn stop(node: Running) {
+    node.stop.send(()).unwrap();
+    timeout(T, node.handle)
+        .await
+        .expect("node did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// Waits until node `label` has logged `n` partition recoveries; returns
+/// them all.
+pub async fn recovered_n(name: &str, label: &str, n: usize) -> Vec<Recovery> {
+    timeout(T, async {
+        loop {
+            let found = Log::global().recovered(name, label);
+            if found.len() >= n {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the node did not recover its partitions")
+}
+
+/// Waits until node `label` has recovered every partition; returns the
+/// recoveries.
+pub async fn recovered(name: &str, label: &str) -> Vec<Recovery> {
+    recovered_n(name, label, PARTITIONS as usize).await
+}
+
+/// The partitions node `label` recovered so far, in order.
+pub fn recovered_partitions(name: &str, label: &str) -> Vec<i32> {
+    Log::global()
+        .lines(name, label, "partition recovered")
+        .iter()
+        .map(|l| l["partition"].parse().expect("a partition number"))
+        .collect()
+}
+
+/// How many firings node `label` sent.
+pub fn firings_sent(name: &str, label: &str) -> usize {
+    let message = "timer or wait timeout due; sending its firing";
+    Log::global().lines(name, label, message).len()
+}
+
+/// The state directory of a node.
+pub fn state_dir() -> TempDir {
+    tempfile::tempdir().expect("a state directory")
+}
+
+/// Sets up a new agent type; returns a storage instance for readers, its
+/// name and a client.
+pub async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
+    Log::global();
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name(prefix));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let client = CommandClient::new(Arc::clone(&storage), &name);
+    (storage, name, client)
+}
+
+/// Moves `clock` forward until its wall-clock time is `at_ms`.
+///
+/// # Panics
+///
+/// If the clock is already past `at_ms`.
+pub fn advance_to(clock: &ManualClock, at_ms: i64) {
+    let now = clock.now().as_millis();
+    assert!(at_ms >= now, "the clock is past {at_ms}: {now}");
+    clock.advance(Duration::from_millis((at_ms - now) as u64));
+}
+
+// ---- Commands and outputs --------------------------------------------------
+
+/// Sends [`AGENT`] an `Ask` of `question`.
+pub async fn ask(client: &CommandClient, question: &str, timeout: Option<Duration>) {
+    let cmd = Cmd::Ask {
+        question: question.into(),
+        timeout_ms: timeout.map(|t| t.as_millis() as u64),
+    };
+    client.send_json(AGENT, &cmd).await;
+}
+
+/// Sends [`AGENT`] a `Timer` of `id`, due in `after`.
+pub async fn timer(client: &CommandClient, id: &str, after: Duration) {
+    let cmd = Cmd::Timer {
+        id: id.into(),
+        after_ms: after.as_millis() as u64,
+    };
+    client.send_json(AGENT, &cmd).await;
+}
+
+/// Sends [`AGENT`] a `Cancel` of `id`.
+pub async fn cancel(client: &CommandClient, id: &str) {
+    client
+        .send_json(AGENT, &Cmd::Cancel { id: id.into() })
+        .await;
+}
+
+/// Sends [`AGENT`] a firing of timer `id` due at `due_ms`, as a node's
+/// wheel does: an empty command with the firing's headers.
+pub async fn send_firing(storage: &Arc<dyn Storage>, name: &str, id: &str, due_ms: i64) {
+    let firing = (headers::KIND_TIMER_FIRED, headers::TIMER_ID, id);
+    send(storage, name, firing, due_ms).await;
+}
+
+/// Sends [`AGENT`] a timeout of wait `wait` due at `due_ms`, as a node's
+/// wheel does.
+pub async fn send_wait_timeout(storage: &Arc<dyn Storage>, name: &str, wait: &WaitId, due_ms: i64) {
+    let firing = (
+        headers::KIND_WAIT_TIMED_OUT,
+        headers::WAIT_ID,
+        wait.0.as_str(),
+    );
+    send(storage, name, firing, due_ms).await;
+}
+
+/// Sends [`AGENT`] an empty command of kind `kind` with `(id_header, id)`
+/// and the due time `due_ms`.
+async fn send(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    (kind, id_header, id): (&str, &str, &str),
+    due_ms: i64,
+) {
+    let due = due_ms.to_string();
+    let firing = [
+        (headers::KIND, kind),
+        (id_header, id),
+        (headers::DUE, due.as_str()),
+    ];
+    let sink = storage.command_sink(name).unwrap();
+    sink.send(AGENT, &[], &firing).await.unwrap();
+}
+
+/// The outputs emitted so far, in seq order, waiting up to `wait` for `n`;
+/// may return fewer.
+pub async fn outputs(client: &CommandClient, n: usize, wait: Duration) -> Vec<Value> {
+    let mut outs = client.outputs::<Value>(n, wait).await;
+    outs.sort_by_key(|(_, seq, _)| *seq);
+    outs.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// Asserts that exactly `n` outputs are emitted: `n` arrive, and no other
+/// within [`QUIET`]; returns them in seq order.
+pub async fn exactly(client: &CommandClient, n: usize) -> Vec<Value> {
+    let got = outputs(client, n, T).await;
+    assert_eq!(got.len(), n, "outputs: {got:?}");
+    let more = outputs(client, n + 1, QUIET).await;
+    assert_eq!(more.len(), n, "an output too many: {more:?}");
+    got
+}
+
+/// The [`Note`]s among `outputs`, in order; the others are wait requests.
+pub fn notes(outputs: &[Value]) -> Vec<Note> {
+    outputs
+        .iter()
+        .filter(|o| o.get("what").is_some())
+        .map(|o| serde_json::from_value(o.clone()).expect("a note"))
+        .collect()
+}
+
+/// A [`Note`].
+pub fn note(what: &str, id: &str, due: Option<i64>, reply: Option<Value>, counts: Counts) -> Note {
+    Note {
+        what: what.into(),
+        id: id.into(),
+        due,
+        reply,
+        counts,
+    }
+}
+
+// ---- Storage readers -------------------------------------------------------
+
+/// Every journal record of [`AGENT`], in seq order.
+pub async fn agent_journal(storage: &Arc<dyn Storage>, name: &str) -> Vec<Envelope> {
+    let p = partition_for(AGENT, PARTITIONS);
+    let records = timeout(T, storage.reader().read_partition(name, p, 0))
+        .await
+        .expect("journal read did not reach the end")
+        .unwrap();
+    let mut of: Vec<Envelope> = records
+        .into_iter()
+        .map(|(_, env)| env)
+        .filter(|env| env.agent_id == AGENT)
+        .collect();
+    of.sort_by_key(|env| env.seq);
+    of
+}
+
+/// Waits until the journal of [`AGENT`] satisfies `done`; returns it then.
+pub async fn journal_until(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    done: impl Fn(&[Envelope]) -> bool,
+) -> Vec<Envelope> {
+    timeout(T, async {
+        loop {
+            let records = agent_journal(storage, name).await;
+            if done(&records) {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the journal did not reach the expected state")
+}
+
+/// Whether `records` hold at least `n` of `kind`.
+pub fn has(kind: Kind, n: usize) -> impl Fn(&[Envelope]) -> bool {
+    move |records| of_kind(records, kind).len() >= n
+}
+
+/// The records of `kind` in `records`, in order.
+pub fn of_kind(records: &[Envelope], kind: Kind) -> Vec<&Envelope> {
+    records.iter().filter(|e| e.kind() == kind).collect()
+}
+
+/// The records of `records` caused by the same input as `env`, in order.
+pub fn input_of<'a>(records: &'a [Envelope], env: &Envelope) -> Vec<&'a Envelope> {
+    records.iter().filter(|e| e.cause == env.cause).collect()
+}
+
+/// The kinds of `records`, in order.
+pub fn kinds(records: &[&Envelope]) -> Vec<Kind> {
+    records.iter().map(|e| e.kind()).collect()
+}
+
+/// The payload of a plaintext record, decoded as JSON.
+pub fn json(env: &Envelope) -> Value {
+    serde_json::from_slice(&env.payload).expect("a plaintext JSON payload")
+}
+
+/// The `due` of a plaintext `TimerScheduled`, `TimerFired` or `WaitOpened`
+/// record.
+pub fn due(env: &Envelope) -> i64 {
+    json(env)["due"].as_i64().expect("a due time")
+}
+
+/// The cell of [`AGENT`] folded from `records`, from the default cell.
+pub fn fold(records: &[Envelope]) -> AgentCell<Sleeper> {
+    fold_onto(AgentCell::default(), records)
+}
+
+/// `cell` with the records of `records` from its `next_seq` folded in.
+pub fn fold_onto(mut cell: AgentCell<Sleeper>, records: &[Envelope]) -> AgentCell<Sleeper> {
+    let from = cell.next_seq;
+    for env in records.iter().filter(|e| e.seq >= from) {
+        apply_journal(&mut cell, env).unwrap();
+    }
+    cell
+}
+
+/// Asserts that the journal folds to the cell the node last showed: its
+/// state is the counts of the last [`Note`] the node emitted, and it holds
+/// the timers `timers` and the waits `waits`, by id. Returns the cell.
+pub fn assert_fold(
+    records: &[Envelope],
+    last: &Note,
+    timers: &[&str],
+    waits: &[&str],
+) -> AgentCell<Sleeper> {
+    let cell = fold(records);
+    assert_eq!(cell.state, last.counts, "the fold differs from the node");
+    let held: Vec<&str> = cell.timers.keys().map(String::as_str).collect();
+    assert_eq!(held, timers, "timers held");
+    let open: Vec<&str> = cell.waits.keys().map(|w| w.0.as_str()).collect();
+    assert_eq!(open, waits, "waits open");
+    cell
+}
+
+/// Asserts that the journal checker finds the history of `name` clean.
+pub async fn assert_checked(storage: &Arc<dyn Storage>, name: &str) {
+    let check = JournalChecker::check(storage.as_ref(), name, PARTITIONS);
+    let report = timeout(T, check)
+        .await
+        .expect("the check did not end")
+        .unwrap();
+    report.assert_clean();
+}
+
+/// The dead letters of `name`, by reason, once `n` are there; returns them.
+pub async fn dead_letters(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    n: usize,
+) -> BTreeMap<String, usize> {
+    timeout(T, async {
+        loop {
+            let dead = storage.reader().read_dead(name).await.unwrap();
+            if dead.len() >= n {
+                let mut by_reason = BTreeMap::new();
+                for d in dead {
+                    *by_reason.entry(format!("{:?}", d.reason)).or_default() += 1;
+                }
+                return by_reason;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the dead letters did not arrive")
+}
