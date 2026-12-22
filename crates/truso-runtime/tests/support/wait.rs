@@ -16,7 +16,9 @@ use tempfile::TempDir;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_core::{Agent, AgentCell, Ctx, Decision, Envelope, Input, Kind, WaitId, apply_journal};
+use truso_core::{
+    Agent, AgentCell, AgentId, Ctx, Decision, Envelope, Input, Kind, WaitId, apply_journal,
+};
 use truso_runtime::{AgentOptions, BatchOptions, Clock, Node, RuntimeError, SnapshotPolicy};
 use truso_storage::{Storage, headers, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, ManualClock, StorageFixture};
@@ -44,6 +46,12 @@ pub const QUIET: Duration = Duration::from_secs(2);
 pub const AGENT: &str = "sleeper";
 /// One day.
 pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Every unit of work snapshots the agents it touches, so the committed
+/// snapshot of [`AGENT`] is the node's own cell after its last input.
+const EVERY_RECORD: SnapshotPolicy = SnapshotPolicy {
+    every: 1,
+    max_lag: 100_000,
+};
 /// Batching off: one command per transaction and no batch deadline, so no
 /// batch waits on the manual clock.
 const NO_BATCH: BatchOptions = BatchOptions {
@@ -232,10 +240,15 @@ impl Setup {
         self
     }
 
-    /// Snapshots are taken by `policy`.
-    pub fn snapshots(mut self, policy: SnapshotPolicy) -> Setup {
-        self.snapshots = Some(policy);
-        self
+    /// No encryption; every unit of work snapshots the agents it touches,
+    /// for [`node_cell`]. A node reads snapshots only when it recovers a
+    /// partition without a local store: one that must replay the journal
+    /// runs with this only if the nodes before it ran without.
+    pub fn snapshotting() -> Setup {
+        Setup {
+            snapshots: Some(EVERY_RECORD),
+            ..Setup::default()
+        }
     }
 }
 
@@ -296,6 +309,16 @@ pub async fn recovered_n(name: &str, label: &str, n: usize) -> Vec<Recovery> {
 /// recoveries.
 pub async fn recovered(name: &str, label: &str) -> Vec<Recovery> {
     recovered_n(name, label, PARTITIONS as usize).await
+}
+
+/// Asserts that a node recovered [`AGENT`] by replaying the journal, not
+/// from a snapshot or a local store.
+pub fn assert_replayed(recoveries: &[Recovery]) {
+    assert!(recoveries.iter().any(|r| r.replayed > 0), "{recoveries:?}");
+    assert!(
+        recoveries.iter().all(|r| r.from_snapshots == 0),
+        "{recoveries:?}"
+    );
 }
 
 /// The partitions node `label` recovered so far, in order.
@@ -509,36 +532,61 @@ pub fn due(env: &Envelope) -> i64 {
     json(env)["due"].as_i64().expect("a due time")
 }
 
-/// The cell of [`AGENT`] folded from `records`, from the default cell.
+/// The cell of [`AGENT`] folded from the whole journal `records`.
 pub fn fold(records: &[Envelope]) -> AgentCell<Sleeper> {
-    fold_onto(AgentCell::default(), records)
-}
-
-/// `cell` with the records of `records` from its `next_seq` folded in.
-pub fn fold_onto(mut cell: AgentCell<Sleeper>, records: &[Envelope]) -> AgentCell<Sleeper> {
-    let from = cell.next_seq;
-    for env in records.iter().filter(|e| e.seq >= from) {
+    let mut cell = AgentCell::default();
+    for env in records {
         apply_journal(&mut cell, env).unwrap();
     }
     cell
 }
 
-/// Asserts that the journal folds to the cell the node last showed: its
-/// state is the counts of the last [`Note`] the node emitted, and it holds
-/// the timers `timers` and the waits `waits`, by id. Returns the cell.
-pub fn assert_fold(
+/// The node's own cell of [`AGENT`] after the last input of a node run with
+/// [`Setup::snapshotting`]: its committed snapshot, opened as recovery
+/// opens it.
+pub async fn node_cell(storage: &Arc<dyn Storage>, name: &str) -> AgentCell<Sleeper> {
+    let p = partition_for(AGENT, PARTITIONS);
+    let loaded = timeout(T, storage.snapshots().load(name, p))
+        .await
+        .expect("the snapshot load did not end")
+        .unwrap();
+    let record = loaded
+        .snapshots
+        .into_iter()
+        .find_map(|(agent, record)| (agent == AGENT).then_some(record))
+        .expect("a snapshot of the agent");
+    truso_runtime::golden::restore::<Sleeper>(&AgentId::from(AGENT), record)
+        .expect("the snapshot opens")
+        .expect("the snapshot is at the node's schema version")
+}
+
+/// Asserts that the node's cell ([`node_cell`]) is the fold of the whole
+/// journal `records`: state, timers, waits, wait counter and all else a
+/// cell holds. The snapshot must reach the journal's end, so no record is
+/// folded onto it that could hide a difference. Returns the cell.
+pub async fn assert_cell_is_the_fold(
+    storage: &Arc<dyn Storage>,
+    name: &str,
     records: &[Envelope],
-    last: &Note,
-    timers: &[&str],
-    waits: &[&str],
 ) -> AgentCell<Sleeper> {
-    let cell = fold(records);
-    assert_eq!(cell.state, last.counts, "the fold differs from the node");
-    let held: Vec<&str> = cell.timers.keys().map(String::as_str).collect();
-    assert_eq!(held, timers, "timers held");
-    let open: Vec<&str> = cell.waits.keys().map(|w| w.0.as_str()).collect();
-    assert_eq!(open, waits, "waits open");
+    let cell = node_cell(storage, name).await;
+    let end = records.last().expect("a journal record").seq + 1;
+    assert_eq!(cell.next_seq, end, "the snapshot is not at the journal end");
+    assert_eq!(cell, fold(records), "the node's cell is not the fold");
     cell
+}
+
+/// Asserts that the journal `records` folds to the counts of `last`, the
+/// last [`Note`] emitted, with no timer held and no wait open.
+///
+/// This does not look at the node's cell: `last` holds what `handle`
+/// counted before its step was applied, and the timers and waits are the
+/// fold's own. [`assert_cell_is_the_fold`] compares the two.
+pub fn assert_fold(records: &[Envelope], last: &Note) {
+    let cell = fold(records);
+    assert_eq!(cell.state, last.counts, "the fold has other counts");
+    assert!(cell.timers.is_empty(), "the fold holds a timer");
+    assert!(cell.waits.is_empty(), "the fold holds an open wait");
 }
 
 /// Asserts that the journal checker finds the history of `name` clean.

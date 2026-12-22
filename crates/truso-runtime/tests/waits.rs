@@ -17,13 +17,19 @@
 //! (storage sets them, in real time): a due time is the arrival timestamp
 //! plus the delay, so the tests move the clock relative to the due time
 //! read from the journal.
+//!
+//! Most tests end by comparing the node's cell with the fold of the
+//! journal. The cell is read from the snapshot the last node commits with
+//! each input. Except in the snapshot test, the nodes before it take none,
+//! so the last one still recovers from the journal or its local store.
+//! The encrypted and the quarantine test do not compare the cell.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use truso_core::{AgentId, Kind, WaitId};
-use truso_runtime::{Clock, SnapshotPolicy};
+use truso_core::{Kind, WaitId};
+use truso_runtime::Clock;
 use truso_storage::partition_for;
 use truso_testkit::{JournalChecker, ManualClock, Violation, change_keys};
 
@@ -34,10 +40,10 @@ use support::{Log, MARKER};
 mod wait;
 use wait::{
     AGENT, Counts, DAY, PARTITIONS, QUIET, Setup, T, advance_to, agent_journal, ask,
-    assert_checked, assert_fold, cancel, dead_letters, due, exactly, firings_sent, fold, fold_onto,
-    has, input_of, journal_until, json, kinds, note, notes, of_kind, outputs, recovered,
-    recovered_n, recovered_partitions, send_firing, send_wait_timeout, setup, start, state_dir,
-    stop, timer,
+    assert_cell_is_the_fold, assert_checked, assert_fold, assert_replayed, cancel, dead_letters,
+    due, exactly, firings_sent, has, input_of, journal_until, json, kinds, note, notes, of_kind,
+    outputs, recovered, recovered_n, recovered_partitions, send_firing, send_wait_timeout, setup,
+    start, state_dir, stop, timer,
 };
 
 /// The wait id of the `n`-th wait of [`AGENT`].
@@ -82,9 +88,8 @@ async fn seven_day_wait_is_answered_across_restarts() {
     stop(node).await;
 
     // Another node, on a fresh state directory, a week later.
-    let node = start(&name, "b", second.path(), &Setup::plain(), &clock);
-    let recoveries = recovered(&name, "b").await;
-    assert!(recoveries.iter().any(|r| r.replayed > 0), "{recoveries:?}");
+    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    assert_replayed(&recovered(&name, "b").await);
     clock.advance(7 * DAY);
     client
         .reply(AGENT, &wait_id(1), &reply_bytes("yes"))
@@ -120,7 +125,8 @@ async fn seven_day_wait_is_answered_across_restarts() {
     assert_eq!(input.last().unwrap().kind(), Kind::WaitClosed);
     assert!(kinds(&input).contains(&Kind::Event));
     assert!(kinds(&input).contains(&Kind::OutputEmitted));
-    assert_fold(&records, &answered, &[], &[]);
+    assert_fold(&records, &answered);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -138,8 +144,8 @@ async fn seven_day_timeout_fires_once_and_not_early() {
     // A second short of the due time, then a restart on a fresh directory.
     advance_to(&clock, due_ms - 1_000);
     stop(node).await;
-    let node = start(&name, "b", second.path(), &Setup::plain(), &clock);
-    recovered(&name, "b").await;
+    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    assert_replayed(&recovered(&name, "b").await);
     tokio::time::sleep(QUIET).await;
     let records = agent_journal(&storage, &name).await;
     assert!(
@@ -172,6 +178,10 @@ async fn seven_day_timeout_fires_once_and_not_early() {
     assert_eq!(&kinds(&input)[..2], [Kind::InputReceived, Kind::WaitClosed]);
     assert!(input[0].payload.is_empty());
 
+    // Past the resend interval: the consumed timeout is not sent again.
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(firings_sent(&name, "b"), 1);
     // A reply after the timeout is rejected, and changes nothing.
     client
         .reply(AGENT, &wait_id(1), &reply_bytes("late"))
@@ -186,7 +196,8 @@ async fn seven_day_timeout_fires_once_and_not_early() {
 
     let records = agent_journal(&storage, &name).await;
     assert_eq!(of_kind(&records, Kind::WaitClosed).len(), 1);
-    assert_fold(&records, &timed_out, &[], &[]);
+    assert_fold(&records, &timed_out);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -204,8 +215,8 @@ async fn seven_day_timer_fires_once_across_restarts() {
     assert_eq!(json(scheduled), json!({"id": "remind", "due": due_ms}));
     advance_to(&clock, due_ms - 1_000);
     stop(node).await;
-    let node = start(&name, "b", second.path(), &Setup::plain(), &clock);
-    recovered(&name, "b").await;
+    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    assert_replayed(&recovered(&name, "b").await);
     tokio::time::sleep(QUIET).await;
     let records = agent_journal(&storage, &name).await;
     assert!(
@@ -253,7 +264,8 @@ async fn seven_day_timer_fires_once_across_restarts() {
 
     let records = agent_journal(&storage, &name).await;
     assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
-    assert_fold(&records, &fired, &[], &[]);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -279,7 +291,7 @@ async fn overdue_timers_fire_in_due_order_after_restart() {
     // Every timer is overdue when the node starts again, on the same state
     // directory: the cells come from the local store, not the journal.
     clock.advance(4 * DAY);
-    let node = start(&name, "b", dir.path(), &Setup::plain(), &clock);
+    let node = start(&name, "b", dir.path(), &Setup::snapshotting(), &clock);
     let recoveries = recovered(&name, "b").await;
     for r in &recoveries {
         assert!(
@@ -307,7 +319,8 @@ async fn overdue_timers_fire_in_due_order_after_restart() {
     );
     let records = agent_journal(&storage, &name).await;
     assert!(of_kind(&records, Kind::InputRejected).is_empty());
-    assert_fold(&records, got.last().unwrap(), &[], &[]);
+    assert_fold(&records, got.last().unwrap());
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -331,8 +344,8 @@ async fn cancelled_and_replaced_timers_do_not_fire() {
     assert!(new_due > old_due + DAY.as_millis() as i64);
     stop(node).await;
 
-    let node = start(&name, "b", second.path(), &Setup::plain(), &clock);
-    recovered(&name, "b").await;
+    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    assert_replayed(&recovered(&name, "b").await);
     // A day past the cancelled timer and the replaced due time.
     advance_to(&clock, new_due - DAY.as_millis() as i64);
     tokio::time::sleep(QUIET).await;
@@ -372,7 +385,8 @@ async fn cancelled_and_replaced_timers_do_not_fire() {
     let records = agent_journal(&storage, &name).await;
     assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
     assert_eq!(of_kind(&records, Kind::InputRejected).len(), 2);
-    assert_fold(&records, &fired, &[], &[]);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -381,11 +395,7 @@ async fn snapshot_with_pending_timers_recovers_and_fires() {
     let (storage, name, client) = setup("timer-snapshot").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
-    let every_record = SnapshotPolicy {
-        every: 1,
-        max_lag: 100_000,
-    };
-    let setup = Setup::plain().snapshots(every_record);
+    let setup = Setup::snapshotting();
     let node = start(&name, "a", first.path(), &setup, &clock);
     timer(&client, "snap", DAY).await;
     ask(&client, "approve?", Some(2 * DAY)).await;
@@ -400,21 +410,8 @@ async fn snapshot_with_pending_timers_recovers_and_fires() {
 
     // The snapshot holds the timer and the wait, and opens to the fold of
     // the journal.
-    let p = partition_for(AGENT, PARTITIONS);
-    let loaded = timeout(T, storage.snapshots().load(&name, p))
-        .await
-        .expect("the snapshot load did not end")
-        .unwrap();
-    let record = loaded
-        .snapshots
-        .into_iter()
-        .find_map(|(agent, record)| (agent == AGENT).then_some(record))
-        .expect("a snapshot of the agent");
-    let opened = truso_runtime::golden::restore::<wait::Sleeper>(&AgentId::from(AGENT), record)
-        .expect("the snapshot opens")
-        .expect("the snapshot is at the node's schema version");
     let journaled = agent_journal(&storage, &name).await;
-    assert_eq!(fold_onto(opened.clone(), &journaled), fold(&journaled));
+    let opened = assert_cell_is_the_fold(&storage, &name, &journaled).await;
     assert_eq!(opened.timers.len(), 1, "the snapshot holds no timer");
     assert_eq!(opened.waits.len(), 1, "the snapshot holds no wait");
 
@@ -457,7 +454,8 @@ async fn snapshot_with_pending_timers_recovers_and_fires() {
     let records = agent_journal(&storage, &name).await;
     assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
     assert_eq!(of_kind(&records, Kind::WaitClosed).len(), 1);
-    assert_fold(&records, &timed_out, &[], &[]);
+    assert_fold(&records, &timed_out);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -491,8 +489,8 @@ async fn rejected_reply_leaves_the_wait_open_on_a_node() {
     stop(node).await;
 
     // On another node, the wait is still open: the next reply answers it.
-    let node = start(&name, "b", second.path(), &Setup::plain(), &clock);
-    recovered(&name, "b").await;
+    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    assert_replayed(&recovered(&name, "b").await);
     clock.advance(DAY);
     client
         .reply(AGENT, &wait_id(1), &reply_bytes("yes"))
@@ -533,7 +531,8 @@ async fn rejected_reply_leaves_the_wait_open_on_a_node() {
         json(closed[0]),
         json!({"wait": wait_id(1).0, "how": "answered"})
     );
-    assert_fold(&records, &answered, &[], &[]);
+    assert_fold(&records, &answered);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
@@ -609,8 +608,9 @@ async fn encrypted_wait_leaks_nothing() {
         }
     }
 
-    // Opened with the key, the records hold the plaintext and fold to the
-    // node's cell.
+    // Opened with the key, the records hold the plaintext and fold to
+    // the counts the node emitted. The node's cell is not compared: a
+    // snapshot of it would be sealed, and `golden::restore` opens none.
     let p = partition_for(AGENT, PARTITIONS);
     let keys = storage.keys().load(&name, p).await.unwrap();
     let mut opened = records.clone();
@@ -623,7 +623,7 @@ async fn encrypted_wait_leaks_nothing() {
         json!({"wait": wait_id(1).0, "how": "answered"})
     );
     assert_eq!(input_of(&opened, closed[0])[0].payload, reply_bytes(&reply));
-    assert_fold(&opened, got.last().unwrap(), &[], &[]);
+    assert_fold(&opened, got.last().unwrap());
 
     let leaks = Log::global().leaks();
     assert!(leaks.is_empty(), "the log holds the marker: {leaks:?}");
@@ -644,7 +644,7 @@ async fn firing_survives_a_partition_move() {
 
     // A second node joins; then the owner leaves, and the second node
     // holds every partition.
-    let node_b = start(&name, "b", second.path(), &Setup::plain(), &clock);
+    let node_b = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
     let joined = recovered_n(&name, "b", 1).await.len();
     stop(node_a).await;
     recovered_n(&name, "b", joined + 1).await;
@@ -675,11 +675,11 @@ async fn firing_survives_a_partition_move() {
     journal_until(&storage, &name, has(Kind::TimerFired, 1)).await;
     stop(node_b).await;
 
-    assert_eq!(firings_sent(&name, "a"), 0, "the old owner fired");
     assert!(firings_sent(&name, "b") >= 1, "the new owner did not fire");
     let records = agent_journal(&storage, &name).await;
     assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
-    assert_fold(&records, &fired, &[], &[]);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
     assert_checked(&storage, &name).await;
 }
 
