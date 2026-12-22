@@ -748,6 +748,73 @@ async fn regenerate_help_lists_the_outcomes() {
 }
 
 #[tokio::test]
+async fn reply_command_sends_the_human_input_record() {
+    let f = fixture().await;
+    let (storage, name) = (f.storage(), f.unique_name("cli-reply"));
+    storage.ensure(&name, PARTITIONS).await.unwrap();
+    let p = partition_for("acct-1", PARTITIONS);
+
+    let out = truso(
+        f,
+        &["reply", &name, "acct-1", "acct-1:w3", r#"{"ok":true}"#],
+    )
+    .await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!("reply sent to {name}/acct-1 wait acct-1:w3 (partition {p}, offset 0)\n")
+    );
+
+    let records = timeout(T, storage.reader().read_commands(&name, p))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let rec = records[0].as_ref().unwrap();
+    assert_eq!(rec.agent_id, "acct-1");
+    assert_eq!(rec.payload, br#"{"ok":true}"#);
+    assert_eq!(header(rec, headers::KIND), Some(headers::KIND_HUMAN_INPUT));
+    assert_eq!(header(rec, headers::WAIT_ID), Some("acct-1:w3"));
+
+    let out = truso(f, &["reply", "no-such-type", "a", "a:w1", "{}"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("agent type no-such-type"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test]
+async fn reply_refuses_invalid_json() {
+    let out = truso_with_bootstrap(
+        "localhost:1",
+        &["reply", "counter", "a", "a:w1", "{secret-not-json"],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(2));
+    let err = stderr(&out);
+    assert!(err.contains("not valid JSON"), "{err}");
+    assert!(!err.contains("secret-not-json"), "{err}");
+}
+
+#[tokio::test]
+async fn reply_help_names_the_outcomes() {
+    let out = run(&[], &["reply", "--help"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let help = stdout(&out);
+    for text in [
+        "does not wait",
+        "InputRejected",
+        "wait_not_open",
+        "leaves the wait open",
+        "truso journal",
+    ] {
+        assert!(help.contains(text), "{text}: {help}");
+    }
+}
+
+#[tokio::test]
 async fn erase_help_says_it_is_asynchronous() {
     let out = run(&[], &["erase", "--help"]).await;
     assert!(out.status.success(), "stderr: {}", stderr(&out));

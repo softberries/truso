@@ -11,6 +11,8 @@
 //!   sealed dead letter it can open, as `decrypted="<text>"` (plaintext).
 //! - `truso erase <type> <agent-id>` sends an agent the command that erases
 //!   it; it does not wait for the erase.
+//! - `truso reply <type> <agent-id> <wait-id> <json>` answers an open human
+//!   wait; it does not wait.
 //! - `truso regenerate <type> <agent-id> [--generator <name>]` sends an agent
 //!   the command that regenerates its context view; it does not wait.
 //!
@@ -195,6 +197,30 @@ enum Command {
         #[arg(long)]
         generator: Option<String>,
     },
+    /// Answer an open human wait: send the agent the reply.
+    ///
+    /// Sends the agent a command with the reply JSON as payload and the
+    /// headers `truso-kind: human_input` and `truso-wait-id: <wait id>`, and
+    /// prints the partition and offset it was written to. It does not wait:
+    /// the node that owns the agent's partition delivers the reply when it
+    /// processes the command. A wait id looks like `<agent id>:w<n>`. The
+    /// command does not check that the wait is open: a reply to a wait that
+    /// is not open (answered, timed out, or never opened) is journaled as
+    /// `InputRejected` with reason `wait_not_open`. A reply the agent
+    /// rejects (for example, one it cannot parse) leaves the wait open, so
+    /// the wait can be answered again. See the outcome in `truso journal
+    /// <type> <agent-id>`: a delivered reply is followed by a `WaitClosed`
+    /// record.
+    Reply {
+        /// Agent type.
+        r#type: String,
+        /// Agent id.
+        agent_id: String,
+        /// Wait id, as in the agent's `WaitOpened` record.
+        wait_id: String,
+        /// The reply: JSON.
+        json: String,
+    },
     /// Print which node owns each partition of an agent type, as the nodes
     /// published it: one `partition  node_id  address` line per partition,
     /// sorted by partition. A hint: a dead node stays listed until its
@@ -291,6 +317,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent_id,
             generator,
         } => regenerate(s, &r#type, &agent_id, generator.as_deref()).await,
+        Command::Reply {
+            r#type,
+            agent_id,
+            wait_id,
+            json,
+        } => reply(s, &r#type, &agent_id, &wait_id, &json).await,
         Command::Owners { r#type } => owners(s, &r#type).await,
     }
 }
@@ -358,6 +390,35 @@ async fn regenerate(
     let (partition, offset) = sink.send(agent_id, &[], &extra).await?;
     println!(
         "regenerate command sent to {name}/{agent_id} (partition {partition}, offset {offset})"
+    );
+    Ok(())
+}
+
+/// Sends `agent_id` of type `name` the reply `payload` to the wait `wait_id`,
+/// as `CommandClient::reply` does; does not wait for it or check the wait.
+async fn reply(
+    storage: &dyn Storage,
+    name: &str,
+    agent_id: &str,
+    wait_id: &str,
+    payload: &str,
+) -> anyhow::Result<()> {
+    // Never echo the payload: it is a human's answer.
+    if let Err(e) = serde_json::from_str::<Value>(payload) {
+        return Err(Usage(format!("<json> is not valid JSON ({e})")).into());
+    }
+    storage
+        .partition_count(name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let sink = storage.command_sink(name)?;
+    let extra = [
+        (headers::KIND, headers::KIND_HUMAN_INPUT),
+        (headers::WAIT_ID, wait_id),
+    ];
+    let (partition, offset) = sink.send(agent_id, payload.as_bytes(), &extra).await?;
+    println!(
+        "reply sent to {name}/{agent_id} wait {wait_id} (partition {partition}, offset {offset})"
     );
     Ok(())
 }
