@@ -56,6 +56,17 @@ pub const CONTROL: &str = "truso-control";
 /// rebuilds the context view; absent means the conversation policy's own
 /// summariser.
 pub const GENERATOR: &str = "truso-generator";
+/// Header of a [`KIND_TIMER_FIRED`] command carrying the id of the timer
+/// that came due.
+pub const TIMER_ID: &str = "truso-timer-id";
+/// Header of a [`KIND_WAIT_TIMED_OUT`] or [`KIND_HUMAN_INPUT`] command
+/// carrying the id of the wait it concerns.
+pub const WAIT_ID: &str = "truso-wait-id";
+/// Header of a [`KIND_TIMER_FIRED`] or [`KIND_WAIT_TIMED_OUT`] command
+/// carrying the due time the timer or wait was scheduled for, in
+/// milliseconds since the Unix epoch, in decimal. A firing whose due time
+/// is not the one the agent holds is rejected as stale.
+pub const DUE: &str = "truso-due";
 
 /// [`KIND`] of a command sent to an agent.
 pub const KIND_COMMAND: &str = "command";
@@ -80,6 +91,15 @@ pub const KIND_TOOL_REJECTED: &str = "tool_rejected";
 /// [`KIND`] of an order to run a pending tool call again; the payload
 /// is empty and [`RETRY`] says which retry it orders.
 pub const KIND_TOOL_RETRY: &str = "tool_retry";
+/// [`KIND`] of the firing of a timer that came due; the payload is empty,
+/// [`TIMER_ID`] names the timer and [`DUE`] its due time.
+pub const KIND_TIMER_FIRED: &str = "timer_fired";
+/// [`KIND`] of the timeout of a human wait that came due; the payload is
+/// empty, [`WAIT_ID`] names the wait and [`DUE`] its due time.
+pub const KIND_WAIT_TIMED_OUT: &str = "wait_timed_out";
+/// [`KIND`] of a human's reply to a wait; the payload is the reply as JSON
+/// ([`CODEC`] `json`) and [`WAIT_ID`] names the wait.
+pub const KIND_HUMAN_INPUT: &str = "human_input";
 
 /// [`CONTROL`] value ordering the agent's erasure: its key is deleted and it
 /// is never recreated under the same id.

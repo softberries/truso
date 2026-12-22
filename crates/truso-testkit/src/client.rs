@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use truso_core::WaitId;
 use truso_storage::{CommandSink, Storage, StorageError, headers};
 
 /// Sends commands to an agent type and reads its committed outputs.
@@ -72,6 +73,24 @@ impl CommandClient {
         let mut control = vec![(headers::CONTROL, headers::CONTROL_REGENERATE)];
         control.extend(generator.map(|name| (headers::GENERATOR, name)));
         self.sink.send(agent_id, &[], &control).await
+    }
+
+    /// Sends a human's reply to the wait `wait` of `agent_id`: `json` is the
+    /// reply, as JSON, sent unchanged with the headers `truso-kind:
+    /// human_input` and `truso-wait-id: <wait>`. The agent gets it if the
+    /// wait is open and `json` is JSON; otherwise it is journaled as
+    /// rejected. Returns the partition and offset of the command.
+    pub async fn reply(
+        &self,
+        agent_id: &str,
+        wait: &WaitId,
+        json: &[u8],
+    ) -> Result<(i32, i64), StorageError> {
+        let reply = [
+            (headers::KIND, headers::KIND_HUMAN_INPUT),
+            (headers::WAIT_ID, wait.0.as_str()),
+        ];
+        self.sink.send(agent_id, json, &reply).await
     }
 
     /// Reads committed outputs from the first, decoded from JSON, as
