@@ -4,6 +4,7 @@ use crate::ctx::Ctx;
 use crate::ids::CallId;
 use crate::schema::SchemaError;
 use crate::timers::TimerFired;
+use crate::waits::{HumanInput, WaitTimedOut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A durable, stateful agent: a pure decision function plus a deterministic fold.
@@ -103,6 +104,13 @@ pub enum Input<C> {
     /// A timer the agent scheduled came due ([`Ctx::schedule`]). The
     /// timer is no longer held, whatever the agent decides.
     TimerFired(TimerFired),
+    /// A human's reply to a wait the agent opened ([`Ctx::await_human`]).
+    /// Accepting it closes the wait as answered; rejecting it leaves the
+    /// wait open.
+    HumanInput(HumanInput),
+    /// A wait's timeout came due before a reply was accepted. The wait is
+    /// closed, whatever the agent decides.
+    WaitTimedOut(WaitTimedOut),
 }
 
 /// The outcome of [`Agent::handle`].

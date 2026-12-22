@@ -12,6 +12,7 @@ pub mod summariser;
 #[cfg(test)]
 mod test_support;
 pub mod timers;
+pub mod waits;
 
 pub use agent::{
     Agent, Block, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
@@ -24,7 +25,7 @@ pub use conversation::{
 };
 pub use ctx::Ctx;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
-pub use ids::{AgentId, CallId, Timestamp};
+pub use ids::{AgentId, CallId, Timestamp, WaitId};
 pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
@@ -35,3 +36,4 @@ pub use summariser::{
     ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser, Summariser, render_summary,
 };
 pub use timers::{MAX_DELAY, MAX_TIMER_ID_BYTES, MAX_TIMERS, TimerFired};
+pub use waits::{HumanInput, MAX_WAITS, WaitEnd, WaitTimedOut};

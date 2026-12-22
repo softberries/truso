@@ -843,6 +843,8 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::TimerScheduled => "TimerScheduled",
         Kind::TimerCancelled => "TimerCancelled",
         Kind::TimerFired => "TimerFired",
+        Kind::WaitOpened => "WaitOpened",
+        Kind::WaitClosed => "WaitClosed",
     }
 }
 
@@ -903,6 +905,8 @@ mod tests {
             (Kind::TimerScheduled, "TimerScheduled"),
             (Kind::TimerCancelled, "TimerCancelled"),
             (Kind::TimerFired, "TimerFired"),
+            (Kind::WaitOpened, "WaitOpened"),
+            (Kind::WaitClosed, "WaitClosed"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {

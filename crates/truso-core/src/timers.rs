@@ -1,7 +1,6 @@
 //! Named timers: the firing an agent receives, the limits on scheduling,
 //! and the journal records a decision's timer operations write.
 
-use crate::ctx::Operation;
 use crate::envelope::Kind;
 use crate::ids::Timestamp;
 use crate::step::RejectReason;
@@ -67,43 +66,44 @@ pub(crate) fn due_payload(id: &str, due: Timestamp) -> Vec<u8> {
 /// detail naming no timer id.
 pub(crate) type Refused = (RejectReason, String);
 
-/// Applies `operations`, in call order, to `timers` (the cell's timers, the
-/// one firing removed): a schedule sets `id -> now + after`, a cancel
-/// removes `id`. Returns the records to journal, in call order: a
-/// `TimerScheduled` per schedule and a `TimerCancelled` per cancel that
-/// removed a timer. The first invalid id or too long a delay, or more than
-/// [`MAX_TIMERS`] timers at the end, refuses them all.
-pub(crate) fn apply(
-    mut timers: BTreeMap<String, Timestamp>,
-    operations: &[Operation],
+/// Schedules the timer `id` in `timers`, due `now + after`, and returns its
+/// `TimerScheduled` record. An invalid id or too long a delay refuses it.
+pub(crate) fn schedule(
+    timers: &mut BTreeMap<String, Timestamp>,
+    id: &str,
+    after: Duration,
     now: Timestamp,
-) -> Result<Vec<(Kind, Vec<u8>)>, Refused> {
-    let mut records = Vec::with_capacity(operations.len());
-    for operation in operations {
-        match operation {
-            Operation::Schedule { id, after } => {
-                check_id(id)?;
-                let due = due_time(now, *after)?;
-                timers.insert(id.clone(), due);
-                records.push((Kind::TimerScheduled, due_payload(id, due)));
-            }
-            Operation::Cancel { id } => {
-                check_id(id)?;
-                if timers.remove(id).is_some() {
-                    let record = IdRecord { id: id.clone() };
-                    let bytes = serde_json::to_vec(&record).expect("a string always encodes");
-                    records.push((Kind::TimerCancelled, bytes));
-                }
-            }
-        }
-    }
+) -> Result<(Kind, Vec<u8>), Refused> {
+    check_id(id)?;
+    let due = due_time(now, after, "timer delay")?;
+    timers.insert(id.to_owned(), due);
+    Ok((Kind::TimerScheduled, due_payload(id, due)))
+}
+
+/// Cancels the timer `id` if `timers` holds it, and returns its
+/// `TimerCancelled` record; nothing for a timer not held. An invalid id
+/// refuses it.
+pub(crate) fn cancel(
+    timers: &mut BTreeMap<String, Timestamp>,
+    id: &str,
+) -> Result<Option<(Kind, Vec<u8>)>, Refused> {
+    check_id(id)?;
+    Ok(timers.remove(id).map(|_| {
+        let record = IdRecord { id: id.to_owned() };
+        let bytes = serde_json::to_vec(&record).expect("a string always encodes");
+        (Kind::TimerCancelled, bytes)
+    }))
+}
+
+/// Refuses more than [`MAX_TIMERS`] timers held.
+pub(crate) fn check_count(timers: &BTreeMap<String, Timestamp>) -> Result<(), Refused> {
     if timers.len() > MAX_TIMERS {
         return Err((
             RejectReason::TooManyTimers,
             format!("{} timers held, more than {MAX_TIMERS}", timers.len()),
         ));
     }
-    Ok(records)
+    Ok(())
 }
 
 /// Checks a timer id: 1 to [`MAX_TIMER_ID_BYTES`] bytes, no control
@@ -125,14 +125,15 @@ fn check_id(id: &str) -> Result<(), Refused> {
 }
 
 /// `now + after`, if `after` is at most [`MAX_DELAY`] and the sum fits.
-fn due_time(now: Timestamp, after: Duration) -> Result<Timestamp, Refused> {
-    let too_long = |detail: &str| (RejectReason::DelayTooLong, detail.to_owned());
+/// `what` names the delay in the refusal's detail.
+pub(crate) fn due_time(now: Timestamp, after: Duration, what: &str) -> Result<Timestamp, Refused> {
+    let too_long = |detail: String| (RejectReason::DelayTooLong, detail);
     if after > MAX_DELAY {
-        return Err(too_long("timer delay is longer than 3650 days"));
+        return Err(too_long(format!("{what} is longer than 3650 days")));
     }
     i64::try_from(after.as_millis())
         .ok()
         .and_then(|ms| now.as_millis().checked_add(ms))
         .map(Timestamp::from_millis)
-        .ok_or_else(|| too_long("timer due time is out of range"))
+        .ok_or_else(|| too_long(format!("{what} puts the due time out of range")))
 }

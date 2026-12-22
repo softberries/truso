@@ -298,6 +298,8 @@ pub(crate) enum AlarmCmd {
     SetThenUnset { id: String },
     /// `schedule("never", 1 s)`, then rejects.
     Refuse,
+    /// `schedule("t<n>", 10 ms)` for each `n` in `from..to`.
+    SetMany { from: u32, to: u32 },
 }
 
 /// Events of [`Alarm`].
@@ -333,6 +335,11 @@ impl crate::Agent for Alarm {
                 ctx.schedule(&id, Duration::from_secs(1));
                 ctx.cancel(&id);
             }
+            crate::Input::Command(AlarmCmd::SetMany { from, to }) => {
+                for n in from..to {
+                    ctx.schedule(&format!("t{n}"), Duration::from_millis(10));
+                }
+            }
             crate::Input::Command(AlarmCmd::Refuse) => {
                 ctx.schedule("never", Duration::from_secs(1));
                 return crate::Decision::Reject("refused by alarm".into());
@@ -364,6 +371,181 @@ impl crate::Agent for Alarm {
                 state.dues.push((id.clone(), *due));
             }
             AlarmEvent::Called(call_id) => state.calls.push(call_id.clone()),
+        }
+    }
+}
+
+/// Test agent that asks a human and handles replies and timeouts.
+pub(crate) struct Asker;
+
+/// State of [`Asker`]: the waits it opened, those whose timeout it
+/// refuses, and the replies and timeouts each wait got.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct AskerState {
+    pub(crate) asked: Vec<String>,
+    pub(crate) refusing: std::collections::BTreeSet<String>,
+    pub(crate) answers: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+    pub(crate) timeouts: std::collections::BTreeMap<String, Vec<i64>>,
+}
+
+/// Commands of [`Asker`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum AskerCmd {
+    /// `await_human({"q": question}, timeout_ms)`. A question `"refuse"`
+    /// makes the agent reject the wait's timeout.
+    Ask {
+        question: String,
+        timeout_ms: Option<u64>,
+    },
+    /// Two `await_human` calls.
+    AskTwice,
+    /// `count` `await_human` calls.
+    AskMany { count: u32 },
+    /// `close_wait(wait)`.
+    Close { wait: String },
+    /// `schedule("t", 1 s)`, `await_human`, `cancel("t")`, `close_wait` of
+    /// the wait just opened, `await_human` with a timeout of 2 s.
+    Interleave,
+    /// `await_human`, then rejects.
+    AskThenRefuse,
+    /// `await_human` with a request that cannot be encoded.
+    AskUnencodable,
+    /// `await_human` with a timeout of `Duration::MAX`.
+    AskForever,
+}
+
+/// Events of [`Asker`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum AskerEvent {
+    /// The wait `wait` was opened.
+    Asked { wait: String, refuse: bool },
+    /// The wait `wait` got `reply`.
+    Answered {
+        wait: String,
+        reply: serde_json::Value,
+    },
+    /// The wait `wait` timed out at `due`.
+    TimedOut { wait: String, due: i64 },
+}
+
+/// A request whose encoding always fails.
+pub(crate) struct Unencodable;
+
+impl serde::Serialize for Unencodable {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("REQUEST-SECRET never encodes"))
+    }
+}
+
+impl crate::Agent for Asker {
+    const TYPE: &'static str = "asker";
+    type State = AskerState;
+    type Command = AskerCmd;
+    type Event = AskerEvent;
+
+    fn handle(
+        state: &AskerState,
+        input: crate::Input<AskerCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<AskerEvent> {
+        use std::time::Duration;
+        let asked = |wait: &crate::WaitId, refuse: bool| AskerEvent::Asked {
+            wait: wait.to_string(),
+            refuse,
+        };
+        let events = match input {
+            crate::Input::Command(AskerCmd::Ask {
+                question,
+                timeout_ms,
+            }) => {
+                let timeout = timeout_ms.map(Duration::from_millis);
+                let wait = ctx.await_human(&serde_json::json!({ "q": question }), timeout);
+                vec![asked(&wait, question == "refuse")]
+            }
+            crate::Input::Command(AskerCmd::AskTwice) => {
+                let first = ctx.await_human(&"one", None);
+                let second = ctx.await_human(&"two", None);
+                vec![asked(&first, false), asked(&second, false)]
+            }
+            crate::Input::Command(AskerCmd::AskMany { count }) => (0..count)
+                .map(|n| asked(&ctx.await_human(&n, None), false))
+                .collect(),
+            crate::Input::Command(AskerCmd::Close { wait }) => {
+                ctx.close_wait(&crate::WaitId(wait));
+                vec![]
+            }
+            crate::Input::Command(AskerCmd::Interleave) => {
+                ctx.schedule("t", Duration::from_secs(1));
+                let first = ctx.await_human(&"one", None);
+                ctx.cancel("t");
+                ctx.close_wait(&first);
+                let second = ctx.await_human(&"two", Some(Duration::from_secs(2)));
+                vec![asked(&first, false), asked(&second, false)]
+            }
+            crate::Input::Command(AskerCmd::AskThenRefuse) => {
+                ctx.await_human(&"never", None);
+                return crate::Decision::Reject("refused by asker".into());
+            }
+            crate::Input::Command(AskerCmd::AskUnencodable) => {
+                ctx.await_human(&Unencodable, None);
+                vec![]
+            }
+            crate::Input::Command(AskerCmd::AskForever) => {
+                ctx.await_human(&"forever", Some(Duration::MAX));
+                vec![]
+            }
+            crate::Input::HumanInput(input) => {
+                let wait = input.wait.to_string();
+                if input.reply == serde_json::json!({ "ok": false }) {
+                    return crate::Decision::Reject("reply refused by asker".into());
+                }
+                let mut events = Vec::new();
+                if input.reply == serde_json::json!({ "close": true }) {
+                    ctx.close_wait(&input.wait);
+                }
+                if input.reply == serde_json::json!({ "again": true }) {
+                    events.push(asked(&ctx.await_human(&"again", None), false));
+                }
+                events.insert(
+                    0,
+                    AskerEvent::Answered {
+                        wait,
+                        reply: input.reply,
+                    },
+                );
+                events
+            }
+            crate::Input::WaitTimedOut(timed_out) => {
+                let wait = timed_out.wait.to_string();
+                if state.refusing.contains(&wait) {
+                    return crate::Decision::Reject("timeout refused by asker".into());
+                }
+                vec![AskerEvent::TimedOut {
+                    wait,
+                    due: timed_out.due.as_millis(),
+                }]
+            }
+            _ => return crate::Decision::Reject("asker takes no call outcome".into()),
+        };
+        crate::Decision::Accept(events)
+    }
+
+    fn apply(state: &mut AskerState, event: &AskerEvent) {
+        match event {
+            AskerEvent::Asked { wait, refuse } => {
+                state.asked.push(wait.clone());
+                if *refuse {
+                    state.refusing.insert(wait.clone());
+                }
+            }
+            AskerEvent::Answered { wait, reply } => state
+                .answers
+                .entry(wait.clone())
+                .or_default()
+                .push(reply.clone()),
+            AskerEvent::TimedOut { wait, due } => {
+                state.timeouts.entry(wait.clone()).or_default().push(*due)
+            }
         }
     }
 }

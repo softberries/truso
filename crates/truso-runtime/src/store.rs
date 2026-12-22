@@ -142,6 +142,8 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         erased: cell.erased,
         conversation: cell.conversation,
         timers: Default::default(),
+        waits: Default::default(),
+        next_wait: 1,
     })
 }
 
@@ -172,6 +174,8 @@ pub(crate) fn decode_cell_at<A: Agent>(
             erased: cell.erased,
             conversation: cell.conversation,
             timers: Default::default(),
+            waits: Default::default(),
+            next_wait: 1,
         }),
     )
 }
@@ -2910,6 +2914,8 @@ mod tests {
             erased: false,
             conversation: busy_conversation(),
             timers: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            next_wait: 1,
         };
         let bytes = encode_cell(&cell).unwrap();
         let migrated = decode_cell_at::<V2>(&bytes, 1)

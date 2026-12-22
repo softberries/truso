@@ -2,8 +2,9 @@
 
 use crate::agent::{ConverseRequest, LlmRequest, Message, ToolRequest};
 use crate::codec::{Codec, JsonCodec};
-use crate::ids::{AgentId, CallId, Timestamp};
+use crate::ids::{AgentId, CallId, Timestamp, WaitId};
 use crate::step::EffectRequest;
+use crate::waits;
 use serde::Serialize;
 use std::fmt;
 use std::time::Duration;
@@ -12,7 +13,6 @@ use std::time::Duration;
 ///
 /// Everything it returns is derived from the incoming record and the journal
 /// position, so running `handle` twice on the same input gives the same result.
-#[derive(Debug)]
 pub struct Ctx {
     agent_id: AgentId,
     now: Timestamp,
@@ -26,21 +26,44 @@ pub struct Ctx {
     pub(crate) encode_error: Option<String>,
     /// The conversation as this decision changes it.
     pub(crate) conversation: ConversationDraft,
-    /// Timer operations, in the order `handle` made them; applied only if
-    /// the input is accepted.
+    /// Timer and wait operations, in the order `handle` made them; applied
+    /// only if the input is accepted.
     pub(crate) operations: Vec<Operation>,
+    /// The number the next wait opened takes: the cell's counter plus the
+    /// waits opened so far in this decision.
+    next_wait: u64,
+}
+
+/// Counts and lengths only: outputs, calls and wait requests are never
+/// printed.
+impl fmt::Debug for Ctx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ctx")
+            .field("agent_id", &self.agent_id)
+            .field("now", &self.now)
+            .field("first_intent_seq", &self.first_intent_seq)
+            .field("calls", &self.calls.len())
+            .field("outputs", &self.outputs.len())
+            .field("encode_error", &self.encode_error.is_some())
+            .field("conversation", &self.conversation)
+            .field("operations", &self.operations)
+            .field("next_wait", &self.next_wait)
+            .finish()
+    }
 }
 
 impl Ctx {
     /// Creates a context. `step_seq` is the first seq of the step (seeds `random`);
     /// `first_intent_seq` is the seq the first intent record will take;
-    /// `conversation` is the cell's conversation as the decision starts.
+    /// `conversation` is the cell's conversation as the decision starts;
+    /// `next_wait` is the cell's wait counter.
     pub(crate) fn new(
         agent_id: &AgentId,
         now: Timestamp,
         step_seq: u64,
         first_intent_seq: u64,
         conversation: ConversationDraft,
+        next_wait: u64,
     ) -> Self {
         Ctx {
             agent_id: agent_id.clone(),
@@ -52,6 +75,7 @@ impl Ctx {
             encode_error: None,
             conversation,
             operations: Vec::new(),
+            next_wait,
         }
     }
 
@@ -219,6 +243,50 @@ impl Ctx {
             .push(Operation::Cancel { id: id.to_owned() });
     }
 
+    /// Asks a human: emits the output `{"wait": <id>, "request": request}`
+    /// and opens a wait, whose id it returns. The reply arrives as
+    /// [`Input::HumanInput`](crate::Input::HumanInput); with a `timeout`,
+    /// if no reply is accepted by [`Ctx::now`] + `timeout`, the wait closes
+    /// and [`Input::WaitTimedOut`](crate::Input::WaitTimedOut) arrives
+    /// instead. Ids are `"<agent>:w<n>"`, `n` counted per agent from 1.
+    /// Journaled only if the input is accepted.
+    ///
+    /// If `request` cannot be encoded, the whole input is rejected. A
+    /// timeout over [`MAX_DELAY`](crate::timers::MAX_DELAY) rejects it with
+    /// reason `delay_too_long`; more than
+    /// [`MAX_WAITS`](crate::waits::MAX_WAITS) waits open after the decision
+    /// with `too_many_waits`.
+    pub fn await_human<T: Serialize>(&mut self, request: &T, timeout: Option<Duration>) -> WaitId {
+        let wait = WaitId::derive(&self.agent_id, self.next_wait);
+        self.next_wait += 1;
+        let output = waits::Request {
+            wait: &wait,
+            request,
+        };
+        match JsonCodec::encode(&output) {
+            Ok(bytes) => self.outputs.push(bytes),
+            Err(_) => {
+                // The error's text may quote the request: not kept.
+                self.encode_error
+                    .get_or_insert_with(|| "wait request encoding failed".to_owned());
+            }
+        }
+        self.operations.push(Operation::OpenWait {
+            wait: wait.clone(),
+            timeout,
+        });
+        wait
+    }
+
+    /// Closes the wait `wait` if it is open: a later reply or timeout is
+    /// rejected. Journaled only if the input is accepted and the wait is
+    /// open (one opened earlier in this decision included). Closing the
+    /// wait the input answers or times out writes nothing more.
+    pub fn close_wait(&mut self, wait: &WaitId) {
+        self.operations
+            .push(Operation::CloseWait { wait: wait.clone() });
+    }
+
     /// The id the next call takes: derived from the seq of its intent record.
     fn next_call_id(&self) -> CallId {
         CallId::derive(
@@ -287,8 +355,8 @@ pub(crate) enum DraftOp {
     },
 }
 
-/// One operation a decision made on the agent's timers. The list keeps call
-/// order: the records it writes follow it.
+/// One operation a decision made on the agent's timers or waits. The list
+/// keeps call order: the records it writes follow it.
 pub(crate) enum Operation {
     /// `schedule`.
     Schedule {
@@ -302,9 +370,21 @@ pub(crate) enum Operation {
         /// The timer's id.
         id: String,
     },
+    /// `await_human`.
+    OpenWait {
+        /// The wait's id.
+        wait: WaitId,
+        /// Its timeout from the input's timestamp, if any.
+        timeout: Option<Duration>,
+    },
+    /// `close_wait`.
+    CloseWait {
+        /// The wait's id.
+        wait: WaitId,
+    },
 }
 
-/// Id lengths only: a timer id is never printed.
+/// Id lengths only: a timer id is never printed. A wait id is.
 impl fmt::Debug for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -315,6 +395,14 @@ impl fmt::Debug for Operation {
                 .finish(),
             Operation::Cancel { id } => {
                 f.debug_struct("Cancel").field("id_len", &id.len()).finish()
+            }
+            Operation::OpenWait { wait, timeout } => f
+                .debug_struct("OpenWait")
+                .field("wait", wait)
+                .field("timeout", timeout)
+                .finish(),
+            Operation::CloseWait { wait } => {
+                f.debug_struct("CloseWait").field("wait", wait).finish()
             }
         }
     }

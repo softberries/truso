@@ -480,6 +480,94 @@ mod tests {
         assert_eq!(Kind::TimerScheduled as i32, 21);
         assert_eq!(Kind::TimerCancelled as i32, 22);
         assert_eq!(Kind::TimerFired as i32, 23);
+        assert_eq!(Kind::WaitOpened as i32, 24);
+        assert_eq!(Kind::WaitClosed as i32, 25);
+    }
+
+    /// Payload of the golden `WaitOpened` record without a timeout.
+    const GOLDEN_WAIT_JSON: &str = r#"{"wait":"agent-1:w1"}"#;
+    /// Payload of the golden `WaitOpened` record with a timeout.
+    const GOLDEN_WAIT_DUE_JSON: &str = r#"{"wait":"agent-1:w1","due":1700000060000}"#;
+    /// Payload of the golden `WaitClosed` record.
+    const GOLDEN_WAIT_CLOSED_JSON: &str = r#"{"wait":"agent-1:w1","how":"answered"}"#;
+
+    /// Wire bytes of a `WaitOpened` record (seq 53, payload
+    /// [`GOLDEN_WAIT_JSON`]); holds the kind as `20 18`.
+    const GOLDEN_WAIT_OPENED_HEX: &str = concat!(
+        "080112076167656e742d31183520182a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a157b2277616974223a226167656e742d",
+        "313a7731227d52046a736f6e",
+    );
+    /// Wire bytes of a `WaitOpened` record (seq 54, payload
+    /// [`GOLDEN_WAIT_DUE_JSON`]).
+    const GOLDEN_WAIT_OPENED_DUE_HEX: &str = concat!(
+        "080112076167656e742d31183620182a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a297b2277616974223a226167656e742d",
+        "313a7731222c22647565223a313730303030303036303030307d52046a736f6e",
+    );
+    /// Wire bytes of a `WaitClosed` record (seq 55, payload
+    /// [`GOLDEN_WAIT_CLOSED_JSON`]); holds the kind as `20 19`.
+    const GOLDEN_WAIT_CLOSED_HEX: &str = concat!(
+        "080112076167656e742d31183720192a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a267b2277616974223a226167656e742d",
+        "313a7731222c22686f77223a22616e737765726564227d52046a736f6e",
+    );
+
+    #[test]
+    fn wait_kinds_round_trip_their_golden_bytes() {
+        use crate::waits::{OpenedRecord, WaitEnd, closed_payload, opened_payload};
+        use crate::{AgentId, Timestamp, WaitId};
+        let cases = [
+            (
+                Kind::WaitOpened,
+                53,
+                GOLDEN_WAIT_JSON,
+                GOLDEN_WAIT_OPENED_HEX,
+            ),
+            (
+                Kind::WaitOpened,
+                54,
+                GOLDEN_WAIT_DUE_JSON,
+                GOLDEN_WAIT_OPENED_DUE_HEX,
+            ),
+            (
+                Kind::WaitClosed,
+                55,
+                GOLDEN_WAIT_CLOSED_JSON,
+                GOLDEN_WAIT_CLOSED_HEX,
+            ),
+        ];
+        for (kind, seq, payload, hex) in cases {
+            let envelope = golden_conversation_envelope(kind, seq, payload, None);
+            let decoded = Envelope::decode_from(&from_hex(hex)).unwrap();
+            assert_eq!(decoded, envelope);
+            assert_eq!(decoded.kind(), kind);
+            assert_eq!(to_hex(&envelope.encode_to_vec()), hex);
+        }
+        // The pinned payloads are the payload types' JSON.
+        let wait = WaitId::derive(&AgentId::from("agent-1"), 1);
+        assert_eq!(opened_payload(&wait, None), GOLDEN_WAIT_JSON.as_bytes());
+        let due = Timestamp::from_millis(1_700_000_060_000);
+        assert_eq!(
+            opened_payload(&wait, Some(due)),
+            GOLDEN_WAIT_DUE_JSON.as_bytes()
+        );
+        for json in [GOLDEN_WAIT_JSON, GOLDEN_WAIT_DUE_JSON] {
+            let record: OpenedRecord = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&record).unwrap(), json);
+        }
+        assert_eq!(
+            closed_payload(&wait, WaitEnd::Answered),
+            GOLDEN_WAIT_CLOSED_JSON.as_bytes()
+        );
+        for (how, text) in [
+            (WaitEnd::Answered, "answered"),
+            (WaitEnd::TimedOut, "timed_out"),
+            (WaitEnd::Closed, "closed"),
+        ] {
+            let expected = format!(r#"{{"wait":"agent-1:w1","how":"{text}"}}"#);
+            assert_eq!(closed_payload(&wait, how), expected.as_bytes());
+        }
     }
 
     /// Wire bytes of a `TimerScheduled` record (seq 50, payload
