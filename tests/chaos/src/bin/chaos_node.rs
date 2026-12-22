@@ -95,6 +95,14 @@
 //! `regenerate` control command) go to the same model and are held too,
 //! and with them the regeneration effect.
 //!
+//! `TRUSO_WAITER_AGENT_NAME` registers the [`waiter`] agent under that name.
+//! Its command, as JSON:
+//! `{"Arm": {"timers": <n>, "delay_ms": <d>, "timeout_ms": <t>}}` schedules
+//! `<n>` timers, the i-th due `i * <d>` ms after the command, and opens one
+//! wait that times out after `<t>` ms. Each firing, accepted reply and
+//! timeout emits `{"what": "fired" | "answered" | "timed_out", "id"}`, `id`
+//! being the timer's or the wait's.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -115,6 +123,9 @@ use truso_effects::{AnthropicProvider, FakeLlm, McpOptions, McpServer, Semantics
 use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, SnapshotPolicy, StoreKind};
 use truso_storage::Storage;
+
+#[path = "../waiter.rs"]
+mod waiter;
 
 /// The Kafka backend's name in `TRUSO_STORAGE`, and the default.
 const KAFKA: &str = truso_backends::BACKENDS[0];
@@ -208,6 +219,9 @@ struct Args {
     /// Agent type name of the talker agent; not registered if unset.
     #[arg(long, env = "TRUSO_TALKER_AGENT_NAME")]
     talker_agent_name: Option<String>,
+    /// Agent type name of the waiter agent; not registered if unset.
+    #[arg(long, env = "TRUSO_WAITER_AGENT_NAME")]
+    waiter_agent_name: Option<String>,
 }
 
 #[tokio::main]
@@ -311,6 +325,14 @@ async fn main() -> anyhow::Result<()> {
                 .batch(batch)
                 .snapshots(snapshots)
                 .conversation(talker::policy()),
+        );
+    }
+    if let Some(name) = args.waiter_agent_name {
+        builder = builder.register::<waiter::Waiter>(
+            AgentOptions::new(args.partitions)
+                .name(name)
+                .batch(batch)
+                .snapshots(snapshots),
         );
     }
     if let Some(store) = args.store {

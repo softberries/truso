@@ -1,7 +1,7 @@
 //! The runtime-kept conversation and its compaction (M3c) with real node
 //! processes: nodes killed with SIGKILL while agents compact, and a cluster
 //! that mixes this node with the previous release's (`main` before M3c,
-//! built by [`prev_node`]).
+//! built by `common/prev_node.rs`).
 //!
 //! The first test drives the chaos node's `talker` agent (see
 //! `chaos_node.rs`), which compacts past 4 turns: every `Say` must get
@@ -37,21 +37,24 @@ use common::{
     Follower, OutputCount, Step, T, all_outputs, assert_store_trusted, assert_store_used, field,
     fixture, setup, store,
 };
+use history::{assert_clean, journals, partition_journal, snapshots};
+use mixed::{Mixed, NO_SNAPSHOTS, REFUSAL_AGENTS, Subject, previous_node_refuses, summary};
 use rng::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use takeover::takeover_bound;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use truso_core::{
     Agent, AgentCell, Compaction, Ctx, Decision, Envelope, Input, Kind, ViewUpdate, apply_journal,
 };
-use truso_storage::{PartitionSnapshots, SNAPSHOT_FORMAT, Storage, partition_for};
-use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
+use truso_storage::{SNAPSHOT_FORMAT, Storage, partition_for};
+use truso_testkit::{CommandClient, NodeHandle, ProcessCluster};
 
 mod common;
-#[path = "common/prev_node.rs"]
-mod prev_node;
+#[path = "common/history.rs"]
+mod history;
+#[path = "common/mixed.rs"]
+mod mixed;
 mod rng;
 mod takeover;
 
@@ -60,8 +63,6 @@ const NODE: &str = env!("CARGO_BIN_EXE_chaos_node");
 /// Liveness timeout of the nodes: a killed node's partitions are free after
 /// it (6 s is the broker's default minimum).
 const LIVENESS: Duration = Duration::from_secs(6);
-/// Time a node may take, beyond that, to start and to open its partitions.
-const STARTUP: Duration = Duration::from_secs(10);
 /// The model of the talker's summary calls (`chaos_node.rs`).
 const SUMMARY_MODEL: &str = "sum";
 /// How often a node's log, the outputs or the snapshots are looked at.
@@ -72,9 +73,6 @@ const RECOVERED: &str = "partition recovered";
 const DISPATCHING: &str = "dispatching effect";
 /// Message of the runtime's warning when it ignored the snapshots.
 const IGNORED: &str = "snapshots ignored";
-/// A snapshot policy that never snapshots in these tests: no agent gets a
-/// million records, and no watermark moves by a quarter of the lag.
-const NO_SNAPSHOTS: &str = "1000000:1000000000000";
 /// Held by each test for its whole run: the tests time node work on a shared
 /// backend, so they run one at a time even without `--test-threads=1`.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
@@ -131,50 +129,6 @@ impl Agent for Talker {
     fn apply(_state: &mut Quiet, event: &Never) {
         match *event {}
     }
-}
-
-/// The committed journal of partition `p` of `name`, with offsets.
-async fn partition_journal(storage: &dyn Storage, name: &str, p: i32) -> Vec<(i64, Envelope)> {
-    tokio::time::timeout(T, storage.reader().read_partition(name, p, 0))
-        .await
-        .expect("the journal read did not reach the end")
-        .unwrap()
-}
-
-/// Every agent's journal records of `name`, in seq order.
-async fn journals(
-    storage: &dyn Storage,
-    name: &str,
-    partitions: i32,
-) -> BTreeMap<String, Vec<Envelope>> {
-    let mut by_agent: BTreeMap<String, Vec<Envelope>> = BTreeMap::new();
-    for p in 0..partitions {
-        for (_, env) in partition_journal(storage, name, p).await {
-            by_agent.entry(env.agent_id.clone()).or_default().push(env);
-        }
-    }
-    for records in by_agent.values_mut() {
-        records.sort_by_key(|env| env.seq);
-    }
-    by_agent
-}
-
-/// The committed snapshots and watermark of partition `p` of `name`.
-async fn snapshots(storage: &dyn Storage, name: &str, p: i32) -> PartitionSnapshots {
-    tokio::time::timeout(T, storage.snapshots().load(name, p))
-        .await
-        .expect("the snapshot load did not end")
-        .unwrap()
-}
-
-/// Asserts that the journal checker finds the history of `name` clean.
-async fn assert_clean(storage: &dyn Storage, name: &str, partitions: i32) {
-    let check = JournalChecker::check(storage, name, partitions);
-    tokio::time::timeout(T, check)
-        .await
-        .expect("the check did not end")
-        .unwrap()
-        .assert_clean();
 }
 
 /// Asserts that every `Say` in `said` (agent to its texts) has exactly one
@@ -1253,260 +1207,32 @@ async fn regenerations_survive_kills() {
 
 // ---- A node without M3c ----------------------------------------------------
 
-/// One mixed-version test's agent types and nodes: this release's chaos
-/// node and the previous release's, each in a cluster of its own.
-struct Mixed {
-    storage: Arc<dyn Storage>,
-    partitions: i32,
-    /// The talker agent type's name; the previous node runs its echo-LLM
-    /// agent under it.
-    talker: String,
-    counter: String,
-    echo: String,
-    store: String,
-    /// Nodes of this release.
-    new: ProcessCluster,
-    /// Nodes of the previous release.
-    prev: ProcessCluster,
-    client: CommandClient,
-    /// The `Say`s sent to each talker, in order.
-    said: BTreeMap<String, Vec<String>>,
-}
-
-impl Mixed {
-    /// Sets up the agent types under names unique to this run; builds the
-    /// previous node if needed.
-    async fn new(prefix: &str, partitions: i32) -> Mixed {
-        let (storage, [talker, counter, echo]) = setup(
-            [
-                prefix,
-                &format!("{prefix}-counter"),
-                &format!("{prefix}-echo"),
-            ],
-            partitions,
-        )
-        .await;
-        let new = ProcessCluster::new(Path::new(NODE), fixture().await);
-        let prev = ProcessCluster::new(&prev_node::path(), fixture().await);
-        eprintln!(
-            "{prefix}: node logs in {} (this release) and {} (previous)",
-            new.log_dir().display(),
-            prev.log_dir().display()
-        );
-        let client = CommandClient::new(Arc::clone(&storage), &talker);
-        Mixed {
-            storage,
-            partitions,
-            talker,
-            counter,
-            echo,
-            store: store("redb"),
-            new,
-            prev,
-            client,
-            said: BTreeMap::new(),
-        }
-    }
-
-    /// The environment of every node: state directory `dir`, snapshot
-    /// policy `snapshots`, the echo-LLM agent under `echo`.
-    fn env<'a>(
-        &'a self,
-        dir: &'a str,
-        snapshots: &'a str,
-        echo: &'a str,
-    ) -> Vec<(&'a str, &'a str)> {
-        vec![
-            ("TRUSO_STORE", self.store.as_str()),
-            ("TRUSO_STATE_DIR", dir),
-            ("TRUSO_LIVENESS_TIMEOUT_MS", "6000"),
-            ("TRUSO_COUNTER_NAME", self.counter.as_str()),
-            ("TRUSO_ECHO_LLM_NAME", echo),
-            ("TRUSO_SNAPSHOTS", snapshots),
-            ("RUST_LOG", "info,truso_runtime=debug"),
-        ]
-    }
-
-    /// Starts a node of this release, running the talker, on the state
-    /// directory of logical node `label`.
-    fn spawn_new(&mut self, label: &str, snapshots: &str) -> NodeHandle {
-        let dir = self.new.state_dir(label);
-        let dir = dir.to_str().expect("UTF-8 state dir").to_owned();
-        let partitions = self.partitions.to_string();
-        let mut env = self.env(&dir, snapshots, &self.echo);
-        env.push(("TRUSO_PARTITIONS", &partitions));
-        env.push(("TRUSO_TALKER_AGENT_NAME", &self.talker));
-        let env: Vec<(String, String)> = env
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        self.new.spawn(&env)
-    }
-
-    /// Starts a node of the previous release on the state directory of
-    /// logical node `label`, running its echo-LLM agent under `echo`.
-    fn spawn_prev(&mut self, label: &str, snapshots: &str, echo: &str) -> NodeHandle {
-        let dir = self.prev.state_dir(label);
-        let dir = dir.to_str().expect("UTF-8 state dir").to_owned();
-        let partitions = self.partitions.to_string();
-        let mut env = self.env(&dir, snapshots, echo);
-        env.push(("TRUSO_PARTITIONS", &partitions));
-        let env: Vec<(String, String)> = env
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        self.prev.spawn(&env)
-    }
-
-    /// Sends one `Say` to each of `agents`, the next of each, and waits
-    /// until `outputs` has every reply, `node` doing the work.
-    async fn say_round(&mut self, agents: &[String], outputs: &mut OutputCount, node: &NodeHandle) {
-        for agent in agents {
-            let said = self.said.entry(agent.clone()).or_default();
-            let text = say_text(agent, said.len());
-            said.push(text.clone());
-            self.client
-                .send_json(agent, &json!({"Say": {"text": text}}))
-                .await;
-        }
-        let n = self.said.values().map(Vec::len).sum();
-        outputs
-            .wait_for(n, "the round's replies", &mut self.new, &[node])
-            .await;
-    }
-
-    /// The talker's committed journal, partition by partition.
-    async fn journal(&self) -> Vec<Vec<(i64, Envelope)>> {
-        let mut all = Vec::new();
-        for p in 0..self.partitions {
-            all.push(partition_journal(self.storage.as_ref(), &self.talker, p).await);
-        }
-        all
-    }
-}
-
-/// Talkers of the refusal tests.
-const REFUSAL_AGENTS: usize = 5;
-/// Rounds of one `Say` per talker before the previous node starts.
-const REFUSAL_ROUNDS: usize = 4;
-
-/// The refusal tests: this node's talkers get [`REFUSAL_ROUNDS`] `Say`s each
-/// under snapshot policy `policy`; `ready` checks the snapshots it left
-/// on the talker's one partition. The previous node, running its echo-LLM
-/// agent under the talker's name, takes the partition from the killed node
-/// and must exit with a failure, its log holding `refusal` and no turn,
-/// the journal unchanged. This node then resumes.
-async fn previous_node_refuses(
-    prefix: &str,
-    policy: &str,
-    ready: impl Fn(&PartitionSnapshots) -> bool,
-    refusal: &str,
-) {
-    let mut run = Mixed::new(prefix, 1).await;
-    let agents: Vec<String> = (0..REFUSAL_AGENTS).map(|a| format!("talker-{a}")).collect();
-    let mut outputs = OutputCount::follow(run.storage.as_ref(), &run.talker).await;
-
-    let a = run.spawn_new("a", policy);
-    for _ in 0..REFUSAL_ROUNDS {
-        run.say_round(&agents, &mut outputs, &a).await;
-    }
-    let deadline = Instant::now() + T;
-    loop {
-        let snaps = snapshots(run.storage.as_ref(), &run.talker, 0).await;
-        if ready(&snaps) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the snapshots did not reach the state the test needs within {T:?}: {:?}",
-            summary(&snaps)
-        );
-        tokio::time::sleep(POLL).await;
-    }
-    let journal = run.journal().await;
-    let records: Vec<&Envelope> = journal.iter().flatten().map(|(_, env)| env).collect();
-    assert!(
-        records
-            .iter()
-            .any(|env| env.kind() == Kind::ConversationChanged),
-        "the talkers wrote no conversation record"
-    );
-
-    // The previous node takes the partition from the killed node, and
-    // refuses it.
-    let talker = run.talker.clone();
-    let prev = run.spawn_prev("prev", policy, &talker);
-    let log_file = run.prev.log_dir().join(format!("node-{}.log", prev.id()));
-    run.new.kill9(a);
-    let bound = LIVENESS + takeover_bound() + STARTUP;
-    let killed = Instant::now();
-    let status = run.prev.wait_exit(prev, bound);
-    let log = std::fs::read_to_string(log_file).expect("read the previous node's log");
-    assert!(
-        !status.success(),
-        "the previous node exited with success after {:?}:\n{log}",
-        killed.elapsed()
-    );
-    assert!(
-        log.contains(refusal),
-        "the previous node's log does not hold {refusal:?}:\n{log}"
-    );
-    for text in run.said.values().flatten() {
-        let held = records
-            .iter()
-            .any(|env| String::from_utf8_lossy(&env.payload).contains(text.as_str()));
-        assert!(
-            held,
-            "the journal holds no record of {text:?}: the check proves nothing"
-        );
-        assert!(
-            !log.contains(text.as_str()),
-            "the previous node's log holds the turn {text:?}"
-        );
-    }
-    assert_eq!(
-        run.journal().await,
-        journal,
-        "the journal changed while the previous node refused it"
-    );
-    eprintln!(
-        "{prefix}: the previous node refused the partition {:.1} s after the kill ({status})",
-        killed.elapsed().as_secs_f64()
-    );
-
-    // This node resumes.
-    let a = run.spawn_new("a", policy);
-    run.say_round(&agents, &mut outputs, &a).await;
-    assert_one_reply_each(run.storage.as_ref(), &run.talker, run.partitions, &run.said).await;
-    assert_clean(run.storage.as_ref(), &run.talker, run.partitions).await;
-    assert!(run.new.is_running(&a), "this node exited after it resumed");
-}
-
-/// Each snapshot's agent, `next_seq` and format, and the watermark, for a
-/// failure message.
-fn summary(snaps: &PartitionSnapshots) -> (Vec<(String, u64, u32)>, Option<i64>) {
-    let all = snaps
-        .snapshots
-        .iter()
-        .map(|(agent, r)| (agent.clone(), r.next_seq, r.format))
-        .collect();
-    (all, snaps.watermark)
-}
+/// The talker, as the mixed-version tests run it: each command a `Say`,
+/// answered by one reply.
+const TALKER: Subject = Subject {
+    variable: "TRUSO_TALKER_AGENT_NAME",
+    command: |agent, n| {
+        let text = say_text(agent, n);
+        (json!({"Say": {"text": text}}), text)
+    },
+    outputs: 1,
+    unknown: Kind::ConversationChanged,
+};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn previous_node_refuses_conversation_records() {
     let _one = ONE_AT_A_TIME.lock().await;
     // No snapshot and no watermark: the previous node replays the journal
     // and meets the first conversation record.
-    previous_node_refuses(
+    let run = previous_node_refuses(
         "conv-prev-records",
+        TALKER,
         NO_SNAPSHOTS,
         |snaps| snaps.snapshots.is_empty() && snaps.watermark.is_none(),
         "unsupported journal record: unknown kind 18",
     )
     .await;
+    assert_one_reply_each(run.storage.as_ref(), &run.name, run.partitions, &run.sent).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1515,8 +1241,9 @@ async fn previous_node_refuses_current_format_snapshots() {
     // A snapshot of every talker, all of this node's format, and a
     // watermark: the previous node checks the snapshots' versions before it
     // reads the journal.
-    previous_node_refuses(
+    let run = previous_node_refuses(
         "conv-prev-format",
+        TALKER,
         "1:10",
         |snaps| {
             snaps.snapshots.len() == REFUSAL_AGENTS
@@ -1532,6 +1259,7 @@ async fn previous_node_refuses_current_format_snapshots() {
         ),
     )
     .await;
+    assert_one_reply_each(run.storage.as_ref(), &run.name, run.partitions, &run.sent).await;
 }
 
 /// Counter agents of the upgrade test, as many on each partition.
@@ -1547,7 +1275,7 @@ const UPGRADE_POLICY: &str = "5:40";
 #[tokio::test(flavor = "multi_thread")]
 async fn upgrade_recovers_from_format_1_snapshots_without_a_full_replay() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let mut run = Mixed::new("conv-upgrade", UPGRADE_PARTITIONS).await;
+    let mut run = Mixed::new("conv-upgrade", UPGRADE_PARTITIONS, TALKER).await;
     let counter = run.counter.clone();
     let echo = run.echo.clone();
     let client = CommandClient::new(Arc::clone(&run.storage), &counter);
