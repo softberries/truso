@@ -21,6 +21,8 @@ pub trait Summariser: Send + Sync + 'static {
     /// unusable.
     fn summary(&self, output: &LlmOutput) -> Option<String>;
     /// How `summary` appears in the system text of a conversation call.
+    /// A view is rendered by the summariser that wrote it (its `generator`)
+    /// if the policy registers it, otherwise by the policy's own.
     fn render(&self, summary: &str) -> String;
 }
 
