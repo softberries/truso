@@ -490,10 +490,18 @@ fn lines_after(path: &Path, from: usize) -> String {
         .map_or_else(String::new, |(_, rest)| rest.to_owned())
 }
 
+/// The length of the log of each node of `live`, in order.
+fn live_log_lens(cluster: &ProcessCluster, live: &[(NodeHandle, String)]) -> Vec<usize> {
+    let dir = cluster.log_dir();
+    live.iter()
+        .map(|(n, _)| log_len(&log_path(dir, n)))
+        .collect()
+}
+
 /// Waits until a node of `live` logs a line that `sent` matches (`what`,
 /// for the failure message) and returns its index (a random one of those
 /// that did, if several did in the same look), with the length its log had
-/// when the wait began. Only lines that start after the wait began count.
+/// in `from` ([`live_log_lens`]). Only lines that start after `from` count.
 ///
 /// # Panics
 ///
@@ -501,16 +509,13 @@ fn lines_after(path: &Path, from: usize) -> String {
 async fn victim(
     cluster: &mut ProcessCluster,
     live: &[(NodeHandle, String)],
+    from: &[usize],
     rng: &mut Rng,
     kill: usize,
     what: &str,
     sent: impl Fn(&str) -> bool,
 ) -> (usize, usize) {
     let dir = cluster.log_dir().to_owned();
-    let from: Vec<usize> = live
-        .iter()
-        .map(|(n, _)| log_len(&log_path(&dir, n)))
-        .collect();
     let deadline = Instant::now() + T;
     loop {
         let mut sending = Vec::new();
@@ -560,7 +565,8 @@ async fn victim_in_compaction(
             && l.contains(&format!("model: \"{SUMMARY_MODEL}\""))
             && field(l, "agent_type") == Some(name)
     };
-    victim(cluster, live, rng, kill, "a summary call", sent)
+    let from = live_log_lens(cluster, live);
+    victim(cluster, live, &from, rng, kill, "a summary call", sent)
         .await
         .0
 }
@@ -1024,9 +1030,13 @@ async fn regenerations_survive_kills() {
     for (i, round) in rounds.iter().enumerate() {
         let kill = i + 1;
         let killing = kill <= kills;
+        // Taken before the sends: a dispatch of the round's regenerations
+        // is logged after it.
+        let mut from = Vec::new();
         if killing {
             wait_serving(&mut cluster, &live, &name).await;
             std::fs::write(&gate, b"").expect("close the summary gate");
+            from = live_log_lens(&cluster, &live);
         }
         let mut sends = JoinSet::new();
         for agent in round {
@@ -1052,6 +1062,7 @@ async fn regenerations_survive_kills() {
             let (index, from) = victim(
                 &mut cluster,
                 &live,
+                &from,
                 &mut rng,
                 kill,
                 "a regeneration",
@@ -1095,6 +1106,17 @@ async fn regenerations_survive_kills() {
         let what = format!("round {kill}");
         wait_regenerated(storage.as_ref(), &name, round, &mut cluster, &live, &what).await;
     }
+
+    assert_eq!(
+        killed.len(),
+        kills,
+        "{} kills made of the {kills} asked for: {} regenerations in {} rounds are too few \
+         for one kill each; raise TRUSO_CHAOS_AGENTS; seed {}",
+        killed.len(),
+        chosen.len(),
+        rounds.len(),
+        rng.seed
+    );
 
     // The conversation goes on after the regenerations.
     let driver = tokio::spawn(drive(
