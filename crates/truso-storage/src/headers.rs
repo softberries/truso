@@ -67,6 +67,19 @@ pub const WAIT_ID: &str = "truso-wait-id";
 /// milliseconds since the Unix epoch, in decimal. A firing whose due time
 /// is not the one the agent holds is rejected as stale.
 pub const DUE: &str = "truso-due";
+/// Header of a [`KIND_AGENT_MESSAGE`] or [`KIND_AGENT_REPLY`] command
+/// carrying the agent type of the agent that sent it.
+pub const FROM_TYPE: &str = "truso-from-type";
+/// Header of a [`KIND_AGENT_MESSAGE`] or [`KIND_AGENT_REPLY`] command
+/// carrying the id of the agent that sent it.
+pub const FROM_ID: &str = "truso-from-id";
+/// Header carrying the id of the ask a command belongs to: on a
+/// [`KIND_AGENT_MESSAGE`] command, the ask it makes (absent if the sender
+/// expects no reply); on a [`KIND_AGENT_REPLY`] command, the ask it answers.
+pub const ASK_ID: &str = "truso-ask-id";
+/// Header of a [`KIND_AGENT_REPLY`] command carrying how the ask ended:
+/// [`OUTCOME_ANSWERED`] or [`OUTCOME_REJECTED`].
+pub const REPLY_OUTCOME: &str = "truso-reply-outcome";
 
 /// [`KIND`] of a command sent to an agent.
 pub const KIND_COMMAND: &str = "command";
@@ -100,6 +113,19 @@ pub const KIND_WAIT_TIMED_OUT: &str = "wait_timed_out";
 /// [`KIND`] of a human's reply to a wait; the payload is the reply as JSON
 /// ([`CODEC`] `json`) and [`WAIT_ID`] names the wait.
 pub const KIND_HUMAN_INPUT: &str = "human_input";
+/// [`KIND`] of a message one agent sent to another; the payload is its body
+/// as JSON ([`CODEC`] `json`), [`FROM_TYPE`] and [`FROM_ID`] name the sender
+/// and [`ASK_ID`], if present, the ask it makes.
+pub const KIND_AGENT_MESSAGE: &str = "agent_message";
+/// [`KIND`] of the reply to an ask; [`FROM_TYPE`] and [`FROM_ID`] name the
+/// agent that replies, [`ASK_ID`] the ask and [`REPLY_OUTCOME`] how it ended.
+pub const KIND_AGENT_REPLY: &str = "agent_reply";
+
+/// [`REPLY_OUTCOME`] value of an ask the asked agent answered; the payload
+/// is the answer as JSON ([`CODEC`] `json`).
+pub const OUTCOME_ANSWERED: &str = "answered";
+/// [`REPLY_OUTCOME`] value of an ask that was rejected; there is no answer.
+pub const OUTCOME_REJECTED: &str = "rejected";
 
 /// [`CONTROL`] value ordering the agent's erasure: its key is deleted and it
 /// is never recreated under the same id.

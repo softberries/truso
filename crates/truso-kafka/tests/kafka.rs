@@ -22,7 +22,9 @@ use truso_kafka::{
     CLUSTER_TOPIC, CommandConsumer, CommandProducer, JournalReader, KEYS_CONFIG, KafkaConfig,
     KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
-use truso_storage::{CommandRecord, ConsumerEvent, KeyRead, Storage, StorageError, partition_for};
+use truso_storage::{
+    CommandRecord, ConsumerEvent, KeyRead, NewCommand, Storage, StorageError, partition_for,
+};
 use truso_testkit::KafkaFixture;
 
 static KAFKA: OnceCell<KafkaFixture> = OnceCell::const_new();
@@ -1164,4 +1166,38 @@ async fn keys_load_without_the_keys_topic_is_an_error_naming_it() {
         None,
         "load created the topic"
     );
+}
+
+/// A command for a partition the target's commands topic does not have
+/// fails the unit of work, at the append or at the commit: neither its
+/// journal record nor its command to a partition that exists becomes
+/// visible.
+#[tokio::test]
+async fn command_to_a_missing_partition_fails_the_whole_transaction() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("lost"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let storage = KafkaStorage::new(cfg);
+    let source = storage.commands(&name).await.unwrap();
+    let assigned = timeout(WAIT, source.next()).await.unwrap().unwrap();
+    assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+    let w = source.open_partition(0).await.unwrap();
+    let command = NewCommand {
+        agent_id: "a".into(),
+        payload: b"payload-marker".to_vec(),
+        headers: Vec::new(),
+    };
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_command(&name, 0, &command).unwrap();
+    let res = match w.append_command(&name, 7, &command) {
+        Ok(()) => w.commit(0).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    let error = res.expect_err("the command to a missing partition was accepted");
+    assert!(!format!("{error:?}").contains("marker"), "{error:?}");
+    w.abort().await.unwrap();
+    let reader = storage.reader();
+    assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
+    assert!(reader.read_commands(&name, 0).await.unwrap().is_empty());
 }

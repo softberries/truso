@@ -54,6 +54,12 @@
 //!   answering, so a `read_committed` reader may for a moment after `commit`
 //!   returns not see what it wrote. Not observed on a single broker (0 of
 //!   300 immediate reads); the stable committed offsets are waited for.
+//! - A command appended in a unit of work is a record of the writer's
+//!   transaction in the target type's commands topic. Until that
+//!   transaction ends, `read_committed` consumers of that partition see
+//!   nothing stored after the record either: a sender stopped in the middle
+//!   of a unit holds the partition back until its partition is opened by a
+//!   new writer or the broker's transaction timeout aborts it.
 //! - Agent keys are records of the compacted keys topic, written in the
 //!   partition's transaction ([`crate::KafkaKeys`] reads them). Kafka
 //!   cannot rewrite a record, so [`PartitionWriter::erase_commands`] does
@@ -67,8 +73,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalRead, KeyRead, OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter,
-    SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
+    JournalRead, KeyRead, NewCommand, OutputMessage, OutputSource, Owner, OwnerMap, Owners,
+    PartitionWriter, SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
@@ -79,7 +85,7 @@ use crate::outputs::OutputTail;
 use crate::producer::CommandProducer;
 use crate::reader::JournalReader;
 use crate::snapshots::KafkaSnapshots;
-use crate::topics::{ensure_cluster_topic, ensure_topics, partition_count};
+use crate::topics::{ensure_cluster_topic, ensure_topics, find_partitions, partition_count};
 use crate::writer::TxnWriter;
 
 /// Storage on a Kafka cluster.
@@ -136,6 +142,17 @@ impl Storage for KafkaStorage {
         Box::pin(async move {
             check_agent_type(agent_type)?;
             partition_count(&self.cfg, agent_type).await
+        })
+    }
+
+    /// `None` if the cluster does not know the commands topic.
+    fn find_partitions<'a>(
+        &'a self,
+        agent_type: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i32>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            find_partitions(&self.cfg, agent_type).await
         })
     }
 
@@ -252,6 +269,19 @@ impl PartitionWriter for KafkaPartitionWriter {
 
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
         self.writer.append_dead(rec)
+    }
+
+    /// One more record of the open transaction, in the target type's
+    /// commands topic. If the agent type is not set up or has no such
+    /// partition, the record cannot be delivered and the commit fails,
+    /// unless the broker creates the topic (see the module documentation).
+    fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError> {
+        self.writer.append_command(agent_type, partition, cmd)
     }
 
     fn put_key(&self, agent_id: &str, key: &AgentKey) -> Result<(), StorageError> {

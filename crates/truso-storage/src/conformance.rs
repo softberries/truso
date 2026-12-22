@@ -19,9 +19,9 @@ use truso_core::{Envelope, Kind, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage,
-    Owner, PartitionSnapshots, PartitionWriter, SNAPSHOT_FORMAT, SnapshotRecord, Storage,
-    StorageError, StorageFactory, headers, partition_for,
+    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand,
+    OutputMessage, Owner, PartitionSnapshots, PartitionWriter, SNAPSHOT_FORMAT, SnapshotRecord,
+    Storage, StorageError, StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
@@ -86,6 +86,15 @@ macro_rules! conformance_tests {
             send_to_an_unknown_agent_type_reaches_no_known_agent_type,
             long_partitions_read_back_whole_and_in_order,
             reads_end_promptly_when_empty_or_after_an_aborted_tail,
+            command_appended_in_a_unit_is_visible_only_after_commit,
+            command_of_an_aborted_unit_is_never_visible,
+            command_of_a_fenced_writer_is_never_visible,
+            commands_of_one_unit_keep_their_order,
+            command_to_the_writers_own_type_and_partition_is_delivered,
+            appended_command_wakes_a_waiting_source,
+            oversize_command_is_refused_and_the_unit_aborts_cleanly,
+            append_command_refuses_nul_in_names,
+            find_partitions_tells_a_missing_type_from_a_set_up_one,
         );
     };
 }
@@ -2050,6 +2059,389 @@ pub async fn reads_end_promptly_when_empty_or_after_an_aborted_tail(
         read(after).await.is_empty(),
         "from after the last committed record"
     );
+}
+
+/// How long after the commit a waiting source may take to yield an appended
+/// command. Well over every backend's default poll interval, so it bounds a
+/// lost wake-up, not the wake-up itself; a backend tests that on its own.
+const WAKE_BOUND: Duration = Duration::from_secs(5);
+
+/// A command for [`AGENT`] with `payload` and no headers.
+fn new_command(payload: impl Into<Vec<u8>>) -> NewCommand {
+    NewCommand {
+        agent_id: AGENT.into(),
+        payload: payload.into(),
+        headers: Vec::new(),
+    }
+}
+
+/// The name of the agent type the cases of appended commands send to; the
+/// writer is of agent type `name`.
+fn target_of(name: &str) -> String {
+    format!("{name}-target")
+}
+
+/// Joins agent type `target`, set up with one partition, and opens that
+/// partition, so that `next` yields its commands.
+async fn receiving(
+    storage: &dyn Storage,
+    target: &str,
+) -> (Box<dyn CommandSource>, Box<dyn PartitionWriter>) {
+    let source = joined(storage, target, 1).await;
+    let writer = source.open_partition(0).await.expect("open the target");
+    (source, writer)
+}
+
+/// Commits one unit of work holding only `cmd`, to `partition` of `target`.
+/// A backend may fail the first unit after a refused record as abortable
+/// once; it is then aborted and tried again, as the runtime does.
+async fn commit_command(w: &dyn PartitionWriter, target: &str, partition: i32, cmd: &NewCommand) {
+    let mut attempt = 1;
+    loop {
+        w.begin().expect("begin");
+        w.append_command(target, partition, cmd)
+            .expect("append_command");
+        match w.commit(0).await {
+            Ok(_) => return,
+            Err(StorageError::Abortable(_)) if attempt < 5 => {
+                w.abort().await.expect("abort");
+                attempt += 1;
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("attempt {attempt}: {e:?}"),
+        }
+    }
+}
+
+/// Asserts that `source`, the only reader of partition 0 of `target`, yields
+/// the command with `payload` next and that it is the only one stored: no
+/// command appended earlier became visible.
+async fn assert_only_command(
+    storage: &dyn Storage,
+    source: &dyn CommandSource,
+    target: &str,
+    payload: &[u8],
+) {
+    let got = next_command(source).await;
+    assert_eq!(got.payload, payload, "another command was delivered");
+    assert_eq!(commands_of(storage, target, 0).await, [got]);
+}
+
+/// A command appended to another agent type is neither delivered nor read
+/// before the unit of work commits; after it, it is delivered to the source
+/// of the type and partition named, and only there, with its key, payload,
+/// headers (a value that is not UTF-8 included) and a timestamp of storage,
+/// and `read_commands` of another instance returns the same record.
+pub async fn command_appended_in_a_unit_is_visible_only_after_commit(
+    make: StorageFactory,
+    name: String,
+) {
+    /// Allowed difference between this machine's clock and storage's.
+    const SKEW_MS: i64 = 5 * 60 * 1000;
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let receiver = joined(storage.as_ref(), &target, 2).await;
+    let _t0 = receiver.open_partition(0).await.unwrap();
+    let _t1 = receiver.open_partition(1).await.unwrap();
+    let cmd = NewCommand {
+        agent_id: "zażółć \"q\"".into(),
+        payload: b"{\"n\":1}".to_vec(),
+        headers: vec![
+            (
+                headers::KIND.into(),
+                headers::KIND_AGENT_MESSAGE.as_bytes().to_vec(),
+            ),
+            (headers::FROM_TYPE.into(), name.as_bytes().to_vec()),
+            (headers::FROM_ID.into(), AGENT.as_bytes().to_vec()),
+            ("x-raw".into(), vec![0xff, 0x00, 0xfe]),
+            ("x-empty".into(), Vec::new()),
+        ],
+    };
+
+    let before = now_ms();
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_command(&target, 1, &cmd).unwrap();
+    let early = timeout(QUIET, receiver.next()).await;
+    assert!(early.is_err(), "delivered before the commit: {early:?}");
+    assert!(commands_of(storage.as_ref(), &target, 1).await.is_empty());
+
+    let info = w.commit(0).await.unwrap();
+    assert_eq!(info.journal_offsets.len(), 1, "a command is not journal");
+    let got = next_command(receiver.as_ref()).await;
+    let after = now_ms();
+    assert_eq!(got.partition, 1);
+    assert_eq!(got.agent_id, cmd.agent_id);
+    assert_eq!(got.payload, cmd.payload);
+    assert_eq!(got.headers, cmd.headers);
+    assert_eq!(got.kind, headers::KIND_AGENT_MESSAGE);
+    assert!(
+        (before - SKEW_MS..=after + SKEW_MS).contains(&got.timestamp_ms),
+        "timestamp {} not near the commit ({before}..{after})",
+        got.timestamp_ms
+    );
+    let other = make().await;
+    assert_eq!(commands_of(other.as_ref(), &target, 1).await, [got]);
+    assert!(commands_of(other.as_ref(), &target, 0).await.is_empty());
+    assert!(commands_of(other.as_ref(), &name, 0).await.is_empty());
+    let journal = other.reader().read_partition(&name, 0, 0).await.unwrap();
+    assert_eq!(seqs(&journal), [1]);
+}
+
+/// A command of an aborted unit of work is never delivered nor read; one of
+/// the next unit is.
+pub async fn command_of_an_aborted_unit_is_never_visible(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    w.begin().unwrap();
+    w.append_command(&target, 0, &new_command("aborted"))
+        .unwrap();
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    commit_command(w.as_ref(), &target, 0, &new_command("kept")).await;
+    assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+}
+
+/// A writer fenced between its append and its commit fails with
+/// [`StorageError::Fenced`] and its command is never delivered nor read;
+/// the newer writer's is.
+pub async fn command_of_a_fenced_writer_is_never_visible(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let stale = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    stale.begin().unwrap();
+    stale
+        .append_command(&target, 0, &new_command("fenced"))
+        .unwrap();
+    sleep(SETTLE).await;
+    let newer = source.open_partition(0).await.unwrap();
+    let res = stale.commit(0).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+    commit_command(newer.as_ref(), &target, 0, &new_command("kept")).await;
+    assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+}
+
+/// 20 commands one unit of work appends to one partition, between commands
+/// to another partition, are delivered and read in append order, and so are
+/// those of the next unit, after them.
+pub async fn commands_of_one_unit_keep_their_order(make: StorageFactory, name: String) {
+    const COMMANDS: usize = 20;
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let receiver = joined(storage.as_ref(), &target, 2).await;
+    let _t0 = receiver.open_partition(0).await.unwrap();
+    let _t1 = receiver.open_partition(1).await.unwrap();
+
+    for unit in 0..2 {
+        w.begin().unwrap();
+        for i in 0..COMMANDS {
+            let cmd = new_command(format!("{unit}-{i}"));
+            w.append_command(&target, 0, &cmd).unwrap();
+            if i % 3 == 0 {
+                w.append_command(&target, 1, &cmd).unwrap();
+            }
+        }
+        w.commit(0).await.unwrap();
+    }
+
+    let expected = |step: usize| -> Vec<Vec<u8>> {
+        (0..2)
+            .flat_map(|unit| {
+                (0..COMMANDS)
+                    .step_by(step)
+                    .map(move |i| format!("{unit}-{i}").into_bytes())
+            })
+            .collect()
+    };
+    let want = [expected(1), expected(3)];
+    let mut got = [Vec::new(), Vec::new()];
+    for _ in 0..want[0].len() + want[1].len() {
+        let c = next_command(receiver.as_ref()).await;
+        got[usize::try_from(c.partition).unwrap()].push(c);
+    }
+    for (p, got) in (0..).zip(got) {
+        let payloads: Vec<Vec<u8>> = got.iter().map(|c| c.payload.clone()).collect();
+        assert_eq!(payloads, want[usize::try_from(p).unwrap()], "partition {p}");
+        assert!(got.windows(2).all(|w| w[0].offset < w[1].offset));
+        assert_eq!(commands_of(storage.as_ref(), &target, p).await, got);
+    }
+}
+
+/// A command appended to the writer's own agent type and partition is
+/// delivered to the writer's own source after the commit, behind the
+/// command sent before it, and is consumed as any other.
+pub async fn command_to_the_writers_own_type_and_partition_is_delivered(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let (source, w) = receiving(storage.as_ref(), &name).await;
+    let sink = storage.command_sink(&name).unwrap();
+    let (_, first) = sink.send(AGENT, b"first", &[]).await.unwrap();
+    assert_eq!(next_command(source.as_ref()).await.offset, first);
+
+    // The unit that consumes a command appends another to the same partition.
+    w.begin().unwrap();
+    w.append_journal(&env(1)).unwrap();
+    w.append_command(&name, 0, &new_command("second")).unwrap();
+    w.commit(first + 1).await.unwrap();
+    let second = next_command(source.as_ref()).await;
+    assert_eq!(second.payload, b"second");
+    assert!(second.offset > first);
+
+    commit_journal(w.as_ref(), [2], second.offset + 1).await;
+    let reader = storage.reader();
+    assert_eq!(
+        reader.committed_offsets(&name, 1).await.unwrap(),
+        [Some(second.offset + 1)]
+    );
+    let more = timeout(QUIET, source.next()).await;
+    assert!(more.is_err(), "delivered more: {more:?}");
+}
+
+/// A source of the target type already waiting in `next` yields the command
+/// within [`WAKE_BOUND`] of the commit.
+pub async fn appended_command_wakes_a_waiting_source(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    let commit = async {
+        // `next` waits by now.
+        sleep(SETTLE).await;
+        w.begin().unwrap();
+        w.append_command(&target, 0, &new_command("wake")).unwrap();
+        w.commit(0).await.unwrap();
+        std::time::Instant::now()
+    };
+    let receive = async {
+        let c = next_command(receiver.as_ref()).await;
+        (c, std::time::Instant::now())
+    };
+    let (committed, (got, at)) = tokio::join!(commit, receive);
+    assert_eq!(got.payload, b"wake");
+    let took = at.saturating_duration_since(committed);
+    assert!(took < WAKE_BOUND, "delivered {took:?} after the commit");
+}
+
+/// A command over [`Storage::max_record_bytes`], by its payload or by its
+/// key, payload and headers together, fails with
+/// [`StorageError::RecordTooLarge`] at the append or at the commit. The unit
+/// of work then aborts, nothing of it is visible, and the writer commits
+/// the next one.
+///
+/// Skipped, with a notice on standard error, if the limit is over 64 MiB.
+pub async fn oversize_command_is_refused_and_the_unit_aborts_cleanly(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let limit = storage.max_record_bytes();
+    if limit > MAX_TESTED_RECORD_BYTES {
+        skipped(&format!(
+            "max_record_bytes {limit} is over {MAX_TESTED_RECORD_BYTES}, \
+             the largest record this case allocates"
+        ));
+        return;
+    }
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    let mut with_headers = new_command(vec![b'x'; limit - 8]);
+    with_headers.headers = vec![("x-big".into(), vec![b'v'; 64])];
+    for big in [new_command(vec![b'x'; limit + 1]), with_headers] {
+        w.begin().unwrap();
+        w.append_journal(&env(1)).unwrap();
+        w.append_command(&target, 0, &new_command("beside"))
+            .unwrap();
+        let res = match w.append_command(&target, 0, &big) {
+            Ok(()) => w.commit(0).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        assert!(matches!(res, Err(StorageError::RecordTooLarge)), "{res:?}");
+        w.abort().await.unwrap();
+    }
+
+    commit_command(w.as_ref(), &target, 0, &new_command("kept")).await;
+    assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+    let journal = storage.reader().read_partition(&name, 0, 0).await.unwrap();
+    assert!(journal.is_empty(), "a refused unit left journal records");
+}
+
+/// U+0000 in the agent type name, the agent id or a header name fails the
+/// append with [`StorageError::Config`], naming no value; the unit of work
+/// goes on without the command and commits. In a header value it is data.
+pub async fn append_command_refuses_nul_in_names(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    let nul_id = NewCommand {
+        agent_id: "nul\0id".into(),
+        ..new_command("nul")
+    };
+    let nul_header = NewCommand {
+        headers: vec![("ok".into(), Vec::new()), ("nul\0".into(), Vec::new())],
+        ..new_command("nul")
+    };
+    w.begin().unwrap();
+    for (what, agent_type, cmd) in [
+        ("type name", format!("{target}\0nul"), new_command("nul")),
+        ("agent id", target.clone(), nul_id),
+        ("header name", target.clone(), nul_header),
+    ] {
+        match w.append_command(&agent_type, 0, &cmd) {
+            Err(StorageError::Config(msg)) => assert!(!msg.contains("nul"), "{what}: {msg}"),
+            other => panic!("{what}: expected a Config error, got {other:?}"),
+        }
+    }
+    let mut kept = new_command("kept");
+    kept.headers = vec![("x-nul".into(), vec![0])];
+    w.append_command(&target, 0, &kept).unwrap();
+    w.commit(0).await.unwrap();
+    assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+}
+
+/// `find_partitions` is `None` for an agent type never set up, also after
+/// it was asked for, and the partition count once `ensure` has set it up,
+/// for another instance too; `partition_count` still fails for a missing
+/// one. A name holding U+0000 is a [`StorageError::Config`].
+pub async fn find_partitions_tells_a_missing_type_from_a_set_up_one(
+    make: StorageFactory,
+    name: String,
+) {
+    let (storage, other) = (make().await, make().await);
+    // Another agent type is set up, so that the backend's storage exists.
+    storage.ensure(&target_of(&name), 1).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(storage.find_partitions(&name).await.unwrap(), None);
+    }
+    let res = storage.partition_count(&name).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+
+    storage.ensure(&name, 3).await.unwrap();
+    for s in [&storage, &other] {
+        assert_eq!(s.find_partitions(&name).await.unwrap(), Some(3));
+    }
+    let res = storage.find_partitions("nul\0type").await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
 }
 
 /// Partitions of the agent types of the key cases.

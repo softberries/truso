@@ -18,6 +18,13 @@ const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
 /// SQLSTATE `transaction_timeout`: the server ended the session.
 const TRANSACTION_TIMEOUT: &str = "25P04";
 
+/// Whether `err` says that the schema or a table of it does not exist:
+/// nothing was set up by [`truso_storage::Storage::ensure`].
+pub(crate) fn not_set_up(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db)
+        if matches!(db.code().as_deref(), Some(UNDEFINED_TABLE | INVALID_SCHEMA_NAME)))
+}
+
 /// Maps a client error by its kind and SQLSTATE, never by message text.
 ///
 /// A missing schema or table is [`StorageError::Config`]: nothing was set
@@ -30,7 +37,7 @@ const TRANSACTION_TIMEOUT: &str = "25P04";
 pub(crate) fn sql(err: sqlx::Error) -> StorageError {
     if let sqlx::Error::Database(db) = &err {
         let code = db.code();
-        if matches!(code.as_deref(), Some(UNDEFINED_TABLE | INVALID_SCHEMA_NAME)) {
+        if not_set_up(&err) {
             return StorageError::Config(format!("storage is not set up: {}", db.message()));
         }
         if code.as_deref() == Some(CHARACTER_NOT_IN_REPERTOIRE) {

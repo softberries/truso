@@ -9,8 +9,8 @@ use sqlx::Row;
 use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
-    BoxFuture, CommitInfo, DeadRecord, PartitionWriter, SnapshotRecord, StorageError,
-    check_agent_id,
+    BoxFuture, CommitInfo, DeadRecord, NewCommand, PartitionWriter, SnapshotRecord, StorageError,
+    check_agent_id, check_agent_type, check_header_names,
 };
 
 use crate::Db;
@@ -28,9 +28,9 @@ const OUTPUT_HEADER_NAMES: usize = "truso-seq".len() + "truso-codec".len();
 /// epoch is still this writer's, and inserts the records only if it did.
 /// No row returned means a newer writer was opened: [`StorageError::Fenced`],
 /// for this and every later call. Nothing runs in `abort`: nothing was
-/// written. Key writes and command blanking are part of that statement,
-/// so they commit, or are fenced or fail, with the records. So are
-/// snapshots and the watermark.
+/// written. Commands to other agents, key writes and command blanking are
+/// part of that statement, so they commit, or are fenced or fail, with the
+/// records. So are snapshots and the watermark.
 pub(crate) struct PgPartitionWriter {
     db: Arc<Db>,
     /// Keeps the source's membership alive while the writer is.
@@ -59,10 +59,19 @@ struct Unit {
     dead_payloads: Vec<Vec<u8>>,
     dead_reasons: Vec<String>,
     dead_truncated: Vec<Option<i64>>,
+    command_types: Vec<String>,
+    command_partitions: Vec<i32>,
+    command_keys: Vec<Vec<u8>>,
+    command_payloads: Vec<Vec<u8>>,
+    /// Index of each command's first header in `header_names`.
+    command_header_start: Vec<i32>,
+    /// Number of each command's headers.
+    command_header_count: Vec<i32>,
     /// Index of each dead record's first header in `header_names`.
     dead_header_start: Vec<i32>,
     /// Number of each dead record's headers.
     dead_header_count: Vec<i32>,
+    /// Headers of the dead records and commands, in the order appended.
     header_names: Vec<String>,
     header_values: Vec<Vec<u8>>,
     /// The last key operation of the unit on each agent: a key to store,
@@ -74,6 +83,21 @@ struct Unit {
     snapshots: BTreeMap<String, Vec<u8>>,
     /// The last watermark put, if any.
     watermark: Option<i64>,
+}
+
+impl Unit {
+    /// Adds the headers of one record; returns the index of the first and
+    /// their number.
+    fn push_headers(&mut self, headers: &[(String, Vec<u8>)]) -> Result<(i32, i32), StorageError> {
+        let too_many = |_| StorageError::Config("too many headers in one unit".into());
+        let start = i32::try_from(self.header_names.len()).map_err(too_many)?;
+        let count = i32::try_from(headers.len()).map_err(too_many)?;
+        for (k, v) in headers {
+            self.header_names.push(k.clone());
+            self.header_values.push(v.clone());
+        }
+        Ok((start, count))
+    }
 }
 
 impl PgPartitionWriter {
@@ -175,6 +199,12 @@ impl PgPartitionWriter {
             .bind(snapshot_ids)
             .bind(snapshot_records)
             .bind(u.watermark)
+            .bind(u.command_types)
+            .bind(u.command_partitions)
+            .bind(u.command_keys)
+            .bind(u.command_payloads)
+            .bind(u.command_header_start)
+            .bind(u.command_header_count)
             .fetch_optional(&self.db.pool)
             .await
             .map_err(commit_error)?;
@@ -245,10 +275,8 @@ impl PartitionWriter for PgPartitionWriter {
             .truncated
             .map(|n| i64::try_from(n).map_err(|_| corrupt(format!("truncated length {n}"))))
             .transpose()?;
-        let too_many = || StorageError::Config("too many dead-letter headers in one unit".into());
         let mut u = self.unit();
-        let start = i32::try_from(u.header_names.len()).map_err(|_| too_many())?;
-        let count = i32::try_from(rec.headers.len()).map_err(|_| too_many())?;
+        let (start, count) = u.push_headers(&rec.headers)?;
         u.dead_offsets.push(rec.offset);
         u.dead_keys.push(rec.key.clone());
         u.dead_payloads.push(rec.payload.clone());
@@ -256,10 +284,33 @@ impl PartitionWriter for PgPartitionWriter {
         u.dead_truncated.push(truncated);
         u.dead_header_start.push(start);
         u.dead_header_count.push(count);
-        for (k, v) in &rec.headers {
-            u.header_names.push(k.clone());
-            u.header_values.push(v.clone());
-        }
+        Ok(())
+    }
+
+    /// One more row of the commit's statement; its size is its agent id,
+    /// payload, header names and header values. If the agent type is not
+    /// set up or has no such partition, the commit fails with
+    /// [`StorageError::Abortable`] and stores nothing.
+    fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError> {
+        self.check_fenced()?;
+        check_agent_type(agent_type)?;
+        check_agent_id(&cmd.agent_id)?;
+        check_header_names(cmd.headers.iter().map(|(k, _)| k.as_str()))?;
+        let headers: usize = cmd.headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.check_size(cmd.agent_id.len() + cmd.payload.len() + headers)?;
+        let mut u = self.unit();
+        let (start, count) = u.push_headers(&cmd.headers)?;
+        u.command_types.push(agent_type.to_owned());
+        u.command_partitions.push(partition);
+        u.command_keys.push(cmd.agent_id.clone().into_bytes());
+        u.command_payloads.push(cmd.payload.clone());
+        u.command_header_start.push(start);
+        u.command_header_count.push(count);
         Ok(())
     }
 

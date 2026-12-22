@@ -5,7 +5,9 @@
 //! commands, every backend refuses U+0000 in them with
 //! [`StorageError::Config`]: a [`crate::CommandSink`] in an agent id
 //! ([`crate::CommandSink::send`], [`crate::CommandSink::send_to_partition`])
-//! and in a header name (every send), and every [`crate::Storage`] method
+//! and in a header name (every send), a [`crate::PartitionWriter`] in the
+//! agent type name, agent id and header names of a command it appends
+//! ([`crate::PartitionWriter::append_command`]), and every [`crate::Storage`] method
 //! that takes an agent type name and returns a `Result` in that name. Keys of [`crate::CommandSink::send_raw`] are bytes, not
 //! agent ids, and are not checked: a record whose key holds U+0000 may be
 //! stored, and how it is delivered is the backend's.
@@ -41,8 +43,9 @@ pub fn check_header_names<'a>(
 
 /// Checks an agent type name given to a [`crate::Storage`] method
 /// ([`crate::Storage::ensure`], [`crate::Storage::partition_count`],
-/// [`crate::Storage::commands`], [`crate::Storage::command_sink`],
-/// [`crate::Storage::outputs`]): fails with [`StorageError::Config`] if it
+/// [`crate::Storage::find_partitions`], [`crate::Storage::commands`],
+/// [`crate::Storage::command_sink`], [`crate::Storage::outputs`]) or to
+/// [`crate::PartitionWriter::append_command`]: fails with [`StorageError::Config`] if it
 /// holds U+0000.
 pub fn check_agent_type(agent_type: &str) -> Result<(), StorageError> {
     no_nul("agent type name", agent_type)

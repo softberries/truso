@@ -32,7 +32,8 @@
 //!   `Result` ([`crate::check_agent_type`]); an agent id holding it by
 //!   [`CommandSink::send`] and [`CommandSink::send_to_partition`]
 //!   ([`crate::check_agent_id`]); a header name holding it by every send,
-//!   [`CommandSink::send_raw`] included ([`crate::check_header_names`]).
+//!   [`CommandSink::send_raw`] included ([`crate::check_header_names`]);
+//!   and any of the three by [`PartitionWriter::append_command`].
 //!   Each refusal is [`StorageError::Config`], made before anything is
 //!   stored or any connection is used. Keys of [`CommandSink::send_raw`]
 //!   are bytes and are not checked.
@@ -46,8 +47,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, OutputMessage, Owner, SnapshotRecord,
-    StorageError,
+    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, NewCommand, OutputMessage, Owner,
+    SnapshotRecord, StorageError,
 };
 
 /// A boxed future that can move between threads.
@@ -91,6 +92,19 @@ pub trait Storage: Send + Sync + 'static {
         &'a self,
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<i32, StorageError>>;
+
+    /// The partition count of an agent type, or `None` if
+    /// [`Storage::ensure`] has not set it up: as
+    /// [`Storage::partition_count`], for a caller to whom a missing agent
+    /// type is an answer, not a failure. Every error means the count could
+    /// not be read. Creates nothing.
+    ///
+    /// Fails with [`StorageError::Config`] if `agent_type` holds U+0000
+    /// ([`crate::check_agent_type`]).
+    fn find_partitions<'a>(
+        &'a self,
+        agent_type: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i32>, StorageError>>;
 
     /// Joins the nodes that process the agent type's commands.
     ///
@@ -260,6 +274,36 @@ pub trait PartitionWriter: Send + Sync {
     /// writer's partition, and with [`StorageError::RecordTooLarge`] if it is
     /// over the limit; the unit of work must then be aborted.
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
+
+    /// Appends a command to `partition` of agent type `agent_type`, this
+    /// writer's own or another, to the open unit of work. Unlike the other
+    /// appends it is not bound to this writer's partition.
+    ///
+    /// The command is visible to that type's [`CommandSource`]s and to
+    /// [`JournalRead::read_commands`] once the unit of work commits, stored
+    /// and delivered as one sent by a [`CommandSink`]; gone if the unit is
+    /// aborted or the writer is fenced. The commands one unit of work
+    /// appends to one partition become visible in append order.
+    ///
+    /// Fails with [`StorageError::RecordTooLarge`] if the record (agent id,
+    /// payload and headers together) is over the limit; the unit of work
+    /// must then be aborted. Fails with [`StorageError::Config`], appending
+    /// nothing and leaving the unit of work as it was, if `agent_type`
+    /// ([`crate::check_agent_type`]), the agent id
+    /// ([`crate::check_agent_id`]) or a header name
+    /// ([`crate::check_header_names`]) holds U+0000.
+    ///
+    /// Does not check that the agent type is set up or has the partition:
+    /// the caller resolves both first ([`Storage::find_partitions`],
+    /// [`crate::partition_for`]). If it has not, what the commit does is the
+    /// backend's own, and stated by it; the command never reaches another
+    /// agent type or partition.
+    fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError>;
 
     /// Stores `key` as the key of agent `agent_id` on this writer's
     /// partition, in the open unit of work, replacing the agent's key if it

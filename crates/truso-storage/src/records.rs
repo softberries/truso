@@ -51,6 +51,32 @@ impl CommandRecord {
     }
 }
 
+/// A command to append in a unit of work
+/// ([`crate::PartitionWriter::append_command`]).
+///
+/// Its `Debug` output holds the agent id, the payload's length and the
+/// header names, never the payload or a header value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewCommand {
+    /// Target agent (the record key).
+    pub agent_id: String,
+    /// Raw payload.
+    pub payload: Vec<u8>,
+    /// Headers, in order, as [`CommandRecord::headers`] returns them.
+    pub headers: Vec<(String, Vec<u8>)>,
+}
+
+impl fmt::Debug for NewCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("NewCommand")
+            .field("agent_id", &self.agent_id)
+            .field("payload_len", &self.payload.len())
+            .field("header_names", &names)
+            .finish()
+    }
+}
+
 /// What [`crate::CommandSource::next`] yields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsumerEvent {
@@ -219,6 +245,19 @@ pub struct CommitInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_command_debug_hides_the_payload_and_header_values() {
+        let cmd = NewCommand {
+            agent_id: "agent-1".into(),
+            payload: b"body".to_vec(),
+            headers: vec![("x-name".into(), b"value".to_vec())],
+        };
+        assert_eq!(
+            format!("{cmd:?}"),
+            r#"NewCommand { agent_id: "agent-1", payload_len: 4, header_names: ["x-name"] }"#
+        );
+    }
 
     #[test]
     fn reasons_round_trip_through_their_names() {
