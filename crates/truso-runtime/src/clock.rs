@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use truso_core::Timestamp;
+use truso_storage::BoxFuture;
 
 /// A source of the current time.
 pub trait Clock: Send + Sync + 'static {
@@ -16,6 +17,12 @@ pub trait Clock: Send + Sync + 'static {
     /// Monotonic time since the clock was created: never goes back, so the
     /// difference of two readings is an elapsed duration.
     fn monotonic(&self) -> Duration;
+
+    /// Resolves once [`Clock::monotonic`] has advanced by `by` from the
+    /// call; at once for a zero `by`. Every wait of the runtime on its own
+    /// time goes through here, so a clock that a test moves by hand also
+    /// moves those waits.
+    fn sleep(&self, by: Duration) -> BoxFuture<'_, ()>;
 }
 
 /// The operating system's clocks.
@@ -55,31 +62,54 @@ impl Clock for SystemClock {
     fn monotonic(&self) -> Duration {
         self.origin.elapsed()
     }
+
+    fn sleep(&self, by: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(by))
+    }
 }
 
 /// A clock for the runtime's unit tests: monotonic time starts at zero and
 /// moves only when advanced; clones share one time. Its wall-clock time is
-/// always the epoch.
+/// the epoch plus its monotonic time, so it moves with it.
 #[cfg(test)]
-#[derive(Clone, Default)]
-pub(crate) struct TestClock(std::sync::Arc<std::sync::Mutex<Duration>>);
+#[derive(Clone)]
+pub(crate) struct TestClock(std::sync::Arc<tokio::sync::watch::Sender<Duration>>);
+
+#[cfg(test)]
+impl Default for TestClock {
+    fn default() -> Self {
+        TestClock(std::sync::Arc::new(tokio::sync::watch::Sender::new(
+            Duration::ZERO,
+        )))
+    }
+}
 
 #[cfg(test)]
 impl TestClock {
     /// Moves the clock, and every clone of it, forward by `by`.
     pub(crate) fn advance(&self, by: Duration) {
-        *self.0.lock().unwrap() += by;
+        self.0.send_modify(|elapsed| *elapsed += by);
     }
 }
 
 #[cfg(test)]
 impl Clock for TestClock {
     fn now(&self) -> Timestamp {
-        Timestamp::from_millis(0)
+        let ms = i64::try_from(self.monotonic().as_millis()).unwrap_or(i64::MAX);
+        Timestamp::from_millis(ms)
     }
 
     fn monotonic(&self) -> Duration {
-        *self.0.lock().unwrap()
+        *self.0.borrow()
+    }
+
+    fn sleep(&self, by: Duration) -> BoxFuture<'_, ()> {
+        let until = self.monotonic() + by;
+        let mut time = self.0.subscribe();
+        Box::pin(async move {
+            // The sender lives as long as `self`, which the future borrows.
+            let _ = time.wait_for(|elapsed| *elapsed >= until).await;
+        })
     }
 }
 
@@ -107,16 +137,61 @@ impl Clock for TokioClock {
     fn monotonic(&self) -> Duration {
         self.0.elapsed()
     }
+
+    fn sleep(&self, by: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(by))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
+
     use super::*;
 
     #[test]
     fn system_clock_is_after_2020() {
         // 2020-01-01T00:00:00Z
         assert!(SystemClock::new().now().as_millis() > 1_577_836_800_000);
+    }
+
+    #[tokio::test]
+    async fn sleep_resolves_on_advance() {
+        let clock = TestClock::default();
+        let mut sleep = clock.sleep(Duration::from_millis(20));
+        assert!((&mut sleep).now_or_never().is_none());
+        clock.advance(Duration::from_millis(19));
+        assert!((&mut sleep).now_or_never().is_none());
+        clock.advance(Duration::from_millis(1));
+        assert!((&mut sleep).now_or_never().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tokio_clock_sleep_resolves_on_advance() {
+        let clock = TokioClock::new();
+        let mut sleep = clock.sleep(Duration::from_millis(20));
+        assert!((&mut sleep).now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!((&mut sleep).now_or_never().is_some());
+        assert_eq!(clock.monotonic(), Duration::from_millis(20));
+    }
+
+    #[tokio::test]
+    async fn sleep_of_zero_resolves_at_once() {
+        let test = TestClock::default();
+        assert!(test.sleep(Duration::ZERO).now_or_never().is_some());
+        let system = SystemClock::new();
+        tokio::time::timeout(Duration::from_secs(5), system.sleep(Duration::ZERO))
+            .await
+            .expect("resolved");
+    }
+
+    #[test]
+    fn test_clock_wall_time_moves_with_its_monotonic_time() {
+        let clock = TestClock::default();
+        assert_eq!(clock.now(), Timestamp::from_millis(0));
+        clock.advance(Duration::from_millis(1_500));
+        assert_eq!(clock.now(), Timestamp::from_millis(1_500));
     }
 
     #[test]

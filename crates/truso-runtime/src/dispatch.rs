@@ -72,6 +72,7 @@ use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::crypt::{self, Secrecy, Shown};
 use crate::regenerate::{self, RegenError};
+use crate::timers::{Firing, What};
 use crate::tools::{self, Origin, ToolExecutor};
 
 /// Attempts at one LLM call while it fails with a transient error.
@@ -117,6 +118,8 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
     kept: JoinSet<()>,
     /// Whether the missing provider has been reported.
     reported_no_provider: bool,
+    /// Where firings go: the agent type's commands.
+    sink: Arc<S>,
 }
 
 /// What an LLM call task needs.
@@ -212,7 +215,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             blobs: tools.blobs.clone(),
         });
         let tool_exec = Arc::new(ToolExecutor::new(
-            sink,
+            Arc::clone(&sink),
             tools.clock,
             tools.max_result,
             tools.blobs,
@@ -230,7 +233,56 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             tasks: HashMap::new(),
             kept: JoinSet::new(),
             reported_no_provider: false,
+            sink,
         }
+    }
+
+    /// Sends `firing`, a timer or wait timeout of an agent of `partition`
+    /// that came due, to that partition, keyed by the agent id, without
+    /// waiting for it: a command with an empty payload and the headers
+    /// `truso-kind: timer_fired`, `truso-timer-id` and `truso-due`, or
+    /// `truso-kind: wait_timed_out`, `truso-wait-id` and `truso-due`. The
+    /// send runs on the partition's task set, so losing the partition
+    /// cancels it. A failed send is logged at debug level, by agent and due
+    /// time, and left to the wheel's resend.
+    pub fn fire(&mut self, partition: i32, firing: Firing) {
+        self.reap();
+        let sink = Arc::clone(&self.sink);
+        let span = tracing::debug_span!(
+            "firing",
+            node_id = self.node_id,
+            agent_type = self.agent_type,
+            partition,
+            agent = %firing.agent_id,
+            due = firing.due.as_millis(),
+        );
+        self.tasks.entry(partition).or_default().spawn(
+            async move {
+                let due = firing.due.as_millis().to_string();
+                let (kind, id_header, id) = match &firing.what {
+                    What::Timer(id) => (headers::KIND_TIMER_FIRED, headers::TIMER_ID, id.as_str()),
+                    What::Wait(wait) => (
+                        headers::KIND_WAIT_TIMED_OUT,
+                        headers::WAIT_ID,
+                        wait.as_str(),
+                    ),
+                };
+                let record_headers = [
+                    (headers::KIND, kind),
+                    (id_header, id),
+                    (headers::DUE, due.as_str()),
+                ];
+                let agent_id = firing.agent_id.as_str();
+                if let Err(e) = sink.send(partition, agent_id, &[], &record_headers).await {
+                    tracing::debug!(
+                        kind,
+                        error = %e,
+                        "sending a firing failed; it is sent again later"
+                    );
+                }
+            }
+            .instrument(span),
+        );
     }
 
     /// Starts executing `effect` for `agent_id`, whose intent is journaled in

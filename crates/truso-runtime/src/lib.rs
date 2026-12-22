@@ -56,6 +56,7 @@ mod snapshots;
 mod store;
 #[cfg(test)]
 mod test_support;
+mod timers;
 mod tools;
 
 pub use batch::BatchOptions;

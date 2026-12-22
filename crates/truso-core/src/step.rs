@@ -389,7 +389,7 @@ impl fmt::Debug for Incoming {
 }
 
 /// An output to publish to the outputs topic in the same transaction as the journal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutputRecord {
     /// Seq of the matching `OutputEmitted` journal record.
     pub seq: u64,
@@ -397,6 +397,18 @@ pub struct OutputRecord {
     pub payload: Vec<u8>,
     /// Name of the payload codec.
     pub codec: String,
+}
+
+/// Seq, codec and the payload's length only: an output may hold a wait
+/// request or other content of an encrypted type.
+impl fmt::Debug for OutputRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputRecord")
+            .field("seq", &self.seq)
+            .field("codec", &self.codec)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// An effect to execute after the step commits.
@@ -7411,5 +7423,23 @@ mod schema_tests {
         let result = apply_journal(&mut old, &record_v(1, 1, Kind::Event, payload.as_bytes()));
         assert!(matches!(result, Err(ReplayError::Decode(_))), "{result:?}");
         assert_eq!(old, AgentCell::default());
+    }
+
+    #[test]
+    fn output_record_debug_prints_no_payload() {
+        let out = OutputRecord {
+            seq: 4,
+            payload: br#"{"wait":"a:w1","request":"secret-request"}"#.to_vec(),
+            codec: "json".into(),
+        };
+        let shown = format!("{out:?}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("115"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("seq: 4") && shown.contains("payload_len: 42"),
+            "{shown}"
+        );
     }
 }

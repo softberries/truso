@@ -271,9 +271,12 @@ pub(crate) async fn next(
             .chain(wake)
             .min()
             .map(|d| d.saturating_sub(now));
+        // Started now, not when first polled: the wait counts from `now`,
+        // also if polling the source first moves the clock.
+        let sleep = wait.map(|wait| clock.sleep(wait));
         let deadline = async {
-            match wait {
-                Some(wait) => tokio::time::sleep(wait).await,
+            match sleep {
+                Some(sleep) => sleep.await,
                 None => std::future::pending().await,
             }
         };

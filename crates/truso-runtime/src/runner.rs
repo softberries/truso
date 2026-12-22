@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use truso_blob::{BlobError, BlobStore};
 use truso_core::{
     Agent, AgentCell, AgentId, CallId, Cause, Codec, ConversationPolicy, EffectRequest, Envelope,
-    Incoming, IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp,
+    Incoming, IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, WaitId,
     apply_journal, step_with,
 };
 use truso_crypt::AgentKey;
@@ -269,7 +269,8 @@ impl<A: Agent> Runner<A> {
                 return Ok(());
             };
             match next? {
-                // Nothing to handle: `poll` checked the fence marks.
+                // Nothing to handle: `poll` checked the fence marks and
+                // sent the due firings.
                 Next::Wake => {}
                 Next::Assigned { partitions, stale } => {
                     tracing::info!(
@@ -281,6 +282,8 @@ impl<A: Agent> Runner<A> {
                     );
                     self.unfence(&partitions);
                     self.open(source, &partitions).await?;
+                    // Timers that came due while no node held the partitions.
+                    self.fire_due();
                 }
                 Next::Revoked {
                     partitions,
@@ -300,6 +303,7 @@ impl<A: Agent> Runner<A> {
                 }
                 Next::Batch(commands) => {
                     self.process(&store, commands).await?;
+                    self.fire_due();
                 }
                 Next::Dead(rec) => {
                     if self.owns(rec.partition, rec.offset) {
@@ -577,6 +581,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// [`Blocked::TooLarge`] ([`report_blocked`]), and the watermark is not
     /// written.
     ///
+    /// Once it commits, the partition's wheel takes the timers and wait
+    /// timeouts of every agent the batch stepped as their cells now hold
+    /// them; an erased or quarantined agent holds none. A firing for an
+    /// erased or quarantined agent (sent before it was) is dead-lettered as
+    /// any other command for it.
+    ///
     /// Returns [`Outcome::TooLarge`] after aborting the transaction if it
     /// holds a record over the size limit (without snapshots), or before
     /// beginning it if a payload is over the blob store's limit; nothing
@@ -639,12 +649,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             let erasable = cfg.encrypted || quarantined || part.keys.contains_key(&rec.agent_id);
             let mut input = incoming(commands_store, rec, erasable);
-            // A control command's payload is discarded: the blob it names
-            // is not fetched.
-            let fetched = if matches!(
-                input.kind,
-                IncomingKind::Erase { .. } | IncomingKind::Regenerate { .. }
-            ) {
+            // A control command's and a firing's payload is discarded: the
+            // blob it names is not fetched.
+            let fetched = if is_firing(&input.kind)
+                || matches!(
+                    input.kind,
+                    IncomingKind::Erase { .. } | IncomingKind::Regenerate { .. }
+                ) {
                 Fetched::Inline
             } else {
                 command_blob(cfg, rec).await?
@@ -963,6 +974,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
         }
+        let stepped: Vec<AgentId> = working.keys().cloned().collect();
         part.cells.extend(working);
         part.keys.extend(
             new_keys
@@ -972,6 +984,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         for agent_id in &erased {
             part.keys.remove(agent_id.as_str());
             part.quarantined.remove(agent_id);
+        }
+        for agent_id in &stepped {
+            if let Some(cell) = part.cells.get(agent_id) {
+                let quarantined = part.quarantined.contains(agent_id);
+                part.wheel.update(agent_id, cell, quarantined);
+            }
         }
         for item in items {
             if let Item::Step { agent_id, out, .. } = item {
@@ -1217,12 +1235,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     }
 
     /// What the runner handles next, from [`next`] with the earliest fence
-    /// deadline as its wake time; `None` once `stop` is true.
+    /// deadline or due timer ([`Runner::timer_wake`]) as its wake time;
+    /// `None` once `stop` is true.
     ///
     /// The fence marks are checked only when [`next`] hands out
     /// [`Next::Wake`], which it does after any rebalance event already
     /// queued in `src`: a revocation that explains a fence is applied first,
-    /// even if the grace ran out while a batch was processed.
+    /// even if the grace ran out while a batch was processed. The due
+    /// firings are then sent ([`Runner::fire_due`]).
     async fn poll(
         &mut self,
         src: &mut impl EventSource,
@@ -1230,14 +1250,66 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         stop: &mut watch::Receiver<bool>,
     ) -> Option<Result<Next, RuntimeError>> {
         let clock = Arc::clone(&self.config.clock);
-        let wake = self.fence_deadline();
+        let wake = self
+            .fence_deadline()
+            .into_iter()
+            .chain(self.timer_wake())
+            .min();
         let next = next(src, batches, clock.as_ref(), wake, stop).await?;
-        if matches!(next, Ok(Next::Wake))
-            && let Err(e) = self.check_fences()
-        {
-            return Some(Err(e));
+        if matches!(next, Ok(Next::Wake)) {
+            if let Err(e) = self.check_fences() {
+                return Some(Err(e));
+            }
+            self.fire_due();
         }
         Some(next.map_err(RuntimeError::from))
+    }
+
+    /// When the next timer or wait timeout of an owned partition comes due,
+    /// or a firing not consumed is to be sent again, in [`Clock::monotonic`]
+    /// time; `None` if there is none. A due time is wall-clock time: it is
+    /// turned into monotonic time with the clock's current readings, so it
+    /// is recomputed at each poll; one already passed is now.
+    fn timer_wake(&self) -> Option<Duration> {
+        let clock = self.config.clock.as_ref();
+        let (now, mono) = (clock.now(), clock.monotonic());
+        self.parts
+            .values()
+            .flat_map(|part| {
+                let due = part.wheel.next_due().map(|due| {
+                    let ahead = due.as_millis().saturating_sub(now.as_millis()).max(0);
+                    mono + Duration::from_millis(u64::try_from(ahead).unwrap_or(u64::MAX))
+                });
+                due.into_iter().chain(part.wheel.next_resend())
+            })
+            .min()
+    }
+
+    /// Sends the firings of every owned partition that are due on the
+    /// node's clock ([`crate::timers::Wheel::take_due`]), each to its
+    /// agent's partition ([`Dispatcher::fire`]). Logged by agent and due
+    /// time, never by timer id.
+    fn fire_due(&mut self) {
+        let clock = self.config.clock.as_ref();
+        let (now, mono) = (clock.now(), clock.monotonic());
+        let mut partitions: Vec<i32> = self.parts.keys().copied().collect();
+        partitions.sort_unstable();
+        for p in partitions {
+            let Some(part) = self.parts.get_mut(&p) else {
+                continue;
+            };
+            for firing in part.wheel.take_due(now, mono) {
+                tracing::debug!(
+                    node_id = self.config.node_id,
+                    agent_type = self.config.name,
+                    partition = p,
+                    agent = %firing.agent_id,
+                    due = firing.due.as_millis(),
+                    "timer or wait timeout due; sending its firing"
+                );
+                self.dispatcher.fire(p, firing);
+            }
+        }
     }
 
     /// Fails with [`RuntimeError::FencedWithoutTakeover`] if a partition was
@@ -2134,9 +2206,18 @@ async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched
 /// whatever the codec header says. `tool_result` becomes
 /// a tool result with codec `json`; `tool_failed`, `tool_unknown`,
 /// `tool_rejected` and `tool_retry` become tool outcomes with codec `text`
-/// (their payload is empty), whatever the codec header says. Any other kind
-/// than these and `command` becomes [`IncomingKind::Unknown`], which `step`
-/// journals as rejected.
+/// (their payload is empty), whatever the codec header says.
+/// `timer_fired` becomes [`IncomingKind::TimerFired`] with the id of the
+/// last [`headers::TIMER_ID`] header and the due time of the last
+/// [`headers::DUE`] header, and `wait_timed_out`
+/// [`IncomingKind::WaitTimedOut`] with the last [`headers::WAIT_ID`] and
+/// [`headers::DUE`]; both with codec `text` and an empty payload, whatever
+/// the record holds. `human_input` becomes [`IncomingKind::HumanInput`] with
+/// the last [`headers::WAIT_ID`], with codec `json` whatever the codec header
+/// says. One of these three whose header is missing, not UTF-8 or (a due
+/// time) not a decimal `i64` becomes [`IncomingKind::Unknown`] naming its
+/// kind. Any other kind than these and `command` becomes
+/// [`IncomingKind::Unknown`], which `step` journals as rejected.
 ///
 /// The last [`headers::CONTROL`] header, if any, decides over the kind:
 /// value `erase` becomes [`IncomingKind::Erase`], allowed if `erasable`,
@@ -2160,9 +2241,34 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
             },
             text(),
         ),
-        other => (IncomingKind::Unknown(other.to_owned()), rec.codec.clone()),
+        headers::KIND_TIMER_FIRED => {
+            let fired = utf8_header(rec, headers::TIMER_ID)
+                .zip(due(rec))
+                .map(|(id, due)| IncomingKind::TimerFired { id, due });
+            (fired.unwrap_or_else(|| unknown(rec)), text())
+        }
+        headers::KIND_WAIT_TIMED_OUT => {
+            let timed_out = utf8_header(rec, headers::WAIT_ID)
+                .zip(due(rec))
+                .map(|(wait, due)| IncomingKind::WaitTimedOut {
+                    wait: WaitId(wait),
+                    due,
+                });
+            (timed_out.unwrap_or_else(|| unknown(rec)), text())
+        }
+        headers::KIND_HUMAN_INPUT => {
+            let reply = utf8_header(rec, headers::WAIT_ID)
+                .map(|wait| IncomingKind::HumanInput { wait: WaitId(wait) });
+            (
+                reply.unwrap_or_else(|| unknown(rec)),
+                JsonCodec::NAME.to_owned(),
+            )
+        }
+        _ => (unknown(rec), rec.codec.clone()),
     };
     let (kind, payload) = match control(rec).as_deref() {
+        // A firing carries nothing but its headers.
+        None if is_firing(&kind) => (kind, Vec::new()),
         None => (kind, rec.payload.clone()),
         Some(headers::CONTROL_ERASE) => (IncomingKind::Erase { allowed: erasable }, Vec::new()),
         Some(headers::CONTROL_REGENERATE) => {
@@ -2190,6 +2296,34 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
         },
         timestamp: Timestamp::from_millis(rec.timestamp_ms),
     }
+}
+
+/// [`IncomingKind::Unknown`] naming `rec`'s kind.
+fn unknown(rec: &CommandRecord) -> IncomingKind {
+    IncomingKind::Unknown(rec.kind.clone())
+}
+
+/// Whether `kind` is a firing: a timer or a wait timeout that came due.
+fn is_firing(kind: &IncomingKind) -> bool {
+    matches!(
+        kind,
+        IncomingKind::TimerFired { .. } | IncomingKind::WaitTimedOut { .. }
+    )
+}
+
+/// The value of `rec`'s last header `name`, if it has one and it is UTF-8.
+fn utf8_header(rec: &CommandRecord, name: &str) -> Option<String> {
+    let (_, value) = rec.headers.iter().rev().find(|(k, _)| k == name)?;
+    String::from_utf8(value.clone()).ok()
+}
+
+/// The due time `rec`'s last [`headers::DUE`] header carries: milliseconds
+/// since the Unix epoch as a decimal `i64`; `None` if there is no such
+/// header or it does not parse.
+fn due(rec: &CommandRecord) -> Option<Timestamp> {
+    let (_, value) = rec.headers.iter().rev().find(|(k, _)| k == headers::DUE)?;
+    let ms = std::str::from_utf8(value).ok()?.parse().ok()?;
+    Some(Timestamp::from_millis(ms))
 }
 
 /// The value of `rec`'s last [`headers::CONTROL`] header, if it has one;
@@ -2544,6 +2678,7 @@ mod tests {
                 quarantined: HashSet::new(),
                 tracker: crate::snapshots::Tracker::default(),
                 blocked_warned: HashMap::new(),
+                wheel: crate::timers::Wheel::default(),
             },
         );
         (runner, p)
@@ -3086,6 +3221,135 @@ mod tests {
             assert_eq!(ordinal(&[bad]), retry(None), "{bad:?}");
         }
         assert_eq!(ordinal(&[]), retry(None));
+    }
+
+    /// A record of `kind` with the headers `headers`, as a firing or a
+    /// reply arrives: no call id, no command id.
+    fn with_headers(kind: &str, payload: &[u8], headers: &[(&str, &[u8])]) -> CommandRecord {
+        let mut rec = record(kind, "json");
+        rec.payload = payload.to_vec();
+        rec.call_id = None;
+        rec.command_id = None;
+        rec.headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.to_vec()))
+            .collect();
+        rec
+    }
+
+    #[test]
+    fn incoming_maps_firing_and_reply_headers() {
+        let rec = with_headers(
+            headers::KIND_TIMER_FIRED,
+            b"ignored",
+            &[
+                (headers::TIMER_ID, b"old"),
+                (headers::TIMER_ID, b"remind me"),
+                (headers::DUE, b"1700000000999"),
+            ],
+        );
+        let i = incoming("t", &rec, false);
+        assert_eq!(
+            i.kind,
+            IncomingKind::TimerFired {
+                id: "remind me".into(),
+                due: Timestamp::from_millis(1_700_000_000_999),
+            }
+        );
+        assert!(i.payload.is_empty());
+        assert_eq!(i.codec, TEXT_CODEC);
+
+        let rec = with_headers(
+            headers::KIND_WAIT_TIMED_OUT,
+            b"",
+            &[(headers::WAIT_ID, b"a:w2"), (headers::DUE, b"-5")],
+        );
+        let i = incoming("t", &rec, false);
+        assert_eq!(
+            i.kind,
+            IncomingKind::WaitTimedOut {
+                wait: truso_core::WaitId("a:w2".into()),
+                due: Timestamp::from_millis(-5),
+            }
+        );
+        assert!(i.payload.is_empty());
+        assert_eq!(i.codec, TEXT_CODEC);
+
+        let mut rec = with_headers(
+            headers::KIND_HUMAN_INPUT,
+            br#"{"ok":true}"#,
+            &[(headers::WAIT_ID, b"a:w1")],
+        );
+        rec.codec = "text".into();
+        let i = incoming("t", &rec, false);
+        assert_eq!(
+            i.kind,
+            IncomingKind::HumanInput {
+                wait: truso_core::WaitId("a:w1".into())
+            }
+        );
+        assert_eq!(i.payload, br#"{"ok":true}"#);
+        assert_eq!(i.codec, "json", "a reply is JSON whatever the codec header");
+    }
+
+    #[test]
+    fn firing_with_a_bad_due_header_is_an_unknown_kind() {
+        let unknown = |kind: &str| IncomingKind::Unknown(kind.to_owned());
+        let fired = headers::KIND_TIMER_FIRED;
+        let timed_out = headers::KIND_WAIT_TIMED_OUT;
+        for due in [
+            &b""[..],
+            b"x",
+            b"1.5",
+            b" 12",
+            b"99999999999999999999",
+            b"\xff",
+        ] {
+            let rec = with_headers(
+                fired,
+                b"",
+                &[(headers::TIMER_ID, b"t"), (headers::DUE, due)],
+            );
+            assert_eq!(incoming("t", &rec, false).kind, unknown(fired), "{due:?}");
+            let rec = with_headers(
+                timed_out,
+                b"",
+                &[(headers::WAIT_ID, b"a:w1"), (headers::DUE, due)],
+            );
+            assert_eq!(
+                incoming("t", &rec, false).kind,
+                unknown(timed_out),
+                "{due:?}"
+            );
+        }
+        // A missing header, or an id that is not UTF-8.
+        for rec in [
+            with_headers(fired, b"", &[(headers::TIMER_ID, b"t")]),
+            with_headers(fired, b"", &[(headers::DUE, b"5")]),
+            with_headers(
+                fired,
+                b"",
+                &[(headers::TIMER_ID, b"\xff"), (headers::DUE, b"5")],
+            ),
+        ] {
+            assert_eq!(incoming("t", &rec, false).kind, unknown(fired));
+        }
+        for rec in [
+            with_headers(timed_out, b"", &[(headers::DUE, b"5")]),
+            with_headers(timed_out, b"", &[(headers::WAIT_ID, b"a:w1")]),
+        ] {
+            assert_eq!(incoming("t", &rec, false).kind, unknown(timed_out));
+        }
+        let rec = with_headers(headers::KIND_HUMAN_INPUT, b"{}", &[]);
+        assert_eq!(
+            incoming("t", &rec, false).kind,
+            unknown(headers::KIND_HUMAN_INPUT)
+        );
+        // Journaled as rejected.
+        let cell = truso_core::AgentCell::<counter::Counter>::default();
+        let rec = with_headers(fired, b"", &[(headers::TIMER_ID, b"t")]);
+        let out = step(&AgentId::from("a"), &cell, incoming("t", &rec, false));
+        assert_eq!(out.journal[0].reason.as_deref(), Some("unknown_kind"));
     }
 
     #[test]
@@ -7586,5 +7850,429 @@ mod tests {
             open_cell::<Counter>(&a, &record, Some(&key)).await,
             runner.parts[&p].cells[&a]
         );
+    }
+
+    // ---- Timers and wait timeouts ------------------------------------------
+
+    /// An agent that schedules the timer `Set` names, or opens a wait with
+    /// the timeout `Ask` names, and records each firing it gets.
+    struct Alarm;
+
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    enum AlarmCmd {
+        Set { id: String, after_ms: u64 },
+        Ask { timeout_ms: u64 },
+    }
+
+    impl Agent for Alarm {
+        const TYPE: &'static str = "alarm";
+        type State = Vec<String>;
+        type Command = AlarmCmd;
+        type Event = String;
+
+        fn handle(
+            _state: &Vec<String>,
+            input: truso_core::Input<AlarmCmd>,
+            ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<String> {
+            use truso_core::{Decision, Input};
+            match input {
+                Input::Command(AlarmCmd::Set { id, after_ms }) => {
+                    ctx.schedule(&id, Duration::from_millis(after_ms));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(AlarmCmd::Ask { timeout_ms }) => {
+                    ctx.await_human(&"q", Some(Duration::from_millis(timeout_ms)));
+                    Decision::Accept(vec![])
+                }
+                Input::TimerFired(_) => Decision::Accept(vec!["fired".into()]),
+                Input::WaitTimedOut(_) => Decision::Accept(vec!["timed out".into()]),
+                _ => Decision::Reject("unexpected".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    /// A record sent to a [`SentSink`]: partition, key, payload, headers.
+    type Sent = (i32, String, Vec<u8>, Vec<(String, String)>);
+
+    /// A command sink that keeps what it is sent.
+    #[derive(Clone, Default)]
+    struct SentSink(Arc<Mutex<Vec<Sent>>>);
+
+    impl SentSink {
+        fn all(&self) -> Vec<Sent> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl truso_storage::CommandSink for SentSink {
+        fn send<'a>(
+            &'a self,
+            agent_id: &'a str,
+            payload: &'a [u8],
+            headers: &'a [(&'a str, &'a str)],
+        ) -> truso_storage::BoxFuture<'a, Result<(i32, i64), StorageError>> {
+            self.send_to_partition(partition_for(agent_id, PARTS), agent_id, payload, headers)
+        }
+
+        fn send_to_partition<'a>(
+            &'a self,
+            partition: i32,
+            agent_id: &'a str,
+            payload: &'a [u8],
+            headers: &'a [(&'a str, &'a str)],
+        ) -> truso_storage::BoxFuture<'a, Result<(i32, i64), StorageError>> {
+            let headers = headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let mut sent = self.0.lock().unwrap();
+            sent.push((partition, agent_id.to_owned(), payload.to_vec(), headers));
+            let offset = sent.len() as i64;
+            Box::pin(async move { Ok((partition, offset)) })
+        }
+
+        fn send_raw<'a>(
+            &'a self,
+            _partition: i32,
+            _key: Option<&'a [u8]>,
+            _payload: &'a [u8],
+            _headers: &'a [(&'a str, &'a [u8])],
+        ) -> truso_storage::BoxFuture<'a, Result<(i32, i64), StorageError>> {
+            unreachable!("the runner sends no raw record")
+        }
+    }
+
+    /// An [`Alarm`] runner owning the partition of agent `a`, on `clock`,
+    /// whose dispatcher sends to the returned sink.
+    fn alarm_runner(
+        clock: &TestClock,
+        writer: FakeWriter,
+    ) -> (Runner<Alarm, FakeWriter>, i32, SentSink) {
+        let config = test_config(
+            Arc::new(clock.clone()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let (mut runner, p) =
+            runner_with::<Alarm>(config, writer, Box::new(MemoryStore::default()));
+        let sink = SentSink::default();
+        let c = &runner.config;
+        let setup = ToolSetup {
+            registry: c.tools.clone(),
+            allowed: c.allowed.clone(),
+            clock: Arc::clone(&c.clock),
+            max_result: 1 << 20,
+            blobs: None,
+        };
+        let regen = crate::dispatch::RegenSetup {
+            journal: c.storage.reader(),
+            policy: None,
+        };
+        let shared: Arc<dyn truso_storage::CommandSink> = Arc::new(sink.clone());
+        runner.dispatcher = Dispatcher::with_sink("node-1", "t", None, shared, setup, regen);
+        (runner, p, sink)
+    }
+
+    /// `cmd` for agent `a` at `offset` of partition `p`, with broker
+    /// timestamp `at_ms`.
+    fn alarm(p: i32, offset: i64, at_ms: i64, cmd: &AlarmCmd) -> CommandRecord {
+        let mut rec = command("a", p, offset, &serde_json::to_vec(cmd).unwrap());
+        rec.timestamp_ms = at_ms;
+        rec
+    }
+
+    fn set(p: i32, offset: i64, at_ms: i64, id: &str, after_ms: u64) -> CommandRecord {
+        let cmd = AlarmCmd::Set {
+            id: id.into(),
+            after_ms,
+        };
+        alarm(p, offset, at_ms, &cmd)
+    }
+
+    /// What `sink` holds once the firing tasks spawned so far have run.
+    async fn sent(sink: &SentSink) -> Vec<Sent> {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        sink.all()
+    }
+
+    fn timer_fired(p: i32, id: &str, due: &str) -> Sent {
+        let headers = [
+            (headers::KIND, headers::KIND_TIMER_FIRED),
+            (headers::TIMER_ID, id),
+            (headers::DUE, due),
+        ];
+        (
+            p,
+            "a".into(),
+            Vec::new(),
+            headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn due_timer_is_sent_to_the_agents_partition() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        clock.advance(Duration::from_millis(1_000));
+        runner
+            .process("t.commands", vec![set(p, 0, 1_000, "remind", 5_000)])
+            .await
+            .unwrap();
+        // Also a wait timeout, due later.
+        let ask = alarm(p, 1, 1_000, &AlarmCmd::Ask { timeout_ms: 7_000 });
+        runner.process("t.commands", vec![ask]).await.unwrap();
+        clock.advance(Duration::from_millis(5_000));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await, [timer_fired(p, "remind", "6000")]);
+
+        clock.advance(Duration::from_millis(2_000));
+        runner.fire_due();
+        let wait_headers: Vec<(String, String)> = [
+            (headers::KIND, headers::KIND_WAIT_TIMED_OUT),
+            (headers::WAIT_ID, "a:w1"),
+            (headers::DUE, "8000"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        assert_eq!(
+            sent(&sink).await,
+            [
+                timer_fired(p, "remind", "6000"),
+                (p, "a".into(), Vec::new(), wait_headers)
+            ]
+        );
+
+        // The firing, sent back as the backend delivers it, is consumed and
+        // leaves the wheel.
+        let mut rec = with_headers(
+            headers::KIND_TIMER_FIRED,
+            b"",
+            &[(headers::TIMER_ID, b"remind"), (headers::DUE, b"6000")],
+        );
+        (rec.partition, rec.offset) = (p, 2);
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state, ["fired"]);
+        assert!(cell.timers.is_empty());
+        clock.advance(Duration::from_secs(60));
+        runner.fire_due();
+        let resent = sent(&sink).await;
+        assert_eq!(resent.len(), 3, "only the wait timeout is resent");
+        assert_eq!(resent[2].3[0].1, headers::KIND_WAIT_TIMED_OUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_is_not_sent_before_its_due_time() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        runner
+            .process("t.commands", vec![set(p, 0, 0, "t", 5_000)])
+            .await
+            .unwrap();
+        assert!(runner.parts[&p].wheel.next_due().is_some());
+        assert_eq!(runner.timer_wake(), Some(Duration::from_millis(5_000)));
+        clock.advance(Duration::from_millis(4_999));
+        runner.fire_due();
+        assert!(sent(&sink).await.is_empty());
+        assert_eq!(runner.timer_wake(), Some(Duration::from_millis(5_000)));
+
+        // `poll` waits for the due time, not longer.
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let early = tokio::time::timeout(
+            Duration::from_secs(60),
+            runner.poll(&mut src, &mut batches, &mut stop),
+        )
+        .await;
+        assert!(early.is_err(), "poll returned before the due time");
+        assert!(sent(&sink).await.is_empty());
+        let advance = {
+            let clock = clock.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                clock.advance(Duration::from_millis(1));
+                std::future::pending::<()>().await;
+            }
+        };
+        let next = tokio::select! {
+            next = runner.poll(&mut src, &mut batches, &mut stop) => next,
+            () = advance => unreachable!(),
+        };
+        assert_eq!(next.unwrap().unwrap(), Next::Wake);
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "5000")]);
+    }
+
+    #[tokio::test]
+    async fn unconsumed_firing_is_resent_after_30s() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        runner
+            .process("t.commands", vec![set(p, 0, 0, "t", 10)])
+            .await
+            .unwrap();
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await.len(), 1);
+        // Polled again and again: not resent before 30 s.
+        clock.advance(Duration::from_secs(30) - Duration::from_millis(1));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await.len(), 1);
+        assert_eq!(
+            runner.timer_wake(),
+            Some(Duration::from_millis(10) + Duration::from_secs(30))
+        );
+        clock.advance(Duration::from_millis(1));
+        runner.fire_due();
+        assert_eq!(
+            sent(&sink).await,
+            [timer_fired(p, "t", "10"), timer_fired(p, "t", "10")]
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_partition_fires_overdue_timers() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        clock.advance(Duration::from_millis(9_000));
+        let cell = |timers: &[(&str, i64)]| AgentCell::<Alarm> {
+            timers: timers
+                .iter()
+                .map(|(id, due)| ((*id).to_owned(), Timestamp::from_millis(*due)))
+                .collect(),
+            ..AgentCell::default()
+        };
+        let mut erased = cell(&[("gone", 1)]);
+        erased.erased = true;
+        let recovered = crate::recovery::Recovered {
+            cells: HashMap::from([
+                (
+                    AgentId::from("a"),
+                    cell(&[("late", 2_000), ("later", 50_000)]),
+                ),
+                (AgentId::from("hollow"), cell(&[("held", 1)])),
+                (AgentId::from("erased"), erased),
+            ]),
+            pending: Vec::new(),
+            replayed: 0,
+            wiped: None,
+            keyless: HashSet::new(),
+            key_ids: HashMap::new(),
+            hollow: HashSet::from([AgentId::from("hollow")]),
+            dirty: HashMap::new(),
+            watermark: None,
+            end: 0,
+            from_snapshots: 0,
+            ignored: None,
+        };
+        let store = BlockingStore::new(PartitionStore::new(
+            Box::new(MemoryStore::default()),
+            "t",
+            p,
+            Alarm::SCHEMA_VERSION,
+        ));
+        let (state, pending) = PartitionState::from_recovered(
+            FakeWriter::new([]),
+            store,
+            Default::default(),
+            recovered,
+            &runner.config,
+            p,
+        );
+        runner.parts.remove(&p);
+        runner.hold(p, state, pending, clock.monotonic());
+        runner.fire_due();
+        assert_eq!(sent(&sink).await, [timer_fired(p, "late", "2000")]);
+    }
+
+    #[tokio::test]
+    async fn firing_for_an_erased_agent_is_dead_lettered() {
+        let clock = TestClock::default();
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, sink) = alarm_runner(&clock, writer);
+        runner.config.encrypted = true;
+        runner
+            .process("t.commands", vec![set(p, 0, 0, "t", 10)])
+            .await
+            .unwrap();
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await.len(), 1);
+        runner
+            .process("t.commands", vec![erase("a", p, 1)])
+            .await
+            .unwrap();
+        assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
+        assert_eq!(runner.parts[&p].wheel.next_due(), None);
+        assert_eq!(runner.timer_wake(), None, "an erased agent's entry is gone");
+        // The firing sent before the erase arrives after it.
+        let mut rec = with_headers(
+            headers::KIND_TIMER_FIRED,
+            b"",
+            &[(headers::TIMER_ID, b"t"), (headers::DUE, b"10")],
+        );
+        (rec.partition, rec.offset) = (p, 2);
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let dead = log.lock().unwrap().dead.clone();
+        assert_eq!(dead.len(), 1);
+        assert_eq!((dead[0].0, dead[0].1), (2, DeadReason::Erased));
+        clock.advance(Duration::from_secs(60));
+        runner.fire_due();
+        assert_eq!(
+            sent(&sink).await.len(),
+            1,
+            "nothing is sent for an erased agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_timer_id_in_logs() {
+        const ID: &str = "secret-timer-7f3a";
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let clock = TestClock::default();
+        let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+        runner.config.encrypted = true;
+        runner
+            .process("t.commands", vec![set(p, 0, 0, ID, 10)])
+            .await
+            .unwrap();
+        clock.advance(Duration::from_millis(10));
+        runner.fire_due();
+        assert_eq!(sent(&sink).await.len(), 1);
+        let mut rec = with_headers(
+            headers::KIND_TIMER_FIRED,
+            b"",
+            &[(headers::TIMER_ID, ID.as_bytes()), (headers::DUE, b"10")],
+        );
+        (rec.partition, rec.offset) = (p, 1);
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        // A stale firing, rejected.
+        let mut rec = with_headers(
+            headers::KIND_TIMER_FIRED,
+            b"",
+            &[(headers::TIMER_ID, ID.as_bytes()), (headers::DUE, b"10")],
+        );
+        (rec.partition, rec.offset) = (p, 2);
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let all = lines.all();
+        assert!(
+            all.iter().any(|line| line.contains("sending its firing")),
+            "the firing is logged: {all:#?}"
+        );
+        for line in &all {
+            assert!(!line.contains(ID), "{line}");
+        }
     }
 }

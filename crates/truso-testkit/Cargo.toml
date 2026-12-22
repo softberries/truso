@@ -32,7 +32,7 @@ serde_json = "1.0.157"
 # provider for bollard's Docker-over-TLS client.
 testcontainers-modules = { version = "0.15.0", default-features = false, features = ["aws-lc-rs", "kafka", "postgres"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
+tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time"] }
 # Ends the test MCP server's sessions on restart.
 tokio-util = "0.7.20"
 truso-blob = { version = "0.0.0", path = "../truso-blob" }
