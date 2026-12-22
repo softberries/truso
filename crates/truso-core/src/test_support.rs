@@ -706,3 +706,230 @@ impl<const SECS: u64, const MAX: usize> crate::Agent for Limited<SECS, MAX> {
         *state += event;
     }
 }
+
+/// Test agent that asks other agents and records what each ask got.
+pub(crate) struct Questioner;
+
+/// State of [`Questioner`]: the replies, rejections and timeouts each ask
+/// got, in order.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct QuestionerState {
+    pub(crate) answers: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+    pub(crate) rejections: std::collections::BTreeMap<String, Vec<crate::AgentRef>>,
+    pub(crate) timeouts: std::collections::BTreeMap<String, Vec<i64>>,
+}
+
+/// Commands of [`Questioner`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum QuestionerCmd {
+    /// `ask(to_type, to_id, Answer { text }, timeout_ms)`.
+    Ask {
+        to_type: String,
+        to_id: String,
+        text: String,
+        timeout_ms: u64,
+    },
+    /// An ask, closed in the same decision.
+    AskAndClose,
+    /// An ask whose body cannot be encoded.
+    AskUnencodable,
+    /// `humans` `await_human` calls, then `asks` asks.
+    OpenMany { humans: u32, asks: u32 },
+    /// `close_wait(wait)`.
+    Close { wait: String },
+}
+
+/// Events of [`Questioner`], each naming its ask.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum QuestionerEvent {
+    /// The ask got a reply.
+    Answered(String, serde_json::Value),
+    /// The ask was rejected by the agent.
+    Rejected(String, crate::AgentRef),
+    /// The ask timed out at the due time.
+    TimedOut(String, i64),
+}
+
+impl Questioner {
+    /// Asks the oracle `o-1` with a timeout of 1 s.
+    fn ask_oracle(ctx: &mut crate::Ctx) -> crate::WaitId {
+        let body = OracleCmd::Answer { text: "hi".into() };
+        ctx.ask("oracle", "o-1", &body, std::time::Duration::from_secs(1))
+    }
+}
+
+impl crate::Agent for Questioner {
+    const TYPE: &'static str = "questioner";
+    type State = QuestionerState;
+    type Command = QuestionerCmd;
+    type Event = QuestionerEvent;
+
+    fn handle(
+        _: &QuestionerState,
+        input: crate::Input<QuestionerCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<QuestionerEvent> {
+        use std::time::Duration;
+        let events = match input {
+            crate::Input::Command(QuestionerCmd::Ask {
+                to_type,
+                to_id,
+                text,
+                timeout_ms,
+            }) => {
+                let timeout = Duration::from_millis(timeout_ms);
+                ctx.ask(&to_type, &to_id, &OracleCmd::Answer { text }, timeout);
+                vec![]
+            }
+            crate::Input::Command(QuestionerCmd::AskAndClose) => {
+                let ask = Questioner::ask_oracle(ctx);
+                ctx.close_wait(&ask);
+                vec![]
+            }
+            crate::Input::Command(QuestionerCmd::AskUnencodable) => {
+                ctx.ask("oracle", "o-1", &Unencodable, Duration::from_secs(1));
+                vec![]
+            }
+            crate::Input::Command(QuestionerCmd::OpenMany { humans, asks }) => {
+                for n in 0..humans {
+                    ctx.await_human(&n, None);
+                }
+                for _ in 0..asks {
+                    Questioner::ask_oracle(ctx);
+                }
+                vec![]
+            }
+            crate::Input::Command(QuestionerCmd::Close { wait }) => {
+                ctx.close_wait(&crate::WaitId(wait));
+                vec![]
+            }
+            // A reply `{"ok":false}` is refused; `{"again":true}` closes
+            // its own ask (no record) and asks again.
+            crate::Input::Reply(reply) => match reply.outcome {
+                crate::ReplyOutcome::Answered(value) => {
+                    if value == serde_json::json!({ "ok": false }) {
+                        return crate::Decision::Reject("reply refused by questioner".into());
+                    }
+                    if value == serde_json::json!({ "again": true }) {
+                        ctx.close_wait(&reply.ask);
+                        Questioner::ask_oracle(ctx);
+                    }
+                    vec![QuestionerEvent::Answered(reply.ask.to_string(), value)]
+                }
+                crate::ReplyOutcome::Rejected => {
+                    vec![QuestionerEvent::Rejected(reply.ask.to_string(), reply.from)]
+                }
+            },
+            crate::Input::AskTimedOut(out) => {
+                vec![QuestionerEvent::TimedOut(
+                    out.ask.to_string(),
+                    out.due.as_millis(),
+                )]
+            }
+            _ => return crate::Decision::Reject("questioner takes no such input".into()),
+        };
+        crate::Decision::Accept(events)
+    }
+
+    fn apply(state: &mut QuestionerState, event: &QuestionerEvent) {
+        match event {
+            QuestionerEvent::Answered(ask, value) => state
+                .answers
+                .entry(ask.clone())
+                .or_default()
+                .push(value.clone()),
+            QuestionerEvent::Rejected(ask, from) => state
+                .rejections
+                .entry(ask.clone())
+                .or_default()
+                .push(from.clone()),
+            QuestionerEvent::TimedOut(ask, due) => {
+                state.timeouts.entry(ask.clone()).or_default().push(*due)
+            }
+        }
+    }
+}
+
+/// Test agent that answers asks. Its state is the asks to answer later.
+pub(crate) struct Oracle;
+
+/// Commands of [`Oracle`], also the bodies of the messages it takes.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum OracleCmd {
+    /// Replies `{"answer": text}` at once.
+    Answer { text: String },
+    /// Replies `1`, then `2`.
+    AnswerTwice,
+    /// Stores whom to reply to.
+    Later,
+    /// Replies `"late"` to every ask stored.
+    Flush,
+    /// Replies `"to"` to the `ReplyTo` given.
+    To(crate::ReplyTo),
+    /// Replies, then rejects.
+    Refuse,
+    /// Panics.
+    Boom,
+}
+
+/// Events of [`Oracle`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum OracleEvent {
+    /// An ask is to be answered later.
+    Stored(crate::ReplyTo),
+    /// The stored asks were answered.
+    Flushed,
+}
+
+impl crate::Agent for Oracle {
+    const TYPE: &'static str = "oracle";
+    type State = Vec<crate::ReplyTo>;
+    type Command = OracleCmd;
+    type Event = OracleEvent;
+
+    fn handle(
+        state: &Vec<crate::ReplyTo>,
+        input: crate::Input<OracleCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<OracleEvent> {
+        let (command, asker) = match input {
+            crate::Input::Command(command) => (command, None),
+            crate::Input::Message(message) => (message.body, message.reply_to),
+            _ => return crate::Decision::Reject("oracle takes no such input".into()),
+        };
+        let mut events = Vec::new();
+        match (command, &asker) {
+            (OracleCmd::Answer { text }, Some(to)) => {
+                ctx.reply(to, &serde_json::json!({ "answer": text }));
+            }
+            (OracleCmd::AnswerTwice, Some(to)) => {
+                ctx.reply(to, &1);
+                ctx.reply(to, &2);
+            }
+            (OracleCmd::Later, Some(to)) => events.push(OracleEvent::Stored(to.clone())),
+            (OracleCmd::Flush, _) => {
+                for to in state {
+                    ctx.reply(to, &"late");
+                }
+                events.push(OracleEvent::Flushed);
+            }
+            (OracleCmd::To(to), _) => ctx.reply(&to, &"to"),
+            (OracleCmd::Refuse, asker) => {
+                if let Some(to) = asker {
+                    ctx.reply(to, &"never");
+                }
+                return crate::Decision::Reject("refused by oracle".into());
+            }
+            (OracleCmd::Boom, _) => panic!("oracle boom"),
+            (OracleCmd::Answer { .. } | OracleCmd::AnswerTwice | OracleCmd::Later, None) => {}
+        }
+        crate::Decision::Accept(events)
+    }
+
+    fn apply(state: &mut Vec<crate::ReplyTo>, event: &OracleEvent) {
+        match event {
+            OracleEvent::Stored(to) => state.push(to.clone()),
+            OracleEvent::Flushed => state.clear(),
+        }
+    }
+}

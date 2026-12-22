@@ -3,7 +3,7 @@
 use crate::agent::{ConverseRequest, LlmRequest, Message, ToolRequest};
 use crate::codec::{Codec, JsonCodec};
 use crate::ids::{AgentId, CallId, Timestamp, WaitId};
-use crate::messages::{AgentRef, Draft, OutgoingKind};
+use crate::messages::{AgentRef, Draft, OutgoingKind, ReplyTo};
 use crate::step::EffectRequest;
 use crate::waits;
 use serde::Serialize;
@@ -258,8 +258,7 @@ impl Ctx {
     /// [`MAX_WAITS`](crate::waits::MAX_WAITS) waits open after the decision
     /// with `too_many_waits`.
     pub fn await_human<T: Serialize>(&mut self, request: &T, timeout: Option<Duration>) -> WaitId {
-        let wait = WaitId::derive(&self.agent_id, self.next_wait);
-        self.next_wait += 1;
+        let wait = self.next_wait_id();
         let output = waits::Request {
             wait: &wait,
             request,
@@ -275,12 +274,13 @@ impl Ctx {
         self.operations.push(Operation::OpenWait {
             wait: wait.clone(),
             timeout,
+            ask: None,
         });
         wait
     }
 
-    /// Closes the wait `wait` if it is open: a later reply or timeout is
-    /// rejected. Journaled only if the input is accepted and the wait is
+    /// Closes the wait `wait` (a human wait or an ask) if it is open: a
+    /// later reply or timeout is rejected. Journaled only if the input is accepted and the wait is
     /// open (one opened earlier in this decision included). Closing the
     /// wait the input answers or times out writes nothing more.
     pub fn close_wait(&mut self, wait: &WaitId) {
@@ -301,13 +301,67 @@ impl Ctx {
     /// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
     /// messages in the decision with `too_many_messages`.
     pub fn send<T: Serialize>(&mut self, agent_type: &str, id: &str, body: &T) {
+        let to = AgentRef {
+            agent_type: agent_type.to_owned(),
+            id: id.to_owned(),
+        };
+        self.push_message(to, OutgoingKind::Message, body);
+    }
+
+    /// Asks the agent `id` of type `agent_type`: sends it `body` as
+    /// [`Ctx::send`] does, with [`AgentMessage::reply_to`](crate::AgentMessage::reply_to)
+    /// set, and opens a wait, whose id it returns. Its reply, or that it
+    /// rejected the message, arrives as [`Input::Reply`](crate::Input::Reply);
+    /// if neither came by [`Ctx::now`] + `timeout`, the ask closes and
+    /// [`Input::AskTimedOut`](crate::Input::AskTimedOut) arrives instead.
+    /// [`Ctx::close_wait`] gives the ask up. Ids are counted with those of
+    /// [`Ctx::await_human`]. Journaled only if the input is accepted.
+    ///
+    /// The input is rejected as in [`Ctx::send`]; and with reason
+    /// `delay_too_long` for a timeout over
+    /// [`MAX_DELAY`](crate::timers::MAX_DELAY), with `too_many_waits` for
+    /// more than [`MAX_WAITS`](crate::waits::MAX_WAITS) waits open after the
+    /// decision, human waits and asks together.
+    pub fn ask<T: Serialize>(
+        &mut self,
+        agent_type: &str,
+        id: &str,
+        body: &T,
+        timeout: Duration,
+    ) -> WaitId {
+        let ask = self.next_wait_id();
+        let to = AgentRef {
+            agent_type: agent_type.to_owned(),
+            id: id.to_owned(),
+        };
+        self.push_message(to.clone(), OutgoingKind::Ask(ask.clone()), body);
+        self.operations.push(Operation::OpenWait {
+            wait: ask.clone(),
+            timeout: Some(timeout),
+            ask: Some(to),
+        });
+        ask
+    }
+
+    /// Replies `body`, encoded as JSON, to the ask `to` came with
+    /// ([`AgentMessage::reply_to`](crate::AgentMessage::reply_to)), in the
+    /// step that received it or a later one. The asker receives it as
+    /// [`Input::Reply`](crate::Input::Reply) if its ask is still open; a
+    /// second reply to one ask is refused there. Sent only if the input is
+    /// accepted; it counts as a message, and rejects the input as in
+    /// [`Ctx::send`].
+    pub fn reply<T: Serialize>(&mut self, to: &ReplyTo, body: &T) {
+        let what = OutgoingKind::Reply(to.ask.clone());
+        self.push_message(to.asker.clone(), what, body);
+    }
+
+    /// Records the message `body` to `to`; one that cannot be encoded
+    /// rejects the input.
+    fn push_message<T: Serialize>(&mut self, to: AgentRef, what: OutgoingKind, body: &T) {
         match serde_json::value::to_raw_value(body) {
             Ok(body) => self.operations.push(Operation::Send(Draft {
-                to: AgentRef {
-                    agent_type: agent_type.to_owned(),
-                    id: id.to_owned(),
-                },
-                what: OutgoingKind::Message,
+                to,
+                what,
                 body: Some(body),
             })),
             Err(_) => {
@@ -316,6 +370,13 @@ impl Ctx {
                     .get_or_insert_with(|| "message encoding failed".to_owned());
             }
         }
+    }
+
+    /// Takes the id of the next wait opened.
+    fn next_wait_id(&mut self) -> WaitId {
+        let wait = WaitId::derive(&self.agent_id, self.next_wait);
+        self.next_wait += 1;
+        wait
     }
 
     /// The id the next call takes: derived from the seq of its intent record.
@@ -402,19 +463,21 @@ pub(crate) enum Operation {
         /// The timer's id.
         id: String,
     },
-    /// `await_human`.
+    /// `await_human` or `ask`.
     OpenWait {
         /// The wait's id.
         wait: WaitId,
         /// Its timeout from the input's timestamp, if any.
         timeout: Option<Duration>,
+        /// The agent asked, if it is an ask.
+        ask: Option<AgentRef>,
     },
     /// `close_wait`.
     CloseWait {
         /// The wait's id.
         wait: WaitId,
     },
-    /// `send`.
+    /// `send`, `ask` or `reply`.
     Send(Draft),
 }
 
@@ -431,10 +494,11 @@ impl fmt::Debug for Operation {
             Operation::Cancel { id } => {
                 f.debug_struct("Cancel").field("id_len", &id.len()).finish()
             }
-            Operation::OpenWait { wait, timeout } => f
+            Operation::OpenWait { wait, timeout, ask } => f
                 .debug_struct("OpenWait")
                 .field("wait", wait)
                 .field("timeout", timeout)
+                .field("ask", ask)
                 .finish(),
             Operation::CloseWait { wait } => {
                 f.debug_struct("CloseWait").field("wait", wait).finish()

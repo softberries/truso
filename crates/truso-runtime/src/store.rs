@@ -174,6 +174,7 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         timers: cell.timers,
         waits: cell.waits,
         next_wait: cell.next_wait,
+        asks: BTreeMap::new(),
         seen: BTreeMap::new(),
     })
 }
@@ -207,6 +208,7 @@ pub(crate) fn decode_cell_at<A: Agent>(
             timers: cell.timers,
             waits: cell.waits,
             next_wait: cell.next_wait,
+            asks: BTreeMap::new(),
             seen: BTreeMap::new(),
         }),
     )
@@ -2948,6 +2950,7 @@ mod tests {
             timers: BTreeMap::new(),
             waits: BTreeMap::new(),
             next_wait: 1,
+            asks: BTreeMap::new(),
             seen: BTreeMap::new(),
         };
         let bytes = encode_cell(&cell).unwrap();

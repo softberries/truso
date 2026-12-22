@@ -549,10 +549,13 @@ mod tests {
         }
         // The pinned payloads are the payload types' JSON.
         let wait = WaitId::derive(&AgentId::from("agent-1"), 1);
-        assert_eq!(opened_payload(&wait, None), GOLDEN_WAIT_JSON.as_bytes());
+        assert_eq!(
+            opened_payload(&wait, None, None),
+            GOLDEN_WAIT_JSON.as_bytes()
+        );
         let due = Timestamp::from_millis(1_700_000_060_000);
         assert_eq!(
-            opened_payload(&wait, Some(due)),
+            opened_payload(&wait, Some(due), None),
             GOLDEN_WAIT_DUE_JSON.as_bytes()
         );
         for json in [GOLDEN_WAIT_JSON, GOLDEN_WAIT_DUE_JSON] {

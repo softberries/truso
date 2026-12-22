@@ -1,8 +1,10 @@
-//! Human waits: the reply and the timeout an agent receives, the limit on
-//! open waits, and the journal records of opening and closing one.
+//! Waits, for a human or for another agent's reply (an ask): the human's
+//! reply and the timeout an agent receives, the limit on open waits, and the
+//! journal records of opening and closing one.
 
 use crate::envelope::Kind;
 use crate::ids::{Timestamp, WaitId};
+use crate::messages::AgentRef;
 use crate::step::RejectReason;
 use crate::timers::{self, Refused};
 use serde::{Deserialize, Serialize};
@@ -10,8 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-/// Most waits one agent may hold open at once.
-pub const MAX_WAITS: usize = 64;
+/// Most waits one agent may hold open at once, human waits and asks
+/// together.
+pub const MAX_WAITS: usize = 1024;
 
 /// A human's reply to an open wait, delivered as
 /// [`Input::HumanInput`](crate::Input::HumanInput). If the agent accepts
@@ -35,7 +38,7 @@ impl fmt::Debug for HumanInput {
     }
 }
 
-/// An open wait's timeout came due, delivered as
+/// An open human wait's timeout came due, delivered as
 /// [`Input::WaitTimedOut`](crate::Input::WaitTimedOut). The wait is closed,
 /// whatever the agent decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +53,8 @@ pub struct WaitTimedOut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitEnd {
-    /// The agent accepted a reply.
+    /// The agent accepted a human's reply, or an ask got its reply or
+    /// rejection.
     Answered,
     /// Its timeout came due.
     TimedOut,
@@ -66,6 +70,9 @@ pub(crate) struct OpenedRecord {
     /// Its due time, if it has a timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) due: Option<Timestamp>,
+    /// The agent asked, if the wait is an ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ask: Option<AgentRef>,
 }
 
 /// Payload of a `WaitClosed` record.
@@ -87,12 +94,17 @@ pub(crate) struct Request<'a, T> {
 }
 
 /// The JSON payload of a `WaitOpened` record.
-pub(crate) fn opened_payload(wait: &WaitId, due: Option<Timestamp>) -> Vec<u8> {
+pub(crate) fn opened_payload(
+    wait: &WaitId,
+    due: Option<Timestamp>,
+    ask: Option<&AgentRef>,
+) -> Vec<u8> {
     let record = OpenedRecord {
         wait: wait.clone(),
         due,
+        ask: ask.cloned(),
     };
-    serde_json::to_vec(&record).expect("a string and an integer always encode")
+    serde_json::to_vec(&record).expect("strings and an integer always encode")
 }
 
 /// The JSON payload of a `WaitClosed` record.
@@ -105,18 +117,20 @@ pub(crate) fn closed_payload(wait: &WaitId, how: WaitEnd) -> Vec<u8> {
 }
 
 /// Opens `wait` in `waits`, due `now + timeout` if it has a timeout, and
-/// returns its `WaitOpened` record. Too long a timeout refuses it.
+/// returns its `WaitOpened` record, naming the agent asked if it is an ask.
+/// Too long a timeout refuses it.
 pub(crate) fn open(
     waits: &mut BTreeMap<WaitId, Option<Timestamp>>,
     wait: &WaitId,
     timeout: Option<Duration>,
+    ask: Option<&AgentRef>,
     now: Timestamp,
 ) -> Result<(Kind, Vec<u8>), Refused> {
     let due = timeout
         .map(|timeout| timers::due_time(now, timeout, "wait timeout"))
         .transpose()?;
     waits.insert(wait.clone(), due);
-    Ok((Kind::WaitOpened, opened_payload(wait, due)))
+    Ok((Kind::WaitOpened, opened_payload(wait, due, ask)))
 }
 
 /// Closes `wait` if it is open in `waits`, and returns its `WaitClosed`

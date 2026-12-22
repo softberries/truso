@@ -2,7 +2,7 @@
 
 use crate::ctx::Ctx;
 use crate::ids::CallId;
-use crate::messages::AgentMessage;
+use crate::messages::{AgentMessage, AgentReply, AskTimedOut};
 use crate::schema::SchemaError;
 use crate::timers::TimerFired;
 use crate::waits::{HumanInput, WaitTimedOut};
@@ -118,12 +118,19 @@ pub enum Input<C> {
     /// Accepting it closes the wait as answered; rejecting it leaves the
     /// wait open.
     HumanInput(HumanInput),
-    /// A wait's timeout came due before a reply was accepted. The wait is
-    /// closed, whatever the agent decides.
+    /// A human wait's timeout came due before a reply was accepted. The wait
+    /// is closed, whatever the agent decides.
     WaitTimedOut(WaitTimedOut),
-    /// A message another agent sent ([`Ctx::send`]); its body is a command
-    /// of this agent.
+    /// A message another agent sent ([`Ctx::send`] or [`Ctx::ask`]); its
+    /// body is a command of this agent. If it asks for a reply, rejecting
+    /// it tells the sender so.
     Message(AgentMessage<C>),
+    /// The reply to an ask the agent made ([`Ctx::ask`]), or its rejection.
+    /// The ask is closed, whatever the agent decides.
+    Reply(AgentReply),
+    /// An ask's timeout came due before a reply arrived. The ask is closed,
+    /// whatever the agent decides.
+    AskTimedOut(AskTimedOut),
 }
 
 /// The outcome of [`Agent::handle`].

@@ -1,7 +1,8 @@
-//! Messages between agents: whom one names, what an agent receives, the
-//! limits on sending, and the journal record of a message sent.
+//! Messages between agents: whom one names, what an agent receives (a
+//! message, or the reply or timeout of an ask), the limits on sending, and
+//! the journal record of a message sent.
 
-use crate::ids::WaitId;
+use crate::ids::{Timestamp, WaitId};
 use crate::step::RejectReason;
 use crate::timers::Refused;
 use serde::{Deserialize, Serialize};
@@ -25,25 +26,29 @@ pub struct AgentRef {
     pub id: String,
 }
 
-/// Whom to reply to: the agent that asked, and its ask.
+/// Whom to reply to: the agent that asked, and its ask. Comes with a message
+/// that asks ([`AgentMessage::reply_to`]) and goes to
+/// [`Ctx::reply`](crate::Ctx::reply), at once or in a later step: an agent
+/// may keep it in its state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyTo {
     /// The agent that asked.
-    asker: AgentRef,
+    pub(crate) asker: AgentRef,
     /// Its ask.
-    ask: WaitId,
+    pub(crate) ask: WaitId,
 }
 
-/// A message another agent sent with [`Ctx::send`](crate::Ctx::send),
-/// delivered as [`Input::Message`](crate::Input::Message).
+/// A message another agent sent with [`Ctx::send`](crate::Ctx::send) or
+/// [`Ctx::ask`](crate::Ctx::ask), delivered as
+/// [`Input::Message`](crate::Input::Message).
 #[derive(Clone, PartialEq)]
 pub struct AgentMessage<C> {
     /// The agent that sent it.
     pub from: AgentRef,
     /// The message: a command of the receiving agent.
     pub body: C,
-    /// Whom to reply to, if the sender asks for a reply. Always `None` for
-    /// now: asking is not supported yet.
+    /// Whom to reply to, if the sender asks for a reply. Rejecting the
+    /// message tells the sender that its ask was rejected.
     pub reply_to: Option<ReplyTo>,
 }
 
@@ -55,6 +60,53 @@ impl<C> fmt::Debug for AgentMessage<C> {
             .field("reply_to", &self.reply_to)
             .finish_non_exhaustive()
     }
+}
+
+/// What became of an ask ([`Ctx::ask`](crate::Ctx::ask)), delivered as
+/// [`Input::Reply`](crate::Input::Reply). The ask is closed, whatever the
+/// agent decides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentReply {
+    /// The ask: the id [`Ctx::ask`](crate::Ctx::ask) returned.
+    pub ask: WaitId,
+    /// The agent that sent the reply.
+    pub from: AgentRef,
+    /// The reply, or that there is none.
+    pub outcome: ReplyOutcome,
+}
+
+/// How an ask ended, in an [`AgentReply`].
+#[derive(Clone, PartialEq)]
+pub enum ReplyOutcome {
+    /// The agent asked replied with this value.
+    Answered(serde_json::Value),
+    /// The ask was rejected: the agent asked rejected it or could not take
+    /// it.
+    Rejected,
+}
+
+/// The value's encoded length only: a reply is never printed.
+impl fmt::Debug for ReplyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReplyOutcome::Answered(value) => f
+                .debug_struct("Answered")
+                .field("value_len", &value.to_string().len())
+                .finish(),
+            ReplyOutcome::Rejected => f.write_str("Rejected"),
+        }
+    }
+}
+
+/// An ask's timeout came due before a reply arrived, delivered as
+/// [`Input::AskTimedOut`](crate::Input::AskTimedOut). The ask is closed,
+/// whatever the agent decides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskTimedOut {
+    /// The ask that timed out.
+    pub ask: WaitId,
+    /// The due time it was made with.
+    pub due: Timestamp,
 }
 
 /// What an [`Outgoing`] message is.

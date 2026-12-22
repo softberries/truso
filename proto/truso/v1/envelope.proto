@@ -143,7 +143,8 @@ enum Kind {
   KIND_TIMER_CANCELLED = 22;
   // A held timer fired and was delivered: payload `{"id","due"}`.
   KIND_TIMER_FIRED = 23;
-  // A human wait was opened: payload `{"wait"}` or `{"wait","due"}`.
+  // A wait was opened: payload `{"wait"}` or `{"wait","due"}` for a human,
+  // `{"wait","due","ask":{"type","id"}}` for the reply of an agent.
   KIND_WAIT_OPENED = 24;
   // An open wait was closed: payload `{"wait","how"}`, `how` one of
   // `answered`, `timed_out`, `closed`.
