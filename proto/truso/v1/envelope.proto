@@ -122,4 +122,10 @@ enum Kind {
   KIND_COMPACTION_STARTED = 19;
   // A new context view (summary) replaced the turns it covers.
   KIND_CONTEXT_VIEW_UPDATED = 20;
+  // A timer was scheduled (or rescheduled): payload `{"id","due"}`.
+  KIND_TIMER_SCHEDULED = 21;
+  // A held timer was cancelled: payload `{"id"}`.
+  KIND_TIMER_CANCELLED = 22;
+  // A held timer fired and was delivered: payload `{"id","due"}`.
+  KIND_TIMER_FIRED = 23;
 }

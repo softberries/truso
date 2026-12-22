@@ -13,6 +13,7 @@ use crate::ctx::{ConversationDraft, Ctx, DraftOp};
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp};
 use crate::summariser::{ConversationPolicy, render_summary};
+use crate::timers::{self, TimerFired};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -71,6 +72,9 @@ pub struct AgentCell<A: Agent> {
     pub erased: bool,
     /// The agent's conversation; empty for an agent that never uses it.
     pub conversation: Conversation,
+    /// Timers held, by id, with their due times: scheduled and not yet
+    /// fired or cancelled.
+    pub timers: BTreeMap<String, Timestamp>,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -82,6 +86,7 @@ impl<A: Agent> Default for AgentCell<A> {
             unknown_calls: BTreeSet::new(),
             erased: false,
             conversation: Conversation::default(),
+            timers: BTreeMap::new(),
         }
     }
 }
@@ -108,6 +113,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             unknown_calls: self.unknown_calls.clone(),
             erased: self.erased,
             conversation: self.conversation.clone(),
+            timers: self.timers.clone(),
         }
     }
 }
@@ -123,6 +129,7 @@ where
             && self.unknown_calls == other.unknown_calls
             && self.erased == other.erased
             && self.conversation == other.conversation
+            && self.timers == other.timers
     }
 }
 
@@ -138,12 +145,14 @@ where
             .field("unknown_calls", &self.unknown_calls)
             .field("erased", &self.erased)
             .field("conversation", &self.conversation)
+            // How many only: a timer id is never printed.
+            .field("timers", &self.timers.len())
             .finish()
     }
 }
 
 /// What an incoming record is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum IncomingKind {
     /// A command for the agent.
     Command,
@@ -182,9 +191,50 @@ pub enum IncomingKind {
         /// Name of the summariser to use (`truso-generator` header).
         generator: Option<String>,
     },
+    /// A timer came due: delivered as [`Input::TimerFired`] if the agent
+    /// holds the timer `id` with due time `due`, else journaled as rejected
+    /// with reason `timer_not_pending`.
+    TimerFired {
+        /// Id of the timer (`truso-timer-id` header).
+        id: String,
+        /// Its due time (`truso-due` header).
+        due: Timestamp,
+    },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
+}
+
+/// As derived, but a timer id is never printed: its length is.
+impl fmt::Debug for IncomingKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IncomingKind::Command => f.write_str("Command"),
+            IncomingKind::LlmResult => f.write_str("LlmResult"),
+            IncomingKind::LlmFailed => f.write_str("LlmFailed"),
+            IncomingKind::ToolResult => f.write_str("ToolResult"),
+            IncomingKind::ToolFailed => f.write_str("ToolFailed"),
+            IncomingKind::ToolUnknown => f.write_str("ToolUnknown"),
+            IncomingKind::ToolRejected => f.write_str("ToolRejected"),
+            IncomingKind::ToolRetry { ordinal } => f
+                .debug_struct("ToolRetry")
+                .field("ordinal", ordinal)
+                .finish(),
+            IncomingKind::Erase { allowed } => {
+                f.debug_struct("Erase").field("allowed", allowed).finish()
+            }
+            IncomingKind::Regenerate { generator } => f
+                .debug_struct("Regenerate")
+                .field("generator", generator)
+                .finish(),
+            IncomingKind::TimerFired { id, due } => f
+                .debug_struct("TimerFired")
+                .field("id_len", &id.len())
+                .field("due", due)
+                .finish(),
+            IncomingKind::Unknown(name) => f.debug_tuple("Unknown").field(name).finish(),
+        }
+    }
 }
 
 /// Why an input was journaled as `InputRejected`; recorded as the record's `reason`.
@@ -213,6 +263,20 @@ pub enum RejectReason {
     /// An order to regenerate while a compaction or a regeneration is in
     /// progress.
     CompactionRunning,
+    /// A timer firing for a timer the agent does not hold with that due
+    /// time: fired already, cancelled, replaced or never scheduled.
+    TimerNotPending,
+    /// The agent scheduled or cancelled a timer with an empty id, one longer
+    /// than [`MAX_TIMER_ID_BYTES`](crate::timers::MAX_TIMER_ID_BYTES) bytes,
+    /// or one holding a control character.
+    TimerIdInvalid,
+    /// The agent would hold more than [`MAX_TIMERS`](crate::timers::MAX_TIMERS)
+    /// timers.
+    TooManyTimers,
+    /// The agent scheduled a timer with a delay over
+    /// [`MAX_DELAY`](crate::timers::MAX_DELAY), or one whose due time does
+    /// not fit.
+    DelayTooLong,
 }
 
 impl RejectReason {
@@ -228,6 +292,10 @@ impl RejectReason {
             RejectReason::NoView => "no_view",
             RejectReason::UnknownGenerator => "unknown_generator",
             RejectReason::CompactionRunning => "compaction_running",
+            RejectReason::TimerNotPending => "timer_not_pending",
+            RejectReason::TimerIdInvalid => "timer_id_invalid",
+            RejectReason::TooManyTimers => "too_many_timers",
+            RejectReason::DelayTooLong => "delay_too_long",
         }
     }
 }
@@ -417,6 +485,7 @@ impl<'a> Records<'a> {
             IncomingKind::Command
             | IncomingKind::Erase { .. }
             | IncomingKind::Regenerate { .. }
+            | IncomingKind::TimerFired { .. }
             | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
@@ -435,20 +504,24 @@ enum Delivery<C> {
     ToolResult(ToolResult),
     /// The outcome of a tool call resolved as unknown, for [`Agent::handle`].
     LateResult(LateResult),
+    /// A held timer's firing, for [`Agent::handle`].
+    TimerFired(TimerFired),
 }
 
-/// The journal record of the call an input answers.
+/// The journal record of the call an input answers, or of the timer it
+/// fires: consumed whatever the agent decides.
 struct Answer {
     /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
-    /// `ToolRejected` or `LateResult`.
+    /// `ToolRejected`, `LateResult` or `TimerFired`.
     kind: Kind,
     /// The result: an LLM call's output or a tool's value, as JSON; empty
-    /// if the call did not return one.
+    /// if the call did not return one. The timer's id and due time for a
+    /// firing.
     payload: Vec<u8>,
     /// Codec of `payload`.
     codec: &'static str,
-    /// The call answered.
-    call_id: CallId,
+    /// The call answered; `None` for a firing.
+    call_id: Option<CallId>,
     /// Why the call did not return a result, if it did not.
     reason: Option<String>,
 }
@@ -508,12 +581,21 @@ impl Answer {
                     Some(reason),
                 ),
             },
+            Delivery::TimerFired(fired) => {
+                return Some(Answer {
+                    kind: Kind::TimerFired,
+                    payload: timers::due_payload(&fired.id, fired.due),
+                    codec: JsonCodec::NAME,
+                    call_id: None,
+                    reason: None,
+                });
+            }
         };
         Some(Answer {
             kind,
             payload,
             codec,
-            call_id: call_id.clone(),
+            call_id: Some(call_id.clone()),
             reason: reason.cloned(),
         })
     }
@@ -524,7 +606,7 @@ impl Answer {
             self.kind,
             self.payload,
             self.codec,
-            Some(&self.call_id),
+            self.call_id.as_ref(),
             self.reason.as_deref(),
         );
     }
@@ -561,8 +643,11 @@ enum Refusal {
 /// `converse` is an `LlmIntent` in its slot), `ConversationChanged`* in the
 /// order of the agent's `append`, `retract` and `converse` calls (a
 /// `converse` writes `{"call": {call_id, upto_seq}}`), `Event`*,
-/// `OutputEmitted`*. The answer is one of `LlmResult`, `LlmFailed`,
-/// `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`, `LateResult`.
+/// `OutputEmitted`*, (`TimerScheduled` | `TimerCancelled`)* in the order of
+/// the agent's `schedule` and `cancel` calls (a `cancel` of a timer not held
+/// writes none). The answer is one of `LlmResult`, `LlmFailed`,
+/// `ToolResult`, `ToolFailed`, `ToolUnknown`, `ToolRejected`, `LateResult`,
+/// `TimerFired`.
 /// The usage record holds the `usage.input_tokens` of the conversation
 /// call's result, when the input is that result. A `converse`'s request
 /// holds the turns as they were at the call, and the summary of older turns,
@@ -595,6 +680,16 @@ enum Refusal {
 /// allowed erase order records only its `Erased` record, with an empty
 /// payload; one not allowed records only `InputRejected` with reason
 /// `not_encrypted`. Neither calls the agent.
+///
+/// Timers: a decision's timer operations apply to the cell's timers in call
+/// order, `schedule` setting `id -> incoming.timestamp + after`. An invalid
+/// id, too long a delay, or more than [`MAX_TIMERS`](crate::timers::MAX_TIMERS)
+/// timers rejects the input (`timer_id_invalid`, `delay_too_long`,
+/// `too_many_timers`) as an agent rejection. A firing of a held timer with
+/// its due time records `InputReceived` (empty payload) and `TimerFired`
+/// (`{"id","due"}`) as its answer, which removes the timer whatever the
+/// agent decides; any other firing records only `InputRejected` with reason
+/// `timer_not_pending` and does not call the agent.
 ///
 /// Regeneration (only with a policy, [`step_with`]): an order to regenerate
 /// records `InputReceived` and `CompactionStarted` without a deferred call,
@@ -665,6 +760,11 @@ pub fn step_with<A: Agent>(
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
     let answer = Answer::of(&delivery, &incoming);
+    // The id of the timer firing, if the input is a firing.
+    let fired = match &delivery {
+        Delivery::TimerFired(fired) => Some(fired.id.clone()),
+        _ => None,
+    };
     let conversation = &cell.conversation;
     // The LLM call the input answers, if it is an LLM outcome.
     let answered = match &delivery {
@@ -743,6 +843,7 @@ pub fn step_with<A: Agent>(
             Delivery::LlmFailure(f) => A::on_llm_failed(&cell.state, f, &mut ctx),
             Delivery::ToolResult(r) => A::handle(&cell.state, Input::ToolResult(r), &mut ctx),
             Delivery::LateResult(r) => A::handle(&cell.state, Input::LateResult(r), &mut ctx),
+            Delivery::TimerFired(t) => A::handle(&cell.state, Input::TimerFired(t), &mut ctx),
         };
         match decision {
             Decision::Accept(events) => events
@@ -775,6 +876,16 @@ pub fn step_with<A: Agent>(
     if let Some(detail) = ctx.encode_error.take() {
         return rejected_by_agent(records, answer, RejectReason::Agent, detail);
     }
+    // The timers as the decision leaves them, from the cell's without the
+    // one firing.
+    let mut held = cell.timers.clone();
+    if let Some(fired) = fired {
+        held.remove(&fired);
+    }
+    let timer_records = match timers::apply(held, &ctx.operations, incoming.timestamp) {
+        Ok(timer_records) => timer_records,
+        Err((reason, detail)) => return rejected_by_agent(records, answer, reason, detail),
+    };
 
     let ops = std::mem::take(&mut ctx.conversation.ops);
     // Seq of the first record after the intents of the decision's calls.
@@ -907,6 +1018,9 @@ pub fn step_with<A: Agent>(
             payload,
             codec: JsonCodec::NAME.to_owned(),
         });
+    }
+    for (kind, bytes) in timer_records {
+        records.push(kind, bytes, JsonCodec::NAME, None, None);
     }
 
     StepOutput {
@@ -1400,6 +1514,18 @@ fn classify<A: Agent>(
             "erase refused: the agent has no key and its type is not encrypted".to_owned(),
         )),
         IncomingKind::Regenerate { generator } => Err(Refusal::Regenerate(generator.clone())),
+        IncomingKind::TimerFired { id, due } => {
+            if cell.timers.get(id) != Some(due) {
+                return Err(Refusal::Rejected(
+                    RejectReason::TimerNotPending,
+                    "no timer held with this id and due time".to_owned(),
+                ));
+            }
+            Ok(Delivery::TimerFired(TimerFired {
+                id: id.clone(),
+                due: *due,
+            }))
+        }
         IncomingKind::Unknown(name) => Err(Refusal::Rejected(
             RejectReason::UnknownKind,
             format!("<unsupported kind {name:?}>"),
@@ -1478,6 +1604,7 @@ fn classify_tool<C>(
         IncomingKind::Command
         | IncomingKind::Erase { .. }
         | IncomingKind::Regenerate { .. }
+        | IncomingKind::TimerFired { .. }
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
         | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
@@ -1613,7 +1740,8 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 
 /// Whether [`apply_journal`] reads the payload of a record of `kind`: true
 /// for `Event`, `LlmIntent`, `ToolIntent`, `ConversationChanged`,
-/// `CompactionStarted` and `ContextViewUpdated`, false for every other kind.
+/// `CompactionStarted`, `ContextViewUpdated`, `TimerScheduled`,
+/// `TimerCancelled` and `TimerFired`, false for every other kind.
 /// Recovery fetches a payload held in the blob store only for these kinds
 /// (decision 038); a record of another kind keeps its reference.
 pub fn replay_reads_payload(kind: Kind) -> bool {
@@ -1625,6 +1753,9 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
             | Kind::ConversationChanged
             | Kind::CompactionStarted
             | Kind::ContextViewUpdated
+            | Kind::TimerScheduled
+            | Kind::TimerCancelled
+            | Kind::TimerFired
     )
 }
 
@@ -1641,8 +1772,11 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 /// `LlmFailed` record ends the conversation call and the compaction whose
 /// call it answers.
 ///
+/// A `TimerScheduled` record sets a timer; `TimerCancelled` and `TimerFired`
+/// remove one.
+///
 /// An `Erased` record resets the state and the conversation to their
-/// defaults, drops pending and unknown calls and marks the cell erased; an
+/// defaults, drops pending and unknown calls and timers and marks the cell erased; an
 /// erased cell folds no further record (`Unsupported`).
 ///
 /// A record with a schema version newer than `A::SCHEMA_VERSION` is refused
@@ -1722,6 +1856,7 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.pending_calls.clear();
             cell.unknown_calls.clear();
             cell.conversation = Conversation::default();
+            cell.timers.clear();
             cell.erased = true;
         }
         Kind::ConversationChanged => {
@@ -1775,6 +1910,18 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
                 covers_up_to: update.covers_up_to,
                 summary: update.summary,
             });
+        }
+        Kind::TimerScheduled => {
+            let record: timers::DueRecord = decode_json(env, "timer")?;
+            cell.timers.insert(record.id, record.due);
+        }
+        Kind::TimerCancelled => {
+            let record: timers::IdRecord = decode_json(env, "timer")?;
+            cell.timers.remove(&record.id);
+        }
+        Kind::TimerFired => {
+            let record: timers::DueRecord = decode_json(env, "timer")?;
+            cell.timers.remove(&record.id);
         }
         Kind::InputReceived
         | Kind::InputRejected
@@ -2018,6 +2165,7 @@ mod tests {
                     "late {}:{:?}",
                     r.call_id, r.outcome
                 ))]),
+                Input::TimerFired(_) => Decision::Reject("tally holds no timer".into()),
             }
         }
 
@@ -2170,7 +2318,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=20).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=23).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -2191,6 +2339,9 @@ mod tests {
         assert!(replay_reads_payload(Kind::ConversationChanged));
         assert!(replay_reads_payload(Kind::CompactionStarted));
         assert!(replay_reads_payload(Kind::ContextViewUpdated));
+        assert!(replay_reads_payload(Kind::TimerScheduled));
+        assert!(replay_reads_payload(Kind::TimerCancelled));
+        assert!(replay_reads_payload(Kind::TimerFired));
     }
 
     #[test]
@@ -3715,11 +3866,15 @@ mod tests {
     #[test]
     fn skip_journal_advances_over_the_new_kinds() {
         let mut cell = talking_cell();
+        cell.timers.insert("a".into(), Timestamp::from_millis(5));
         let before = cell.clone();
         for (n, kind) in [
             Kind::ConversationChanged,
             Kind::CompactionStarted,
             Kind::ContextViewUpdated,
+            Kind::TimerScheduled,
+            Kind::TimerCancelled,
+            Kind::TimerFired,
         ]
         .into_iter()
         .enumerate()
@@ -3728,22 +3883,416 @@ mod tests {
             skip_journal(&mut cell, &env).unwrap();
             assert_eq!(cell.next_seq, before.next_seq + n as u64 + 1);
             assert_eq!(cell.conversation, before.conversation);
+            assert_eq!(cell.timers, before.timers);
         }
     }
 
     #[test]
-    fn unknown_kind_after_20_is_refused() {
+    fn unknown_kind_after_23_is_refused() {
         let mut cell = talking_cell();
         let before = cell.clone();
         let mut env = record(cell.next_seq, Kind::Event, JsonCodec::NAME, b"{}");
-        env.kind = 21;
+        env.kind = 24;
         for fold in [apply_journal::<Tally>, skip_journal::<Tally>] {
             let err = fold(&mut cell, &env);
             assert!(
-                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 21"),
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 24"),
                 "{err:?}"
             );
             assert_eq!(cell, before);
+        }
+    }
+
+    /// Named timers: `Ctx::schedule`, `Ctx::cancel`, firings, and the
+    /// records `step_with` writes for them.
+    mod timers {
+        use super::*;
+        use crate::test_support::{Alarm, AlarmState};
+        use crate::timers::{MAX_TIMER_ID_BYTES, MAX_TIMERS};
+
+        /// Timestamp of every command.
+        const T: i64 = 1_700_000_000_000;
+
+        /// A cell with its whole journal, so a replay can be compared.
+        #[derive(Default)]
+        struct Run {
+            cell: AgentCell<Alarm>,
+            journal: Vec<Envelope>,
+        }
+
+        impl Run {
+            /// Steps `incoming`, folds its records and keeps them.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<Alarm>(&id(), &self.cell, incoming);
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                self.assert_replays();
+                out
+            }
+
+            fn command(&mut self, json: &str) -> StepOutput {
+                self.step(cmd(json))
+            }
+
+            /// A replay of the whole journal equals the cell.
+            fn assert_replays(&self) {
+                let mut replayed = AgentCell::<Alarm>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+            }
+        }
+
+        fn set(id: &str, after_ms: u64) -> String {
+            serde_json::json!({ "Set": { "id": id, "after_ms": after_ms } }).to_string()
+        }
+
+        fn unset(id: &str) -> String {
+            serde_json::json!({ "Unset": { "id": id } }).to_string()
+        }
+
+        /// A firing of the timer `id` due at `due`, arriving at `at`.
+        fn fire(id: &str, due: i64, at: i64) -> Incoming {
+            Incoming {
+                kind: IncomingKind::TimerFired {
+                    id: id.to_owned(),
+                    due: Timestamp::from_millis(due),
+                },
+                payload: Vec::new(),
+                codec: TEXT_CODEC.into(),
+                call_id: None,
+                command_id: None,
+                reason: None,
+                cause: cause(),
+                timestamp: Timestamp::from_millis(at),
+            }
+        }
+
+        fn payload(env: &Envelope) -> &str {
+            std::str::from_utf8(&env.payload).unwrap()
+        }
+
+        fn timers_of(pairs: &[(&str, i64)]) -> BTreeMap<String, Timestamp> {
+            pairs
+                .iter()
+                .map(|(id, due)| ((*id).to_owned(), Timestamp::from_millis(*due)))
+                .collect()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+        }
+
+        #[test]
+        fn schedule_journals_and_holds_the_timer() {
+            let mut run = Run::default();
+            let out = run.command(&set("a", 1_500));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            let record = &out.journal[1];
+            assert_eq!(
+                payload(record),
+                format!(r#"{{"id":"a","due":{}}}"#, T + 1_500)
+            );
+            assert_eq!(record.payload_codec, "json");
+            assert_eq!(
+                (record.call_id.as_deref(), record.reason.as_deref()),
+                (None, None)
+            );
+            assert_eq!(run.cell.timers, timers_of(&[("a", T + 1_500)]));
+            assert!(out.effects.is_empty() && out.outputs.is_empty());
+        }
+
+        #[test]
+        fn schedule_replaces_an_existing_timer() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            let out = run.command(&set("a", 5_000));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            assert_eq!(
+                payload(&out.journal[1]),
+                format!(r#"{{"id":"a","due":{}}}"#, T + 5_000)
+            );
+            assert_eq!(run.cell.timers, timers_of(&[("a", T + 5_000)]));
+        }
+
+        #[test]
+        fn cancel_removes_and_cancel_of_nothing_writes_nothing() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            run.command(&set("b", 2_000));
+            let out = run.command(&unset("a"));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerCancelled]);
+            assert_eq!(payload(&out.journal[1]), r#"{"id":"a"}"#);
+            assert_eq!(out.journal[1].payload_codec, "json");
+            assert_eq!(run.cell.timers, timers_of(&[("b", T + 2_000)]));
+            let out = run.command(&unset("a"));
+            assert_eq!(kinds(&out), [Kind::InputReceived]);
+            let out = run.command(&unset("never-set"));
+            assert_eq!(kinds(&out), [Kind::InputReceived]);
+            assert_eq!(run.cell.timers, timers_of(&[("b", T + 2_000)]));
+            // A schedule then a cancel of the same id in one step writes both.
+            let out = run.command(r#"{"SetThenUnset":{"id":"c"}}"#);
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::TimerScheduled,
+                    Kind::TimerCancelled
+                ]
+            );
+            assert_eq!(
+                payload(&out.journal[1]),
+                format!(r#"{{"id":"c","due":{}}}"#, T + 1_000)
+            );
+            assert_eq!(payload(&out.journal[2]), r#"{"id":"c"}"#);
+            assert_eq!(run.cell.timers, timers_of(&[("b", T + 2_000)]));
+        }
+
+        #[test]
+        fn rejected_decision_schedules_nothing() {
+            let mut run = Run::default();
+            let out = run.command(r#""Refuse""#);
+            assert_rejected(&out, "agent");
+            assert!(run.cell.timers.is_empty());
+        }
+
+        #[test]
+        fn firing_is_delivered_once_and_removed() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            let seq = run.cell.next_seq;
+            let out = run.step(fire("a", T + 1_000, T + 1_002));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::Event]
+            );
+            let input = &out.journal[0];
+            assert!(input.payload.is_empty());
+            assert_eq!(input.call_id, None);
+            assert_eq!(input.timestamp_ms, T + 1_002);
+            let fired = &out.journal[1];
+            assert_eq!(fired.seq, seq + 1);
+            assert_eq!(
+                payload(fired),
+                format!(r#"{{"id":"a","due":{}}}"#, T + 1_000)
+            );
+            assert_eq!(fired.payload_codec, "json");
+            assert_eq!(fired.call_id, None);
+            assert!(run.cell.timers.is_empty());
+            // The agent got the id and the due time.
+            assert_eq!(run.cell.state.fired, BTreeMap::from([("a".to_owned(), 1)]));
+            assert_eq!(run.cell.state.dues, [("a".to_owned(), T + 1_000)]);
+        }
+
+        #[test]
+        fn repeated_firing_is_rejected() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            run.step(fire("a", T + 1_000, T + 1_000));
+            let state = run.cell.state.clone();
+            let out = run.step(fire("a", T + 1_000, T + 1_100));
+            assert_rejected(&out, "timer_not_pending");
+            assert_eq!(run.cell.state, state);
+            assert_eq!(run.cell.state.fired["a"], 1);
+        }
+
+        #[test]
+        fn firing_of_a_replaced_timer_is_rejected() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            run.command(&set("a", 9_000));
+            let out = run.step(fire("a", T + 1_000, T + 1_000));
+            assert_rejected(&out, "timer_not_pending");
+            assert_eq!(run.cell.timers, timers_of(&[("a", T + 9_000)]));
+            assert_eq!(run.cell.state, AlarmState::default());
+            let out = run.step(fire("a", T + 9_000, T + 9_000));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::Event]
+            );
+            assert_eq!(run.cell.state.dues, [("a".to_owned(), T + 9_000)]);
+            assert!(run.cell.timers.is_empty());
+        }
+
+        #[test]
+        fn firing_of_a_cancelled_or_unknown_timer_is_rejected() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            run.command(&unset("a"));
+            for incoming in [fire("a", T + 1_000, T + 1_000), fire("zz", T, T)] {
+                let out = run.step(incoming);
+                assert_rejected(&out, "timer_not_pending");
+            }
+            assert_eq!(run.cell.state, AlarmState::default());
+        }
+
+        #[test]
+        fn rejected_firing_consumes_the_timer() {
+            let mut run = Run::default();
+            run.command(&set("refuse", 10));
+            let out = run.step(fire("refuse", T + 10, T + 10));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::InputRejected]
+            );
+            assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+            assert!(run.cell.timers.is_empty());
+            assert_eq!(run.cell.state, AlarmState::default());
+            let out = run.step(fire("refuse", T + 10, T + 10));
+            assert_rejected(&out, "timer_not_pending");
+        }
+
+        #[test]
+        fn zero_delay_fires_once() {
+            let mut run = Run::default();
+            let out = run.command(&set("now", 0));
+            assert_eq!(
+                payload(&out.journal[1]),
+                format!(r#"{{"id":"now","due":{T}}}"#)
+            );
+            let out = run.step(fire("now", T, T));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::Event]
+            );
+            let out = run.step(fire("now", T, T));
+            assert_rejected(&out, "timer_not_pending");
+            assert_eq!(run.cell.state.fired["now"], 1);
+        }
+
+        #[test]
+        fn huge_delay_is_rejected() {
+            let mut run = Run::default();
+            let out = run.command(r#"{"SetForever":{"id":"h"}}"#);
+            assert_rejected(&out, "delay_too_long");
+            // Just over the limit.
+            let over = crate::timers::MAX_DELAY.as_millis() as u64 + 1;
+            assert_rejected(&run.command(&set("h", over)), "delay_too_long");
+            assert!(run.cell.timers.is_empty());
+            // At the limit it is held.
+            let out = run.command(&set("h", over - 1));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            // A due time past i64 overflows: rejected, not wrapped.
+            let mut late = cmd(&set("late", over - 1));
+            late.timestamp = Timestamp::from_millis(i64::MAX - 5);
+            assert_rejected(&run.step(late), "delay_too_long");
+            assert_eq!(run.cell.timers.len(), 1);
+        }
+
+        #[test]
+        fn invalid_ids_are_rejected() {
+            let mut run = Run::default();
+            let long = "x".repeat(MAX_TIMER_ID_BYTES + 1);
+            for bad in ["", long.as_str(), "a\nb", "tab\there", "\u{7f}"] {
+                assert_rejected(&run.command(&set(bad, 10)), "timer_id_invalid");
+                assert_rejected(&run.command(&unset(bad)), "timer_id_invalid");
+                // The detail names no id.
+                let out = run.command(&set(bad, 10));
+                if !bad.is_empty() {
+                    assert!(!payload(&out.journal[0]).contains(bad));
+                }
+            }
+            assert!(run.cell.timers.is_empty());
+            // The longest id and a non-ASCII one are fine.
+            let longest = "é".repeat(MAX_TIMER_ID_BYTES / 2);
+            let out = run.command(&set(&longest, 10));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            assert_eq!(run.cell.timers.len(), 1);
+        }
+
+        #[test]
+        fn the_1025th_timer_is_rejected() {
+            let mut run = Run::default();
+            for n in 0..MAX_TIMERS {
+                let out = run.step(cmd(&set(&format!("t{n}"), 10)));
+                assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            }
+            assert_eq!(run.cell.timers.len(), MAX_TIMERS);
+            let out = run.command(&set("one-more", 10));
+            assert_rejected(&out, "too_many_timers");
+            assert_eq!(run.cell.timers.len(), MAX_TIMERS);
+            // Replacing a held timer keeps the count.
+            let out = run.command(&set("t0", 20));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+            // A firing frees a slot.
+            run.step(fire("t1", T + 10, T + 10));
+            let out = run.command(&set("one-more", 10));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::TimerScheduled]);
+        }
+
+        #[test]
+        fn erase_drops_timers() {
+            let mut run = Run::default();
+            run.command(&set("a", 1_000));
+            run.step(erase(true));
+            assert!(run.cell.erased && run.cell.timers.is_empty());
+            // The firing that follows finds no timer: it does not reach
+            // the agent.
+            let out = step::<Alarm>(&id(), &run.cell, fire("a", T + 1_000, T + 1_000));
+            assert_rejected(&out, "timer_not_pending");
+        }
+
+        #[test]
+        fn call_ids_are_unchanged_by_a_firing() {
+            let mut run = Run::default();
+            run.command(&set("ask", 5));
+            let out = run.step(fire("ask", T + 5, T + 5));
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::TimerFired,
+                    Kind::LlmIntent,
+                    Kind::Event,
+                    Kind::Event
+                ]
+            );
+            let intent = &out.journal[2];
+            let expected = CallId::derive(&id(), intent.seq);
+            assert_eq!(intent.call_id.as_deref(), Some(expected.as_str()));
+            assert_eq!(run.cell.state.calls, [expected.as_str().to_owned()]);
+            assert!(run.cell.pending_calls.contains_key(&expected));
+            assert!(matches!(
+                &out.effects[..],
+                [EffectRequest::Llm { call_id, .. }] if *call_id == expected
+            ));
+        }
+
+        #[test]
+        fn reject_reasons_are_pinned() {
+            for (reason, text) in [
+                (RejectReason::TimerNotPending, "timer_not_pending"),
+                (RejectReason::TimerIdInvalid, "timer_id_invalid"),
+                (RejectReason::TooManyTimers, "too_many_timers"),
+                (RejectReason::DelayTooLong, "delay_too_long"),
+            ] {
+                assert_eq!(reason.as_str(), text);
+            }
+        }
+
+        #[test]
+        fn debug_never_prints_a_timer_id() {
+            let mut run = Run::default();
+            run.command(&set("SECRET-ID", 5));
+            let fired = fire("SECRET-ID", T + 5, T + 5);
+            let delivered = crate::TimerFired {
+                id: "SECRET-ID".into(),
+                due: Timestamp::from_millis(T),
+            };
+            for text in [
+                format!("{:?}", run.cell),
+                format!("{fired:?}"),
+                format!("{delivered:?}"),
+                format!("{:?}", Input::<()>::TimerFired(delivered.clone())),
+            ] {
+                assert!(!text.contains("SECRET"), "{text}");
+            }
         }
     }
 
@@ -4902,7 +5451,7 @@ mod tests {
                         Input::ToolResult(r) => {
                             vec![MixEvent::Resolved(format!("tool {}", r.call_id))]
                         }
-                        Input::LateResult(_) => {
+                        Input::LateResult(_) | Input::TimerFired(_) => {
                             return Decision::Reject("mix takes no late result".into());
                         }
                     })
@@ -5857,7 +6406,7 @@ mod schema_tests {
 
     #[test]
     fn newer_record_of_every_kind_is_refused() {
-        for n in 1..=17 {
+        for n in 1..=23 {
             let kind = Kind::try_from(n).unwrap();
             if kind == Kind::Unspecified {
                 continue;

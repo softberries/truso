@@ -11,6 +11,7 @@ pub mod step;
 pub mod summariser;
 #[cfg(test)]
 mod test_support;
+pub mod timers;
 
 pub use agent::{
     Agent, Block, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
@@ -33,3 +34,4 @@ pub use step::{
 pub use summariser::{
     ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser, Summariser, render_summary,
 };
+pub use timers::{MAX_DELAY, MAX_TIMER_ID_BYTES, MAX_TIMERS, TimerFired};

@@ -840,6 +840,9 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::ConversationChanged => "ConversationChanged",
         Kind::CompactionStarted => "CompactionStarted",
         Kind::ContextViewUpdated => "ContextViewUpdated",
+        Kind::TimerScheduled => "TimerScheduled",
+        Kind::TimerCancelled => "TimerCancelled",
+        Kind::TimerFired => "TimerFired",
     }
 }
 
@@ -897,6 +900,9 @@ mod tests {
             (Kind::ConversationChanged, "ConversationChanged"),
             (Kind::CompactionStarted, "CompactionStarted"),
             (Kind::ContextViewUpdated, "ContextViewUpdated"),
+            (Kind::TimerScheduled, "TimerScheduled"),
+            (Kind::TimerCancelled, "TimerCancelled"),
+            (Kind::TimerFired, "TimerFired"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {

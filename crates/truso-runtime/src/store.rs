@@ -141,6 +141,7 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         unknown_calls: cell.unknown_calls,
         erased: cell.erased,
         conversation: cell.conversation,
+        timers: Default::default(),
     })
 }
 
@@ -170,6 +171,7 @@ pub(crate) fn decode_cell_at<A: Agent>(
             unknown_calls: cell.unknown_calls,
             erased: cell.erased,
             conversation: cell.conversation,
+            timers: Default::default(),
         }),
     )
 }
@@ -2907,6 +2909,7 @@ mod tests {
             unknown_calls: BTreeSet::from([unknown.clone()]),
             erased: false,
             conversation: busy_conversation(),
+            timers: BTreeMap::new(),
         };
         let bytes = encode_cell(&cell).unwrap();
         let migrated = decode_cell_at::<V2>(&bytes, 1)

@@ -3,6 +3,7 @@
 use crate::ctx::Ctx;
 use crate::ids::CallId;
 use crate::schema::SchemaError;
+use crate::timers::TimerFired;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// A durable, stateful agent: a pure decision function plus a deterministic fold.
@@ -99,6 +100,9 @@ pub enum Input<C> {
     /// The outcome of a tool call delivered earlier as
     /// [`ToolOutcome::Unknown`], arriving after all.
     LateResult(LateResult),
+    /// A timer the agent scheduled came due ([`Ctx::schedule`]). The
+    /// timer is no longer held, whatever the agent decides.
+    TimerFired(TimerFired),
 }
 
 /// The outcome of [`Agent::handle`].

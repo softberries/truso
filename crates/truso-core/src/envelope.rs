@@ -449,6 +449,11 @@ mod tests {
         );
     }
 
+    /// Payload of the golden `TimerScheduled` and `TimerFired` records.
+    const GOLDEN_TIMER_DUE_JSON: &str = r#"{"id":"t-1","due":1700000060000}"#;
+    /// Payload of the golden `TimerCancelled` record.
+    const GOLDEN_TIMER_ID_JSON: &str = r#"{"id":"t-1"}"#;
+
     #[test]
     fn kind_wire_values_are_pinned() {
         assert_eq!(Kind::Unspecified as i32, 0);
@@ -472,6 +477,71 @@ mod tests {
         assert_eq!(Kind::ConversationChanged as i32, 18);
         assert_eq!(Kind::CompactionStarted as i32, 19);
         assert_eq!(Kind::ContextViewUpdated as i32, 20);
+        assert_eq!(Kind::TimerScheduled as i32, 21);
+        assert_eq!(Kind::TimerCancelled as i32, 22);
+        assert_eq!(Kind::TimerFired as i32, 23);
+    }
+
+    /// Wire bytes of a `TimerScheduled` record (seq 50, payload
+    /// [`GOLDEN_TIMER_DUE_JSON`]); holds the kind as `20 15`.
+    const GOLDEN_TIMER_SCHEDULED_HEX: &str = concat!(
+        "080112076167656e742d31183220152a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a207b226964223a22742d31222c226475",
+        "65223a313730303030303036303030307d52046a736f6e",
+    );
+    /// Wire bytes of a `TimerCancelled` record (seq 51, payload
+    /// [`GOLDEN_TIMER_ID_JSON`]); holds the kind as `20 16`.
+    const GOLDEN_TIMER_CANCELLED_HEX: &str = concat!(
+        "080112076167656e742d31183320162a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a0c7b226964223a22742d31227d52046a",
+        "736f6e",
+    );
+    /// Wire bytes of a `TimerFired` record (seq 52, payload
+    /// [`GOLDEN_TIMER_DUE_JSON`]); holds the kind as `20 17`.
+    const GOLDEN_TIMER_FIRED_HEX: &str = concat!(
+        "080112076167656e742d31183420172a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a207b226964223a22742d31222c226475",
+        "65223a313730303030303036303030307d52046a736f6e",
+    );
+
+    #[test]
+    fn timer_kinds_round_trip_their_golden_bytes() {
+        let cases = [
+            (
+                Kind::TimerScheduled,
+                50,
+                GOLDEN_TIMER_DUE_JSON,
+                GOLDEN_TIMER_SCHEDULED_HEX,
+            ),
+            (
+                Kind::TimerCancelled,
+                51,
+                GOLDEN_TIMER_ID_JSON,
+                GOLDEN_TIMER_CANCELLED_HEX,
+            ),
+            (
+                Kind::TimerFired,
+                52,
+                GOLDEN_TIMER_DUE_JSON,
+                GOLDEN_TIMER_FIRED_HEX,
+            ),
+        ];
+        for (kind, seq, payload, hex) in cases {
+            let envelope = golden_conversation_envelope(kind, seq, payload, None);
+            let decoded = Envelope::decode_from(&from_hex(hex)).unwrap();
+            assert_eq!(decoded, envelope);
+            assert_eq!(decoded.kind(), kind);
+            assert_eq!(to_hex(&envelope.encode_to_vec()), hex);
+        }
+        // The pinned payloads are the payload types' JSON.
+        let due: crate::timers::DueRecord = serde_json::from_str(GOLDEN_TIMER_DUE_JSON).unwrap();
+        assert_eq!(serde_json::to_string(&due).unwrap(), GOLDEN_TIMER_DUE_JSON);
+        assert_eq!(
+            crate::timers::due_payload("t-1", crate::Timestamp::from_millis(1_700_000_060_000)),
+            GOLDEN_TIMER_DUE_JSON.as_bytes()
+        );
+        let id: crate::timers::IdRecord = serde_json::from_str(GOLDEN_TIMER_ID_JSON).unwrap();
+        assert_eq!(serde_json::to_string(&id).unwrap(), GOLDEN_TIMER_ID_JSON);
     }
 
     #[test]

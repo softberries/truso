@@ -6,6 +6,7 @@ use crate::ids::{AgentId, CallId, Timestamp};
 use crate::step::EffectRequest;
 use serde::Serialize;
 use std::fmt;
+use std::time::Duration;
 
 /// Deterministic environment for one call of `handle`.
 ///
@@ -25,6 +26,9 @@ pub struct Ctx {
     pub(crate) encode_error: Option<String>,
     /// The conversation as this decision changes it.
     pub(crate) conversation: ConversationDraft,
+    /// Timer operations, in the order `handle` made them; applied only if
+    /// the input is accepted.
+    pub(crate) operations: Vec<Operation>,
 }
 
 impl Ctx {
@@ -47,6 +51,7 @@ impl Ctx {
             outputs: Vec::new(),
             encode_error: None,
             conversation,
+            operations: Vec::new(),
         }
     }
 
@@ -187,6 +192,33 @@ impl Ctx {
         self.conversation.busy
     }
 
+    /// Schedules the timer `id` to fire `after` from [`Ctx::now`], replacing
+    /// a timer of the same id. Its firing arrives as
+    /// [`Input::TimerFired`](crate::Input::TimerFired), never before the
+    /// due time. Journaled only if the input is accepted.
+    ///
+    /// An id that is empty, longer than
+    /// [`MAX_TIMER_ID_BYTES`](crate::timers::MAX_TIMER_ID_BYTES) bytes or
+    /// holds a control character rejects the whole input with reason
+    /// `timer_id_invalid`; a delay over [`MAX_DELAY`](crate::timers::MAX_DELAY)
+    /// with `delay_too_long`; more than
+    /// [`MAX_TIMERS`](crate::timers::MAX_TIMERS) timers held after the
+    /// decision with `too_many_timers`.
+    pub fn schedule(&mut self, id: &str, after: Duration) {
+        self.operations.push(Operation::Schedule {
+            id: id.to_owned(),
+            after,
+        });
+    }
+
+    /// Cancels the timer `id`, if one is held; it will not fire. Journaled
+    /// only if the input is accepted and a timer is removed. An invalid id
+    /// rejects the input as in [`Ctx::schedule`].
+    pub fn cancel(&mut self, id: &str) {
+        self.operations
+            .push(Operation::Cancel { id: id.to_owned() });
+    }
+
     /// The id the next call takes: derived from the seq of its intent record.
     fn next_call_id(&self) -> CallId {
         CallId::derive(
@@ -253,6 +285,39 @@ pub(crate) enum DraftOp {
         /// The request, without its messages.
         request: ConverseRequest,
     },
+}
+
+/// One operation a decision made on the agent's timers. The list keeps call
+/// order: the records it writes follow it.
+pub(crate) enum Operation {
+    /// `schedule`.
+    Schedule {
+        /// The timer's id.
+        id: String,
+        /// Delay from the input's timestamp.
+        after: Duration,
+    },
+    /// `cancel`.
+    Cancel {
+        /// The timer's id.
+        id: String,
+    },
+}
+
+/// Id lengths only: a timer id is never printed.
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operation::Schedule { id, after } => f
+                .debug_struct("Schedule")
+                .field("id_len", &id.len())
+                .field("after", after)
+                .finish(),
+            Operation::Cancel { id } => {
+                f.debug_struct("Cancel").field("id_len", &id.len()).finish()
+            }
+        }
+    }
 }
 
 /// FNV-1a 64 over the agent id and the seq: stable across processes and Rust versions.

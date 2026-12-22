@@ -272,3 +272,98 @@ impl crate::summariser::Summariser for Other {
 pub(crate) fn policy2(turns: usize, keep: usize) -> crate::summariser::ConversationPolicy {
     policy(turns, keep).with(Arc::new(Other))
 }
+
+/// Test agent that schedules and cancels timers.
+pub(crate) struct Alarm;
+
+/// State of [`Alarm`]: firings per timer id, the `(id, due)` of every
+/// firing in order, and the call ids it got.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct AlarmState {
+    pub(crate) fired: std::collections::BTreeMap<String, u32>,
+    pub(crate) dues: Vec<(String, i64)>,
+    pub(crate) calls: Vec<String>,
+}
+
+/// Commands of [`Alarm`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum AlarmCmd {
+    /// `schedule(id, after_ms)`.
+    Set { id: String, after_ms: u64 },
+    /// `schedule(id, Duration::MAX)`.
+    SetForever { id: String },
+    /// `cancel(id)`.
+    Unset { id: String },
+    /// `schedule(id, 1 s)`, then `cancel(id)`.
+    SetThenUnset { id: String },
+    /// `schedule("never", 1 s)`, then rejects.
+    Refuse,
+}
+
+/// Events of [`Alarm`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum AlarmEvent {
+    /// The timer `id` fired with due time `due`.
+    Fired { id: String, due: i64 },
+    /// A call was made with this id.
+    Called(String),
+}
+
+impl crate::Agent for Alarm {
+    const TYPE: &'static str = "alarm";
+    type State = AlarmState;
+    type Command = AlarmCmd;
+    type Event = AlarmEvent;
+
+    fn handle(
+        _state: &AlarmState,
+        input: crate::Input<AlarmCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<AlarmEvent> {
+        use std::time::Duration;
+        match input {
+            crate::Input::Command(AlarmCmd::Set { id, after_ms }) => {
+                ctx.schedule(&id, Duration::from_millis(after_ms));
+            }
+            crate::Input::Command(AlarmCmd::SetForever { id }) => {
+                ctx.schedule(&id, Duration::MAX);
+            }
+            crate::Input::Command(AlarmCmd::Unset { id }) => ctx.cancel(&id),
+            crate::Input::Command(AlarmCmd::SetThenUnset { id }) => {
+                ctx.schedule(&id, Duration::from_secs(1));
+                ctx.cancel(&id);
+            }
+            crate::Input::Command(AlarmCmd::Refuse) => {
+                ctx.schedule("never", Duration::from_secs(1));
+                return crate::Decision::Reject("refused by alarm".into());
+            }
+            crate::Input::TimerFired(fired) if fired.id == "refuse" => {
+                return crate::Decision::Reject("firing refused by alarm".into());
+            }
+            crate::Input::TimerFired(fired) => {
+                let mut events = Vec::new();
+                if fired.id == "ask" {
+                    let call_id = ctx.call_llm(crate::LlmRequest::prompt("m", "q", 8));
+                    events.push(AlarmEvent::Called(call_id.as_str().to_owned()));
+                }
+                events.push(AlarmEvent::Fired {
+                    id: fired.id,
+                    due: fired.due.as_millis(),
+                });
+                return crate::Decision::Accept(events);
+            }
+            _ => return crate::Decision::Reject("alarm takes no call outcome".into()),
+        }
+        crate::Decision::Accept(vec![])
+    }
+
+    fn apply(state: &mut AlarmState, event: &AlarmEvent) {
+        match event {
+            AlarmEvent::Fired { id, due } => {
+                *state.fired.entry(id.clone()).or_default() += 1;
+                state.dues.push((id.clone(), *due));
+            }
+            AlarmEvent::Called(call_id) => state.calls.push(call_id.clone()),
+        }
+    }
+}
