@@ -55,6 +55,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 use truso_core::{
@@ -95,6 +96,9 @@ pub(crate) struct Dispatcher<S: ?Sized = dyn CommandSink> {
     tool_exec: Arc<ToolExecutor<S>>,
     /// What regenerations run with.
     regen: Arc<RegenSetup>,
+    /// One permit: the regeneration reading its journal partition, which
+    /// holds a whole copy of it until the turns are rebuilt.
+    regen_reads: Arc<Semaphore>,
     /// The node's tools.
     tools: ToolRegistry,
     /// The tools the agent type may call.
@@ -219,6 +223,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             llm,
             tool_exec,
             regen: Arc::new(regen),
+            regen_reads: Arc::new(Semaphore::new(1)),
             tools: tools.registry,
             allowed: tools.allowed,
             in_flight: InFlight::default(),
@@ -328,6 +333,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
                 let job = RegenJob {
                     llm,
                     setup: Arc::clone(&self.regen),
+                    reads: Arc::clone(&self.regen_reads),
                     agent_type: self.agent_type.clone(),
                 };
                 tasks.spawn(
@@ -513,6 +519,9 @@ struct RegenJob<S: ?Sized> {
     llm: LlmExecutor<S>,
     /// The journal and the policy.
     setup: Arc<RegenSetup>,
+    /// The dispatcher's permit to read a journal partition
+    /// ([`Dispatcher::regen_reads`]).
+    reads: Arc<Semaphore>,
     /// Agent type name: its journal is read.
     agent_type: String,
 }
@@ -597,11 +606,13 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
 /// The summariser is the policy's of the regeneration's name; none is
 /// [`RegenError::UnknownGenerator`], before anything is read. The turns are
 /// read from the agent's journal partition ([`regenerate::read_turns`],
-/// opened with `secrecy.key`) and summarised `keep_recent` turns per call
-/// ([`regenerate::summarise`]); its log lines never show a provider error's
-/// text, whatever the type. If the journal or a blob cannot be read, the
-/// failure is logged and nothing is sent: the call stays pending and is run
-/// again at the next recovery, as after a failed send.
+/// opened with `secrecy.key`), one regeneration of the dispatcher at a time
+/// (`job.reads`, released once the turns are rebuilt), and summarised
+/// `keep_recent` turns per call ([`regenerate::summarise`]); its log lines
+/// never show a provider error's text, whatever the type. If the journal
+/// (after its retries) or a blob cannot be read, the failure is logged and
+/// nothing is sent: the call stays pending and is run again at the next
+/// recovery, as after a failed send.
 async fn run_regeneration<S: OutcomeSink + ?Sized>(
     job: &RegenJob<S>,
     call: &(AgentId, i32, CallId),
@@ -623,6 +634,8 @@ async fn run_regeneration<S: OutcomeSink + ?Sized>(
     let outcome = match named {
         None => Err(RegenError::UnknownGenerator),
         Some((policy, summariser)) => {
+            // Never closed: the permit is always granted in the end.
+            let reading = job.reads.acquire().await;
             let read = regenerate::read_turns(
                 job.setup.journal.as_ref(),
                 llm.blobs.as_ref().map(|blobs| blobs.store.as_ref()),
@@ -633,6 +646,8 @@ async fn run_regeneration<S: OutcomeSink + ?Sized>(
                 secrecy.key.as_ref(),
             )
             .await;
+            // The partition's records are dropped: the next may read.
+            drop(reading);
             match read {
                 Ok(Ok(turns)) => {
                     regenerate::summarise(
@@ -1677,15 +1692,17 @@ mod tests {
     // ---- Regenerations -----------------------------------------------------
 
     /// A journal partition in memory: `records` from offset `start` on.
-    /// Counts the reads; a read waits for a permit of `gate` if set; with
-    /// `fails`, every read fails.
+    /// Counts the reads, and the most running at once; a read waits for a
+    /// permit of `gate` if set; the first `fails` reads fail.
     #[derive(Default)]
     struct Journal {
         records: Vec<truso_core::Envelope>,
         start: i64,
-        fails: bool,
+        fails: AtomicU32,
         gate: Option<tokio::sync::Semaphore>,
         reads: AtomicU32,
+        reading: AtomicU32,
+        most_reading: AtomicU32,
     }
 
     impl JournalRead for Journal {
@@ -1698,10 +1715,20 @@ mod tests {
         {
             Box::pin(async move {
                 self.reads.fetch_add(1, Ordering::SeqCst);
+                let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_reading.fetch_max(reading, Ordering::SeqCst);
+                // Lets another task's read start meanwhile, if it may.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                self.reading.fetch_sub(1, Ordering::SeqCst);
                 if let Some(gate) = &self.gate {
                     gate.acquire().await.unwrap().forget();
                 }
-                if self.fails {
+                let failing = self
+                    .fails
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                if failing.is_ok() {
                     return Err(StorageError::Fatal("journal down".into()));
                 }
                 if from_offset < self.start {
@@ -1720,12 +1747,7 @@ mod tests {
             _partition: i32,
         ) -> truso_storage::BoxFuture<'a, Result<(i64, i64), StorageError>> {
             let end = self.start + i64::try_from(self.records.len()).unwrap();
-            let offsets = if self.fails {
-                Err(StorageError::Fatal("journal down".into()))
-            } else {
-                Ok((self.start, end))
-            };
-            Box::pin(async move { offsets })
+            Box::pin(async move { Ok((self.start, end)) })
         }
 
         fn read_commands<'a>(
@@ -2005,21 +2027,86 @@ mod tests {
         assert_eq!(sent(&sink).len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn storage_error_leaves_the_call_pending() {
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
         let provider = Arc::new(Scripted::new([ok("S1")]));
         let journal = Arc::new(Journal {
             records: talk_journal(),
-            fails: true,
+            fails: AtomicU32::new(u32::MAX),
             ..Journal::default()
         });
-        let (mut d, sink) = regen_dispatcher(provider.clone(), journal);
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
         dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
         settle(&mut d).await;
+        // Tried a bounded number of times, then given up on.
+        assert_eq!(
+            journal.reads.load(Ordering::SeqCst),
+            crate::blobs::MAX_BLOB_ATTEMPTS
+        );
         assert!(sent(&sink).is_empty());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        let warned: Vec<_> = lines
+            .all()
+            .into_iter()
+            .filter(|line| line.starts_with("WARN"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("stays pending"), "{warned:?}");
         // Free to be dispatched again, at the next recovery.
         assert!(d.in_flight.claim(&CallId::from("a:9")).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_read_error_is_retried() {
+        let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            fails: AtomicU32::new(2),
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        settle(&mut d).await;
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 3);
+        let sent = sent(&sink);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            header(&sent[0], headers::KIND),
+            Some(headers::KIND_LLM_RESULT)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn read_phases_do_not_overlap() {
+        let provider = Arc::new(Scripted::new(["S1", "S2", "S3", "S4", "S5", "S6"].map(ok)));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            ..Journal::default()
+        });
+        let (mut d, sink) = regen_dispatcher(provider.clone(), Arc::clone(&journal));
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        let second = EffectRequest::Regenerate {
+            call_id: CallId::from("a:10"),
+            regeneration: truso_core::Regeneration {
+                cut_seq: 6,
+                generator: "scripted".into(),
+            },
+        };
+        dispatch_for_a(&mut d, second, Secrecy::default());
+        settle(&mut d).await;
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(journal.most_reading.load(Ordering::SeqCst), 1);
+        let sent = sent(&sink);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for record in &sent {
+            assert_eq!(
+                header(record, headers::KIND),
+                Some(headers::KIND_LLM_RESULT)
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]

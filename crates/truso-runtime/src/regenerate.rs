@@ -90,8 +90,8 @@ pub(crate) enum ReadError {
 /// [`RegenError::Unreadable`] if a payload in the blob store cannot be
 /// fetched by any retry ([`blob_failure`]) or a record references a blob
 /// with no blob store configured. The outer `Err` is a read that may
-/// succeed later: the journal's, or a blob store unavailable after its
-/// retries or misconfigured.
+/// succeed later: the journal's, after its retries ([`read_journal`]), or a
+/// blob store unavailable after its retries or misconfigured.
 pub(crate) async fn read_turns(
     journal: &dyn JournalRead,
     blobs: Option<&dyn BlobStore>,
@@ -101,13 +101,10 @@ pub(crate) async fn read_turns(
     cut_seq: u64,
     key: Option<&AgentKey>,
 ) -> Result<Result<Vec<Message>, RegenError>, ReadError> {
-    let (start, _) = journal.offsets(agent_type, partition).await?;
-    if start > 0 {
+    let Some(partition_records) = read_journal(journal, agent_type, partition).await? else {
         return Ok(Err(RegenError::Truncated));
-    }
-    let mut records: Vec<Envelope> = journal
-        .read_partition(agent_type, partition, 0)
-        .await?
+    };
+    let mut records: Vec<Envelope> = partition_records
         .into_iter()
         .map(|(_, env)| env)
         .filter(|env| env.agent_id == agent_id.as_str() && env.seq <= cut_seq)
@@ -139,6 +136,46 @@ pub(crate) async fn read_turns(
         }
     }
     Ok(rebuild(&records, cut_seq))
+}
+
+/// Every record of journal partition `partition` of agent type
+/// `agent_type`, from offset 0; `None` if its first stored offset is above
+/// 0. A read that fails is tried [`blobs::MAX_BLOB_ATTEMPTS`] times in all,
+/// pausing [`blobs::BLOB_RETRY_BACKOFF`], doubled each time, between
+/// attempts; the last attempt's error is returned.
+async fn read_journal(
+    journal: &dyn JournalRead,
+    agent_type: &str,
+    partition: i32,
+) -> Result<Option<Vec<(i64, Envelope)>>, StorageError> {
+    let mut pause = blobs::BLOB_RETRY_BACKOFF;
+    let mut attempt = 1;
+    loop {
+        let read = async {
+            let (start, _) = journal.offsets(agent_type, partition).await?;
+            if start > 0 {
+                return Ok(None);
+            }
+            journal
+                .read_partition(agent_type, partition, 0)
+                .await
+                .map(Some)
+        }
+        .await;
+        match read {
+            Err(error) if attempt < blobs::MAX_BLOB_ATTEMPTS => {
+                tracing::debug!(
+                    attempt,
+                    %error,
+                    "reading the journal of a regeneration failed; retrying"
+                );
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+                attempt += 1;
+            }
+            read => return read,
+        }
+    }
 }
 
 /// What a failed fetch of a journal payload means for a regeneration: an
