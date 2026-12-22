@@ -37,6 +37,7 @@ use common::{
     Follower, OutputCount, Step, T, all_outputs, assert_store_trusted, assert_store_used, field,
     fixture, setup, store,
 };
+use env_usize::env_usize;
 use history::{assert_clean, journals, partition_journal, snapshots};
 use mixed::{Mixed, NO_SNAPSHOTS, REFUSAL_AGENTS, Subject, previous_node_refuses, summary};
 use rng::Rng;
@@ -51,6 +52,8 @@ use truso_storage::{SNAPSHOT_FORMAT, Storage, partition_for};
 use truso_testkit::{CommandClient, NodeHandle, ProcessCluster};
 
 mod common;
+#[path = "common/env_usize.rs"]
+mod env_usize;
 #[path = "common/history.rs"]
 mod history;
 #[path = "common/mixed.rs"]
@@ -94,14 +97,6 @@ fn say_text(agent: &str, i: usize) -> String {
 /// `text`.
 fn echoed(text: &str) -> String {
     format!("echo: {text}")
-}
-
-/// `name` from the environment as a number, else `default`.
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|e| panic!("{name}={v:?} is not a number: {e}"))
-    })
 }
 
 /// The talker's view of its journal, for folding: its state and events as

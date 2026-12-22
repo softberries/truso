@@ -30,14 +30,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use assignment::owned;
 use common::{
     OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup,
     store,
 };
+use env_usize::env_usize;
 use history::{assert_clean, journals, snapshots};
 use mixed::{NO_SNAPSHOTS, Subject, previous_node_refuses};
 use rng::Rng;
 use serde_json::{Value, json};
+use settled::is_settled;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use truso_core::{AgentCell, AgentId, Envelope, Kind, WaitId, apply_journal};
@@ -45,12 +48,18 @@ use truso_storage::Storage;
 use truso_testkit::{CommandClient, NodeHandle, ProcessCluster};
 use waiter::{Cmd, Counts, Note, Waiter, What, timer_id};
 
+#[path = "common/assignment.rs"]
+mod assignment;
 mod common;
+#[path = "common/env_usize.rs"]
+mod env_usize;
 #[path = "common/history.rs"]
 mod history;
 #[path = "common/mixed.rs"]
 mod mixed;
 mod rng;
+#[path = "common/settled.rs"]
+mod settled;
 mod takeover;
 #[path = "../src/waiter.rs"]
 mod waiter;
@@ -97,10 +106,6 @@ const POLL: Duration = Duration::from_millis(20);
 /// How long the nodes run on after the last output awaited, for a duplicate
 /// to show.
 const QUIET: Duration = Duration::from_secs(3);
-/// Message of the runner's line for partitions given to a node.
-const ASSIGNED: &str = "partitions assigned";
-/// Message of the runner's line for partitions taken from a node.
-const REVOKED: &str = "partitions revoked";
 /// Message of the runner's debug line for a firing it sends.
 const FIRING: &str = "sending its firing";
 /// Message of the runner's debug line for a unit of work it committed.
@@ -108,14 +113,6 @@ const COMMITTED: &str = " transaction committed ";
 /// Held by each test for its whole run: the tests time node work on a shared
 /// backend, so they run one at a time even without `--test-threads=1`.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
-
-/// `name` from the environment as a number, else `default`.
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).map_or(default, |v| {
-        v.parse()
-            .unwrap_or_else(|e| panic!("{name}={v:?} is not a number: {e}"))
-    })
-}
 
 /// The number in field `key` of a log line.
 fn number(line: &str, key: &str) -> i64 {
@@ -174,27 +171,6 @@ fn assert_all_running(cluster: &mut ProcessCluster, live: &[Live], seed: u64) {
     }
 }
 
-/// The partitions of agent type `name` that `log` says its node owns now.
-fn owned(log: &str, name: &str) -> BTreeSet<i32> {
-    let mut owned = BTreeSet::new();
-    for line in log.lines() {
-        let assigned = line.contains(ASSIGNED);
-        if !(assigned || line.contains(REVOKED)) || field(line, "agent_type") != Some(name) {
-            continue;
-        }
-        let list = field(line, "partitions").unwrap_or_else(|| panic!("no partitions: {line:?}"));
-        for p in list.split(',').filter(|p| !p.trim().is_empty()) {
-            let p: i32 = p.trim().parse().expect("partition number");
-            if assigned {
-                owned.insert(p);
-            } else {
-                owned.remove(&p);
-            }
-        }
-    }
-    owned
-}
-
 /// Waits until every node of `live` owns a partition of agent type `name`
 /// and together they own all of them.
 ///
@@ -209,8 +185,7 @@ async fn wait_settled(cluster: &mut ProcessCluster, live: &[Live], name: &str, s
             .iter()
             .map(|n| owned(&cluster.log(&n.handle), name))
             .collect();
-        let all: BTreeSet<i32> = owned.iter().flatten().copied().collect();
-        if owned.iter().all(|o| !o.is_empty()) && all.len() == PARTITIONS as usize {
+        if is_settled(&owned, PARTITIONS) {
             return;
         }
         assert!(
