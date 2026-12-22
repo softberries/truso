@@ -1775,12 +1775,19 @@ fn fold_step<A: Agent>(
 /// type, in order: each with its target's agent type and partition
 /// ([`crate::targets::Targets`]). The inner `Err` says why the first message
 /// that cannot be sent cannot: its target's type is not set up, or it is
-/// too large ([`MESSAGE_HEADROOM`]). A failed lookup is the outer one.
+/// too large ([`MESSAGE_HEADROOM`]). Before any lookup, a sender whose own
+/// type name or id [`check_target`] refuses cannot send at all
+/// ([`RejectReason::TargetInvalid`]): its messages would commit here and be
+/// refused by their receivers ([`incoming`]). A failed lookup is the outer
+/// one.
 async fn outgoing_commands(
     cfg: &RunnerConfig,
     sender: &AgentId,
     messages: &[Outgoing],
 ) -> Result<Result<Vec<(String, i32, NewCommand)>, RejectReason>, StorageError> {
+    if !messages.is_empty() && !check_target(&cfg.name, sender.as_str()) {
+        return Ok(Err(RejectReason::TargetInvalid));
+    }
     let mut commands = Vec::with_capacity(messages.len());
     for msg in messages {
         let to = &msg.to;
@@ -8997,6 +9004,69 @@ mod tests {
         assert!(log.commands.is_empty(), "{:?}", log.commands);
         let seqs: Vec<u64> = log.journal.iter().map(|env| env.seq).collect();
         assert_eq!(seqs, [1, 2, 3, 4, 5], "contiguous");
+    }
+
+    /// Sends from agent `id` of `runner`, in partition `p`, whose own name no
+    /// receiver would accept: a message, an ask it rejects and an ask it
+    /// answers are each rejected alone, and the next command is processed.
+    async fn assert_cannot_send(
+        mut runner: Runner<Post, FakeWriter>,
+        p: i32,
+        types: &TypesStorage,
+        id: &str,
+    ) {
+        let asked =
+            |offset, body: &Mail| message(p, offset, ("ledger", "l-1"), Some("l-1:w1"), body);
+        let mut batch = vec![
+            mail(p, 0, &Mail::Do(vec![letter("ledger", "l-1", "x")])),
+            asked(1, &Mail::Refuse),
+            asked(2, &Mail::Note("answer".into())),
+            mail(p, 3, &Mail::Note("next".into())),
+        ];
+        for rec in &mut batch {
+            rec.agent_id = id.into();
+        }
+        runner.process("t.commands", batch).await.unwrap();
+        let part = &runner.parts[&p];
+        assert_eq!(part.cells[&AgentId::from(id)].state, ["next"]);
+        let log = part.writer.log.lock().unwrap();
+        assert_eq!(log.committed, [4]);
+        assert_eq!(rejections(&log), ["target_invalid"; 3]);
+        assert_eq!(
+            kinds_of(&log, id),
+            [
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputReceived,
+                truso_core::Kind::Event,
+            ]
+        );
+        assert!(log.commands.is_empty(), "{:?}", log.commands);
+        assert!(log.dead.is_empty());
+        assert!(types.lookups().is_empty(), "checked before any lookup");
+    }
+
+    #[tokio::test]
+    async fn sender_with_an_invalid_id_cannot_send_and_the_input_is_rejected() {
+        for bad in ["a\nb".to_owned(), "x".repeat(257)] {
+            let (runner, p, types) = post_runner(FakeWriter::new([]), false).await;
+            // The bad id, extended until it is placed in the open partition.
+            let id = (0..)
+                .map(|n| format!("{bad}{n}"))
+                .find(|id| partition_for(id, PARTS) == p)
+                .unwrap();
+            assert_cannot_send(runner, p, &types, &id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_with_an_invalid_type_name_cannot_send_and_the_input_is_rejected() {
+        for bad in ["no spaces".to_owned(), "x".repeat(201)] {
+            let (mut runner, p, types) = post_runner(FakeWriter::new([]), false).await;
+            runner.config.name = bad;
+            assert_cannot_send(runner, p, &types, "a").await;
+        }
     }
 
     #[tokio::test]

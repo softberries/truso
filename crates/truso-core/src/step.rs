@@ -393,7 +393,9 @@ pub enum RejectReason {
     /// [`refuse`].
     UnknownTarget,
     /// The agent sent a message to an agent type or id that
-    /// [`check_target`](crate::messages::check_target) refuses.
+    /// [`check_target`](crate::messages::check_target) refuses,
+    /// or its own type name or id is one: the runtime finds that out and
+    /// calls [`refuse`].
     TargetInvalid,
     /// The agent sent a message larger than the target's commands may be.
     /// Never returned by [`step_with`]: the runtime finds out and calls
@@ -1345,9 +1347,10 @@ pub fn step_with<A: Agent>(
 }
 
 /// The step of `incoming` when a message its accepted decision sends cannot
-/// be sent (`reason`: [`RejectReason::UnknownTarget`] or
-/// [`RejectReason::MessageTooLarge`]): the records [`step_with`] would have
-/// returned had [`Agent::handle`] rejected the input, with `reason`, and no
+/// be sent (`reason`: [`RejectReason::UnknownTarget`],
+/// [`RejectReason::MessageTooLarge`], or [`RejectReason::TargetInvalid`] if
+/// the sender's own type name or id is invalid): the records [`step_with`]
+/// would have returned had [`Agent::handle`] rejected the input, with `reason`, and no
 /// messages of the decision's. The answer to a call or an ask, a firing or a
 /// timeout is still consumed.
 ///
