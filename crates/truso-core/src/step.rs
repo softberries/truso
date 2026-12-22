@@ -4,7 +4,6 @@ use crate::agent::{
     Agent, ConverseRequest, Decision, Input, LateResult, LlmFailure, LlmOutput, LlmRequest,
     LlmResult, Message, ToolOutcome, ToolRequest, ToolResult,
 };
-use crate::codec::json_decode_fault as decode_fault;
 use crate::codec::{Codec, CodecError, JsonCodec, json_decode_fault};
 use crate::conversation::{
     Compaction, ContextView, Conversation, ConversationCall, ConversationChange, DeferredCall,
@@ -1752,7 +1751,7 @@ fn classify<A: Agent>(
                     RejectReason::DecodeFailed,
                     format!(
                         "reply decode failed: {}",
-                        decode_fault(&e, incoming.payload.len())
+                        json_decode_fault(&e, incoming.payload.len())
                     ),
                 )
             })?;
