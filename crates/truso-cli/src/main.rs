@@ -52,7 +52,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_blob::{BlobRef, BlobStore, ObjectBlobStore};
-use truso_core::{Envelope, Kind};
+use truso_core::{Envelope, Kind, Peer};
 use truso_crypt::{Aad, AgentKey, EncHeader, open, open_text};
 use truso_storage::{
     AgentKeys, DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
@@ -810,7 +810,8 @@ async fn resolve(blobs: &ObjectBlobStore, env: &mut Envelope) -> anyhow::Result<
     Ok(())
 }
 
-/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>] [reason="<reason>"] <payload>`,
+/// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>]
+/// [peer=<type>/<id> [ask=<id>] [outcome=<outcome>]] [reason="<reason>"] <payload>`,
 /// with `blob=<hash>:<size>` in place of a payload in the blob store, and
 /// `hidden` ([`reveal`]), if set, in place of the payload and as the reason.
 fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> {
@@ -822,13 +823,14 @@ fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> 
         .call_id
         .as_deref()
         .map_or_else(String::new, |id| format!(" call={id}"));
+    let peer = env.peer.as_ref().map_or_else(String::new, peer_text);
     let reason = match (env.reason.as_deref(), hidden) {
         (None, _) => String::new(),
         (Some(_), Some(hidden)) => format!(" reason={hidden}"),
         (Some(r), None) => format!(" reason={r:?}"),
     };
     Ok(format!(
-        "{} {} {} cause={cause}{call}{reason} {}",
+        "{} {} {} cause={cause}{call}{peer}{reason} {}",
         env.seq,
         kind_name(env.kind()),
         rfc3339(env.timestamp_ms)?,
@@ -840,8 +842,26 @@ fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> 
     ))
 }
 
-/// The same fields as [`journal_line`], as one JSON object; `cause`, `call`
-/// and `reason` are null if absent. A payload in the blob store gives
+/// ` peer=<type>/<id> [ask=<id>] [outcome=<outcome>]`: the other agent of a
+/// message or reply, never sealed. Its values come from command headers, so
+/// they are escaped.
+fn peer_text(peer: &Peer) -> String {
+    let mut text = format!(
+        " peer={}/{}",
+        peer.agent_type.escape_debug(),
+        peer.agent_id.escape_debug()
+    );
+    for (name, value) in [("ask", &peer.ask), ("outcome", &peer.outcome)] {
+        if let Some(value) = value {
+            text.push_str(&format!(" {name}={}", value.escape_debug()));
+        }
+    }
+    text
+}
+
+/// The same fields as [`journal_line`], as one JSON object; `cause`, `call`,
+/// `peer` (`{"type", "id", "ask", "outcome"}`) and `reason` are null if
+/// absent. A payload in the blob store gives
 /// `"payload": null` and `"blob": {"hash", "size", "media_type"}`; `blob` is
 /// null otherwise. `hidden`, if set, is the payload and the reason.
 fn journal_json(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<Value> {
@@ -865,6 +885,9 @@ fn journal_json(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<Value> {
         "time": rfc3339(env.timestamp_ms)?,
         "cause": env.cause.as_ref().map(|c| json!({"partition": c.partition, "offset": c.offset})),
         "call": env.call_id,
+        "peer": env.peer.as_ref().map(|p| {
+            json!({"type": p.agent_type, "id": p.agent_id, "ask": p.ask, "outcome": p.outcome})
+        }),
         "reason": reason,
         "payload": payload,
         "blob": blob,
@@ -969,11 +992,51 @@ mod tests {
             (Kind::TimerFired, "TimerFired"),
             (Kind::WaitOpened, "WaitOpened"),
             (Kind::WaitClosed, "WaitClosed"),
+            (Kind::MessageSent, "MessageSent"),
             (Kind::Unspecified, "Unspecified"),
         ];
         for (kind, name) in names {
             assert_eq!(kind_name(kind), name);
         }
+    }
+
+    #[test]
+    fn journal_prints_the_peer() {
+        let mut env = Envelope {
+            seq: 2,
+            kind: Kind::InputReceived as i32,
+            timestamp_ms: 1_700_000_000_123,
+            payload: b"1".to_vec(),
+            payload_codec: "json".into(),
+            peer: Some(truso_core::Peer {
+                agent_type: "ledger".into(),
+                agent_id: "l-1".into(),
+                ask: Some("a:w1".into()),
+                outcome: Some("answered".into()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            journal_line(&env, None).unwrap(),
+            "2 InputReceived 2023-11-14T22:13:20.123Z cause=none \
+             peer=ledger/l-1 ask=a:w1 outcome=answered 1"
+        );
+        assert_eq!(
+            journal_json(&env, None).unwrap()["peer"],
+            json!({"type": "ledger", "id": "l-1", "ask": "a:w1", "outcome": "answered"})
+        );
+        // A plain message: no ask, no outcome. The sender's names come from
+        // headers, so a control character is escaped.
+        let peer = env.peer.as_mut().unwrap();
+        (peer.ask, peer.outcome) = (None, None);
+        peer.agent_id = "l\n1".into();
+        let line = journal_line(&env, None).unwrap();
+        assert!(line.contains("cause=none peer=ledger/l\\n1 1"), "{line}");
+        let v = journal_json(&env, None).unwrap();
+        assert!(v["peer"]["ask"].is_null() && v["peer"]["outcome"].is_null());
+        env.peer = None;
+        assert!(!journal_line(&env, None).unwrap().contains("peer"));
+        assert!(journal_json(&env, None).unwrap()["peer"].is_null());
     }
 
     #[test]

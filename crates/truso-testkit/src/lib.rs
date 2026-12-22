@@ -21,7 +21,7 @@ mod postgres;
 mod process;
 mod tool_server;
 
-pub use checker::{CheckReport, JournalChecker, Violation};
+pub use checker::{CheckReport, DedupeRule, JournalChecker, Violation};
 pub use client::CommandClient;
 pub use clock::ManualClock;
 pub use fixture::{Backend, StorageFixture, skip_unless};

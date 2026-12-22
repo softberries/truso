@@ -88,3 +88,21 @@ async fn reply_sends_the_wait_id_header() {
         ("human_input", "truso-wait-id")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_with_id_sets_the_header() {
+    let fixture = StorageFixture::start().await;
+    let storage = fixture.storage();
+    let name = fixture.unique_name("client-cmdid");
+    storage.ensure(&name, 2).await.unwrap();
+    let client = CommandClient::new(storage, &name);
+
+    let (p, o) = client
+        .send_with_id("a", br#"{"n":1}"#, "c-1")
+        .await
+        .unwrap();
+    let (payload, sent) = headers_of(&fixture, &name, p, o).await;
+    assert_eq!(payload, br#"{"n":1}"#);
+    assert_eq!(sent, [(headers::COMMAND_ID.to_owned(), "c-1".to_owned())]);
+    assert_eq!(headers::COMMAND_ID, "truso-command-id");
+}
