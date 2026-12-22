@@ -175,8 +175,11 @@ enum Command {
     /// `--generator`), and prints the partition and offset it was written
     /// to. It does not wait: the node that owns the agent's partition runs
     /// the regeneration and journals the outcome. See it in `truso journal
-    /// <type> <agent-id>` as a `ContextViewUpdated` record, or an
-    /// `LlmFailed` record with a reason. A regeneration re-run after a
+    /// <type> <agent-id>`: a success is an `LlmResult` record followed by a
+    /// `ContextViewUpdated` record; a failure is an `LlmFailed` record with
+    /// one of the reasons below. An `LlmResult` with no `ContextViewUpdated`
+    /// after it means the node could not use the result (the generator was
+    /// no longer registered when it arrived). A regeneration re-run after a
     /// crash may be billed again.
     ///
     /// Rejected, as `InputRejected`: `no_view`, `unknown_generator`,

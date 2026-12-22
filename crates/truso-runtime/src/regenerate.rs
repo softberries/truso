@@ -208,14 +208,14 @@ pub(crate) fn rebuild(records: &[Envelope], cut_seq: u64) -> Result<Vec<Message>
 /// in the summary of the chunk before it, and runs through
 /// [`complete_with_retry`] on `clock`. For every chunk but the last, the
 /// summary ([`Summariser::summary`]) of its output becomes the next
-/// chunk's `previous`; the last chunk's output is returned as it is (`step`
-/// reads the summary from it). With `hidden`, a failed call is logged by
-/// kind and length only.
+/// chunk's `previous`; the last chunk's output, once it is known to hold a
+/// summary, is returned as it is (`step` reads the summary from it). With
+/// `hidden`, a failed call is logged by kind and length only.
 ///
 /// Fails with [`RegenError::Nothing`] for no turns, [`RegenError::Unusable`]
-/// if a chunk but the last has no summary or a summariser call panics (no
-/// further call is made), and [`RegenError::Provider`] if a call fails after
-/// its retries.
+/// if a chunk's output (the last's too) has no summary or a summariser call
+/// panics (no further call is made), and [`RegenError::Provider`] if a call
+/// fails after its retries.
 pub(crate) async fn summarise(
     provider: &dyn LlmProvider,
     summariser: &dyn Summariser,
@@ -239,13 +239,9 @@ pub(crate) async fn summarise(
             hidden,
         )
         .await?;
-        let summary = panic::catch_unwind(AssertUnwindSafe(|| summariser.summary(&output)))
-            .ok()
-            .flatten()
-            .ok_or(RegenError::Unusable)?;
-        previous = Some(summary);
+        previous = Some(summary_of(summariser, &output)?);
     }
-    summary_call(
+    let output = summary_call(
         provider,
         summariser,
         previous.as_deref(),
@@ -253,7 +249,20 @@ pub(crate) async fn summarise(
         clock,
         hidden,
     )
-    .await
+    .await?;
+    // Checked here so that an unusable last output is a failure with a
+    // reason; `step` reads the summary from the output again.
+    summary_of(summariser, &output)?;
+    Ok(output)
+}
+
+/// The summary `summariser` finds in `output`; none, or a panic, is
+/// [`RegenError::Unusable`].
+fn summary_of(summariser: &dyn Summariser, output: &LlmOutput) -> Result<String, RegenError> {
+    panic::catch_unwind(AssertUnwindSafe(|| summariser.summary(output)))
+        .ok()
+        .flatten()
+        .ok_or(RegenError::Unusable)
 }
 
 /// One summary call of [`summarise`]: the request of `summariser` for
@@ -527,11 +536,38 @@ mod tests {
         let out = summarise(&provider, &Scripted, &turns(7), 3, &clock, false).await;
         assert_eq!(out, Err(RegenError::Unusable));
         assert_eq!(provider.asked().len(), 2);
-        // The last chunk's output is returned whatever it holds: `step`
-        // judges it.
-        let provider = Replies::new([Ok(output("", StopReason::MaxTokens))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summarise_fails_on_unusable_last_chunk() {
+        let clock = TestClock::default();
+        // One chunk, then three: the last output holds no summary.
+        for (n, replies) in [
+            (2, vec![Ok(output("", StopReason::EndTurn))]),
+            (2, vec![Ok(output("cut", StopReason::MaxTokens))]),
+            (
+                7,
+                vec![ok("S1"), ok("S2"), Ok(output("S3", StopReason::Refusal))],
+            ),
+        ] {
+            let calls = replies.len();
+            let provider = Replies::new(replies);
+            let out = summarise(&provider, &Scripted, &turns(n), 3, &clock, false).await;
+            assert_eq!(out, Err(RegenError::Unusable), "{n} turns");
+            assert_eq!(provider.asked().len(), calls, "{n} turns");
+        }
+        // A summariser panicking on the only chunk's output.
+        let _silenced = silence_boom();
+        let provider = Replies::new([ok("S1")]);
+        let panicking = Panicking { in_request: false };
+        let out = summarise(&provider, &panicking, &turns(2), 3, &clock, false).await;
+        assert_eq!(out, Err(RegenError::Unusable));
+        assert_eq!(provider.asked().len(), 1);
+        // A usable last output is returned as it is: `step` reads the
+        // summary from it again.
+        let provider = Replies::new([ok(" S1 ")]);
         let out = summarise(&provider, &Scripted, &turns(2), 3, &clock, false).await;
-        assert_eq!(out, Ok(output("", StopReason::MaxTokens)));
+        assert_eq!(out, Ok(output(" S1 ", StopReason::EndTurn)));
     }
 
     #[tokio::test(start_paused = true)]

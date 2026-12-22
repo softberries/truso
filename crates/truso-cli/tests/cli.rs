@@ -723,9 +723,15 @@ async fn regenerate_help_lists_the_outcomes() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let help = stdout(&out);
     assert!(help.contains("does not wait"), "{help}");
-    for kind in ["ContextViewUpdated", "LlmFailed", "InputRejected"] {
+    for kind in [
+        "LlmResult",
+        "ContextViewUpdated",
+        "LlmFailed",
+        "InputRejected",
+    ] {
         assert!(help.contains(kind), "{kind}: {help}");
     }
+    assert!(help.contains("could not use the result"), "{help}");
     for reason in [
         "no_view",
         "unknown_generator",
