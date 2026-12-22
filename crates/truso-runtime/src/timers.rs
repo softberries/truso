@@ -12,9 +12,14 @@
 //! the wheel only when an update shows that the cell no longer holds it. A
 //! firing that is lost, or not consumed, is returned again
 //! [`RESEND_AFTER`] of the node's monotonic time after its send ended
-//! ([`Sending`]), never while it is queued or being sent: the queue holds
-//! each firing at most once, however slow the sends are. A firing is never
-//! sent before its due time on the node's wall clock.
+//! ([`Sending`]), then after twice as long each time, up to
+//! [`MAX_RESEND_AFTER`], because a firing whose step can never commit adds a
+//! dead letter at each send. It is never returned while it is queued or
+//! being sent: the queue holds each firing at most once, however slow the sends
+//! are. A firing is never sent before its due time on the node's wall clock.
+//!
+//! The intervals are kept in the wheel only. A rebuilt wheel, and an entry
+//! that left the wheel and came back, start again at [`RESEND_AFTER`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -22,9 +27,15 @@ use std::time::Duration;
 
 use truso_core::{Agent, AgentCell, AgentId, Timestamp, WaitId};
 
-/// How long after the send of a firing ended the wheel returns it again if
-/// the cell has not consumed it, on the node's monotonic clock.
+/// How long after the first send of a firing ended the wheel returns it
+/// again if the cell has not consumed it, on the node's monotonic clock.
+/// Each further resend waits twice as long as the one before, up to
+/// [`MAX_RESEND_AFTER`].
 pub(crate) const RESEND_AFTER: Duration = Duration::from_secs(30);
+
+/// The longest the wheel waits after the end of a firing's send before it
+/// returns the firing again.
+pub(crate) const MAX_RESEND_AFTER: Duration = Duration::from_secs(600);
 
 /// What came due.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,13 +93,15 @@ struct Sent {
     sending: Sending,
     /// The monotonic time the wheel last found the send not ended.
     checked: Duration,
+    /// How long after the end of this send the firing is returned again.
+    resend_after: Duration,
 }
 
 impl Sent {
-    /// When to look at the entry again: [`RESEND_AFTER`] after its send
+    /// When to look at the entry again: `resend_after` after its send
     /// ended, or, while it has not, after it was last checked.
     fn next(&self) -> Duration {
-        self.sending.ended().unwrap_or(self.checked) + RESEND_AFTER
+        self.sending.ended().unwrap_or(self.checked) + self.resend_after
     }
 }
 
@@ -198,10 +211,12 @@ impl Wheel {
     }
 
     /// The entries due at or before the wall-clock time `now` that were
-    /// never returned, or whose send ended [`RESEND_AFTER`] or longer before
-    /// the monotonic time `mono`, in due order, then agent id, then id. The
-    /// caller ends each one's [`Firing::sending`]; until then the entry is
-    /// not returned again. The entries stay in the wheel.
+    /// never returned, or whose resend interval has passed since their last
+    /// send ended, at the monotonic time `mono`; in due order, then agent
+    /// id, then id. The interval is [`RESEND_AFTER`], doubled at each resend
+    /// up to [`MAX_RESEND_AFTER`]. The caller ends each one's
+    /// [`Firing::sending`]; until then the entry is not returned again. The
+    /// entries stay in the wheel.
     pub fn take_due(&mut self, now: Timestamp, mono: Duration) -> Vec<Firing> {
         self.leaving
             .retain(|_, sent| sent.sending.ended().is_none());
@@ -210,20 +225,24 @@ impl Wheel {
             if *at > now {
                 break;
             }
-            if let Some(sent) = sent {
-                match sent.sending.ended() {
-                    None => {
+            let resend_after = match sent {
+                None => RESEND_AFTER,
+                Some(sent) => {
+                    if sent.sending.ended().is_none() {
                         sent.checked = mono;
                         continue;
                     }
-                    Some(ended) if mono.saturating_sub(ended) < RESEND_AFTER => continue,
-                    Some(_) => {}
+                    if mono < sent.next() {
+                        continue;
+                    }
+                    (sent.resend_after * 2).min(MAX_RESEND_AFTER)
                 }
-            }
+            };
             let sending = Sending::default();
             *sent = Some(Sent {
                 sending: sending.clone(),
                 checked: mono,
+                resend_after,
             });
             due.push(Firing {
                 agent_id: agent_id.clone(),
@@ -331,6 +350,45 @@ mod tests {
         // An update that keeps the entry keeps its mark.
         wheel.update(&id("a"), &cell(&[("t", 10)], &[]), false);
         assert!(wheel.take_due(ms(100_000), start + RESEND_AFTER).is_empty());
+    }
+
+    /// A firing never consumed is returned less and less often, each
+    /// interval counted from the end of the send before it.
+    #[test]
+    fn resends_of_an_unconsumed_entry_back_off_up_to_600s() {
+        let held = cell(&[("t", 10)], &[]);
+        let cells = HashMap::from([(id("a"), held.clone())]);
+        let mut wheel = Wheel::rebuild(&cells, &HashSet::new());
+        let late = ms(100_000_000);
+        let mut mono = Duration::ZERO;
+        let mut firing = wheel.take_due(late, mono).remove(0);
+        for secs in [30, 60, 120, 240, 480, 600, 600, 600] {
+            // The send takes a while; the interval starts at its end.
+            mono += Duration::from_secs(7);
+            firing.sending.end(mono);
+            // An update that keeps the entry keeps its interval.
+            wheel.update(&id("a"), &held, false);
+            let resend = mono + Duration::from_secs(secs);
+            assert_eq!(wheel.next_wake(late, mono), Some(resend), "{secs}");
+            let almost = resend - Duration::from_millis(1);
+            assert!(wheel.take_due(late, almost).is_empty(), "{secs}");
+            let mut again = wheel.take_due(late, resend);
+            assert_eq!(seen(&again), [row("a", 10, "t:t")], "{secs}");
+            firing = again.remove(0);
+            mono = resend;
+        }
+
+        // An entry that left the wheel after its send ended, and one of a
+        // rebuilt wheel, start again at 30 s.
+        firing.sending.end(mono);
+        wheel.update(&id("a"), &cell(&[], &[]), false);
+        wheel.update(&id("a"), &held, false);
+        for mut wheel in [wheel, Wheel::rebuild(&cells, &HashSet::new())] {
+            wheel.take_due(late, mono)[0].sending.end(mono);
+            let resend = mono + Duration::from_secs(30);
+            assert_eq!(wheel.next_wake(late, mono), Some(resend));
+            assert_eq!(wheel.take_due(late, resend).len(), 1);
+        }
     }
 
     #[test]
