@@ -1265,24 +1265,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         Some(next.map_err(RuntimeError::from))
     }
 
-    /// When the next timer or wait timeout of an owned partition comes due,
-    /// or a firing not consumed is to be looked at again
-    /// ([`crate::timers::Wheel::next_resend`]), in [`Clock::monotonic`]
-    /// time; `None` if there is none. A due time is wall-clock time: it is
-    /// turned into monotonic time with the clock's current readings, so it
-    /// is recomputed at each poll; one already passed is now.
+    /// When the wheel of an owned partition is next to be looked at
+    /// ([`crate::timers::Wheel::next_wake`]), in [`Clock::monotonic`] time;
+    /// `None` if none is. It follows from the clock's current readings, so
+    /// it is recomputed at each poll.
     fn timer_wake(&self) -> Option<Duration> {
         let clock = self.config.clock.as_ref();
         let (now, mono) = (clock.now(), clock.monotonic());
         self.parts
             .values()
-            .flat_map(|part| {
-                let due = part.wheel.next_due().map(|due| {
-                    let ahead = due.as_millis().saturating_sub(now.as_millis()).max(0);
-                    mono + Duration::from_millis(u64::try_from(ahead).unwrap_or(u64::MAX))
-                });
-                due.into_iter().chain(part.wheel.next_resend())
-            })
+            .filter_map(|part| part.wheel.next_wake(now, mono))
             .min()
     }
 
@@ -8122,7 +8114,6 @@ mod tests {
             .process("t.commands", vec![set(p, 0, 0, "t", 5_000)])
             .await
             .unwrap();
-        assert!(runner.parts[&p].wheel.next_due().is_some());
         assert_eq!(runner.timer_wake(), Some(Duration::from_millis(5_000)));
         clock.advance(Duration::from_millis(4_999));
         runner.fire_due();
@@ -8391,7 +8382,6 @@ mod tests {
             .await
             .unwrap();
         assert!(runner.parts[&p].cells[&AgentId::from("a")].erased);
-        assert_eq!(runner.parts[&p].wheel.next_due(), None);
         assert_eq!(runner.timer_wake(), None, "an erased agent's entry is gone");
         // The firing sent before the erase arrives after it.
         let mut rec = with_headers(

@@ -169,21 +169,32 @@ impl Wheel {
         }
     }
 
-    /// The earliest due time of an entry not returned yet by
-    /// [`Wheel::take_due`]; `None` if there is none.
-    pub fn next_due(&self) -> Option<Timestamp> {
-        self.entries
-            .iter()
-            .find(|(_, sent)| sent.is_none())
-            .map(|((due, _, _), _)| *due)
-    }
-
-    /// The earliest monotonic time at which an entry already returned is to
-    /// be looked at again: [`RESEND_AFTER`] after its send ended, when it is
-    /// returned again, or after it was last found not ended. `None` if there
-    /// is none.
-    pub fn next_resend(&self) -> Option<Duration> {
-        self.entries.values().flatten().map(Sent::next).min()
+    /// When to call [`Wheel::take_due`] next, in the node's monotonic time,
+    /// at the wall-clock time `now` and the monotonic time `mono`; `None`
+    /// if the wheel is empty. It is `mono` if an entry due was never
+    /// returned, else the earliest of the next due time and the times at
+    /// which the due entries already returned are to be looked at again.
+    ///
+    /// An entry not due at `now` counts by its due time only, also if it
+    /// was returned before the wall clock was stepped back: `take_due` does
+    /// not return it before that. So after a `take_due` that returned
+    /// nothing, this is later than `mono`, and the runner does not spin.
+    pub fn next_wake(&self, now: Timestamp, mono: Duration) -> Option<Duration> {
+        let mut wake: Option<Duration> = None;
+        for ((at, _, _), sent) in &self.entries {
+            let due = *at <= now;
+            let next = if due {
+                sent.as_ref().map_or(mono, Sent::next)
+            } else {
+                let ahead = at.as_millis().saturating_sub(now.as_millis());
+                mono + Duration::from_millis(u64::try_from(ahead).unwrap_or_default())
+            };
+            wake = Some(wake.map_or(next, |wake| wake.min(next)));
+            if !due {
+                break;
+            }
+        }
+        wake
     }
 
     /// The entries due at or before the wall-clock time `now` that were
@@ -281,7 +292,10 @@ mod tests {
             false,
         );
         wheel.update(&id("c"), &cell(&[("first", 10)], &[]), false);
-        assert_eq!(wheel.next_due(), Some(ms(10)));
+        assert_eq!(
+            wheel.next_wake(ms(4), Duration::from_secs(1)),
+            Some(Duration::from_millis(1_006))
+        );
         let firings = wheel.take_due(ms(50), Duration::ZERO);
         assert_eq!(
             seen(&firings),
@@ -292,7 +306,13 @@ mod tests {
                 row("b", 20, "t:x"),
             ]
         );
-        assert_eq!(wheel.next_due(), Some(ms(90)));
+        for firing in &firings {
+            firing.sending.end(Duration::ZERO);
+        }
+        assert_eq!(
+            wheel.next_wake(ms(50), Duration::ZERO),
+            Some(Duration::from_millis(40))
+        );
     }
 
     #[test]
@@ -303,8 +323,7 @@ mod tests {
         let first = wheel.take_due(ms(10), start);
         assert_eq!(seen(&first), [row("a", 10, "t:t")]);
         first[0].sending.end(start);
-        assert_eq!(wheel.next_due(), None);
-        assert_eq!(wheel.next_resend(), Some(start + RESEND_AFTER));
+        assert_eq!(wheel.next_wake(ms(10), start), Some(start + RESEND_AFTER));
         let almost = start + RESEND_AFTER - Duration::from_millis(1);
         assert!(wheel.take_due(ms(100_000), almost).is_empty());
         let again = wheel.take_due(ms(100_000), start + RESEND_AFTER);
@@ -323,16 +342,16 @@ mod tests {
         assert_eq!(first.len(), 1);
         let mono = Duration::from_secs(100);
         assert!(wheel.take_due(ms(10), mono).is_empty());
-        assert_eq!(wheel.next_resend(), Some(mono + RESEND_AFTER));
+        assert_eq!(wheel.next_wake(ms(10), mono), Some(mono + RESEND_AFTER));
         // Nor if the entry leaves the wheel and comes back meanwhile.
         wheel.update(&id("a"), &cell(&[], &[]), false);
-        assert_eq!(wheel.next_resend(), None);
+        assert_eq!(wheel.next_wake(ms(10), mono), None);
         assert!(wheel.take_due(ms(10), mono).is_empty());
         wheel.update(&id("a"), &held, false);
-        assert_eq!(wheel.next_due(), None);
+        assert_eq!(wheel.next_wake(ms(10), mono), Some(mono + RESEND_AFTER));
         assert!(wheel.take_due(ms(10), mono).is_empty());
         first[0].sending.end(mono);
-        assert_eq!(wheel.next_resend(), Some(mono + RESEND_AFTER));
+        assert_eq!(wheel.next_wake(ms(10), mono), Some(mono + RESEND_AFTER));
         assert_eq!(wheel.take_due(ms(10), mono + RESEND_AFTER).len(), 1);
     }
 
@@ -378,6 +397,88 @@ mod tests {
         );
     }
 
+    /// The wall clock is stepped back past the due time of an entry already
+    /// returned: the wheel returns nothing, and asks to be looked at when
+    /// the entry is due again, not at once.
+    #[test]
+    fn next_wake_waits_for_the_due_time_after_the_wall_clock_steps_back() {
+        for ended in [true, false] {
+            let mut wheel = Wheel::default();
+            wheel.update(&id("a"), &cell(&[("t", 10)], &[]), false);
+            let first = wheel.take_due(ms(10), Duration::ZERO);
+            assert_eq!(first.len(), 1);
+            if ended {
+                first[0].sending.end(Duration::ZERO);
+            }
+            let mono = Duration::from_secs(30);
+            assert!(wheel.take_due(ms(5), mono).is_empty());
+            assert_eq!(
+                wheel.next_wake(ms(5), mono),
+                Some(mono + Duration::from_millis(5)),
+                "ended: {ended}"
+            );
+        }
+    }
+
+    /// Over generated histories (agents gaining and losing timers, sends
+    /// ending or not, the wall clock stepped both ways): a wheel that
+    /// returns nothing never asks to be looked at again at once, and one
+    /// that asks for later has nothing to return.
+    #[test]
+    fn next_wake_agrees_with_take_due() {
+        for seed in 0..200u64 {
+            // A linear congruential generator: the same histories each run.
+            let mut state = seed;
+            let mut below = |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            let mut wheel = Wheel::default();
+            let mut unended: Vec<Firing> = Vec::new();
+            let (mut now, mut mono) = (0i64, Duration::ZERO);
+            for step in 0..200 {
+                match below(5) {
+                    0 => {
+                        let agent = ["a", "b", "c"][below(3) as usize];
+                        let timers: Vec<(&str, i64)> = ["t1", "t2", "t3"][..below(4) as usize]
+                            .iter()
+                            .map(|t| (*t, below(20) as i64 * 5_000))
+                            .collect();
+                        wheel.update(&id(agent), &cell(&timers, &[]), false);
+                    }
+                    1 => {
+                        let ahead = below(40_000);
+                        now += ahead as i64;
+                        mono += Duration::from_millis(ahead);
+                    }
+                    2 => now = below(100_000) as i64,
+                    3 => mono += Duration::from_secs(below(700)),
+                    _ => {
+                        if !unended.is_empty() {
+                            let at = below(unended.len() as u64) as usize;
+                            unended.swap_remove(at).sending.end(mono);
+                        }
+                    }
+                }
+                let before = wheel.next_wake(ms(now), mono);
+                let taken = wheel.take_due(ms(now), mono);
+                if before.is_none_or(|wake| wake > mono) {
+                    assert!(taken.is_empty(), "seed {seed}, step {step}: late");
+                }
+                if taken.is_empty() {
+                    let wake = wheel.next_wake(ms(now), mono);
+                    assert!(
+                        wake.is_none_or(|wake| wake > mono),
+                        "seed {seed}, step {step}: wake {wake:?} at {mono:?}"
+                    );
+                }
+                unended.extend(taken);
+            }
+        }
+    }
+
     #[test]
     fn wheel_skips_erased_and_quarantined() {
         let mut erased = cell(&[("t", 10)], &[]);
@@ -406,7 +507,7 @@ mod tests {
         later.update(&id("a"), &gone, false);
         later.update(&id("b"), &cell(&[("t", 10)], &[]), true);
         assert!(later.take_due(ms(10), Duration::ZERO).is_empty());
-        assert_eq!(later.next_due(), None);
+        assert_eq!(later.next_wake(ms(10), Duration::ZERO), None);
         assert!(later.by_agent.is_empty());
     }
 
@@ -425,8 +526,10 @@ mod tests {
         // The firing and the reply were consumed; one timer was cancelled,
         // one rescheduled.
         wheel.update(&id("a"), &cell(&[("kept", 40)], &[]), false);
-        assert_eq!(wheel.next_due(), Some(ms(40)));
-        assert_eq!(wheel.next_resend(), None);
+        assert_eq!(
+            wheel.next_wake(ms(10), Duration::ZERO),
+            Some(Duration::from_millis(30))
+        );
         assert!(wheel.take_due(ms(39), Duration::from_secs(60)).is_empty());
         assert_eq!(
             seen(&wheel.take_due(ms(40), Duration::from_secs(60))),
