@@ -2,6 +2,7 @@
 
 use crate::ctx::Ctx;
 use crate::ids::CallId;
+use crate::messages::AgentMessage;
 use crate::schema::SchemaError;
 use crate::timers::TimerFired;
 use crate::waits::{HumanInput, WaitTimedOut};
@@ -120,6 +121,9 @@ pub enum Input<C> {
     /// A wait's timeout came due before a reply was accepted. The wait is
     /// closed, whatever the agent decides.
     WaitTimedOut(WaitTimedOut),
+    /// A message another agent sent ([`Ctx::send`]); its body is a command
+    /// of this agent.
+    Message(AgentMessage<C>),
 }
 
 /// The outcome of [`Agent::handle`].

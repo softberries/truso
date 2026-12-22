@@ -11,8 +11,9 @@ use crate::conversation::{
 };
 use crate::ctx::{ConversationDraft, Ctx, DraftOp, Operation};
 use crate::dedupe;
-use crate::envelope::{Cause, Envelope, Kind};
+use crate::envelope::{Cause, Envelope, Kind, Peer};
 use crate::ids::{AgentId, CallId, Timestamp, WaitId};
+use crate::messages::{self, AgentMessage, AgentRef, Outgoing};
 use crate::summariser::{ConversationPolicy, render_summary};
 use crate::timers::{self, TimerFired};
 use crate::waits::{self, HumanInput, WaitEnd, WaitTimedOut};
@@ -241,6 +242,16 @@ pub enum IncomingKind {
         /// Its due time (`truso-due` header).
         due: Timestamp,
     },
+    /// A message from another agent; the payload is its body, decoded as a
+    /// command. Delivered as [`Input::Message`].
+    Message {
+        /// The agent that sent it (`truso-from-type` and `truso-from-id`
+        /// headers).
+        from: AgentRef,
+        /// The sender's ask, if it asks for a reply (`truso-ask-id`
+        /// header).
+        ask: Option<WaitId>,
+    },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
     Unknown(String),
@@ -280,6 +291,11 @@ impl fmt::Debug for IncomingKind {
                 .debug_struct("WaitTimedOut")
                 .field("wait", wait)
                 .field("due", due)
+                .finish(),
+            IncomingKind::Message { from, ask } => f
+                .debug_struct("Message")
+                .field("from", from)
+                .field("ask", ask)
                 .finish(),
             IncomingKind::Unknown(name) => f.debug_tuple("Unknown").field(name).finish(),
         }
@@ -340,6 +356,21 @@ pub enum RejectReason {
     /// [`MAX_COMMAND_ID_BYTES`](crate::dedupe::MAX_COMMAND_ID_BYTES) bytes,
     /// or holds a control character.
     CommandIdInvalid,
+    /// The agent sent a message to an agent type that is not set up. Never
+    /// returned by [`step_with`]: the runtime finds out and calls
+    /// [`refuse`].
+    UnknownTarget,
+    /// The agent sent a message to an agent type or id that
+    /// [`check_target`](crate::messages::check_target) refuses.
+    TargetInvalid,
+    /// The agent sent a message larger than the target's commands may be.
+    /// Never returned by [`step_with`]: the runtime finds out and calls
+    /// [`refuse`].
+    MessageTooLarge,
+    /// The agent sent more than
+    /// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
+    /// messages in one decision.
+    TooManyMessages,
 }
 
 impl RejectReason {
@@ -363,6 +394,10 @@ impl RejectReason {
             RejectReason::TooManyWaits => "too_many_waits",
             RejectReason::DuplicateCommand => "duplicate_command",
             RejectReason::CommandIdInvalid => "command_id_invalid",
+            RejectReason::UnknownTarget => "unknown_target",
+            RejectReason::TargetInvalid => "target_invalid",
+            RejectReason::MessageTooLarge => "message_too_large",
+            RejectReason::TooManyMessages => "too_many_messages",
         }
     }
 }
@@ -467,7 +502,8 @@ pub enum EffectRequest {
     },
 }
 
-/// Everything one step produces: records to commit, then effects to run.
+/// Everything one step produces: records, outputs and messages to commit,
+/// then effects to run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepOutput {
     /// Journal records, with contiguous seqs starting at the cell's `next_seq`.
@@ -476,6 +512,9 @@ pub struct StepOutput {
     pub outputs: Vec<OutputRecord>,
     /// Effects to run once the transaction commits.
     pub effects: Vec<EffectRequest>,
+    /// Messages to append to their targets' commands in the step's
+    /// transaction, in the order of their `MessageSent` records.
+    pub messages: Vec<Outgoing>,
 }
 
 /// Failure to fold a journal record into an [`AgentCell`].
@@ -563,12 +602,14 @@ impl<'a> Records<'a> {
             call_id: call_id.map(|c| c.as_str().to_owned()),
             reason: reason.map(str::to_owned),
             blob: None,
+            peer: None,
         });
         seq
     }
 
     /// Appends the record that stands for the incoming input itself. It
-    /// carries the incoming call id only if the input is an LLM or tool outcome.
+    /// carries the incoming call id only if the input is an LLM or tool
+    /// outcome, and the sender only if it is a message.
     fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, reason: Option<&str>) {
         let call_id = match self.incoming.kind {
             IncomingKind::LlmResult
@@ -584,9 +625,20 @@ impl<'a> Records<'a> {
             | IncomingKind::TimerFired { .. }
             | IncomingKind::HumanInput { .. }
             | IncomingKind::WaitTimedOut { .. }
+            | IncomingKind::Message { .. }
             | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
+        if let (IncomingKind::Message { from, ask }, Some(env)) =
+            (&self.incoming.kind, self.journal.last_mut())
+        {
+            env.peer = Some(Peer {
+                agent_type: from.agent_type.clone(),
+                agent_id: from.id.clone(),
+                ask: ask.as_ref().map(|ask| ask.as_str().to_owned()),
+                outcome: None,
+            });
+        }
     }
 }
 
@@ -608,6 +660,8 @@ enum Delivery<C> {
     HumanInput(HumanInput),
     /// An open wait's timeout, for [`Agent::handle`].
     WaitTimedOut(WaitTimedOut),
+    /// A message from another agent, for [`Agent::handle`].
+    Message(AgentMessage<C>),
 }
 
 /// The journal record of the call an input answers, of the timer it
@@ -634,7 +688,7 @@ impl Answer {
     /// as it arrived.
     fn of<C>(delivery: &Delivery<C>, incoming: &Incoming) -> Option<Answer> {
         let (kind, payload, codec, call_id, reason) = match delivery {
-            Delivery::Command(_) | Delivery::HumanInput(_) => return None,
+            Delivery::Command(_) | Delivery::HumanInput(_) | Delivery::Message(_) => return None,
             Delivery::LlmResult(r) => (
                 Kind::LlmResult,
                 incoming.payload.clone(),
@@ -756,9 +810,10 @@ enum Refusal {
 /// `converse` writes `{"call": {call_id, upto_seq}}`), `Event`*,
 /// `OutputEmitted`*, \[`WaitClosed` `answered`\] (when the input is a
 /// reply), (`TimerScheduled` | `TimerCancelled` | `WaitOpened` |
-/// `WaitClosed`)* in the order of the agent's `schedule`, `cancel`,
-/// `await_human` and `close_wait` calls (a `cancel` of a timer not held or
-/// a `close_wait` of a wait not open writes none). The answer is one of
+/// `WaitClosed` | `MessageSent`)* in the order of the agent's `schedule`,
+/// `cancel`, `await_human`, `close_wait` and `send` calls (a `cancel` of a
+/// timer not held or a `close_wait` of a wait not open writes none). The
+/// answer is one of
 /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
 /// `ToolRejected`, `LateResult`, `TimerFired`, `WaitClosed` `timed_out`.
 /// The usage record holds the `usage.input_tokens` of the conversation
@@ -818,6 +873,17 @@ enum Refusal {
 /// decides. A reply or timeout for a wait not open records only
 /// `InputRejected` with reason `wait_not_open`; a reply that is not JSON,
 /// with `decode_failed`. Neither calls the agent.
+///
+/// Messages: each `send` of an accepted decision records `MessageSent`
+/// (`{"to":{"type","id"},"what":"message","body"}`) and returns one
+/// [`Outgoing`] with that record's seq. A target that
+/// [`check_target`](crate::messages::check_target) refuses, or more than
+/// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
+/// messages, rejects the input (`target_invalid`, `too_many_messages`) as
+/// an agent rejection. A message received is handled as a command is; the
+/// record that stands for it (`InputReceived` or `InputRejected`) names its
+/// sender in `peer`. A message found undeliverable after the step is
+/// refused with [`refuse`].
 ///
 /// Command ids: the id of an input that would record `InputReceived` (one
 /// that reaches the agent, or an accepted order to retry or regenerate) is
@@ -889,6 +955,7 @@ pub fn step_with<A: Agent>(
                     request,
                     retries,
                 }],
+                messages: Vec::new(),
             };
         }
         Err(Refusal::Erase) => {
@@ -995,6 +1062,7 @@ pub fn step_with<A: Agent>(
             Delivery::TimerFired(t) => A::handle(&cell.state, Input::TimerFired(t), &mut ctx),
             Delivery::HumanInput(h) => A::handle(&cell.state, Input::HumanInput(h), &mut ctx),
             Delivery::WaitTimedOut(w) => A::handle(&cell.state, Input::WaitTimedOut(w), &mut ctx),
+            Delivery::Message(m) => A::handle(&cell.state, Input::Message(m), &mut ctx),
         };
         match decision {
             Decision::Accept(events) => events
@@ -1027,7 +1095,8 @@ pub fn step_with<A: Agent>(
     if let Some(detail) = ctx.encode_error.take() {
         return rejected_by_agent(records, answer, RejectReason::Agent, detail);
     }
-    let trailing = match trailing_records(cell, &consumed, &ctx.operations, incoming.timestamp) {
+    let operations = std::mem::take(&mut ctx.operations);
+    let trailing = match trailing_records(cell, &consumed, operations, incoming.timestamp) {
         Ok(trailing) => trailing,
         Err((reason, detail)) => return rejected_by_agent(records, answer, reason, detail),
     };
@@ -1164,15 +1233,47 @@ pub fn step_with<A: Agent>(
             codec: JsonCodec::NAME.to_owned(),
         });
     }
-    for (kind, bytes) in trailing {
-        records.push(kind, bytes, JsonCodec::NAME, None, None);
+    let mut messages = Vec::new();
+    for record in trailing {
+        let seq = records.push(record.kind, record.payload, JsonCodec::NAME, None, None);
+        messages.extend(record.message.map(|message| message.outgoing(seq)));
     }
 
     StepOutput {
         journal: records.journal,
         outputs,
         effects,
+        messages,
     }
+}
+
+/// The step of `incoming` when a message its accepted decision sends cannot
+/// be sent (`reason`: [`RejectReason::UnknownTarget`] or
+/// [`RejectReason::MessageTooLarge`]): the records [`step_with`] would have
+/// returned had [`Agent::handle`] rejected the input, with `reason`, and no
+/// messages. The answer to a call, a firing or a timeout is still consumed.
+///
+/// `cell` and `incoming` are those of a [`step_with`] that returned
+/// messages; the agent is not called again. `reply` has no effect yet: it
+/// is for telling the sender of an ask that it was rejected.
+pub fn refuse<A: Agent>(
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+    incoming: &Incoming,
+    reason: RejectReason,
+    reply: bool,
+) -> StepOutput {
+    let _ = reply;
+    let records = Records::new(agent_id, A::SCHEMA_VERSION, incoming, cell.next_seq);
+    let answer = classify::<A>(agent_id, cell, incoming)
+        .ok()
+        .and_then(|delivery| Answer::of(&delivery, incoming));
+    let detail = match reason {
+        RejectReason::UnknownTarget => "a message names an agent type that is not set up",
+        RejectReason::MessageTooLarge => "a message is larger than a command may be",
+        _ => "a message of the decision was refused",
+    };
+    rejected_by_agent(records, answer, reason, detail.to_owned())
 }
 
 /// What an input consumes by itself, before the agent's operations apply.
@@ -1187,48 +1288,76 @@ enum Consumed {
     Answered(WaitId),
 }
 
+/// A record an accepted decision writes after its outputs.
+struct Trailing {
+    /// Its kind.
+    kind: Kind,
+    /// Its JSON payload.
+    payload: Vec<u8>,
+    /// The message it records, if it is a `MessageSent`.
+    message: Option<messages::Draft>,
+}
+
+impl From<(Kind, Vec<u8>)> for Trailing {
+    fn from((kind, payload): (Kind, Vec<u8>)) -> Self {
+        Trailing {
+            kind,
+            payload,
+            message: None,
+        }
+    }
+}
+
 /// The records an accepted decision writes after its outputs: `WaitClosed`
 /// `answered` if the input is a reply, then one record per operation that
 /// changes something, in call order. The operations apply to the cell's
 /// timers and waits less what the input consumes; the cell's maps are
-/// copied only if an operation touches them. The first invalid timer id,
-/// too long a delay, or too many timers or waits at the end refuses them
-/// all.
+/// copied only if an operation touches them. The first invalid timer id
+/// or message target, too long a delay, or too many timers, waits or
+/// messages at the end refuses them all.
 fn trailing_records<A: Agent>(
     cell: &AgentCell<A>,
     consumed: &Consumed,
-    operations: &[Operation],
+    operations: Vec<Operation>,
     now: Timestamp,
-) -> Result<Vec<(Kind, Vec<u8>)>, timers::Refused> {
-    let mut records = Vec::with_capacity(operations.len() + 1);
+) -> Result<Vec<Trailing>, timers::Refused> {
+    let mut records: Vec<Trailing> = Vec::with_capacity(operations.len() + 1);
     if let Consumed::Answered(wait) = consumed {
-        records.push((
-            Kind::WaitClosed,
-            waits::closed_payload(wait, WaitEnd::Answered),
-        ));
+        let payload = waits::closed_payload(wait, WaitEnd::Answered);
+        records.push((Kind::WaitClosed, payload).into());
     }
     if operations.is_empty() {
         return Ok(records);
     }
     let mut held_timers = None;
     let mut held_waits = None;
+    let mut sent = 0;
     for operation in operations {
         match operation {
             Operation::Schedule { id, after } => {
                 let timers = timers_of(cell, consumed, &mut held_timers);
-                records.push(timers::schedule(timers, id, *after, now)?);
+                records.push(timers::schedule(timers, &id, after, now)?.into());
             }
             Operation::Cancel { id } => {
                 let timers = timers_of(cell, consumed, &mut held_timers);
-                records.extend(timers::cancel(timers, id)?);
+                records.extend(timers::cancel(timers, &id)?.map(Trailing::from));
             }
             Operation::OpenWait { wait, timeout } => {
                 let waits = waits_of(cell, consumed, &mut held_waits);
-                records.push(waits::open(waits, wait, *timeout, now)?);
+                records.push(waits::open(waits, &wait, timeout, now)?.into());
             }
             Operation::CloseWait { wait } => {
                 let waits = waits_of(cell, consumed, &mut held_waits);
-                records.extend(waits::close(waits, wait));
+                records.extend(waits::close(waits, &wait).map(Trailing::from));
+            }
+            Operation::Send(message) => {
+                messages::check(&message)?;
+                sent += 1;
+                records.push(Trailing {
+                    kind: Kind::MessageSent,
+                    payload: message.payload(),
+                    message: Some(message),
+                });
             }
         }
     }
@@ -1238,6 +1367,7 @@ fn trailing_records<A: Agent>(
     if let Some(waits) = &held_waits {
         waits::check_count(waits)?;
     }
+    messages::check_count(sent)?;
     Ok(records)
 }
 
@@ -1563,6 +1693,7 @@ fn finish_compaction(
             call_id: deferred.call_id.clone(),
             request,
         }],
+        messages: Vec::new(),
     }
 }
 
@@ -1649,6 +1780,7 @@ fn start_regeneration<A: Agent>(
                 generator: compaction.generator,
             },
         }],
+        messages: Vec::new(),
     }
 }
 
@@ -1792,6 +1924,29 @@ fn classify<A: Agent>(
                 .map(Delivery::Command)
                 .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("command {e}")))
         }
+        IncomingKind::Message { from, .. } => {
+            if incoming.codec != JsonCodec::NAME {
+                return Err(Refusal::Rejected(
+                    RejectReason::UnknownCodec,
+                    format!("unsupported message codec: {:?}", incoming.codec),
+                ));
+            }
+            // The fault names no byte of the body.
+            let body = serde_json::from_slice(&incoming.payload).map_err(|e| {
+                Refusal::Rejected(
+                    RejectReason::DecodeFailed,
+                    format!(
+                        "message decode failed: {}",
+                        json_decode_fault(&e, incoming.payload.len())
+                    ),
+                )
+            })?;
+            Ok(Delivery::Message(AgentMessage {
+                from: from.clone(),
+                body,
+                reply_to: None,
+            }))
+        }
         IncomingKind::Erase { allowed: true } => Err(Refusal::Erase),
         IncomingKind::Erase { allowed: false } => Err(Refusal::Rejected(
             RejectReason::NotEncrypted,
@@ -1931,6 +2086,7 @@ fn classify_tool<C>(
         | IncomingKind::TimerFired { .. }
         | IncomingKind::HumanInput { .. }
         | IncomingKind::WaitTimedOut { .. }
+        | IncomingKind::Message { .. }
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
         | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
@@ -1995,6 +2151,7 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
         journal,
         outputs: Vec::new(),
         effects: Vec::new(),
+        messages: Vec::new(),
     }
 }
 
@@ -2015,8 +2172,7 @@ fn result_rejected(mut records: Records<'_>, reason: &str) -> StepOutput {
 /// the `InputRejected` payload. The answer to a pending call resolves it
 /// whatever the agent decides (decisions 026 and 030): `InputReceived` and
 /// the answer record are recorded first, then `InputRejected`, and no
-/// records of the agent's (no conversation usage either). `reason` is
-/// [`RejectReason::Agent`] or [`RejectReason::ConversationCallPending`].
+/// records of the agent's (no conversation usage either).
 fn rejected_by_agent(
     mut records: Records<'_>,
     answer: Option<Answer>,
@@ -2103,7 +2259,8 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 ///
 /// A `TimerScheduled` record sets a timer; `TimerCancelled` and `TimerFired`
 /// remove one. A `WaitOpened` record opens a wait and advances
-/// `next_wait`; `WaitClosed` closes one.
+/// `next_wait`; `WaitClosed` closes one. A `MessageSent` record only advances
+/// `next_seq`.
 ///
 /// An `InputReceived` record with a command id remembers the id with the
 /// record's timestamp, forgets those whose [`Agent::DEDUPE_WINDOW`] has
@@ -2274,7 +2431,8 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         Kind::InputRejected
         | Kind::DuplicateResultIgnored
         | Kind::ResultRejected
-        | Kind::OutputEmitted => {}
+        | Kind::OutputEmitted
+        | Kind::MessageSent => {}
         Kind::Unspecified => {
             return Err(ReplayError::Unsupported("unspecified kind".to_owned()));
         }
@@ -2519,6 +2677,7 @@ mod tests {
                 Input::HumanInput(_) | Input::WaitTimedOut(_) => {
                     Decision::Reject("tally opens no wait".into())
                 }
+                Input::Message(_) => Decision::Reject("tally takes no message".into()),
             }
         }
 
@@ -2662,6 +2821,7 @@ mod tests {
             call_id: None,
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -2671,7 +2831,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=25).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=26).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -2697,6 +2857,7 @@ mod tests {
         assert!(replay_reads_payload(Kind::TimerFired));
         assert!(replay_reads_payload(Kind::WaitOpened));
         assert!(replay_reads_payload(Kind::WaitClosed));
+        assert!(!replay_reads_payload(Kind::MessageSent));
     }
 
     #[test]
@@ -4238,6 +4399,7 @@ mod tests {
             Kind::TimerFired,
             Kind::WaitOpened,
             Kind::WaitClosed,
+            Kind::MessageSent,
         ]
         .into_iter()
         .enumerate()
@@ -4253,15 +4415,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_kind_after_25_is_refused() {
+    fn unknown_kind_after_26_is_refused() {
         let mut cell = talking_cell();
         let before = cell.clone();
         let mut env = record(cell.next_seq, Kind::Event, JsonCodec::NAME, b"{}");
-        env.kind = 26;
+        env.kind = 27;
         for fold in [apply_journal::<Tally>, skip_journal::<Tally>] {
             let err = fold(&mut cell, &env);
             assert!(
-                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 26"),
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 27"),
                 "{err:?}"
             );
             assert_eq!(cell, before);
@@ -5232,6 +5394,390 @@ mod tests {
         fn reject_reasons_are_pinned() {
             assert_eq!(RejectReason::WaitNotOpen.as_str(), "wait_not_open");
             assert_eq!(RejectReason::TooManyWaits.as_str(), "too_many_waits");
+        }
+    }
+
+    /// Messages between agents: `Ctx::send`, deliveries, `refuse`, and the
+    /// records `step_with` writes for them.
+    mod messages {
+        use super::*;
+        use crate::envelope::Peer;
+        use crate::messages::OutgoingKind;
+        use crate::messages::{
+            MAX_MESSAGES_PER_DECISION, MAX_TARGET_ID_BYTES, MAX_TYPE_NAME_BYTES,
+        };
+        use crate::test_support::{Courier, CourierNote};
+        use crate::{AgentRef, WaitId};
+
+        /// Timestamp of every command.
+        const T: i64 = 1_700_000_000_000;
+
+        /// A cell with its whole journal, so a replay can be compared.
+        #[derive(Default)]
+        struct Run {
+            cell: AgentCell<Courier>,
+            journal: Vec<Envelope>,
+        }
+
+        impl Run {
+            /// Steps `incoming`, folds its records and keeps them.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<Courier>(&id(), &self.cell, incoming);
+                self.fold(&out);
+                out
+            }
+
+            /// Folds the records of `out`; a replay of the whole journal
+            /// must equal the cell.
+            fn fold(&mut self, out: &StepOutput) {
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                let mut replayed = AgentCell::<Courier>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+            }
+
+            fn command(&mut self, json: &str) -> StepOutput {
+                self.step(cmd(json))
+            }
+        }
+
+        fn agent(agent_type: &str, id: &str) -> AgentRef {
+            AgentRef {
+                agent_type: agent_type.into(),
+                id: id.into(),
+            }
+        }
+
+        fn send(to_type: &str, to_id: &str, text: &str) -> String {
+            serde_json::json!({
+                "Send": { "to_type": to_type, "to_id": to_id, "text": text }
+            })
+            .to_string()
+        }
+
+        /// A message `json` from the agent `d-1` of type `desk`.
+        fn message(json: &str, ask: Option<&str>) -> Incoming {
+            Incoming {
+                kind: IncomingKind::Message {
+                    from: agent("desk", "d-1"),
+                    ask: ask.map(|ask| WaitId(ask.into())),
+                },
+                ..cmd(json)
+            }
+        }
+
+        /// The `peer` of a record that stands for a [`message`].
+        fn desk(ask: Option<&str>) -> Option<Peer> {
+            Some(Peer {
+                agent_type: "desk".into(),
+                agent_id: "d-1".into(),
+                ask: ask.map(str::to_owned),
+                outcome: None,
+            })
+        }
+
+        fn payload(env: &Envelope) -> &str {
+            std::str::from_utf8(&env.payload).unwrap()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty() && out.messages.is_empty());
+        }
+
+        #[test]
+        fn send_journals_the_message_and_returns_it() {
+            let mut run = Run::default();
+            let out = run.command(&send("ledger", "l-1", "hi"));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::Event, Kind::MessageSent]
+            );
+            let sent = &out.journal[2];
+            assert_eq!(
+                payload(sent),
+                r#"{"to":{"type":"ledger","id":"l-1"},"what":"message","body":{"Note":{"text":"hi"}}}"#
+            );
+            assert_eq!(sent.payload_codec, "json");
+            assert_eq!((&sent.call_id, &sent.reason), (&None, &None));
+            assert!(out.journal.iter().all(|env| env.peer.is_none()));
+            assert_eq!(
+                out.messages,
+                [Outgoing {
+                    to: agent("ledger", "l-1"),
+                    what: OutgoingKind::Message,
+                    body: br#"{"Note":{"text":"hi"}}"#.to_vec(),
+                    seq: 3,
+                }]
+            );
+            assert_eq!(sent.seq, 3);
+            assert_eq!(run.cell.next_seq, 4);
+            assert_eq!(run.cell.state.sent, [agent("ledger", "l-1")]);
+        }
+
+        #[test]
+        fn messages_keep_call_order() {
+            use Kind::*;
+            let mut run = Run::default();
+            let out = run.command(r#""Interleave""#);
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    OutputEmitted,
+                    OutputEmitted,
+                    MessageSent,
+                    TimerScheduled,
+                    MessageSent,
+                    WaitOpened,
+                    TimerCancelled,
+                    MessageSent,
+                    TimerScheduled,
+                ]
+            );
+            let sent: Vec<_> = out
+                .messages
+                .iter()
+                .map(|m| (m.to.id.as_str(), m.body.as_slice(), m.seq))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    ("b", &b"1"[..], 4),
+                    ("a", &b"2"[..], 6),
+                    ("b", &b"3"[..], 9)
+                ]
+            );
+            for m in &out.messages {
+                let env = out.journal.iter().find(|env| env.seq == m.seq).unwrap();
+                assert_eq!(env.kind(), MessageSent);
+                let record: serde_json::Value = serde_json::from_slice(&env.payload).unwrap();
+                assert_eq!(record["to"]["id"], m.to.id.as_str());
+                assert_eq!(record["body"].to_string().as_bytes(), m.body);
+            }
+        }
+
+        #[test]
+        fn send_to_self_is_allowed() {
+            let mut run = Run::default();
+            let out = run.command(&send("courier", "acct-1", "me"));
+            assert_eq!(out.messages.len(), 1);
+            assert_eq!(out.messages[0].to, agent("courier", "acct-1"));
+        }
+
+        #[test]
+        fn rejected_decision_sends_nothing() {
+            let mut run = Run::default();
+            assert_rejected(&run.command(r#""SendThenReject""#), "agent");
+        }
+
+        #[test]
+        fn body_that_does_not_encode_rejects_the_input() {
+            let mut run = Run::default();
+            let out = run.command(r#""SendUnencodable""#);
+            assert_rejected(&out, "agent");
+            assert_eq!(payload(&out.journal[0]), "message encoding failed");
+        }
+
+        #[test]
+        fn invalid_targets_are_rejected() {
+            let mut run = Run::default();
+            let long_id = "i".repeat(MAX_TARGET_ID_BYTES + 1);
+            let long_type = "t".repeat(MAX_TYPE_NAME_BYTES + 1);
+            for (to_type, to_id) in [
+                ("ledger", ""),
+                ("ledger", long_id.as_str()),
+                ("ledger", "a\nb"),
+                ("", "l-1"),
+                (long_type.as_str(), "l-1"),
+                ("a/b", "l-1"),
+                ("a b", "l-1"),
+                ("ż", "l-1"),
+            ] {
+                let out = run.command(&send(to_type, to_id, "hi"));
+                assert_rejected(&out, "target_invalid");
+            }
+            assert!(run.cell.state.sent.is_empty());
+            // The longest type name and id allowed.
+            let every = "ABCXYZabcxyz0189._-";
+            let name = every.repeat(11)[..MAX_TYPE_NAME_BYTES].to_owned();
+            let out = run.command(&send(&name, &long_id[1..], "hi"));
+            assert_eq!(out.messages[0].to, agent(&name, &long_id[1..]));
+        }
+
+        #[test]
+        fn the_65th_message_is_rejected() {
+            let mut run = Run::default();
+            let out = run.command(r#"{"SendMany":{"n":65}}"#);
+            assert_rejected(&out, "too_many_messages");
+            let out = run.command(r#"{"SendMany":{"n":64}}"#);
+            assert_eq!(out.messages.len(), MAX_MESSAGES_PER_DECISION);
+            assert_eq!(out.journal.len(), 1 + MAX_MESSAGES_PER_DECISION);
+        }
+
+        #[test]
+        fn message_is_delivered_with_its_sender() {
+            let mut run = Run::default();
+            let body = r#"{"Note":{"text":"hi"}}"#;
+            for ask in [None, Some("d-1:w2")] {
+                let out = run.step(message(body, ask));
+                assert_eq!(kinds(&out), [Kind::InputReceived, Kind::Event]);
+                let input = &out.journal[0];
+                assert_eq!(input.peer, desk(ask));
+                assert_eq!(payload(input), body);
+                assert_eq!((&input.call_id, &input.command_id), (&None, &None));
+                assert_eq!(out.journal[1].peer, None);
+            }
+            let note = CourierNote {
+                from: Some(agent("desk", "d-1")),
+                text: "hi".into(),
+                reply_to: None,
+            };
+            assert_eq!(run.cell.state.notes, [note.clone(), note]);
+        }
+
+        #[test]
+        fn command_carries_no_peer() {
+            let mut run = Run::default();
+            let out = run.command(r#"{"Note":{"text":"hi"}}"#);
+            assert_eq!(out.journal[0].peer, None);
+            assert_eq!(run.cell.state.notes[0].from, None);
+        }
+
+        #[test]
+        fn message_the_agent_rejects_carries_its_peer() {
+            let mut run = Run::default();
+            let out = run.step(message(r#""SendThenReject""#, Some("d-1:w2")));
+            assert_rejected(&out, "agent");
+            assert_eq!(out.journal[0].peer, desk(Some("d-1:w2")));
+        }
+
+        #[test]
+        fn message_that_does_not_decode_is_rejected() {
+            let mut run = Run::default();
+            let out = run.step(message(r#"{"Note":{"text":["SECRET"]}}"#, Some("d-1:w2")));
+            assert_rejected(&out, "decode_failed");
+            assert_eq!(out.journal[0].peer, desk(Some("d-1:w2")));
+            let out = run.step(message(r#""SECRET""#, None));
+            assert_rejected(&out, "decode_failed");
+            assert_eq!(out.journal[0].peer, desk(None));
+            let detail = payload(&out.journal[0]);
+            assert!(!detail.contains("SECRET"), "{detail}");
+            let out = run.step(Incoming {
+                codec: "cbor".into(),
+                ..message(r#"{"Note":{"text":"hi"}}"#, None)
+            });
+            assert_rejected(&out, "unknown_codec");
+            assert_eq!(out.journal[0].peer, desk(None));
+        }
+
+        #[test]
+        fn refuse_journals_a_lone_rejection() {
+            let mut run = Run::default();
+            let incoming = cmd(&send("nobody", "n-1", "SECRET"));
+            for (reason, text) in [
+                (RejectReason::UnknownTarget, "unknown_target"),
+                (RejectReason::MessageTooLarge, "message_too_large"),
+            ] {
+                let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, false);
+                assert_rejected(&out, text);
+                assert!(!payload(&out.journal[0]).contains("SECRET"));
+                run.fold(&out);
+            }
+            assert!(run.cell.state.sent.is_empty());
+            // A refused message names its sender.
+            let incoming = message(&send("nobody", "n-1", "hi"), None);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "unknown_target");
+            assert_eq!(out.journal[0].peer, desk(None));
+        }
+
+        #[test]
+        fn refuse_on_a_firing_still_consumes_the_timer() {
+            let mut run = Run::default();
+            run.command(r#""Interleave""#);
+            let due = Timestamp::from_millis(T + 1_000);
+            assert_eq!(run.cell.timers.get("fire"), Some(&due));
+            let firing = Incoming {
+                kind: IncomingKind::TimerFired {
+                    id: "fire".into(),
+                    due,
+                },
+                payload: Vec::new(),
+                codec: TEXT_CODEC.into(),
+                timestamp: due,
+                ..cmd("")
+            };
+            let accepted = step::<Courier>(&id(), &run.cell, firing.clone());
+            assert_eq!(accepted.messages.len(), 1);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Courier>(&id(), &run.cell, &firing, reason, false);
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::InputRejected]
+            );
+            assert_eq!(out.journal[2].reason.as_deref(), Some("unknown_target"));
+            assert!(out.outputs.is_empty() && out.effects.is_empty() && out.messages.is_empty());
+            run.fold(&out);
+            assert!(run.cell.timers.is_empty());
+        }
+
+        /// `refuse` journals what the step does when `handle` rejects, but
+        /// for the reason and the detail.
+        #[test]
+        fn refuse_matches_a_rejection_by_the_agent() {
+            let run = Run::default();
+            for incoming in [
+                cmd(r#""SendThenReject""#),
+                message(r#""SendThenReject""#, Some("d-1:w2")),
+            ] {
+                let mut expected = step::<Courier>(&id(), &run.cell, incoming.clone());
+                let reason = RejectReason::MessageTooLarge;
+                let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, true);
+                let last = expected.journal.last_mut().unwrap();
+                last.reason = Some("message_too_large".into());
+                last.payload = out.journal[0].payload.clone();
+                assert_eq!(out, expected);
+            }
+        }
+
+        #[test]
+        fn outgoing_debug_hides_the_body() {
+            let mut run = Run::default();
+            let out = run.command(&send("ledger", "l-1", "SECRET"));
+            let text = format!("{:?}", out.messages[0]);
+            assert!(!text.contains("SECRET"), "{text}");
+            // Nor as a list of bytes: "S" is 83.
+            assert!(!text.contains("83, 69"), "{text}");
+            assert!(text.contains("body_len: 26"), "{text}");
+            assert!(text.contains("ledger") && text.contains("l-1"), "{text}");
+            let received = crate::AgentMessage {
+                from: agent("desk", "d-1"),
+                body: "SECRET",
+                reply_to: None,
+            };
+            let text = format!("{received:?}");
+            assert!(!text.contains("SECRET") && text.contains("d-1"), "{text}");
+        }
+
+        #[test]
+        fn reject_reasons_are_pinned() {
+            for (reason, text) in [
+                (RejectReason::UnknownTarget, "unknown_target"),
+                (RejectReason::TargetInvalid, "target_invalid"),
+                (RejectReason::MessageTooLarge, "message_too_large"),
+                (RejectReason::TooManyMessages, "too_many_messages"),
+            ] {
+                assert_eq!(reason.as_str(), text);
+            }
         }
     }
 
@@ -6693,7 +7239,8 @@ mod tests {
                         Input::LateResult(_)
                         | Input::TimerFired(_)
                         | Input::HumanInput(_)
-                        | Input::WaitTimedOut(_) => {
+                        | Input::WaitTimedOut(_)
+                        | Input::Message(_) => {
                             return Decision::Reject("mix takes no late result".into());
                         }
                     })
@@ -7627,6 +8174,7 @@ mod schema_tests {
             call_id: Some("acct-1:1".into()),
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -7671,7 +8219,7 @@ mod schema_tests {
 
     #[test]
     fn newer_record_of_every_kind_is_refused() {
-        for n in 1..=25 {
+        for n in 1..=26 {
             let kind = Kind::try_from(n).unwrap();
             if kind == Kind::Unspecified {
                 continue;

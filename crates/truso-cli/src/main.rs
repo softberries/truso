@@ -906,6 +906,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::TimerFired => "TimerFired",
         Kind::WaitOpened => "WaitOpened",
         Kind::WaitClosed => "WaitClosed",
+        Kind::MessageSent => "MessageSent",
     }
 }
 

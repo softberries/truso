@@ -3,6 +3,7 @@
 use crate::agent::{ConverseRequest, LlmRequest, Message, ToolRequest};
 use crate::codec::{Codec, JsonCodec};
 use crate::ids::{AgentId, CallId, Timestamp, WaitId};
+use crate::messages::{AgentRef, Draft, OutgoingKind};
 use crate::step::EffectRequest;
 use crate::waits;
 use serde::Serialize;
@@ -21,13 +22,13 @@ pub struct Ctx {
     /// LLM and tool calls, in the order `handle` made them.
     pub(crate) calls: Vec<EffectRequest>,
     pub(crate) outputs: Vec<Vec<u8>>,
-    /// Why an output or tool arguments could not be encoded; the first such
-    /// error rejects the whole input.
+    /// Why an output, tool arguments or a message could not be encoded; the
+    /// first such error rejects the whole input.
     pub(crate) encode_error: Option<String>,
     /// The conversation as this decision changes it.
     pub(crate) conversation: ConversationDraft,
-    /// Timer and wait operations, in the order `handle` made them; applied
-    /// only if the input is accepted.
+    /// Timer, wait and message operations, in the order `handle` made them;
+    /// applied only if the input is accepted.
     pub(crate) operations: Vec<Operation>,
     /// The number the next wait opened takes: the cell's counter plus the
     /// waits opened so far in this decision.
@@ -287,6 +288,36 @@ impl Ctx {
             .push(Operation::CloseWait { wait: wait.clone() });
     }
 
+    /// Sends `body`, encoded as JSON, to the agent `id` of type
+    /// `agent_type`, which receives it as
+    /// [`Input::Message`](crate::Input::Message) with this agent as its
+    /// sender; the body must decode as a command of that type. An agent may
+    /// send to itself. Sent only if the input is accepted, in the step's
+    /// transaction.
+    ///
+    /// If `body` cannot be encoded, the whole input is rejected. A target
+    /// that [`check_target`](crate::messages::check_target) refuses rejects
+    /// it with reason `target_invalid`; more than
+    /// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
+    /// messages in the decision with `too_many_messages`.
+    pub fn send<T: Serialize>(&mut self, agent_type: &str, id: &str, body: &T) {
+        match serde_json::value::to_raw_value(body) {
+            Ok(body) => self.operations.push(Operation::Send(Draft {
+                to: AgentRef {
+                    agent_type: agent_type.to_owned(),
+                    id: id.to_owned(),
+                },
+                what: OutgoingKind::Message,
+                body: Some(body),
+            })),
+            Err(_) => {
+                // The error's text may quote the body: not kept.
+                self.encode_error
+                    .get_or_insert_with(|| "message encoding failed".to_owned());
+            }
+        }
+    }
+
     /// The id the next call takes: derived from the seq of its intent record.
     fn next_call_id(&self) -> CallId {
         CallId::derive(
@@ -355,8 +386,9 @@ pub(crate) enum DraftOp {
     },
 }
 
-/// One operation a decision made on the agent's timers or waits. The list
-/// keeps call order: the records it writes follow it.
+/// One operation a decision made on the agent's timers or waits, or a
+/// message it sends. The list keeps call order: the records it writes follow
+/// it.
 pub(crate) enum Operation {
     /// `schedule`.
     Schedule {
@@ -382,9 +414,12 @@ pub(crate) enum Operation {
         /// The wait's id.
         wait: WaitId,
     },
+    /// `send`.
+    Send(Draft),
 }
 
-/// Id lengths only: a timer id is never printed. A wait id is.
+/// Lengths only for timer ids and message bodies: they are never printed. A
+/// wait id and a message's target are.
 impl fmt::Debug for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -404,6 +439,7 @@ impl fmt::Debug for Operation {
             Operation::CloseWait { wait } => {
                 f.debug_struct("CloseWait").field("wait", wait).finish()
             }
+            Operation::Send(draft) => f.debug_tuple("Send").field(draft).finish(),
         }
     }
 }

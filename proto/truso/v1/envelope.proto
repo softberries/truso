@@ -43,6 +43,21 @@ message Envelope {
   // `payload` is then empty and `payload_codec` still names the codec of the
   // real payload.
   optional BlobRef blob = 15;
+  // The other agent, on the `InputReceived` or `InputRejected` record that
+  // stands for a message or reply from an agent. Never sealed.
+  optional Peer peer = 16;
+}
+
+// The other agent of a message or reply.
+message Peer {
+  // Name of its type.
+  string agent_type = 1;
+  // Its id.
+  string agent_id = 2;
+  // The ask the message makes or the reply answers.
+  optional string ask = 3;
+  // How the ask ended, on a reply: `answered` or `rejected`.
+  optional string outcome = 4;
 }
 
 // Reference to a payload held in the content-addressed blob store.
@@ -133,4 +148,8 @@ enum Kind {
   // An open wait was closed: payload `{"wait","how"}`, `how` one of
   // `answered`, `timed_out`, `closed`.
   KIND_WAIT_CLOSED = 25;
+  // A message was sent to an agent: payload `{"to":{"type","id"},"what"}`,
+  // `what` one of `message`, `ask`, `reply`, `rejected`, with `"body"`
+  // except for `rejected` and `"ask"` except for `message`.
+  KIND_MESSAGE_SENT = 26;
 }

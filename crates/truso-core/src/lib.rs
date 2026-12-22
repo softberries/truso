@@ -7,6 +7,7 @@ pub mod ctx;
 pub mod dedupe;
 pub mod envelope;
 pub mod ids;
+pub mod messages;
 pub mod schema;
 pub mod step;
 pub mod summariser;
@@ -26,12 +27,16 @@ pub use conversation::{
 };
 pub use ctx::Ctx;
 pub use dedupe::MAX_COMMAND_ID_BYTES;
-pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
+pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind, Peer};
 pub use ids::{AgentId, CallId, Timestamp, WaitId};
+pub use messages::{
+    AgentMessage, AgentRef, MAX_MESSAGES_PER_DECISION, MAX_TARGET_ID_BYTES, MAX_TYPE_NAME_BYTES,
+    Outgoing, OutgoingKind, ReplyTo, check_target,
+};
 pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
-    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, replay_reads_payload,
+    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, refuse, replay_reads_payload,
     skip_journal, step, step_with,
 };
 pub use summariser::{

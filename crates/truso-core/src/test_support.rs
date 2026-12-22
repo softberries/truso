@@ -550,6 +550,133 @@ impl crate::Agent for Asker {
     }
 }
 
+/// Test agent that sends messages and keeps the notes it receives.
+pub(crate) struct Courier;
+
+/// State of [`Courier`]: the targets it sent to with `Send`, and the notes
+/// it received, in order.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+pub(crate) struct CourierState {
+    pub(crate) sent: Vec<crate::AgentRef>,
+    pub(crate) notes: Vec<CourierNote>,
+}
+
+/// A note [`Courier`] received.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct CourierNote {
+    /// The agent that sent it; `None` if it came as a command.
+    pub(crate) from: Option<crate::AgentRef>,
+    pub(crate) text: String,
+    /// The message's `reply_to`.
+    pub(crate) reply_to: Option<crate::ReplyTo>,
+}
+
+/// Commands of [`Courier`], also the bodies of the messages it takes.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum CourierCmd {
+    /// `send(to_type, to_id, Note { text })`, recording an event.
+    Send {
+        to_type: String,
+        to_id: String,
+        text: String,
+    },
+    /// `n` sends to the agents `courier` `"0"`, `"1"`, ...
+    SendMany { n: u32 },
+    /// A send, then rejects.
+    SendThenReject,
+    /// A send whose body cannot be encoded.
+    SendUnencodable,
+    /// `send(1)`, `schedule("t", 1 s)`, `send(2)`, `emit`, `await_human`,
+    /// `cancel("t")`, `send(3)`, `schedule("fire", 1 s)`.
+    Interleave,
+    /// Records the note with its sender.
+    Note { text: String },
+}
+
+/// Events of [`Courier`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum CourierEvent {
+    /// A message was sent to this agent.
+    Sent(crate::AgentRef),
+    /// A note was received.
+    Noted(CourierNote),
+}
+
+impl crate::Agent for Courier {
+    const TYPE: &'static str = "courier";
+    type State = CourierState;
+    type Command = CourierCmd;
+    type Event = CourierEvent;
+
+    fn handle(
+        _: &CourierState,
+        input: crate::Input<CourierCmd>,
+        ctx: &mut crate::Ctx,
+    ) -> crate::Decision<CourierEvent> {
+        use std::time::Duration;
+        let (command, from, reply_to) = match input {
+            crate::Input::Command(command) => (command, None, None),
+            crate::Input::Message(message) => (message.body, Some(message.from), message.reply_to),
+            crate::Input::TimerFired(_) => {
+                ctx.send("courier", "late", &"fired");
+                return crate::Decision::Accept(vec![]);
+            }
+            _ => return crate::Decision::Reject("courier takes no call outcome".into()),
+        };
+        let events = match command {
+            CourierCmd::Send {
+                to_type,
+                to_id,
+                text,
+            } => {
+                ctx.send(&to_type, &to_id, &CourierCmd::Note { text });
+                vec![CourierEvent::Sent(crate::AgentRef {
+                    agent_type: to_type,
+                    id: to_id,
+                })]
+            }
+            CourierCmd::SendMany { n } => {
+                for to in 0..n {
+                    ctx.send("courier", &to.to_string(), &to);
+                }
+                vec![]
+            }
+            CourierCmd::SendThenReject => {
+                ctx.send("courier", "never", &"never");
+                return crate::Decision::Reject("refused by courier".into());
+            }
+            CourierCmd::SendUnencodable => {
+                ctx.send("courier", "never", &Unencodable);
+                vec![]
+            }
+            CourierCmd::Interleave => {
+                ctx.send("courier", "b", &1);
+                ctx.schedule("t", Duration::from_secs(1));
+                ctx.send("courier", "a", &2);
+                ctx.emit(&"out");
+                ctx.await_human(&"ok?", None);
+                ctx.cancel("t");
+                ctx.send("courier", "b", &3);
+                ctx.schedule("fire", Duration::from_secs(1));
+                vec![]
+            }
+            CourierCmd::Note { text } => vec![CourierEvent::Noted(CourierNote {
+                from,
+                text,
+                reply_to,
+            })],
+        };
+        crate::Decision::Accept(events)
+    }
+
+    fn apply(state: &mut CourierState, event: &CourierEvent) {
+        match event {
+            CourierEvent::Sent(to) => state.sent.push(to.clone()),
+            CourierEvent::Noted(note) => state.notes.push(note.clone()),
+        }
+    }
+}
+
 /// Test counter with its own dedupe limits: a window of `SECS` seconds and
 /// at most `MAX` ids. A command is the amount to add.
 pub(crate) struct Limited<const SECS: u64, const MAX: usize>;
