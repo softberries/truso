@@ -143,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
             model: model.clone(),
             max_tokens: MAX_TOKENS,
         }),
+        others: Vec::new(),
     };
     anyhow::ensure!(set_model(model), "the model is already set");
     let mut opts = AgentOptions::new(args.partitions)

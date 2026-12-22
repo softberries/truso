@@ -10,20 +10,25 @@
 //! inside a compaction by construction: the test holds the nodes' summary
 //! calls (the chaos node's `TRUSO_SUMMARY_GATE`) and kills a node that sent
 //! one while they were held; the nodes' logs must then show at least one
-//! summary call per kill found pending and sent again. The next two show
+//! summary call per kill found pending and sent again. The second sends
+//! `regenerate` to a share of the talkers and kills, the same way, a node
+//! inside a regeneration effect: each regeneration must be answered once
+//! and write at most one view, and another node must run again a
+//! regeneration the killed node held. The next two show
 //! that the previous node fails closed on what this one writes: it exits on
-//! the first conversation record (kind 18) or on a snapshot of format 2,
+//! the first conversation record (kind 18) or on a snapshot of this node's
+//! format ([`SNAPSHOT_FORMAT`]),
 //! writes nothing and logs no turn, and this node then resumes. The last
 //! shows the upgrade path: this node opens the previous node's format 1
 //! snapshots instead of replaying the whole journal.
 //!
 //! `TRUSO_CHAOS_AGENTS` (default 200) and `TRUSO_CHAOS_KILLS` (default 4)
-//! size the first test; `TRUSO_TAKEOVER_BOUND_MS` replaces the takeover
+//! size the first two tests; `TRUSO_TAKEOVER_BOUND_MS` replaces the takeover
 //! bound; `TRUSO_CHAOS_SEED` replays a run's random choices (the test prints
 //! the seed it used). `TRUSO_PREV_NODE` names a prebuilt previous node.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -41,7 +46,7 @@ use tokio::task::JoinSet;
 use truso_core::{
     Agent, AgentCell, Compaction, Ctx, Decision, Envelope, Input, Kind, ViewUpdate, apply_journal,
 };
-use truso_storage::{PartitionSnapshots, Storage, partition_for};
+use truso_storage::{PartitionSnapshots, SNAPSHOT_FORMAT, Storage, partition_for};
 use truso_testkit::{CommandClient, JournalChecker, NodeHandle, ProcessCluster};
 
 mod common;
@@ -227,13 +232,15 @@ const KILL_SHARE: f64 = 0.9;
 /// its point ([`victim_in_compaction`]) while other `Say`s go on being sent.
 const KILL_POINT_SHARE: f64 = 0.8;
 
-/// Sends each talker of `agents` its [`SAYS`] `Say`s, each once the reply to
-/// its previous one is committed, until all are sent; counts them in
-/// `total`.
+/// Sends each talker of `agents` its `Say`s numbered `from` to `to`
+/// (exclusive), each once the reply to its previous one is committed, until
+/// all are sent; counts them in `total`. Each talker has had its first
+/// `from` `Say`s answered, or `from` is 0.
 async fn drive(
     storage: Arc<dyn Storage>,
     name: String,
     agents: Vec<String>,
+    (from, to): (usize, usize),
     total: Arc<AtomicUsize>,
 ) {
     let client = Arc::new(CommandClient::new(Arc::clone(&storage), &name));
@@ -242,14 +249,14 @@ async fn drive(
         true
     })
     .await;
-    let mut sent: BTreeMap<String, usize> = agents.into_iter().map(|a| (a, 0)).collect();
+    let mut sent: BTreeMap<String, usize> = agents.into_iter().map(|a| (a, from)).collect();
     let ready = |sent: &BTreeMap<String, usize>, r: &BTreeMap<String, usize>| -> Vec<String> {
         sent.iter()
-            .filter(|(a, n)| **n < SAYS && r.get(*a).copied().unwrap_or(0) >= **n)
+            .filter(|(a, n)| **n < to && r.get(*a).copied().unwrap_or(0) >= **n)
             .map(|(a, _)| a.clone())
             .collect()
     };
-    while sent.values().any(|n| *n < SAYS) {
+    while sent.values().any(|n| *n < to) {
         let step = replies
             .wait_step(POLL, |r| !ready(&sent, r).is_empty())
             .await;
@@ -306,27 +313,85 @@ fn recovered_calls(log: &str, name: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What [`assert_compactions`] counted in one agent's journal.
+#[derive(Debug, Default, Clone, Copy)]
+struct Compacted {
+    /// Compactions started (`CompactionStarted` with a delayed call).
+    compactions: usize,
+    /// Regenerations started (`CompactionStarted` without one).
+    regenerations: usize,
+    /// Regenerations answered by a result and followed by their view.
+    regenerated: usize,
+    /// Views written, by compactions and regenerations.
+    views: usize,
+}
+
 /// Asserts what every compaction of `agent`, whose journal is `records` in
 /// seq order, must leave: its delayed call sent once and answered at most
 /// once, each view right after its summary call's result, from the same
-/// input, and the view versions 1, 2, 3, ... Returns the number of
-/// compactions started and views written.
-fn assert_compactions(agent: &str, records: &[Envelope]) -> (usize, usize) {
+/// input, and the view versions 1, 2, 3, ... with `covers_up_to` never
+/// decreasing. A regeneration (a `CompactionStarted` without a delayed
+/// call) must have exactly one answer (`LlmResult` or `LlmFailed` of its
+/// call id) after it, and at most one view of its call id. Returns what it
+/// counted.
+fn assert_compactions(agent: &str, records: &[Envelope]) -> Compacted {
     let calls = |kinds: &[Kind], call_id: &str| {
         records
             .iter()
             .filter(|e| kinds.contains(&e.kind()) && e.call_id.as_deref() == Some(call_id))
             .count()
     };
-    let started: Vec<&Envelope> = records
+    let mut views: Vec<(&Envelope, ViewUpdate)> = Vec::new();
+    for view in records
+        .iter()
+        .filter(|e| e.kind() == Kind::ContextViewUpdated)
+    {
+        let update: ViewUpdate = serde_json::from_slice(&view.payload).expect("a view payload");
+        views.push((view, update));
+    }
+    let mut counted = Compacted::default();
+    for start in records
         .iter()
         .filter(|e| e.kind() == Kind::CompactionStarted)
-        .collect();
-    for start in &started {
-        let deferred = start.call_id.as_deref().expect("the delayed call's id");
+    {
+        let id = start.call_id.as_deref().expect("the compaction's call id");
         let compaction: Compaction =
             serde_json::from_slice(&start.payload).expect("a compaction payload");
-        assert_eq!(compaction.deferred.call_id.as_str(), deferred, "{agent}");
+        let Some(deferred) = compaction.deferred.as_ref() else {
+            // A regeneration: `id` is its own call.
+            counted.regenerations += 1;
+            assert_eq!(compaction.summary_call.as_str(), id, "{agent}");
+            let answers: Vec<&Envelope> = records
+                .iter()
+                .filter(|e| {
+                    e.seq > start.seq
+                        && matches!(e.kind(), Kind::LlmResult | Kind::LlmFailed)
+                        && e.call_id.as_deref() == Some(id)
+                })
+                .collect();
+            assert_eq!(
+                answers.len(),
+                1,
+                "{agent}: the regeneration started at seq {} does not have exactly one answer",
+                start.seq
+            );
+            let regen_views = views
+                .iter()
+                .filter(|(_, u)| u.call_id.as_str() == id)
+                .count();
+            assert!(
+                regen_views <= 1,
+                "{agent}: the regeneration started at seq {} wrote {regen_views} views",
+                start.seq
+            );
+            if answers[0].kind() == Kind::LlmResult && regen_views == 1 {
+                counted.regenerated += 1;
+            }
+            continue;
+        };
+        counted.compactions += 1;
+        let deferred = deferred.call_id.as_str();
+        assert_eq!(deferred, id, "{agent}");
         assert_eq!(
             calls(&[Kind::LlmIntent], deferred),
             1,
@@ -345,31 +410,136 @@ fn assert_compactions(agent: &str, records: &[Envelope]) -> (usize, usize) {
             start.seq
         );
     }
-    let mut versions = Vec::new();
-    for view in records
-        .iter()
-        .filter(|e| e.kind() == Kind::ContextViewUpdated)
-    {
-        let update: ViewUpdate = serde_json::from_slice(&view.payload).expect("a view payload");
+    let mut covered = 0;
+    for (view, update) in &views {
+        let seq = view.seq;
         let before = records
             .iter()
-            .find(|e| e.seq + 1 == view.seq)
+            .find(|e| e.seq + 1 == seq)
             .expect("a record before the view");
         assert!(
             before.kind() == Kind::LlmResult
                 && before.call_id.as_deref() == Some(update.call_id.as_str())
                 && before.cause == view.cause,
-            "{agent}: the view at seq {} does not directly follow its summary's result \
+            "{agent}: the view at seq {seq} does not directly follow its summary's result \
              (before it: {:?} of call {:?})",
-            view.seq,
             before.kind(),
             before.call_id
         );
-        versions.push(update.version);
+        assert!(
+            update.covers_up_to >= covered,
+            "{agent}: the view at seq {seq} covers up to {}, less than the one before it ({covered})",
+            update.covers_up_to
+        );
+        covered = update.covers_up_to;
     }
+    let versions: Vec<u64> = views.iter().map(|(_, u)| u.version).collect();
     let expected: Vec<u64> = (1..=versions.len() as u64).collect();
     assert_eq!(versions, expected, "{agent}: view versions");
-    (started.len(), versions.len())
+    counted.views = versions.len();
+    counted
+}
+
+/// Starts a kill test's node in `cluster` on the state directory of logical
+/// node `label`, running the talker, counter and echo-LLM agent types named
+/// `names`, with state store `store` and the summary gate at `gate`;
+/// returns it with its label.
+fn spawn_talker_node(
+    cluster: &mut ProcessCluster,
+    label: &str,
+    names: [&str; 3],
+    store: &str,
+    gate: &Path,
+) -> (NodeHandle, String) {
+    let [name, counter, echo] = names;
+    let partitions = KILL_PARTITIONS.to_string();
+    let liveness = LIVENESS.as_millis().to_string();
+    let dir = cluster.state_dir(label);
+    let dir = dir.to_str().expect("UTF-8 state dir");
+    let node = cluster.spawn(&[
+        ("TRUSO_PARTITIONS", partitions.as_str()),
+        ("TRUSO_TALKER_AGENT_NAME", name),
+        ("TRUSO_COUNTER_NAME", counter),
+        ("TRUSO_ECHO_LLM_NAME", echo),
+        ("TRUSO_LIVENESS_TIMEOUT_MS", liveness.as_str()),
+        ("TRUSO_STORE", store),
+        ("TRUSO_STATE_DIR", dir),
+        ("TRUSO_SUMMARY_GATE", gate.to_str().expect("UTF-8 log dir")),
+        // `dispatching effect` lines.
+        ("RUST_LOG", "info,truso_runtime::runner=debug"),
+    ]);
+    (node, label.to_owned())
+}
+
+/// The log file of `node` of a cluster whose logs are in `dir`.
+fn log_path(dir: &Path, node: &NodeHandle) -> PathBuf {
+    dir.join(format!("node-{}.log", node.id()))
+}
+
+/// The size of the file at `path`, 0 if there is none.
+fn log_len(path: &Path) -> usize {
+    std::fs::metadata(path).map_or(0, |m| m.len() as usize)
+}
+
+/// The whole lines of the log at `path` that start after byte `from`: the
+/// line `from` falls in may have started before, so it is left out.
+fn lines_after(path: &Path, from: usize) -> String {
+    let bytes = std::fs::read(path).expect("read node log");
+    let new = String::from_utf8_lossy(&bytes[from.min(bytes.len())..]).into_owned();
+    new.split_once('\n')
+        .map_or_else(String::new, |(_, rest)| rest.to_owned())
+}
+
+/// The length of the log of each node of `live`, in order.
+fn live_log_lens(cluster: &ProcessCluster, live: &[(NodeHandle, String)]) -> Vec<usize> {
+    let dir = cluster.log_dir();
+    live.iter()
+        .map(|(n, _)| log_len(&log_path(dir, n)))
+        .collect()
+}
+
+/// Waits until a node of `live` logs a line that `sent` matches (`what`,
+/// for the failure message) and returns its index (a random one of those
+/// that did, if several did in the same look), with the length its log had
+/// in `from` ([`live_log_lens`]). Only lines that start after `from` count.
+///
+/// # Panics
+///
+/// If a node exits, or none logs such a line within `T`.
+async fn victim(
+    cluster: &mut ProcessCluster,
+    live: &[(NodeHandle, String)],
+    from: &[usize],
+    rng: &mut Rng,
+    kill: usize,
+    what: &str,
+    sent: impl Fn(&str) -> bool,
+) -> (usize, usize) {
+    let dir = cluster.log_dir().to_owned();
+    let deadline = Instant::now() + T;
+    loop {
+        let mut sending = Vec::new();
+        for (i, (node, _)) in live.iter().enumerate() {
+            if let Some(status) = cluster.exit_status(node) {
+                panic!("node {} exited ({status}) before kill {kill}", node.id());
+            }
+            if lines_after(&log_path(&dir, node), from[i])
+                .lines()
+                .any(&sent)
+            {
+                sending.push(i);
+            }
+        }
+        if !sending.is_empty() {
+            let i = sending[rng.range(0, sending.len() as u64) as usize];
+            return (i, from[i]);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kill {kill}: no node sent {what} within {T:?} of the gate closing"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// While the summary gate is closed: waits until a node of `live` sends a
@@ -389,40 +559,16 @@ async fn victim_in_compaction(
     rng: &mut Rng,
     kill: usize,
 ) -> usize {
-    let dir = cluster.log_dir().to_owned();
-    let path = |n: &NodeHandle| dir.join(format!("node-{}.log", n.id()));
-    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len() as usize);
-    let from: Vec<usize> = live.iter().map(|(n, _)| len(&path(n))).collect();
-    let deadline = Instant::now() + T;
-    loop {
-        let mut sending = Vec::new();
-        for (i, (node, _)) in live.iter().enumerate() {
-            if let Some(status) = cluster.exit_status(node) {
-                panic!("node {} exited ({status}) before kill {kill}", node.id());
-            }
-            let bytes = std::fs::read(path(node)).expect("read node log");
-            let new = String::from_utf8_lossy(&bytes[from[i].min(bytes.len())..]).into_owned();
-            // The first line may have started before the gate closed.
-            let lines = new.split_once('\n').map_or("", |(_, rest)| rest);
-            let sent_one = lines.lines().any(|l| {
-                l.contains(DISPATCHING)
-                    && l.contains("origin=Committed")
-                    && l.contains(&format!("model: \"{SUMMARY_MODEL}\""))
-                    && field(l, "agent_type") == Some(name)
-            });
-            if sent_one {
-                sending.push(i);
-            }
-        }
-        if !sending.is_empty() {
-            return sending[rng.range(0, sending.len() as u64) as usize];
-        }
-        assert!(
-            Instant::now() < deadline,
-            "kill {kill}: no node sent a summary call within {T:?} of the gate closing"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let sent = |l: &str| {
+        l.contains(DISPATCHING)
+            && l.contains("origin=Committed")
+            && l.contains(&format!("model: \"{SUMMARY_MODEL}\""))
+            && field(l, "agent_type") == Some(name)
+    };
+    let from = live_log_lens(cluster, live);
+    victim(cluster, live, &from, rng, kill, "a summary call", sent)
+        .await
+        .0
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -452,26 +598,9 @@ async fn talkers_survive_kills_during_compaction() {
 
     let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     eprintln!("node logs in {}", cluster.log_dir().display());
-    let partitions = KILL_PARTITIONS.to_string();
-    let liveness = LIVENESS.as_millis().to_string();
     let gate = cluster.log_dir().join("summary-gate");
-    let gate_env = gate.to_str().expect("UTF-8 log dir").to_owned();
-    let spawn = |cluster: &mut ProcessCluster, label: &str| -> (NodeHandle, String) {
-        let dir = cluster.state_dir(label);
-        let dir = dir.to_str().expect("UTF-8 state dir").to_owned();
-        let node = cluster.spawn(&[
-            ("TRUSO_PARTITIONS", partitions.as_str()),
-            ("TRUSO_TALKER_AGENT_NAME", name.as_str()),
-            ("TRUSO_COUNTER_NAME", counter.as_str()),
-            ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
-            ("TRUSO_LIVENESS_TIMEOUT_MS", liveness.as_str()),
-            ("TRUSO_STORE", store.as_str()),
-            ("TRUSO_STATE_DIR", dir.as_str()),
-            ("TRUSO_SUMMARY_GATE", gate_env.as_str()),
-            // `dispatching effect` lines.
-            ("RUST_LOG", "info,truso_runtime::runner=debug"),
-        ]);
-        (node, label.to_owned())
+    let spawn = |cluster: &mut ProcessCluster, label: &str| {
+        spawn_talker_node(cluster, label, [&name, &counter, &echo], &store, &gate)
     };
     let mut live: Vec<(NodeHandle, String)> = (0..NODES)
         .map(|i| spawn(&mut cluster, &format!("n{i}")))
@@ -484,6 +613,7 @@ async fn talkers_survive_kills_during_compaction() {
         Arc::clone(&storage),
         name.clone(),
         talkers.clone(),
+        (0, SAYS),
         Arc::clone(&sent),
     ));
 
@@ -572,7 +702,16 @@ async fn talkers_survive_kills_during_compaction() {
     assert_eq!(by_agent.len(), agents, "talkers with a journal");
     let (mut compactions, mut views) = (0, 0);
     for (agent, records) in &by_agent {
-        let (c, v) = assert_compactions(agent, records);
+        let Compacted {
+            compactions: c,
+            regenerations,
+            views: v,
+            ..
+        } = assert_compactions(agent, records);
+        assert_eq!(
+            regenerations, 0,
+            "{agent}: a compaction without its delayed call"
+        );
         assert!(c > 0 && v > 0, "{agent} never compacted");
         compactions += c;
         views += v;
@@ -643,6 +782,471 @@ async fn talkers_survive_kills_during_compaction() {
          {compactions} compactions, {views} views, {summaries} summary calls and {delayed} \
          delayed calls sent again, {:.1} s",
         rng.seed,
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ---- Kills during regeneration ---------------------------------------------
+
+/// `Say`s each talker of the regeneration test has answered before the
+/// regenerations: the third compacts (past 4 turns), so each has a view.
+const REGEN_SAYS_BEFORE: usize = 3;
+/// `Say`s each talker of the regeneration test is sent in all: one more
+/// after the regenerations.
+const REGEN_SAYS: usize = 4;
+/// Share of the talkers that get a regenerate.
+const REGEN_SHARE: f64 = 0.5;
+/// How often the journals are read while regenerations are awaited.
+const JOURNAL_POLL: Duration = Duration::from_secs(1);
+
+/// The call ids of the regenerations of agent type `name` whose dispatch
+/// `log` shows with origin `origin` (`Committed` or `Recovered`): its
+/// `dispatching effect` lines of a `Regenerate` effect.
+fn regeneration_dispatches(log: &str, name: &str, origin: &str) -> Vec<String> {
+    const CALL: &str = "Regenerate { call_id: CallId(\"";
+    log.lines()
+        .filter(|l| {
+            l.contains(DISPATCHING)
+                && l.contains(&format!("origin={origin}"))
+                && field(l, "agent_type") == Some(name)
+        })
+        .filter_map(|l| {
+            let from = l.find(CALL)? + CALL.len();
+            let to = l[from..].find('"')?;
+            Some(l[from..from + to].to_owned())
+        })
+        .collect()
+}
+
+/// The length of every node log in `dir`, by node id.
+fn log_lens(dir: &Path) -> BTreeMap<u64, usize> {
+    let mut lens = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("read node log directory") {
+        let path = entry.expect("node log entry").path();
+        let id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("node-")?.strip_suffix(".log")?.parse().ok());
+        if let Some(id) = id {
+            lens.insert(id, log_len(&path));
+        }
+    }
+    lens
+}
+
+/// Whether the regenerate sent to an agent whose journal is `records` has
+/// settled: a regeneration started and every one started is answered, or
+/// the journal holds a rejected input (which the test's checks then report).
+fn regeneration_settled(records: &[Envelope]) -> bool {
+    let started: Vec<&str> = records
+        .iter()
+        .filter(|e| e.kind() == Kind::CompactionStarted)
+        .filter(|e| {
+            serde_json::from_slice::<Compaction>(&e.payload)
+                .expect("a compaction payload")
+                .deferred
+                .is_none()
+        })
+        .filter_map(|e| e.call_id.as_deref())
+        .collect();
+    let rejected = records.iter().any(|e| e.kind() == Kind::InputRejected);
+    (rejected || !started.is_empty())
+        && started.iter().all(|id| {
+            records.iter().any(|e| {
+                matches!(e.kind(), Kind::LlmResult | Kind::LlmFailed)
+                    && e.call_id.as_deref() == Some(id)
+            })
+        })
+}
+
+/// Waits until the regenerate sent to each of `agents` has settled
+/// ([`regeneration_settled`]), reading the journals of `name`.
+///
+/// # Panics
+///
+/// If a node of `live` exits, or the regenerations do not settle within
+/// `T`.
+async fn wait_regenerated(
+    storage: &dyn Storage,
+    name: &str,
+    agents: &[String],
+    cluster: &mut ProcessCluster,
+    live: &[(NodeHandle, String)],
+    what: &str,
+) {
+    let deadline = Instant::now() + T;
+    loop {
+        let by_agent = journals(storage, name, KILL_PARTITIONS).await;
+        let waiting = agents
+            .iter()
+            .filter(|a| !by_agent.get(*a).is_some_and(|r| regeneration_settled(r)))
+            .count();
+        if waiting == 0 {
+            return;
+        }
+        for (node, _) in live {
+            if let Some(status) = cluster.exit_status(node) {
+                panic!(
+                    "{what}: node {} exited ({status}) while {waiting} regenerations were awaited",
+                    node.id()
+                );
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {waiting} of {} regenerations not answered within {T:?}",
+            agents.len()
+        );
+        tokio::time::sleep(JOURNAL_POLL).await;
+    }
+}
+
+/// Waits until every node of `live` has opened a partition of agent type
+/// `name`, so that no node joins the group, and moves partitions, while a
+/// round holds its regenerations.
+///
+/// # Panics
+///
+/// If a node exits, or one opens no partition within `T`.
+async fn wait_serving(cluster: &mut ProcessCluster, live: &[(NodeHandle, String)], name: &str) {
+    let deadline = Instant::now() + T;
+    loop {
+        let mut idle = Vec::new();
+        for (node, _) in live {
+            if let Some(status) = cluster.exit_status(node) {
+                panic!("node {} exited ({status}) before a round", node.id());
+            }
+            let serving = cluster
+                .log(node)
+                .lines()
+                .any(|l| l.contains(RECOVERED) && field(l, "agent_type") == Some(name));
+            if !serving {
+                idle.push(node.id());
+            }
+        }
+        if idle.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nodes {idle:?} opened no partition of {name} within {T:?}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// One kill of the regeneration test.
+struct RegenKill {
+    /// The node killed.
+    node: u64,
+    /// The regenerations it had sent, held at the gate, when it was killed.
+    held: BTreeSet<String>,
+    /// The length of every node's log when it was killed: lines past it
+    /// were written after the kill.
+    logs_at_kill: BTreeMap<u64, usize>,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn regenerations_survive_kills() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let started = Instant::now();
+    let agents = env_usize("TRUSO_CHAOS_AGENTS", AGENTS);
+    let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
+    let store = store("redb");
+    let mut rng = Rng::new("regenerations_survive_kills");
+    let (storage, [name, counter, echo]) = setup(
+        ["conv-regen", "conv-regen-counter", "conv-regen-echo"],
+        KILL_PARTITIONS,
+    )
+    .await;
+    let talkers: Vec<String> = (0..agents).map(|a| format!("talker-{a}")).collect();
+    // A random share of the talkers get a regenerate, in one round per
+    // kill (one round without kills).
+    let mut chosen = talkers.clone();
+    for i in (1..chosen.len()).rev() {
+        let j = rng.range(0, i as u64 + 1) as usize;
+        chosen.swap(i, j);
+    }
+    chosen.truncate((agents as f64 * REGEN_SHARE).ceil() as usize);
+    let rounds: Vec<Vec<String>> = chosen
+        .chunks(chosen.len().div_ceil(kills.max(1)).max(1))
+        .map(<[String]>::to_vec)
+        .collect();
+    eprintln!(
+        "{agents} talkers, {} regenerations in {} rounds, {kills} kills, store {store}; \
+         TRUSO_CHAOS_SEED={}",
+        chosen.len(),
+        rounds.len(),
+        rng.seed
+    );
+
+    let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
+    let dir = cluster.log_dir().to_owned();
+    eprintln!("node logs in {}", dir.display());
+    let gate = dir.join("summary-gate");
+    let spawn = |cluster: &mut ProcessCluster, label: &str| {
+        spawn_talker_node(cluster, label, [&name, &counter, &echo], &store, &gate)
+    };
+    let mut live: Vec<(NodeHandle, String)> = (0..NODES)
+        .map(|i| spawn(&mut cluster, &format!("n{i}")))
+        .collect();
+    let mut labels: BTreeSet<String> = live.iter().map(|(_, l)| l.clone()).collect();
+
+    // Every talker gets a view: its first Says are answered, the last of
+    // them after a compaction.
+    let mut outputs = OutputCount::follow(storage.as_ref(), &name).await;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let driver = tokio::spawn(drive(
+        Arc::clone(&storage),
+        name.clone(),
+        talkers.clone(),
+        (0, REGEN_SAYS_BEFORE),
+        Arc::clone(&sent),
+    ));
+    {
+        let handles: Vec<&NodeHandle> = live.iter().map(|(n, _)| n).collect();
+        outputs
+            .wait_for(
+                agents * REGEN_SAYS_BEFORE,
+                "the replies before the regenerations",
+                &mut cluster,
+                &handles,
+            )
+            .await;
+    }
+    tokio::time::timeout(T, driver)
+        .await
+        .expect("the driver did not end")
+        .expect("the driver failed");
+
+    // Each round: hold the summary calls, send the round's regenerates and
+    // kill a node that dispatches one of them while they are held, so that
+    // the kill lands inside a regeneration effect; then let the summaries
+    // go, start the replacement (on the killed node's state directory after
+    // an odd numbered kill, a fresh one after an even numbered kill) and
+    // wait until the round's regenerations are answered.
+    let client = Arc::new(CommandClient::new(Arc::clone(&storage), &name));
+    let mut killed: Vec<RegenKill> = Vec::new();
+    for (i, round) in rounds.iter().enumerate() {
+        let kill = i + 1;
+        let killing = kill <= kills;
+        // Taken before the sends: a dispatch of the round's regenerations
+        // is logged after it.
+        let mut from = Vec::new();
+        if killing {
+            wait_serving(&mut cluster, &live, &name).await;
+            std::fs::write(&gate, b"").expect("close the summary gate");
+            from = live_log_lens(&cluster, &live);
+        }
+        let mut sends = JoinSet::new();
+        for agent in round {
+            let client = Arc::clone(&client);
+            let agent = agent.clone();
+            sends.spawn(async move {
+                client
+                    .regenerate(&agent, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("send the regenerate to {agent}: {e}"));
+            });
+        }
+        while let Some(r) = sends.join_next().await {
+            r.expect("send task");
+        }
+        if killing {
+            let dispatched = |l: &str| {
+                l.contains(DISPATCHING)
+                    && l.contains("origin=Committed")
+                    && l.contains("Regenerate {")
+                    && field(l, "agent_type") == Some(name.as_str())
+            };
+            let (index, from) = victim(
+                &mut cluster,
+                &live,
+                &from,
+                &mut rng,
+                kill,
+                "a regeneration",
+                dispatched,
+            )
+            .await;
+            let (victim, label) = live.swap_remove(index);
+            let node = victim.id();
+            let logs_at_kill = log_lens(&dir);
+            cluster.kill9(victim);
+            let held: BTreeSet<String> = regeneration_dispatches(
+                &lines_after(&dir.join(format!("node-{node}.log")), from),
+                &name,
+                "Committed",
+            )
+            .into_iter()
+            .collect();
+            assert!(
+                !held.is_empty(),
+                "kill {kill}: node {node} was chosen for a regeneration it did not send"
+            );
+            std::fs::remove_file(&gate).expect("open the summary gate");
+            let label = if kill % 2 == 1 {
+                label
+            } else {
+                format!("r{kill}")
+            };
+            labels.insert(label.clone());
+            live.push(spawn(&mut cluster, &label));
+            eprintln!(
+                "kill {kill}: node {node}, {} regenerations held, at {:.1} s",
+                held.len(),
+                started.elapsed().as_secs_f64()
+            );
+            killed.push(RegenKill {
+                node,
+                held,
+                logs_at_kill,
+            });
+        }
+        let what = format!("round {kill}");
+        wait_regenerated(storage.as_ref(), &name, round, &mut cluster, &live, &what).await;
+    }
+
+    assert_eq!(
+        killed.len(),
+        kills,
+        "{} kills made of the {kills} asked for: {} regenerations in {} rounds are too few \
+         for one kill each; raise TRUSO_CHAOS_AGENTS; seed {}",
+        killed.len(),
+        chosen.len(),
+        rounds.len(),
+        rng.seed
+    );
+
+    // The conversation goes on after the regenerations.
+    let driver = tokio::spawn(drive(
+        Arc::clone(&storage),
+        name.clone(),
+        talkers.clone(),
+        (REGEN_SAYS_BEFORE, REGEN_SAYS),
+        Arc::clone(&sent),
+    ));
+    let handles: Vec<&NodeHandle> = live.iter().map(|(n, _)| n).collect();
+    outputs
+        .wait_for(agents * REGEN_SAYS, "every reply", &mut cluster, &handles)
+        .await;
+    tokio::time::timeout(T, driver)
+        .await
+        .expect("the driver did not end")
+        .expect("the driver failed");
+    for (node, _) in &live {
+        assert!(
+            cluster.is_running(node),
+            "node {} exited; seed {}",
+            node.id(),
+            rng.seed
+        );
+    }
+
+    // Every Say has exactly one reply, and the history is clean.
+    let said: BTreeMap<String, Vec<String>> = talkers
+        .iter()
+        .map(|a| (a.clone(), (0..REGEN_SAYS).map(|i| say_text(a, i)).collect()))
+        .collect();
+    assert_one_reply_each(storage.as_ref(), &name, KILL_PARTITIONS, &said).await;
+    assert_clean(storage.as_ref(), &name, KILL_PARTITIONS).await;
+
+    // Each regenerate was accepted and answered once, wrote its view, and
+    // the compactions left what they must; each journal folds to a
+    // conversation with nothing outstanding.
+    let chosen: BTreeSet<&String> = chosen.iter().collect();
+    let by_agent = journals(storage.as_ref(), &name, KILL_PARTITIONS).await;
+    assert_eq!(by_agent.len(), agents, "talkers with a journal");
+    let mut all = Compacted::default();
+    for (agent, records) in &by_agent {
+        let counted = assert_compactions(agent, records);
+        let expected = usize::from(chosen.contains(agent));
+        assert_eq!(
+            counted.regenerations,
+            expected,
+            "{agent}: regenerations started (rejected inputs: {})",
+            records
+                .iter()
+                .filter(|e| e.kind() == Kind::InputRejected)
+                .count()
+        );
+        assert_eq!(
+            counted.regenerated, expected,
+            "{agent}: regenerations answered by a result and a view"
+        );
+        assert!(counted.compactions > 0, "{agent} never compacted");
+        all.compactions += counted.compactions;
+        all.regenerations += counted.regenerations;
+        all.regenerated += counted.regenerated;
+        all.views += counted.views;
+        let mut cell = AgentCell::<Talker>::default();
+        for env in records {
+            apply_journal(&mut cell, env)
+                .unwrap_or_else(|e| panic!("{agent}: seq {} does not fold: {e}", env.seq));
+        }
+        assert!(
+            cell.pending_calls.is_empty()
+                && cell.conversation.call.is_none()
+                && cell.conversation.compacting.is_none(),
+            "{agent}: a call is still outstanding after every reply"
+        );
+        assert_eq!(
+            cell.conversation.view.as_ref().map(|v| v.version),
+            Some(counted.views as u64),
+            "{agent}: the folded view is not the last one written"
+        );
+    }
+
+    // The kills hit regenerations in flight: for each kill, a node other
+    // than the killed one dispatched again, after the kill, a regeneration
+    // the killed node held.
+    let mut logs: BTreeMap<u64, String> = BTreeMap::new();
+    for id in log_lens(&dir).into_keys() {
+        logs.insert(
+            id,
+            std::fs::read_to_string(dir.join(format!("node-{id}.log"))).expect("read node log"),
+        );
+    }
+    let mut redispatched = Vec::new();
+    for k in &killed {
+        let again: BTreeSet<String> = logs
+            .iter()
+            .filter(|(id, _)| **id != k.node)
+            .flat_map(|(id, log)| {
+                let from = k.logs_at_kill.get(id).copied().unwrap_or(0);
+                let after =
+                    String::from_utf8_lossy(&log.as_bytes()[from.min(log.len())..]).into_owned();
+                regeneration_dispatches(&after, &name, "Recovered")
+            })
+            .filter(|id| k.held.contains(id))
+            .collect();
+        redispatched.push(again.len());
+    }
+    eprintln!(
+        "regenerations held by each killed node and dispatched again by another after the \
+         kill: {redispatched:?}"
+    );
+    assert!(
+        !redispatched.is_empty() && redispatched.iter().all(|n| *n > 0),
+        "unproven: no regeneration was dispatched again after a kill ({} kills, re-dispatched \
+         per kill {redispatched:?}); seed {}",
+        killed.len(),
+        rng.seed
+    );
+    for label in &labels {
+        let dir = cluster.state_dir(label);
+        assert_store_used(&store, dir.to_str().expect("UTF-8 state dir"), &name);
+    }
+    assert_store_trusted(&store, &cluster);
+    eprintln!(
+        "regenerations_survive_kills: TRUSO_CHAOS_SEED={}: {} replies, {} compactions, {} \
+         regenerations ({} with their view), {} views, {:.1} s",
+        rng.seed,
+        agents * REGEN_SAYS,
+        all.compactions,
+        all.regenerations,
+        all.regenerated,
+        all.views,
         started.elapsed().as_secs_f64()
     );
 }
@@ -906,21 +1510,26 @@ async fn previous_node_refuses_conversation_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn previous_node_refuses_format_2_snapshots() {
+async fn previous_node_refuses_current_format_snapshots() {
     let _one = ONE_AT_A_TIME.lock().await;
-    // A snapshot of every talker, all of format 2, and a watermark: the
-    // previous node checks the snapshots' versions before it reads the
-    // journal.
+    // A snapshot of every talker, all of this node's format, and a
+    // watermark: the previous node checks the snapshots' versions before it
+    // reads the journal.
     previous_node_refuses(
         "conv-prev-format",
         "1:10",
         |snaps| {
             snaps.snapshots.len() == REFUSAL_AGENTS
-                && snaps.snapshots.iter().all(|(_, r)| r.format == 2)
+                && snaps
+                    .snapshots
+                    .iter()
+                    .all(|(_, r)| r.format == SNAPSHOT_FORMAT)
                 && snaps.watermark.is_some()
         },
-        "has schema version 1 and format 2, newer than this node's schema version 1 and \
-         format 1",
+        &format!(
+            "has schema version 1 and format {SNAPSHOT_FORMAT}, newer than this node's schema \
+             version 1 and format 1"
+        ),
     )
     .await;
 }

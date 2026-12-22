@@ -5,8 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 use truso_core::{
     Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, ContextView, ConversationPolicy,
-    Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest, Message, PendingCall, Role,
-    StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage, apply_journal, step_with,
+    Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest, Message, PendingCall,
+    Regeneration, Role, StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage,
+    apply_journal, step_with,
 };
 
 use crate::golden::{self, GoldenError, GoldenFixture, JOURNAL};
@@ -20,7 +21,8 @@ const HARNESS_TOPIC: &str = "harness";
 ///
 /// Every input goes through [`step`] and the resulting journal records are folded
 /// with [`apply_journal`], exactly as the runtime does. LLM and tool calls are
-/// never executed: the test answers them with [`AgentHarness::resolve_llm`] or
+/// never executed: the test answers them (and a regeneration,
+/// [`AgentHarness::regenerate`]) with [`AgentHarness::resolve_llm`] or
 /// [`AgentHarness::fail_llm`], and [`AgentHarness::resolve_tool`],
 /// [`AgentHarness::fail_tool`], [`AgentHarness::unknown_tool`],
 /// [`AgentHarness::reject_tool`] or [`AgentHarness::retry_tool`].
@@ -123,7 +125,8 @@ impl<A: Agent> AgentHarness<A> {
     /// Delivers an assistant message of one text block `text` as the result
     /// of the LLM call `call_id`: stop reason `EndTurn`, no token usage,
     /// latency 0, and the model the call asked for (empty if the call is
-    /// not a pending LLM call).
+    /// not a pending LLM call). `call_id` may also be a pending
+    /// regeneration's ([`AgentHarness::pending_regeneration`]).
     ///
     /// A result for a call this agent made that is no longer pending is
     /// journaled as ignored; one for a call it never made, as rejected.
@@ -259,6 +262,33 @@ impl<A: Agent> AgentHarness<A> {
         self.tool_outcome(kind, call_id, None)
     }
 
+    /// Orders the rebuild of the context view with the summariser named
+    /// `generator` (the policy's own summariser if `None`), as the control
+    /// command `truso-control: regenerate` does. If accepted, the
+    /// regeneration shows in [`AgentHarness::pending_regeneration`]; answer
+    /// it with [`AgentHarness::resolve_llm`],
+    /// [`AgentHarness::resolve_llm_with`] or [`AgentHarness::fail_llm`].
+    /// Without a view, a summariser of that name, or while a compaction or
+    /// regeneration runs, it is journaled as rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the step is not deterministic.
+    pub fn regenerate(&mut self, generator: Option<&str>) -> &mut Self {
+        let kind = IncomingKind::Regenerate {
+            generator: generator.map(str::to_owned),
+        };
+        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
+    }
+
+    /// The regeneration in progress, if any: its call id and what it
+    /// rebuilds. It is not listed by [`AgentHarness::pending_llm`].
+    pub fn pending_regeneration(&self) -> Option<(CallId, Regeneration)> {
+        self.cell
+            .regenerating()
+            .map(|(call_id, regeneration)| (call_id.clone(), regeneration.clone()))
+    }
+
     /// Moves the timestamp given to later steps forward by `by` (millisecond resolution).
     pub fn advance(&mut self, by: Duration) -> &mut Self {
         let ms = i64::try_from(by.as_millis()).expect("duration fits in i64 milliseconds");
@@ -295,7 +325,7 @@ impl<A: Agent> AgentHarness<A> {
             .iter()
             .filter_map(|(call_id, pending)| match pending {
                 PendingCall::Llm(request) => Some((call_id.clone(), request.clone())),
-                PendingCall::Tool { .. } => None,
+                PendingCall::Tool { .. } | PendingCall::Regenerate(_) => None,
             })
             .collect()
     }
@@ -307,7 +337,7 @@ impl<A: Agent> AgentHarness<A> {
             .iter()
             .filter_map(|(call_id, pending)| match pending {
                 PendingCall::Tool { request, .. } => Some((call_id.clone(), request.clone())),
-                PendingCall::Llm(_) => None,
+                PendingCall::Llm(_) | PendingCall::Regenerate(_) => None,
             })
             .collect()
     }
@@ -730,6 +760,7 @@ mod tests {
             max_turns: Some(turns),
             keep_recent: keep,
             summariser: std::sync::Arc::new(Sum),
+            others: Vec::new(),
         }
     }
 
@@ -776,6 +807,126 @@ mod tests {
             .count();
         assert_eq!(h.conversation().len(), kept);
         assert!(h.conversation().len() < 7, "the conversation was cut");
+        h.assert_replay_matches();
+    }
+
+    // ---- Regeneration ----------------------------------------------------
+
+    /// [`Sum`], named `other`, rendering `[O] {summary}`.
+    struct Other;
+
+    impl Summariser for Other {
+        fn name(&self) -> &str {
+            "other"
+        }
+
+        fn request(&self, previous: Option<&str>, turns: &[Message]) -> LlmRequest {
+            Sum.request(previous, turns)
+        }
+
+        fn summary(&self, output: &LlmOutput) -> Option<String> {
+            Sum.summary(output)
+        }
+
+        fn render(&self, summary: &str) -> String {
+            format!("[O] {summary}")
+        }
+    }
+
+    /// [`policy`] with [`Other`] as an extra summariser.
+    fn policy2(turns: usize, keep: usize) -> ConversationPolicy {
+        ConversationPolicy {
+            others: vec![std::sync::Arc::new(Other)],
+            ..policy(turns, keep)
+        }
+    }
+
+    /// A harness on `policy` whose conversation was compacted once: view
+    /// version 1 with summary `S`, the delayed call answered, no call
+    /// pending.
+    fn viewed(policy: ConversationPolicy) -> AgentHarness<Talker> {
+        let mut h = AgentHarness::<Talker>::new("t").with_conversation(policy);
+        for n in 0..3 {
+            round(&mut h, n);
+        }
+        h.send("q3".into());
+        let (summary, _) = h.pending_llm().remove(0);
+        h.resolve_llm(&summary, "S");
+        let (delayed, _) = h.pending_llm().remove(0);
+        h.resolve_llm(&delayed, "r3");
+        assert!(h.pending_llm().is_empty());
+        assert_eq!(h.view().unwrap().version, 1);
+        h
+    }
+
+    #[test]
+    fn regenerate_then_resolve_updates_view() {
+        let mut h = viewed(policy(6, 2));
+        let before = h.view().unwrap();
+        let conversation = h.conversation();
+        h.regenerate(None);
+        let (call, regeneration) = h.pending_regeneration().expect("a regeneration");
+        assert_eq!(
+            regeneration,
+            Regeneration {
+                cut_seq: before.covers_up_to,
+                generator: "sum".into(),
+            }
+        );
+        assert!(h.pending_llm().is_empty(), "a regeneration is no LLM call");
+        h.resolve_llm(&call, "S2");
+        let after = h.view().unwrap();
+        assert_eq!(
+            (
+                after.version,
+                after.summary.as_str(),
+                after.generator.as_str()
+            ),
+            (2, "S2", "sum")
+        );
+        assert_eq!(after.covers_up_to, before.covers_up_to);
+        assert!(h.conversation() == conversation, "the turns are unchanged");
+        assert_eq!(h.pending_regeneration(), None);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn regenerate_with_other_generator() {
+        let mut h = viewed(policy2(6, 2));
+        h.regenerate(Some("other"));
+        let (call, regeneration) = h.pending_regeneration().expect("a regeneration");
+        assert_eq!(regeneration.generator, "other");
+        h.resolve_llm(&call, "O2");
+        let view = h.view().unwrap();
+        assert_eq!(
+            (view.version, view.generator.as_str(), view.summary.as_str()),
+            (2, "other", "O2")
+        );
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn regenerate_rejected_without_view() {
+        let mut h = AgentHarness::<Talker>::new("t").with_conversation(policy(6, 2));
+        round(&mut h, 0);
+        h.regenerate(None);
+        let last = h.journal().last().unwrap();
+        assert_eq!(last.kind(), Kind::InputRejected);
+        assert_eq!(last.reason.as_deref(), Some("no_view"));
+        assert_eq!(h.pending_regeneration(), None);
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn fail_regeneration_keeps_view() {
+        let mut h = viewed(policy(6, 2));
+        let before = h.view().unwrap();
+        h.regenerate(None);
+        let (call, _) = h.pending_regeneration().expect("a regeneration");
+        h.fail_llm(&call, "provider_failed");
+        assert_eq!(h.view(), Some(before));
+        assert_eq!(h.pending_regeneration(), None);
+        assert_eq!(h.journal().last().unwrap().kind(), Kind::LlmFailed);
         h.assert_replay_matches();
     }
 

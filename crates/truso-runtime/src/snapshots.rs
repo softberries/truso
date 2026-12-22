@@ -16,8 +16,9 @@ use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
 use crate::store::{decode_cell_at, encode_cell};
 
-/// The oldest snapshot format this node reads: format 1 payloads read as
-/// format 2 with an empty conversation. A snapshot of an older format makes
+/// The oldest snapshot format this node reads: format 1 payloads read with
+/// an empty conversation, format 1 and 2 payloads with no pending
+/// regeneration. A snapshot of an older format makes
 /// recovery ignore the partition's snapshots.
 pub(crate) const OLDEST_SNAPSHOT_FORMAT: u32 = 1;
 

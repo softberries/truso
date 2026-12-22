@@ -390,6 +390,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             &config.name,
             config.llm.clone(),
             setup,
+            config.conversation.clone(),
         )?;
         let owners = config.storage.owners();
         Ok(Runner {
@@ -638,9 +639,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             let erasable = cfg.encrypted || quarantined || part.keys.contains_key(&rec.agent_id);
             let mut input = incoming(commands_store, rec, erasable);
-            // An erase order's payload is discarded: the blob it names is
-            // not fetched.
-            let fetched = if matches!(input.kind, IncomingKind::Erase { .. }) {
+            // A control command's payload is discarded: the blob it names
+            // is not fetched.
+            let fetched = if matches!(
+                input.kind,
+                IncomingKind::Erase { .. } | IncomingKind::Regenerate { .. }
+            ) {
                 Fetched::Inline
             } else {
                 command_blob(cfg, rec).await?
@@ -1329,6 +1333,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 EffectRequest::Tool {
                     call_id, request, ..
                 } => ("tool", call_id, JsonCodec::encode(request).map(|r| r.len())),
+                EffectRequest::Regenerate {
+                    call_id,
+                    regeneration,
+                } => (
+                    "regenerate",
+                    call_id,
+                    JsonCodec::encode(regeneration).map(|r| r.len()),
+                ),
             };
             tracing::debug!(
                 node_id = cfg.node_id,
@@ -2128,7 +2140,9 @@ async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched
 ///
 /// The last [`headers::CONTROL`] header, if any, decides over the kind:
 /// value `erase` becomes [`IncomingKind::Erase`], allowed if `erasable`,
-/// with an empty payload whatever the record holds; any other value
+/// and `regenerate` [`IncomingKind::Regenerate`] naming the summariser of
+/// the last [`headers::GENERATOR`] header (none if it is absent or empty),
+/// both with an empty payload whatever the record holds; any other value
 /// [`IncomingKind::Unknown`] `control:<value>`.
 fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incoming {
     let text = || TEXT_CODEC.to_owned();
@@ -2151,6 +2165,12 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
     let (kind, payload) = match control(rec).as_deref() {
         None => (kind, rec.payload.clone()),
         Some(headers::CONTROL_ERASE) => (IncomingKind::Erase { allowed: erasable }, Vec::new()),
+        Some(headers::CONTROL_REGENERATE) => {
+            let generator = last_header(rec, headers::GENERATOR)
+                .filter(|name| !name.is_empty())
+                .map(Cow::into_owned);
+            (IncomingKind::Regenerate { generator }, Vec::new())
+        }
         Some(other) => (
             IncomingKind::Unknown(format!("control:{other}")),
             rec.payload.clone(),
@@ -2176,11 +2196,13 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
 /// one that is not UTF-8 with its invalid bytes replaced (U+FFFD), so it
 /// is an unknown control value, never a plain command.
 fn control(rec: &CommandRecord) -> Option<Cow<'_, str>> {
-    let (_, value) = rec
-        .headers
-        .iter()
-        .rev()
-        .find(|(k, _)| k == headers::CONTROL)?;
+    last_header(rec, headers::CONTROL)
+}
+
+/// The value of `rec`'s last header `name`, if it has one, with invalid
+/// UTF-8 replaced (U+FFFD).
+fn last_header<'a>(rec: &'a CommandRecord, name: &str) -> Option<Cow<'a, str>> {
+    let (_, value) = rec.headers.iter().rev().find(|(k, _)| k == name)?;
     Some(String::from_utf8_lossy(value))
 }
 
@@ -5172,6 +5194,46 @@ mod tests {
         assert_eq!(
             incoming("t", &rec, true).kind,
             IncomingKind::Unknown("control:\u{fffd}".into())
+        );
+    }
+
+    #[test]
+    fn regenerate_header_decodes() {
+        let regenerate = |generators: &[&[u8]]| {
+            let mut rec = control("a", 0, 1, headers::CONTROL_REGENERATE);
+            rec.payload = MARKER.into();
+            for value in generators {
+                rec.headers
+                    .push((headers::GENERATOR.into(), value.to_vec()));
+            }
+            incoming("t", &rec, false)
+        };
+        let generator = |name: Option<&str>| IncomingKind::Regenerate {
+            generator: name.map(str::to_owned),
+        };
+        // Without the header: the policy's own summariser.
+        let input = regenerate(&[]);
+        assert_eq!(input.kind, generator(None));
+        assert!(
+            input.payload.is_empty(),
+            "the payload of a regenerate is ignored"
+        );
+        assert_eq!(regenerate(&[b"other"]).kind, generator(Some("other")));
+        // An empty value names none.
+        assert_eq!(regenerate(&[b""]).kind, generator(None));
+        // The last header wins.
+        assert_eq!(
+            regenerate(&[b"other", b"rolling"]).kind,
+            generator(Some("rolling"))
+        );
+        assert_eq!(regenerate(&[b"other", b""]).kind, generator(None));
+        // A later truso-control header still decides over the kind.
+        let mut rec = control("a", 0, 1, headers::CONTROL_REGENERATE);
+        rec.headers
+            .push((headers::CONTROL.into(), headers::CONTROL_ERASE.into()));
+        assert_eq!(
+            incoming("t", &rec, true).kind,
+            IncomingKind::Erase { allowed: true }
         );
     }
 

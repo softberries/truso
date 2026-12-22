@@ -11,6 +11,8 @@
 //!   sealed dead letter it can open, as `decrypted="<text>"` (plaintext).
 //! - `truso erase <type> <agent-id>` sends an agent the command that erases
 //!   it; it does not wait for the erase.
+//! - `truso regenerate <type> <agent-id> [--generator <name>]` sends an agent
+//!   the command that regenerates its context view; it does not wait.
 //!
 //! For an encrypted agent type `journal` and `dead` open sealed payloads
 //! and reasons with the agent's key, read from the key store. One that
@@ -166,6 +168,33 @@ enum Command {
         /// Agent id.
         agent_id: String,
     },
+    /// Regenerate an agent's context view: send it the command that does it.
+    ///
+    /// Sends the agent a command with an empty payload and the header
+    /// `truso-control: regenerate` (plus `truso-generator: <name>` with
+    /// `--generator`), and prints the partition and offset it was written
+    /// to. It does not wait: the node that owns the agent's partition runs
+    /// the regeneration and journals the outcome. See it in `truso journal
+    /// <type> <agent-id>`: a success is an `LlmResult` record followed by a
+    /// `ContextViewUpdated` record; a failure is an `LlmFailed` record with
+    /// one of the reasons below. An `LlmResult` with no `ContextViewUpdated`
+    /// after it means the node could not use the result (the generator was
+    /// no longer registered when it arrived). A regeneration re-run after a
+    /// crash may be billed again.
+    ///
+    /// Rejected, as `InputRejected`: `no_view`, `unknown_generator`,
+    /// `compaction_running`. Failed, as `LlmFailed`: `journal_truncated`,
+    /// `journal_unreadable`, `summary_unusable`, `unknown_generator`,
+    /// `key_missing`, `nothing_to_summarise`, `provider_failed`.
+    Regenerate {
+        /// Agent type.
+        r#type: String,
+        /// Agent id.
+        agent_id: String,
+        /// Name of the summariser to use; default: the policy's summariser.
+        #[arg(long)]
+        generator: Option<String>,
+    },
     /// Print which node owns each partition of an agent type, as the nodes
     /// published it: one `partition  node_id  address` line per partition,
     /// sorted by partition. A hint: a dead node stays listed until its
@@ -257,6 +286,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => journal(s, blobs.as_ref(), &r#type, &agent_id, json).await,
         Command::Dead { r#type } => dead(s, &r#type).await,
         Command::Erase { r#type, agent_id } => erase(s, &r#type, &agent_id).await,
+        Command::Regenerate {
+            r#type,
+            agent_id,
+            generator,
+        } => regenerate(s, &r#type, &agent_id, generator.as_deref()).await,
         Command::Owners { r#type } => owners(s, &r#type).await,
     }
 }
@@ -301,6 +335,30 @@ async fn erase(storage: &dyn Storage, name: &str, agent_id: &str) -> anyhow::Res
     let control = [(headers::CONTROL, headers::CONTROL_ERASE)];
     let (partition, offset) = sink.send(agent_id, &[], &control).await?;
     println!("erase command sent to {name}/{agent_id} (partition {partition}, offset {offset})");
+    Ok(())
+}
+
+/// Sends `agent_id` of type `name` a regenerate order, with `generator` if
+/// given; does not wait for it.
+async fn regenerate(
+    storage: &dyn Storage,
+    name: &str,
+    agent_id: &str,
+    generator: Option<&str>,
+) -> anyhow::Result<()> {
+    storage
+        .partition_count(name)
+        .await
+        .with_context(|| format!("agent type {name}"))?;
+    let sink = storage.command_sink(name)?;
+    let mut extra = vec![(headers::CONTROL, headers::CONTROL_REGENERATE)];
+    if let Some(generator) = generator {
+        extra.push((headers::GENERATOR, generator));
+    }
+    let (partition, offset) = sink.send(agent_id, &[], &extra).await?;
+    println!(
+        "regenerate command sent to {name}/{agent_id} (partition {partition}, offset {offset})"
+    );
     Ok(())
 }
 

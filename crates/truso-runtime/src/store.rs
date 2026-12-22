@@ -43,8 +43,9 @@ use crate::snapshots::{Dirty, add_record};
 /// stores a pending LLM call's request in its message-based shape; format 4
 /// adds whether the agent was erased and the key ids (`k/`); format 5 adds
 /// the dirty agents (`d/`) and the last written watermark (`m/watermark`);
-/// format 6 adds the conversation.
-const FORMAT: u32 = 6;
+/// format 6 adds the conversation; format 7 adds the pending regeneration
+/// ([`PendingCall::Regenerate`]).
+const FORMAT: u32 = 7;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
@@ -2775,27 +2776,29 @@ mod tests {
     // ---- Cells of an older schema version ----------------------------------
 
     #[test]
-    fn format_5_store_is_wiped() {
-        let mut sim = Sim::<Counter>::new();
-        sim.step("a", add(1), true);
-        let live = sim.cells.clone();
-        sim.disk.put(KEY_FORMAT, &5_u32.to_be_bytes());
-        let restored = sim
-            .disk
-            .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
-            .unwrap();
-        let reason = restored.wiped.expect("a format-5 store is wiped");
-        assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
-        assert!(restored.dirty.is_empty());
-        assert_eq!(restored.from, 0);
-        assert_eq!(sim.restart(), (sim.journal.len(), false));
-        assert_eq!(sim.cells, live);
-        assert_eq!(
-            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
-            FORMAT.to_be_bytes()
-        );
+    fn format_5_and_6_stores_are_wiped() {
+        for format in [5_u32, 6] {
+            let mut sim = Sim::<Counter>::new();
+            sim.step("a", add(1), true);
+            let live = sim.cells.clone();
+            sim.disk.put(KEY_FORMAT, &format.to_be_bytes());
+            let restored = sim
+                .disk
+                .open()
+                .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+                .unwrap();
+            let reason = restored.wiped.expect("an older store is wiped");
+            assert!(reason.starts_with("format"), "{reason}");
+            assert!(restored.cells.is_empty());
+            assert!(restored.dirty.is_empty());
+            assert_eq!(restored.from, 0);
+            assert_eq!(sim.restart(), (sim.journal.len(), false));
+            assert_eq!(sim.cells, live);
+            assert_eq!(
+                sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+                FORMAT.to_be_bytes()
+            );
+        }
     }
 
     /// A conversation with every field set: a view, two turns, the
@@ -2831,7 +2834,7 @@ mod tests {
                 summary_call: CallId::from("a:10"),
                 cut_seq: 6,
                 generator: "rolling".into(),
-                deferred: DeferredCall {
+                deferred: Some(DeferredCall {
                     call_id: CallId::from("a:9"),
                     upto_seq: 8,
                     request: ConverseRequest {
@@ -2841,7 +2844,7 @@ mod tests {
                         max_tokens: 64,
                         params: serde_json::Map::new(),
                     },
-                },
+                }),
             }),
         }
     }
@@ -2918,6 +2921,27 @@ mod tests {
         // Without a migration, the cell is not migrated.
         let refused = decode_cell_at::<crate::test_support::V2NoMigration>(&bytes, 1).unwrap();
         assert!(matches!(refused, Err(truso_core::NotMigrated::NoMigration)));
+    }
+
+    #[test]
+    fn format_is_7_and_a_pending_regeneration_round_trips() {
+        assert_eq!(FORMAT, 7);
+        let regeneration = truso_core::Regeneration {
+            cut_seq: 4,
+            generator: "other".into(),
+        };
+        let cell = AgentCell::<Counter> {
+            state: counter::State { value: 3 },
+            next_seq: 11,
+            pending_calls: BTreeMap::from([(
+                CallId::from("a:10"),
+                PendingCall::Regenerate(regeneration),
+            )]),
+            conversation: busy_conversation(),
+            ..AgentCell::default()
+        };
+        let bytes = encode_cell(&cell).unwrap();
+        assert_eq!(decode_cell::<Counter>(&bytes).unwrap(), cell);
     }
 
     /// An agent whose state holds a `u128`, which `serde_json::Value`

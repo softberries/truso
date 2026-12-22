@@ -752,7 +752,7 @@ mod tests {
     use super::*;
     use crate::clock::TokioClock;
     use crate::dispatch::{Dispatcher, ToolSetup};
-    use crate::test_support::{BOOM, silence_boom};
+    use crate::test_support::{BOOM, no_regen, silence_boom};
     use truso_crypt::{Aad, EncHeader, open, open_text};
 
     /// The partition every test call is journaled in.
@@ -1081,7 +1081,7 @@ mod tests {
             blobs: opts.blobs,
         };
         Fixture {
-            d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup),
+            d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup, no_regen()),
             attempts: rx,
             clock,
             key: None,

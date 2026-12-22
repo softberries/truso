@@ -90,7 +90,10 @@
 //! The fake LLM answers the summary calls too. `TRUSO_SUMMARY_GATE` names
 //! a file: while it exists, the fake LLM holds every call to model `sum`
 //! (it checks every 10 ms), so a test can keep the summary calls a node
-//! sends in flight, and with them the compactions they belong to.
+//! sends in flight, and with them the compactions they belong to. A
+//! regeneration's summary calls (the talker accepts the runtime's
+//! `regenerate` control command) go to the same model and are held too,
+//! and with them the regeneration effect.
 //!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
@@ -846,6 +849,7 @@ mod talker {
                 model: SUMMARY_MODEL.to_owned(),
                 max_tokens: SUMMARY_MAX_TOKENS,
             }),
+            others: Vec::new(),
         }
     }
 

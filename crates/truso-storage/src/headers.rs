@@ -50,8 +50,12 @@ pub const ENC: &str = "truso-enc";
 pub const DEAD_ENC: &str = "truso-dead-enc";
 /// Header of a control command, which orders the runtime itself to do
 /// something to the agent; the payload is empty and the value names the
-/// operation (only [`CONTROL_ERASE`] so far).
+/// operation ([`CONTROL_ERASE`] or [`CONTROL_REGENERATE`]).
 pub const CONTROL: &str = "truso-control";
+/// Header of a [`CONTROL_REGENERATE`] command naming the summariser that
+/// rebuilds the context view; absent means the conversation policy's own
+/// summariser.
+pub const GENERATOR: &str = "truso-generator";
 
 /// [`KIND`] of a command sent to an agent.
 pub const KIND_COMMAND: &str = "command";
@@ -80,3 +84,6 @@ pub const KIND_TOOL_RETRY: &str = "tool_retry";
 /// [`CONTROL`] value ordering the agent's erasure: its key is deleted and it
 /// is never recreated under the same id.
 pub const CONTROL_ERASE: &str = "erase";
+/// [`CONTROL`] value ordering the rebuild of the agent's context view from
+/// its journal, by the summariser [`GENERATOR`] names.
+pub const CONTROL_REGENERATE: &str = "regenerate";
