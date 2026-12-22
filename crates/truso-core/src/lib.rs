@@ -4,6 +4,7 @@ pub mod agent;
 pub mod codec;
 pub mod conversation;
 pub mod ctx;
+pub mod dedupe;
 pub mod envelope;
 pub mod ids;
 pub mod schema;
@@ -24,6 +25,7 @@ pub use conversation::{
     Regeneration, Turn, ViewUpdate,
 };
 pub use ctx::Ctx;
+pub use dedupe::MAX_COMMAND_ID_BYTES;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind};
 pub use ids::{AgentId, CallId, Timestamp, WaitId};
 pub use schema::{NotMigrated, SchemaError, migrated_state};

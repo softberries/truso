@@ -10,6 +10,7 @@ use crate::conversation::{
     Regeneration, Turn, ViewUpdate, choose_cut,
 };
 use crate::ctx::{ConversationDraft, Ctx, DraftOp, Operation};
+use crate::dedupe;
 use crate::envelope::{Cause, Envelope, Kind};
 use crate::ids::{AgentId, CallId, Timestamp, WaitId};
 use crate::summariser::{ConversationPolicy, render_summary};
@@ -82,6 +83,10 @@ pub struct AgentCell<A: Agent> {
     /// The number the agent's next wait takes (`"<agent>:w<n>"`); starts
     /// at 1.
     pub next_wait: u64,
+    /// Command ids remembered, with the arrival times of the inputs that
+    /// carried them: an input repeating one within
+    /// [`Agent::DEDUPE_WINDOW`] is a duplicate.
+    pub seen: BTreeMap<String, Timestamp>,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -96,6 +101,7 @@ impl<A: Agent> Default for AgentCell<A> {
             timers: BTreeMap::new(),
             waits: BTreeMap::new(),
             next_wait: 1,
+            seen: BTreeMap::new(),
         }
     }
 }
@@ -125,6 +131,7 @@ impl<A: Agent> Clone for AgentCell<A> {
             timers: self.timers.clone(),
             waits: self.waits.clone(),
             next_wait: self.next_wait,
+            seen: self.seen.clone(),
         }
     }
 }
@@ -143,6 +150,7 @@ where
             && self.timers == other.timers
             && self.waits == other.waits
             && self.next_wait == other.next_wait
+            && self.seen == other.seen
     }
 }
 
@@ -162,6 +170,8 @@ where
             .field("timers", &self.timers.len())
             .field("waits", &self.waits)
             .field("next_wait", &self.next_wait)
+            // How many only: a command id is never printed.
+            .field("seen", &self.seen.len())
             .finish()
     }
 }
@@ -323,6 +333,13 @@ pub enum RejectReason {
     /// The agent would hold more than [`MAX_WAITS`](crate::waits::MAX_WAITS)
     /// waits open.
     TooManyWaits,
+    /// An input repeating the command id of one that took effect less than
+    /// [`Agent::DEDUPE_WINDOW`] before.
+    DuplicateCommand,
+    /// An input whose command id is empty, longer than
+    /// [`MAX_COMMAND_ID_BYTES`](crate::dedupe::MAX_COMMAND_ID_BYTES) bytes,
+    /// or holds a control character.
+    CommandIdInvalid,
 }
 
 impl RejectReason {
@@ -344,6 +361,8 @@ impl RejectReason {
             RejectReason::DelayTooLong => "delay_too_long",
             RejectReason::WaitNotOpen => "wait_not_open",
             RejectReason::TooManyWaits => "too_many_waits",
+            RejectReason::DuplicateCommand => "duplicate_command",
+            RejectReason::CommandIdInvalid => "command_id_invalid",
         }
     }
 }
@@ -371,7 +390,8 @@ pub struct Incoming {
     pub timestamp: Timestamp,
 }
 
-/// The payload's length only: it may be a reply or plaintext.
+/// The payload's length only: it may be a reply or plaintext. The command
+/// id's length only: it is never printed.
 impl fmt::Debug for Incoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Incoming")
@@ -379,7 +399,7 @@ impl fmt::Debug for Incoming {
             .field("payload_len", &self.payload.len())
             .field("codec", &self.codec)
             .field("call_id", &self.call_id)
-            .field("command_id", &self.command_id)
+            .field("command_id_len", &self.command_id.as_ref().map(String::len))
             .field("reason", &self.reason)
             .field("cause", &self.cause)
             .field("timestamp", &self.timestamp)
@@ -799,6 +819,15 @@ enum Refusal {
 /// `InputRejected` with reason `wait_not_open`; a reply that is not JSON,
 /// with `decode_failed`. Neither calls the agent.
 ///
+/// Command ids: an input that would reach the agent and carries a command id
+/// is checked first. An id that is empty, too long or holds a control
+/// character records only `InputRejected` with reason `command_id_invalid`;
+/// one remembered less than [`Agent::DEDUPE_WINDOW`] ago, only
+/// `InputRejected` with reason `duplicate_command`. Neither calls the agent.
+/// Folding the input's `InputReceived` record remembers the id, so a
+/// command the agent rejects is not remembered and its retry is evaluated
+/// again.
+///
 /// Regeneration (only with a policy, [`step_with`]): an order to regenerate
 /// records `InputReceived` and `CompactionStarted` without a deferred call,
 /// and its effect is [`EffectRequest::Regenerate`]; or it is rejected with
@@ -867,6 +896,10 @@ pub fn step_with<A: Agent>(
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
+    // An erase order never gets here: it is a refusal.
+    if let Err((reason, detail)) = check_command_id(cell, &incoming) {
+        return rejected(records, reason, detail);
+    }
     let answer = Answer::of(&delivery, &incoming);
     // What the input itself consumes: the timer firing, the wait timing
     // out or the wait answered (closed only if the agent accepts).
@@ -1696,6 +1729,43 @@ fn render_by(
     panic::catch_unwind(AssertUnwindSafe(|| renderer.render(summary))).ok()
 }
 
+/// Refuses an input whose command id is invalid or, with dedupe on, repeats
+/// one remembered. An input without an id passes.
+fn check_command_id<A: Agent>(
+    cell: &AgentCell<A>,
+    incoming: &Incoming,
+) -> Result<(), timers::Refused> {
+    let Some(id) = &incoming.command_id else {
+        return Ok(());
+    };
+    dedupe::check_id(id)?;
+    if A::DEDUPE_MAX_IDS > 0
+        && dedupe::is_duplicate(&cell.seen, id, incoming.timestamp, A::DEDUPE_WINDOW)
+    {
+        return Err((
+            RejectReason::DuplicateCommand,
+            "an input with this command id was already accepted".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Remembers the command id of an `InputReceived` record, if it has one and
+/// dedupe is on.
+fn remember_command<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) {
+    if let Some(id) = &env.command_id
+        && A::DEDUPE_MAX_IDS > 0
+    {
+        dedupe::remember(
+            &mut cell.seen,
+            id,
+            Timestamp::from_millis(env.timestamp_ms),
+            A::DEDUPE_WINDOW,
+            A::DEDUPE_MAX_IDS,
+        );
+    }
+}
+
 /// Decides whether the incoming record reaches the agent, and decodes it if so.
 fn classify<A: Agent>(
     agent_id: &AgentId,
@@ -2027,10 +2097,14 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 /// remove one. A `WaitOpened` record opens a wait and advances
 /// `next_wait`; `WaitClosed` closes one.
 ///
+/// An `InputReceived` record with a command id remembers the id with the
+/// record's timestamp, forgets those whose [`Agent::DEDUPE_WINDOW`] has
+/// closed by then and, past [`Agent::DEDUPE_MAX_IDS`], the oldest.
+///
 /// An `Erased` record resets the state and the conversation to their
-/// defaults, drops pending and unknown calls, timers and waits, resets
-/// `next_wait` and marks the cell erased; an erased cell folds no further
-/// record (`Unsupported`).
+/// defaults, drops pending and unknown calls, timers, waits and remembered
+/// command ids, resets `next_wait` and marks the cell erased; an erased cell
+/// folds no further record (`Unsupported`).
 ///
 /// A record with a schema version newer than `A::SCHEMA_VERSION` is refused
 /// (`NewerSchema`); an `Event` with an older one goes through
@@ -2112,6 +2186,7 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.timers.clear();
             cell.waits.clear();
             cell.next_wait = 1;
+            cell.seen.clear();
             cell.erased = true;
         }
         Kind::ConversationChanged => {
@@ -2187,8 +2262,8 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             let record: waits::ClosedRecord = decode_json(env, "wait")?;
             cell.waits.remove(&record.wait);
         }
-        Kind::InputReceived
-        | Kind::InputRejected
+        Kind::InputReceived => remember_command(cell, env),
+        Kind::InputRejected
         | Kind::DuplicateResultIgnored
         | Kind::ResultRejected
         | Kind::OutputEmitted => {}
@@ -2202,7 +2277,8 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 
 /// Folds one journal record into the cell without reading its payload or
 /// call id: an `Erased` record folds as in [`apply_journal`] (the state and
-/// the conversation reset); a record of any other known kind, the
+/// the conversation reset), and so does an `InputReceived` record (its
+/// command id remembered); a record of any other known kind, the
 /// conversation, timer and wait kinds included, only advances `next_seq`.
 /// For records whose payload cannot be read: a cell whose timer and wait
 /// records were all skipped holds no timers and no waits, and its
@@ -2214,7 +2290,7 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     check_next::<A>(cell, env)?;
     match Kind::try_from(env.kind) {
-        Ok(Kind::Erased) => apply_journal(cell, env),
+        Ok(Kind::Erased | Kind::InputReceived) => apply_journal(cell, env),
         Ok(Kind::Unspecified) => Err(ReplayError::Unsupported("unspecified kind".to_owned())),
         Ok(_) => {
             cell.next_seq += 1;
@@ -2500,7 +2576,7 @@ mod tests {
             payload: json.as_bytes().to_vec(),
             codec: "json".into(),
             call_id: None,
-            command_id: Some("c-1".into()),
+            command_id: None,
             reason: None,
             cause: cause(),
             timestamp: Timestamp::from_millis(1_700_000_000_000),
@@ -2617,7 +2693,11 @@ mod tests {
 
     #[test]
     fn command_yields_input_event_output_in_seq_order() {
-        let out = step::<Tally>(&id(), &AgentCell::default(), cmd(r#"{"Add":2}"#));
+        let incoming = Incoming {
+            command_id: Some("c-1".into()),
+            ..cmd(r#"{"Add":2}"#)
+        };
+        let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
         assert_eq!(
             kinds(&out),
             [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
@@ -4650,7 +4730,7 @@ mod tests {
                 payload: json.as_bytes().to_vec(),
                 codec: "json".into(),
                 call_id: None,
-                command_id: Some("r-1".into()),
+                command_id: None,
                 reason: None,
                 cause: cause(),
                 timestamp: Timestamp::from_millis(T + 100),
@@ -5144,6 +5224,286 @@ mod tests {
         fn reject_reasons_are_pinned() {
             assert_eq!(RejectReason::WaitNotOpen.as_str(), "wait_not_open");
             assert_eq!(RejectReason::TooManyWaits.as_str(), "too_many_waits");
+        }
+    }
+
+    /// Command dedupe: ids checked and remembered by `step_with`,
+    /// `apply_journal` and `skip_journal`.
+    mod dedupe {
+        use super::*;
+        use crate::WaitId;
+        use crate::dedupe::MAX_COMMAND_ID_BYTES;
+        use crate::test_support::{Asker, Narrow, Off};
+
+        /// Arrival time of the first command.
+        const T: i64 = 1_700_000_000_000;
+        /// The default window, in milliseconds.
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+
+        /// A cell with its whole journal, so a replay can be compared.
+        struct Run<A: Agent> {
+            cell: AgentCell<A>,
+            journal: Vec<Envelope>,
+        }
+
+        impl<A: Agent> Run<A>
+        where
+            A::State: PartialEq + fmt::Debug,
+        {
+            fn new() -> Self {
+                Run {
+                    cell: AgentCell::default(),
+                    journal: Vec::new(),
+                }
+            }
+
+            /// Steps `incoming`, folds its records and keeps them. A replay
+            /// of the whole journal must equal the cell, and one that skips
+            /// every record must remember the same ids.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<A>(&id(), &self.cell, incoming);
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                let mut replayed = AgentCell::<A>::default();
+                let mut skipped = AgentCell::<A>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                    skip_journal(&mut skipped, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+                assert_eq!(skipped.seen, self.cell.seen);
+                out
+            }
+
+            /// Steps the command `json` with `command_id`, arriving at `at`.
+            fn send(&mut self, json: &str, command_id: &str, at: i64) -> StepOutput {
+                self.step(with_id(cmd(json), command_id, at))
+            }
+        }
+
+        fn with_id(incoming: Incoming, command_id: &str, at: i64) -> Incoming {
+            Incoming {
+                command_id: Some(command_id.to_owned()),
+                timestamp: Timestamp::from_millis(at),
+                ..incoming
+            }
+        }
+
+        fn reply(wait: &WaitId, json: &str) -> Incoming {
+            Incoming {
+                kind: IncomingKind::HumanInput { wait: wait.clone() },
+                ..cmd(json)
+            }
+        }
+
+        fn seen_of(pairs: &[(&str, i64)]) -> BTreeMap<String, Timestamp> {
+            pairs
+                .iter()
+                .map(|(id, at)| ((*id).to_owned(), Timestamp::from_millis(*at)))
+                .collect()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+        }
+
+        /// Asserts `out` is an accepted `Add` of [`Tally`], [`Narrow`] or
+        /// [`Off`].
+        fn assert_added(out: &StepOutput) {
+            assert_eq!(kinds(out)[..2], [Kind::InputReceived, Kind::Event]);
+        }
+
+        #[test]
+        fn repeat_inside_the_window_is_a_duplicate() {
+            let mut run = Run::<Tally>::new();
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T));
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            assert_rejected(&run.send(r#"{"Add":2}"#, "x", T + 5), "duplicate_command");
+            assert_eq!(run.cell.state.total, 2);
+            // The duplicate does not extend the window.
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            assert_added(&run.send(r#"{"Add":2}"#, "y", T + 6));
+            assert_eq!(run.cell.state.total, 4);
+        }
+
+        #[test]
+        fn repeat_after_the_window_is_handled() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "x", T);
+            let early = run.send(r#"{"Add":2}"#, "x", T + DAY - 1);
+            assert_rejected(&early, "duplicate_command");
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T + DAY));
+            assert_eq!(run.cell.state.total, 4);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T + DAY)]));
+            // Another id's input drops the ids out of the window.
+            assert_added(&run.send(r#"{"Add":2}"#, "y", T + 2 * DAY));
+            assert_eq!(run.cell.seen, seen_of(&[("y", T + 2 * DAY)]));
+        }
+
+        #[test]
+        fn same_id_for_two_agents_is_not_a_duplicate() {
+            let mut cells = BTreeMap::new();
+            for agent in ["acct-1", "acct-2"] {
+                let cell = cells
+                    .entry(agent)
+                    .or_insert_with(AgentCell::<Tally>::default);
+                let incoming = with_id(cmd(r#"{"Add":2}"#), "x", T);
+                let out = step::<Tally>(&AgentId::from(agent), cell, incoming);
+                assert_added(&out);
+                fold(cell, &out);
+                assert_eq!(cell.state.total, 2);
+                assert_eq!(cell.seen, seen_of(&[("x", T)]));
+            }
+        }
+
+        #[test]
+        fn command_without_an_id_is_never_a_duplicate() {
+            let mut run = Run::<Tally>::new();
+            for _ in 0..3 {
+                assert_added(&run.step(cmd(r#"{"Add":2}"#)));
+            }
+            assert_eq!(run.cell.state.total, 6);
+            assert!(run.cell.seen.is_empty());
+        }
+
+        #[test]
+        fn rejected_command_is_not_remembered() {
+            let mut run = Run::<Tally>::new();
+            // The retry gets the agent's own rejection: `handle` ran again.
+            for at in [T, T + 1] {
+                let out = run.send(r#""Refuse""#, "x", at);
+                assert_rejected(&out, "agent");
+                assert_eq!(out.journal[0].payload, b"refused by tally");
+                assert!(run.cell.seen.is_empty());
+            }
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T + 2));
+            assert_eq!(run.cell.seen, seen_of(&[("x", T + 2)]));
+        }
+
+        #[test]
+        fn invalid_ids_are_rejected() {
+            let long = "SECRET".repeat(43)[..MAX_COMMAND_ID_BYTES + 1].to_owned();
+            let mut run = Run::<Tally>::new();
+            for bad in ["", &long, "SECRET\nid"] {
+                let out = run.send(r#"{"Add":2}"#, bad, T);
+                assert_rejected(&out, "command_id_invalid");
+                let detail = std::str::from_utf8(&out.journal[0].payload).unwrap();
+                assert!(!detail.contains("SECRET"), "{detail}");
+            }
+            assert_eq!(run.cell.state.total, 0);
+            assert!(run.cell.seen.is_empty());
+            // The longest id allowed.
+            assert_added(&run.send(r#"{"Add":2}"#, &long[1..], T));
+        }
+
+        #[test]
+        fn the_cap_evicts_the_oldest() {
+            let mut run = Run::<Narrow>::new();
+            // The oldest arrival goes first, whatever the order of the ids.
+            assert_added(&run.send("1", "c", T));
+            assert_added(&run.send("1", "a", T + 1));
+            assert_rejected(&run.send("1", "c", T + 2), "duplicate_command");
+            assert_added(&run.send("1", "b", T + 2));
+            assert_eq!(run.cell.seen, seen_of(&[("a", T + 1), ("b", T + 2)]));
+            assert_added(&run.send("1", "c", T + 3));
+            assert_eq!(run.cell.state, 4);
+            // Of two ids that arrived together the smallest goes.
+            let mut run = Run::<Narrow>::new();
+            for id in ["b", "a", "c"] {
+                assert_added(&run.send("1", id, T));
+            }
+            assert_eq!(run.cell.seen, seen_of(&[("b", T), ("c", T)]));
+        }
+
+        #[test]
+        fn window_survives_time_going_backwards() {
+            let mut run = Run::<Narrow>::new();
+            run.send("1", "x", T);
+            for at in [T - 60_000, -1, i64::MIN] {
+                assert_rejected(&run.send("1", "x", at), "duplicate_command");
+            }
+            // Remembered at the end of time: the window does not overflow.
+            assert_added(&run.send("1", "y", i64::MAX - 1));
+            assert_rejected(&run.send("1", "y", i64::MAX - 1), "duplicate_command");
+            assert_eq!(run.cell.state, 2);
+        }
+
+        #[test]
+        fn human_reply_with_a_repeated_id_is_a_duplicate() {
+            let mut run = Run::<Asker>::new();
+            run.step(cmd(r#""AskTwice""#));
+            let [first, second] = [1, 2].map(|n| WaitId::derive(&id(), n));
+            let out = run.step(with_id(reply(&first, "1"), "r", T));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::Event, Kind::WaitClosed]
+            );
+            let out = run.step(with_id(reply(&second, "2"), "r", T + 1));
+            assert_rejected(&out, "duplicate_command");
+            assert!(run.cell.waits.contains_key(&second));
+            assert_eq!(run.cell.state.answers.len(), 1);
+            let out = run.step(with_id(reply(&second, "2"), "r2", T + 2));
+            assert_eq!(kinds(&out)[0], Kind::InputReceived);
+            assert!(run.cell.waits.is_empty());
+        }
+
+        #[test]
+        fn erase_with_a_command_id_is_not_deduped_and_clears_the_window() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "x", T);
+            let out = run.step(with_id(erase(false), "x", T + 1));
+            assert_rejected(&out, "not_encrypted");
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            let out = run.step(with_id(erase(true), "x", T + 1));
+            assert_eq!(kinds(&out), [Kind::Erased]);
+            assert!(run.cell.erased && run.cell.seen.is_empty());
+        }
+
+        #[test]
+        fn dedupe_off_remembers_nothing() {
+            let mut run = Run::<Off>::new();
+            for _ in 0..2 {
+                assert_added(&run.send("1", "x", T));
+                assert!(run.cell.seen.is_empty());
+            }
+            assert_eq!(run.cell.state, 2);
+            // An id is still checked.
+            assert_rejected(&run.send("1", "", T), "command_id_invalid");
+            // Ids remembered before dedupe was turned off do not count.
+            run.cell.seen = seen_of(&[("x", T)]);
+            let incoming = with_id(cmd("1"), "x", T + 1);
+            assert_added(&step::<Off>(&id(), &run.cell, incoming));
+        }
+
+        #[test]
+        fn duplicate_debug_and_detail_hide_the_id() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "SECRET-ID", T);
+            let incoming = with_id(cmd(r#"{"Add":2}"#), "SECRET-ID", T + 1);
+            let out = run.step(incoming.clone());
+            assert_rejected(&out, "duplicate_command");
+            for text in [
+                format!("{:?}", run.cell),
+                format!("{incoming:?}"),
+                String::from_utf8(out.journal[0].payload.clone()).unwrap(),
+            ] {
+                assert!(!text.contains("SECRET"), "{text}");
+            }
+        }
+
+        #[test]
+        fn reject_reasons_are_pinned() {
+            for (reason, text) in [
+                (RejectReason::DuplicateCommand, "duplicate_command"),
+                (RejectReason::CommandIdInvalid, "command_id_invalid"),
+            ] {
+                assert_eq!(reason.as_str(), text);
+            }
         }
     }
 

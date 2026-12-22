@@ -549,3 +549,33 @@ impl crate::Agent for Asker {
         }
     }
 }
+
+/// Test counter with its own dedupe limits: a window of `SECS` seconds and
+/// at most `MAX` ids. A command is the amount to add.
+pub(crate) struct Limited<const SECS: u64, const MAX: usize>;
+
+/// Remembers 2 command ids for 10 s.
+pub(crate) type Narrow = Limited<10, 2>;
+
+/// Dedupe turned off.
+pub(crate) type Off = Limited<10, 0>;
+
+impl<const SECS: u64, const MAX: usize> crate::Agent for Limited<SECS, MAX> {
+    const TYPE: &'static str = "limited";
+    const DEDUPE_WINDOW: std::time::Duration = std::time::Duration::from_secs(SECS);
+    const DEDUPE_MAX_IDS: usize = MAX;
+    type State = i64;
+    type Command = i64;
+    type Event = i64;
+
+    fn handle(_: &i64, input: crate::Input<i64>, _: &mut crate::Ctx) -> crate::Decision<i64> {
+        match input {
+            crate::Input::Command(n) => crate::Decision::Accept(vec![n]),
+            _ => crate::Decision::Reject("limited takes commands only".into()),
+        }
+    }
+
+    fn apply(state: &mut i64, event: &i64) {
+        *state += event;
+    }
+}

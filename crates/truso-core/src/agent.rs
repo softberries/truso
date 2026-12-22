@@ -6,6 +6,7 @@ use crate::schema::SchemaError;
 use crate::timers::TimerFired;
 use crate::waits::{HumanInput, WaitTimedOut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::time::Duration;
 
 /// A durable, stateful agent: a pure decision function plus a deterministic fold.
 ///
@@ -21,6 +22,14 @@ pub trait Agent: Send + Sync + 'static {
     /// either, and handle the older versions in [`Agent::upcast_event`] and
     /// [`Agent::migrate_state`].
     const SCHEMA_VERSION: u32 = 1;
+    /// How long an agent remembers the command id of an input that took
+    /// effect. An input repeating the id within the window, counted from the
+    /// first one's arrival, is journaled as rejected with reason
+    /// `duplicate_command` and does not reach [`Agent::handle`].
+    const DEDUPE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+    /// Most command ids one agent remembers; past it the oldest arrival is
+    /// forgotten, even inside [`Agent::DEDUPE_WINDOW`]. 0 turns dedupe off.
+    const DEDUPE_MAX_IDS: usize = 1024;
     /// Agent state, rebuilt by folding events.
     type State: Serialize + DeserializeOwned + Default + Clone + Send;
     /// Commands the agent accepts.
