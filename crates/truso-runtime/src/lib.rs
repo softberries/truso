@@ -112,6 +112,23 @@ pub enum RuntimeError {
         /// What went wrong.
         reason: String,
     },
+    /// An agent's cell in the local state store does not decode. The store
+    /// is marked untrusted: the next owner of the partition that opens it
+    /// wipes it and rebuilds it from the journal. The reason never holds the
+    /// agent's state.
+    #[error(
+        "stored cell of {agent_type} partition {partition} agent {agent} does not decode: {reason}"
+    )]
+    StoredCell {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition of the agent.
+        partition: i32,
+        /// Agent id.
+        agent: String,
+        /// What went wrong.
+        reason: String,
+    },
     /// A partition's writer was fenced and the partition was neither revoked
     /// nor assigned again within the grace period (decision 029): no other
     /// node took it over, for example because storage aborted a unit of

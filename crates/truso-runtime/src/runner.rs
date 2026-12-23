@@ -1017,7 +1017,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let covered: Vec<&AgentId> = snapshots.iter().map(|(agent_id, _)| agent_id).collect();
         let ops = commit_ops::<A>(
             &cfg.name,
-            &working,
+            working
+                .iter()
+                .map(|(agent_id, cell)| (agent_id, part.cells.get(agent_id), cell)),
             &journal,
             &info.journal_offsets,
             &key_ids,
@@ -8405,6 +8407,30 @@ mod tests {
         let resent = sent(&sink).await;
         assert_eq!(resent.len(), 3, "only the wait timeout is resent");
         assert_eq!(resent[2].3[0].1, headers::KIND_WAIT_TIMED_OUT);
+    }
+
+    #[tokio::test]
+    async fn moved_timer_leaves_one_row_in_the_store() {
+        let config = test_config(
+            Arc::new(TestClock::default()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let disk = SharedStore::default();
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = runner_with::<Alarm>(config, writer, Box::new(disk.clone()));
+        for (offset, after_ms) in [(0, 5_000), (1, 9_000)] {
+            let cmd = set(p, offset, 1_000, "remind", after_ms);
+            runner.process("t.commands", vec![cmd]).await.unwrap();
+        }
+        // The runner gave the agent's cell before each transaction, so the
+        // second deleted the first one's row.
+        let rows = disk.scan_prefix(b"t/").unwrap();
+        let dues: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(_, row)| serde_json::from_slice::<serde_json::Value>(row).unwrap()["due"].take())
+            .collect();
+        assert_eq!(dues, [10_000]);
     }
 
     #[tokio::test(start_paused = true)]

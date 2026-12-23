@@ -4,8 +4,9 @@
 //! The store is a cache of the journal, never its source of truth: it may lag
 //! the journal (a crash between commit and store write), and is wiped and
 //! rebuilt whenever it cannot be trusted (another format, another partition or
-//! schema version, an applied offset outside the journal, or a last applied
-//! record the journal does not hold at its offset).
+//! schema version, an applied offset outside the journal, a last applied
+//! record the journal does not hold at its offset, or a mark left by a read
+//! that did not decode).
 //!
 //! Key layout:
 //!
@@ -21,9 +22,16 @@
 //! | `q/<agent_id>` | empty; present for an agent whose records were folded without their payloads (its key was missing): its cell is hollow. Removed when the agent is erased |
 //! | `d/<agent_id>` | dirty offset (`i64` big-endian) then count (`u32` big-endian) of the agent's journal records no snapshot covers; present while the agent is dirty |
 //! | `m/watermark` | last watermark written to storage, `i64` big-endian; absent while none is |
+//! | `m/untrusted` | why the store is not trusted, UTF-8, without content; present after a stored cell or index row failed to decode. The next open wipes the store |
+//! | `t/<due, 20 digits zero-padded>/<agent_id, escaped>/<what>` | JSON `{ "due", "agent", "timer" }` or `{ "due", "agent", "wait" }`; one row per timer, and per open wait with a due time, of the agent's cell. In the key, a due time below 0 is written as 0, `%` and `/` of the agent id as `%25` and `%2F`, and `<what>` is `t:<timer id>` or `w:<wait id>`, unescaped. Read from the value, which holds the exact due time and ids, never by splitting the key |
+//! | `p/<agent_id>` | empty; present while the agent's cell holds a pending or unknown call |
 //!
-//! `m/applied` and `m/last` are always written in the same batch.
+//! `m/applied` and `m/last` are always written in the same batch, and so are
+//! an agent's cell and the changes of its `t/` and `p/` rows. An erased cell
+//! has no such rows. A key of a `t/` row holds a timer id: it is never
+//! logged or put in an error.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -37,6 +45,7 @@ use truso_storage::StorageError;
 
 use crate::RuntimeError;
 use crate::snapshots::{Dirty, add_record};
+use crate::timers::What;
 
 /// Version of this key layout and its value encodings. Format 2 stores
 /// pending calls as [`PendingCall`] and adds the unknown calls; format 3
@@ -46,13 +55,16 @@ use crate::snapshots::{Dirty, add_record};
 /// format 6 adds the conversation; format 7 adds the pending regeneration
 /// ([`PendingCall::Regenerate`]); format 8 adds the timers, the open waits
 /// and the wait counter; format 9 adds which waits are asks and the command
-/// ids remembered.
-const FORMAT: u32 = 9;
+/// ids remembered; format 10 adds the timer rows (`t/`), the pending-call
+/// rows (`p/`) and the untrusted mark (`m/untrusted`).
+const FORMAT: u32 = 10;
 const KEY_FORMAT: &[u8] = b"m/format";
 const KEY_IDENTITY: &[u8] = b"m/identity";
 const KEY_APPLIED: &[u8] = b"m/applied";
 const KEY_LAST: &[u8] = b"m/last";
 const KEY_WATERMARK: &[u8] = b"m/watermark";
+/// Why the store must be wiped at its next open; absent while it is trusted.
+const KEY_UNTRUSTED: &[u8] = b"m/untrusted";
 /// Prefix of a dirty agent's entry: its dirty offset and count.
 const DIRTY_PREFIX: &str = "d/";
 const CELL_PREFIX: &str = "c/";
@@ -60,6 +72,10 @@ const KEY_ID_PREFIX: &str = "k/";
 /// Prefix of an agent's quarantine entry: its cell is hollow (folded
 /// without payloads). An erase removes it.
 const QUARANTINE_PREFIX: &str = "q/";
+/// Prefix of the rows of timers and of waits with a due time.
+const TIMER_PREFIX: &str = "t/";
+/// Prefix of the row of an agent with a pending or unknown call.
+const PENDING_PREFIX: &str = "p/";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
 
@@ -281,6 +297,111 @@ fn erased_ops(agent_id: &str) -> [WriteOp; 2] {
     ]
 }
 
+/// The key of an agent's pending-call row.
+fn pending_key(agent_id: &str) -> Vec<u8> {
+    format!("{PENDING_PREFIX}{agent_id}").into_bytes()
+}
+
+/// The key of the row of `what`, a timer or wait of `agent_id` due at `due`.
+///
+/// The agent id is escaped, so that the `/` after it ends it: two agents
+/// never share a key, whatever their ids and timer ids hold.
+fn timer_key(due: Timestamp, agent_id: &str, what: &What) -> Vec<u8> {
+    let due = due.as_millis().max(0);
+    let agent = agent_id.replace('%', "%25").replace('/', "%2F");
+    let (kind, id) = match what {
+        What::Timer(id) => ('t', id.as_str()),
+        What::Wait(wait) => ('w', wait.as_str()),
+    };
+    format!("{TIMER_PREFIX}{due:020}/{agent}/{kind}:{id}").into_bytes()
+}
+
+/// The value of a `t/` row: exactly one of `timer` and `wait` is set.
+#[derive(Serialize)]
+struct TimerRow<'a> {
+    due: Timestamp,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait: Option<&'a str>,
+}
+
+/// The write of the row of `what`, a timer or wait of `agent_id` due at `due`.
+fn timer_row(due: Timestamp, agent_id: &str, what: &What) -> WriteOp {
+    let (timer, wait) = match what {
+        What::Timer(id) => (Some(id.as_str()), None),
+        What::Wait(wait) => (None, Some(wait.as_str())),
+    };
+    let row = TimerRow {
+        due,
+        agent: agent_id,
+        timer,
+        wait,
+    };
+    // Strings and an integer: encoding cannot fail.
+    let value = serde_json::to_vec(&row).expect("timer row encodes as JSON");
+    put(timer_key(due, agent_id, what), value)
+}
+
+/// What a cell's index rows (`t/` and `p/`) hold.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CellIndex {
+    /// Every timer, and every open wait with a due time, by due time.
+    timers: BTreeSet<(Timestamp, What)>,
+    /// Whether the cell holds a pending or unknown call.
+    pending: bool,
+}
+
+/// The index rows `cell` implies; none for an erased cell.
+pub(crate) fn cell_index<A: Agent>(cell: &AgentCell<A>) -> CellIndex {
+    if cell.erased {
+        return CellIndex::default();
+    }
+    let timers = cell
+        .timers
+        .iter()
+        .map(|(id, due)| (*due, What::Timer(id.clone())));
+    let waits = cell
+        .waits
+        .iter()
+        .filter_map(|(wait, due)| Some(((*due)?, What::Wait(wait.clone()))));
+    CellIndex {
+        timers: timers.chain(waits).collect(),
+        pending: !cell.pending_calls.is_empty() || !cell.unknown_calls.is_empty(),
+    }
+}
+
+/// The writes that turn the index rows of `agent_id` from those of `before`
+/// into those of `after`; a row in both is not written.
+fn index_ops(agent_id: &AgentId, before: &CellIndex, after: &CellIndex) -> Vec<WriteOp> {
+    let agent = agent_id.as_str();
+    let puts: Vec<WriteOp> = after
+        .timers
+        .difference(&before.timers)
+        .map(|(due, what)| timer_row(*due, agent, what))
+        .collect();
+    // A timer moved between two due times below 0 keeps its key: its put
+    // replaces the old row, which must not be deleted.
+    let kept: HashSet<&[u8]> = puts.iter().map(WriteOp::key).collect();
+    let mut ops: Vec<WriteOp> = before
+        .timers
+        .difference(&after.timers)
+        .map(|(due, what)| timer_key(*due, agent, what))
+        .filter(|key| !kept.contains(key.as_slice()))
+        .map(|key| WriteOp::Delete { key })
+        .collect();
+    ops.extend(puts);
+    match (before.pending, after.pending) {
+        (false, true) => ops.push(put(pending_key(agent), Vec::new())),
+        (true, false) => ops.push(WriteOp::Delete {
+            key: pending_key(agent),
+        }),
+        _ => {}
+    }
+    ops
+}
+
 /// The index key of journal record `seq` of an agent.
 fn index_key(agent_id: &str, seq: u64) -> Vec<u8> {
     format!("i/{agent_id}/{seq:020}").into_bytes()
@@ -421,6 +542,37 @@ impl PartitionStore {
         self.store.write(batch).map_err(|e| self.failed(e))
     }
 
+    /// The cell stored for `agent_id` and the length of its stored bytes;
+    /// `None` if the store holds none.
+    ///
+    /// A cell that does not decode marks the store untrusted
+    /// (`m/untrusted`), so that its next open wipes it, and fails with
+    /// [`RuntimeError::StoredCell`]: the agent must not be taken for a new
+    /// one.
+    pub fn read_cell<A: Agent>(
+        &mut self,
+        agent_id: &AgentId,
+    ) -> Result<Option<(AgentCell<A>, usize)>, RuntimeError> {
+        let Some(bytes) = self.get(&cell_key(agent_id.as_str()))? else {
+            return Ok(None);
+        };
+        match decode_cell::<A>(&bytes) {
+            Ok(cell) => Ok(Some((cell, bytes.len()))),
+            Err(e) => {
+                // serde's own text would quote the cell's plaintext.
+                let reason = truso_core::codec::json_decode_fault(&e, bytes.len());
+                let mark = format!("cell of agent {agent_id} does not decode: {reason}");
+                self.write(vec![put(KEY_UNTRUSTED, mark)])?;
+                Err(RuntimeError::StoredCell {
+                    agent_type: self.identity.agent_type.clone(),
+                    partition: self.identity.partition,
+                    agent: agent_id.to_string(),
+                    reason,
+                })
+            }
+        }
+    }
+
     /// Checks the store against the journal's `start` and `end` offsets and
     /// loads its cells. A store that cannot be trusted, or whose cells do not
     /// decode, is wiped and then replays from offset 0. The caller still
@@ -512,6 +664,10 @@ impl PartitionStore {
         };
         if format != FORMAT.to_be_bytes() {
             return Ok(Verdict::Untrusted(format!("format {format:?}")));
+        }
+        if let Some(reason) = self.get(KEY_UNTRUSTED)? {
+            let reason = String::from_utf8_lossy(&reason);
+            return Ok(Verdict::Untrusted(format!("marked untrusted: {reason}")));
         }
         let identity = self.get(KEY_IDENTITY)?;
         let identity = identity.and_then(|v| serde_json::from_slice::<Identity>(&v).ok());
@@ -635,7 +791,11 @@ impl PartitionStore {
 
     /// Folds `records`, the journal from [`Restored::from`] to its end, into
     /// `cells`, and writes the result back in batches of at most
-    /// [`CATCH_UP_BATCH`] records.
+    /// [`CATCH_UP_BATCH`] records. An agent that is not in `cells` is read
+    /// from the store first ([`PartitionStore::read_cell`]); only one without
+    /// a stored cell is folded from the default cell. The index rows (`t/`
+    /// and `p/`) of each agent a batch folds are written with its cell, as
+    /// the difference the batch made.
     ///
     /// The records of the agents in `opaque` are folded without their
     /// payloads ([`skip_journal`]): their key is missing. Each such agent a
@@ -659,14 +819,24 @@ impl PartitionStore {
         dirty: &mut HashMap<AgentId, Dirty>,
     ) -> Result<(), RuntimeError> {
         for chunk in records.chunks(CATCH_UP_BATCH) {
-            let mut touched = BTreeSet::new();
+            // The agents folded, with their index before the chunk.
+            let mut touched: BTreeMap<AgentId, CellIndex> = BTreeMap::new();
             let mut index = Vec::with_capacity(chunk.len() + 2);
             for (offset, env) in chunk {
                 let agent_id = AgentId::from(env.agent_id.as_str());
                 if covered.get(&agent_id).is_some_and(|next| env.seq < *next) {
                     continue;
                 }
-                let cell = cells.entry(agent_id.clone()).or_default();
+                let cell = match cells.entry(agent_id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let stored = self.read_cell::<A>(&agent_id)?;
+                        entry.insert(stored.map(|(cell, _)| cell).unwrap_or_default())
+                    }
+                };
+                touched
+                    .entry(agent_id.clone())
+                    .or_insert_with(|| cell_index(cell));
                 let folded = if opaque.contains(&agent_id) {
                     skip_journal(cell, env)
                 } else {
@@ -680,12 +850,12 @@ impl PartitionStore {
                 })?;
                 index.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
                 add_record(dirty, &agent_id, *offset);
-                touched.insert(agent_id);
             }
             let mut batch = Vec::with_capacity(2 * touched.len() + index.len() + 2);
-            for agent_id in &touched {
+            for (agent_id, before) in &touched {
                 let cell = &cells[agent_id];
                 batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                batch.extend(index_ops(agent_id, before, &cell_index(cell)));
                 // Folded just above: the agent is dirty.
                 if let Some(entry) = dirty.get(agent_id) {
                     batch.push(put(dirty_key(agent_id.as_str()), encode_dirty(*entry)));
@@ -715,8 +885,9 @@ impl PartitionStore {
     /// format entry is removed, so a store left by a crash in between is
     /// wiped), writes `watermark`, then writes `cells`, the cells built
     /// from the snapshots, in batches of at most [`CATCH_UP_BATCH`] cells,
-    /// each with the key id in `key_ids` and, if it is in `hollow`, a
-    /// quarantine entry; an erased cell with neither.
+    /// each with its index rows (`t/` and `p/`), the key id in `key_ids`
+    /// and, if it is in `hollow`, a quarantine entry; an erased cell with
+    /// none of them. The store holds no cell yet, so no row is deleted.
     ///
     /// The mark matters because a record the snapshots cover is skipped
     /// only by that recovery: a store that took the cells and part of the
@@ -740,6 +911,11 @@ impl PartitionStore {
             let mut batch = Vec::with_capacity(3 * chunk.len());
             for (agent_id, cell) in chunk {
                 batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                batch.extend(index_ops(
+                    agent_id,
+                    &CellIndex::default(),
+                    &cell_index(cell),
+                ));
                 if cell.erased {
                     continue;
                 }
@@ -800,7 +976,9 @@ pub(crate) struct SnapshotEntries<'a> {
 
 /// The writes that record a committed transaction of agent type
 /// `agent_type` in its partition's store: the cell of each agent in `cells`
-/// (as of the commit), the index entries of the transaction's `journal`
+/// (the agent, its cell before the transaction, `None` for a new agent, and
+/// its cell as of the commit) with the changes of its index rows (`t/` and
+/// `p/`) between the two, the index entries of the transaction's `journal`
 /// records, in append order, written at `offsets`, the last of them as
 /// the last record applied, and the key id of each agent in `new_keys`, the
 /// keys the transaction stored. For each agent in `erased`, the agents the
@@ -814,7 +992,7 @@ pub(crate) struct SnapshotEntries<'a> {
 /// ([`SnapshotEntries`]).
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
-    cells: impl IntoIterator<Item = (&'a AgentId, &'a AgentCell<A>)>,
+    cells: impl IntoIterator<Item = (&'a AgentId, Option<&'a AgentCell<A>>, &'a AgentCell<A>)>,
     journal: &[&Envelope],
     offsets: &[i64],
     new_keys: &[(&AgentId, &str)],
@@ -855,8 +1033,10 @@ pub(crate) fn commit_ops<'a, A: Agent>(
         return Ok(entries.collect());
     };
     let mut batch = Vec::with_capacity(journal.len() + 8);
-    for (agent_id, cell) in cells {
-        batch.push(cell_op(agent_type, agent_id, cell)?);
+    for (agent_id, before, after) in cells {
+        batch.push(cell_op(agent_type, agent_id, after)?);
+        let before = before.map(cell_index).unwrap_or_default();
+        batch.extend(index_ops(agent_id, &before, &cell_index(after)));
     }
     batch.extend(entries);
     for (env, offset) in journal.iter().zip(offsets) {
@@ -898,6 +1078,7 @@ impl BlockingStore {
 mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use counter::Counter;
     use echo_llm::EchoLlm;
@@ -1072,7 +1253,7 @@ mod tests {
                     .collect();
                 let ops = commit_ops::<A>(
                     "t",
-                    [(&agent_id, &working)],
+                    [(&agent_id, self.cells.get(&agent_id), &working)],
                     &journal,
                     &offsets,
                     &[],
@@ -1236,7 +1417,7 @@ mod tests {
         }
         let refs: Vec<&Envelope> = journal.iter().collect();
         let offsets: Vec<i64> = (10..10 + journal.len() as i64).collect();
-        let touched = [(&a, &cells[&a]), (&b, &cells[&b])];
+        let touched = [(&a, None, &cells[&a]), (&b, None, &cells[&b])];
         let ops =
             commit_ops::<Counter>("t", touched, &refs, &offsets, &[], &[], Default::default())
                 .unwrap();
@@ -1286,7 +1467,7 @@ mod tests {
         let cell = AgentCell::<Counter>::default();
         let err = commit_ops::<Counter>(
             "t",
-            [(&agent_id, &cell)],
+            [(&agent_id, None, &cell)],
             &refs,
             &[7],
             &[],
@@ -1331,7 +1512,7 @@ mod tests {
         let cell = &sim.cells[&a];
         let ops = commit_ops::<Counter>(
             "t",
-            [(&a, cell)],
+            [(&a, Some(cell), cell)],
             &journal,
             &offsets,
             &[(&a, "0123456789abcdef")],
@@ -1742,7 +1923,7 @@ mod tests {
         let dirty = [(&a, sim.tracker.dirty(&a).unwrap())];
         let ops = commit_ops::<Counter>(
             "t",
-            [(&a, &sim.cells[&a])],
+            [(&a, None, &sim.cells[&a])],
             &journal,
             &offsets,
             &[(&a, KEY_ID)],
@@ -1756,6 +1937,7 @@ mod tests {
         sim.store.write(ops).unwrap();
         sim.disk.put(b"q/a", b"x");
         let before = sim.journal.len();
+        let live = sim.cells[&a].clone();
         sim.step(
             "a",
             incoming(IncomingKind::Erase { allowed: true }, b"", None),
@@ -1767,7 +1949,7 @@ mod tests {
         let dirty = [(&a, sim.tracker.dirty(&a).unwrap())];
         let ops = commit_ops::<Counter>(
             "t",
-            [(&a, &sim.cells[&a])],
+            [(&a, Some(&live), &sim.cells[&a])],
             &journal,
             &offsets,
             &[],
@@ -2013,9 +2195,10 @@ mod tests {
         assert!(decode_cell::<Floats>(&bytes).is_err());
     }
 
-    /// An agent that asks the LLM or calls a tool per command, for the
-    /// property test: its cells hold pending LLM and tool calls (with their
-    /// retries) and unknown calls. It refuses the tool result `"refuse"`
+    /// An agent that asks the LLM, calls a tool, or changes its timers and
+    /// waits per command, for the property test and the index rows: its
+    /// cells hold pending LLM and tool calls (with their retries), unknown
+    /// calls, timers and waits. It refuses the tool result `"refuse"`
     /// (decision 030).
     struct Mixer;
 
@@ -2026,6 +2209,17 @@ mod tests {
         Ask,
         /// Calls the tool `t`.
         Use,
+        /// Schedules the timer with this id, after this many milliseconds.
+        Schedule(String, u64),
+        /// Cancels the timer with this id.
+        Cancel(String),
+        /// Asks a human, with this timeout in milliseconds.
+        Open(Option<u64>),
+        /// Closes the wait.
+        Close(WaitId),
+        /// Schedules the timer `x` for 4 999 ms, asks a human for 6 999 ms
+        /// and calls the tool.
+        All,
     }
 
     impl Agent for Mixer {
@@ -2045,6 +2239,19 @@ mod tests {
                     ctx.call_llm(truso_core::LlmRequest::prompt("m", "p", 8));
                 }
                 Input::Command(MixCmd::Use) => {
+                    ctx.call_tool("t", &serde_json::json!({}));
+                }
+                Input::Command(MixCmd::Schedule(id, after)) => {
+                    ctx.schedule(&id, Duration::from_millis(after));
+                }
+                Input::Command(MixCmd::Cancel(id)) => ctx.cancel(&id),
+                Input::Command(MixCmd::Open(timeout)) => {
+                    ctx.await_human(&(), timeout.map(Duration::from_millis));
+                }
+                Input::Command(MixCmd::Close(wait)) => ctx.close_wait(&wait),
+                Input::Command(MixCmd::All) => {
+                    ctx.schedule("x", Duration::from_millis(4_999));
+                    ctx.await_human(&(), Some(Duration::from_millis(6_999)));
                     ctx.call_tool("t", &serde_json::json!({}));
                 }
                 Input::ToolResult(r) if r.outcome == ToolOutcome::Ok("refuse".into()) => {
@@ -2095,9 +2302,26 @@ mod tests {
         /// Agent `n` asks; the node crashes after the commit, before the
         /// store write, and restarts.
         CrashAfterCommit(usize),
+        /// Agent `n` schedules the timer [`TIMERS`]`[t]` at the time `now`,
+        /// `after` milliseconds later.
+        Schedule {
+            n: usize,
+            t: usize,
+            now: i64,
+            after: u64,
+        },
+        /// Agent `n` cancels the timer [`TIMERS`]`[t]`.
+        Cancel(usize, usize),
+        /// Agent `n` opens a wait with this timeout.
+        OpenWait(usize, Option<u64>),
+        /// Agent `n` closes its first open wait (or opens one, if none).
+        CloseWait(usize),
         /// The node restarts.
         Restart,
     }
+
+    /// The timer ids of the property test.
+    const TIMERS: [&str; 3] = ["x", "x/t:y", "50%"];
 
     fn answer() -> impl Strategy<Value = Answer> {
         prop_oneof![
@@ -2118,6 +2342,14 @@ mod tests {
             4 => (0..5_usize, answer()).prop_map(|(a, x)| Op::ToolAnswer(a, x)),
             2 => (0..5_usize, any::<bool>()).prop_map(|(a, ok)| Op::Late(a, ok)),
             1 => (0..5_usize).prop_map(Op::CrashAfterCommit),
+            // Few times, some below 0, so that due times repeat and move
+            // between values below 0.
+            4 => (0..5_usize, 0..TIMERS.len(), prop_oneof![Just(-10_000_i64), Just(1)], 1..4_u64)
+                .prop_map(|(n, t, now, after)| Op::Schedule { n, t, now, after }),
+            2 => (0..5_usize, 0..TIMERS.len()).prop_map(|(a, t)| Op::Cancel(a, t)),
+            2 => (0..5_usize, proptest::option::of(1..4_u64))
+                .prop_map(|(a, timeout)| Op::OpenWait(a, timeout)),
+            2 => (0..5_usize).prop_map(Op::CloseWait),
             1 => Just(Op::Restart),
         ]
     }
@@ -2137,10 +2369,17 @@ mod tests {
         input
     }
 
+    /// The command `cmd` as an input.
+    fn mix(cmd: &MixCmd) -> Incoming {
+        let payload = serde_json::to_vec(cmd).unwrap();
+        incoming(IncomingKind::Command, &payload, None)
+    }
+
     /// The input `op` makes for the cell `cell` (none yet if `None`); `n`
     /// numbers it.
     fn mix_input(op: &Op, cell: Option<&AgentCell<Mixer>>, n: usize) -> Incoming {
         let command = |cmd: &str| incoming(IncomingKind::Command, cmd.as_bytes(), None);
+        let id = |t: &usize| TIMERS[*t].to_owned();
         let first_pending = |tool: bool| {
             cell.and_then(|c| {
                 c.pending_calls
@@ -2152,6 +2391,16 @@ mod tests {
         match op {
             Op::Ask(_) | Op::CrashAfterCommit(_) | Op::Restart => command(r#""Ask""#),
             Op::Use(_) => command(r#""Use""#),
+            Op::Schedule { t, now, after, .. } => Incoming {
+                timestamp: Timestamp::from_millis(*now),
+                ..mix(&MixCmd::Schedule(id(t), *after))
+            },
+            Op::Cancel(_, t) => mix(&MixCmd::Cancel(id(t))),
+            Op::OpenWait(_, timeout) => mix(&MixCmd::Open(*timeout)),
+            Op::CloseWait(_) => match cell.and_then(|c| c.waits.keys().next()) {
+                Some(wait) => mix(&MixCmd::Close(wait.clone())),
+                None => mix(&MixCmd::Open(Some(5))),
+            },
             Op::Answer(_) => match first_pending(false) {
                 Some((call, _)) => incoming(
                     IncomingKind::LlmResult,
@@ -2209,19 +2458,50 @@ mod tests {
         }
     }
 
+    /// The agent `op` steps; `None` for a restart.
+    fn op_agent(op: &Op) -> Option<String> {
+        match op {
+            Op::Ask(a)
+            | Op::Use(a)
+            | Op::Answer(a)
+            | Op::ToolAnswer(a, _)
+            | Op::Late(a, _)
+            | Op::CrashAfterCommit(a)
+            | Op::Schedule { n: a, .. }
+            | Op::Cancel(a, _)
+            | Op::OpenWait(a, _)
+            | Op::CloseWait(a) => Some(format!("e{a}")),
+            Op::Restart => None,
+        }
+    }
+
     proptest! {
+        #[test]
+        fn index_rows_always_match_the_cells(ops in proptest::collection::vec(op(), 0..60)) {
+            let mut sim = Sim::<Mixer>::new();
+            for (n, op) in ops.into_iter().enumerate() {
+                if let Some(agent) = op_agent(&op) {
+                    let input = mix_input(&op, sim.cells.get(&AgentId::from(agent.as_str())), n);
+                    let crash = matches!(op, Op::CrashAfterCommit(_));
+                    sim.step(&agent, input, !crash);
+                    if crash {
+                        sim.restart();
+                    }
+                } else {
+                    sim.restart();
+                }
+                assert_index_matches_cells::<Mixer>(&sim.disk);
+            }
+        }
+
         #[test]
         fn store_equals_full_replay(ops in proptest::collection::vec(op(), 0..60)) {
             let mut sim = Sim::<Mixer>::new();
             for (n, op) in ops.into_iter().enumerate() {
-                let agent = match &op {
-                    Op::Ask(a) | Op::Use(a) | Op::Answer(a) | Op::ToolAnswer(a, _)
-                    | Op::Late(a, _) | Op::CrashAfterCommit(a) => format!("e{a}"),
-                    Op::Restart => {
-                        let (replayed, wiped) = sim.restart();
-                        prop_assert_eq!((replayed, wiped), (0, false));
-                        continue;
-                    }
+                let Some(agent) = op_agent(&op) else {
+                    let (replayed, wiped) = sim.restart();
+                    prop_assert_eq!((replayed, wiped), (0, false));
+                    continue;
                 };
                 let input = mix_input(&op, sim.cells.get(&AgentId::from(agent.as_str())), n);
                 let crash = matches!(op, Op::CrashAfterCommit(_));
@@ -2351,7 +2631,7 @@ mod tests {
         };
         let ops = commit_ops::<Counter>(
             "t",
-            [(&a, &cell)],
+            [(&a, None, &cell)],
             &refs,
             &offsets,
             &[],
@@ -3064,8 +3344,38 @@ mod tests {
     }
 
     #[test]
-    fn format_is_9_and_asks_and_seen_round_trip() {
-        assert_eq!(FORMAT, 9);
+    fn format_is_10_and_a_format_9_store_is_wiped() {
+        assert_eq!(FORMAT, 10);
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), true);
+        let live = sim.cells.clone();
+        // The store as format 9 wrote it: no index rows.
+        sim.disk.put(KEY_FORMAT, &9_u32.to_be_bytes());
+        for (key, _) in index_rows(&sim.disk) {
+            sim.disk.delete(&key);
+        }
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Mixer>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let reason = restored.wiped.expect("a format 9 store is wiped");
+        assert!(reason.starts_with("format"), "{reason}");
+        assert!(restored.cells.is_empty());
+        assert_eq!(restored.from, 0);
+        // Rebuilt from the journal, with its index rows.
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_eq!(sim.cells, live);
+        assert_eq!(
+            sim.disk.get(KEY_FORMAT).unwrap().unwrap(),
+            FORMAT.to_be_bytes()
+        );
+        assert_eq!(index_rows(&sim.disk).len(), 3);
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn asks_and_seen_round_trip() {
         let cell = AgentCell::<Counter> {
             state: counter::State { value: 3 },
             next_seq: 11,
@@ -3229,5 +3539,492 @@ mod tests {
             .unwrap()
             .unwrap_or_else(|why| panic!("not decoded: {}", why.as_str()));
         assert_eq!(decoded, cell);
+    }
+
+    // ---- Index rows --------------------------------------------------------
+
+    /// The `t/` and `p/` rows `disk` holds.
+    fn index_rows(disk: &Shared) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut rows = disk.scan_prefix(b"t/").unwrap();
+        rows.extend(disk.scan_prefix(b"p/").unwrap());
+        rows.into_iter().collect()
+    }
+
+    /// Checks that the `t/` and `p/` rows of `disk` are exactly those its
+    /// cells imply, keys and values, built here without the code under test.
+    fn assert_index_matches_cells<A: Agent>(disk: &Shared) {
+        let mut expected = BTreeMap::new();
+        for (key, value) in disk.scan_prefix(b"c/").unwrap() {
+            let agent = std::str::from_utf8(&key[2..]).unwrap();
+            let cell = decode_cell::<A>(&value).unwrap();
+            if cell.erased {
+                continue;
+            }
+            let escaped: String = agent
+                .chars()
+                .map(|c| match c {
+                    '%' => "%25".to_owned(),
+                    '/' => "%2F".to_owned(),
+                    c => c.to_string(),
+                })
+                .collect();
+            let timers = cell.timers.iter().map(|(id, due)| (*due, 't', "timer", id));
+            let waits = cell
+                .waits
+                .iter()
+                .filter_map(|(wait, due)| due.map(|due| (due, 'w', "wait", &wait.0)));
+            for (due, kind, field, id) in timers.chain(waits) {
+                let due = due.as_millis();
+                let key = format!("t/{:020}/{escaped}/{kind}:{id}", due.max(0));
+                let value = format!(
+                    r#"{{"due":{due},"agent":{},"{field}":{}}}"#,
+                    serde_json::to_string(agent).unwrap(),
+                    serde_json::to_string(id).unwrap(),
+                );
+                let old = expected.insert(key.into_bytes(), value.into_bytes());
+                assert!(old.is_none(), "two timers share a row");
+            }
+            if !cell.pending_calls.is_empty() || !cell.unknown_calls.is_empty() {
+                expected.insert(format!("p/{agent}").into_bytes(), Vec::new());
+            }
+        }
+        assert_eq!(index_rows(disk), expected);
+    }
+
+    /// The operations on `t/` and `p/` rows of the last batch written.
+    fn last_index_ops(disk: &Shared) -> Vec<WriteOp> {
+        let batches = disk.batches.lock().unwrap();
+        let last = batches.last().expect("a batch written");
+        last.iter()
+            .filter(|op| op.key().starts_with(b"t/") || op.key().starts_with(b"p/"))
+            .cloned()
+            .collect()
+    }
+
+    fn delete(key: &str) -> WriteOp {
+        WriteOp::Delete {
+            key: key.as_bytes().to_vec(),
+        }
+    }
+
+    /// A cell holding the timers `timers`, ids and due times.
+    fn cell_with_timers(timers: &[(&str, i64)]) -> AgentCell<Counter> {
+        AgentCell {
+            timers: timers
+                .iter()
+                .map(|(id, due)| ((*id).to_owned(), Timestamp::from_millis(*due)))
+                .collect(),
+            ..AgentCell::default()
+        }
+    }
+
+    /// A store seeded with `cells`.
+    fn seeded_with(cells: &[(&str, AgentCell<Counter>)]) -> Shared {
+        let disk = Shared::default();
+        let mut store = disk.open();
+        store.restore::<Counter>(0, 0, &HashSet::new()).unwrap();
+        let cells = cells
+            .iter()
+            .map(|(agent, cell)| (AgentId::from(*agent), cell.clone()))
+            .collect();
+        store
+            .seed(&cells, &HashMap::new(), &HashSet::new(), None)
+            .unwrap();
+        disk
+    }
+
+    #[test]
+    fn commit_writes_timer_and_pending_rows_in_the_cells_batch() {
+        let mut sim = Sim::<Mixer>::new();
+        let before = sim.disk.batches.lock().unwrap().len();
+        sim.step("a", mix(&MixCmd::All), true);
+        let batches = sim.disk.batches.lock().unwrap();
+        assert_eq!(batches.len(), before + 1, "one write per step");
+        let batch = &batches[before];
+        assert!(batch.iter().any(|op| op.key() == b"c/a"));
+        drop(batches);
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [
+                put(
+                    "t/00000000000000005000/a/t:x",
+                    r#"{"due":5000,"agent":"a","timer":"x"}"#
+                ),
+                put(
+                    "t/00000000000000007000/a/w:a:w1",
+                    r#"{"due":7000,"agent":"a","wait":"a:w1"}"#
+                ),
+                put("p/a", ""),
+            ]
+        );
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn commit_deletes_the_rows_a_step_removed() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), true);
+        sim.step("a", mix(&MixCmd::Cancel("x".into())), true);
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [delete("t/00000000000000005000/a/t:x")]
+        );
+        sim.step("a", mix(&MixCmd::Close(WaitId("a:w1".into()))), true);
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [delete("t/00000000000000007000/a/w:a:w1")]
+        );
+        let cell = &sim.cells[&AgentId::from("a")];
+        let call = cell.pending_calls.keys().next().unwrap().clone();
+        let answer = tool_outcome(IncomingKind::ToolResult, &call, b"1", None);
+        sim.step("a", answer, true);
+        assert_eq!(last_index_ops(&sim.disk), [delete("p/a")]);
+        assert!(index_rows(&sim.disk).is_empty());
+
+        // A timer moved: its old row goes, its new one comes.
+        sim.step("a", mix(&MixCmd::Schedule("x".into(), 4_999)), true);
+        sim.step("a", mix(&MixCmd::Schedule("x".into(), 8_999)), true);
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [
+                delete("t/00000000000000005000/a/t:x"),
+                put(
+                    "t/00000000000000009000/a/t:x",
+                    r#"{"due":9000,"agent":"a","timer":"x"}"#
+                ),
+            ]
+        );
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn step_that_changes_no_timer_writes_no_index_row() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), true);
+        // Another call: the agent already has a pending one.
+        sim.step("a", mix(&MixCmd::Use), true);
+        assert_eq!(last_index_ops(&sim.disk), []);
+        sim.step("a", mix(&MixCmd::Cancel("none".into())), true);
+        assert_eq!(last_index_ops(&sim.disk), []);
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn wait_without_a_due_time_has_no_row() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::Open(None)), true);
+        assert_eq!(sim.cells[&AgentId::from("a")].waits.len(), 1);
+        assert!(index_rows(&sim.disk).is_empty());
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn unknown_call_keeps_the_pending_row() {
+        let mut sim = Sim::<Mixer>::new();
+        let a = AgentId::from("a");
+        sim.step("a", mix(&MixCmd::Use), true);
+        let call = sim.cells[&a].pending_calls.keys().next().unwrap().clone();
+        let unknown = tool_outcome(IncomingKind::ToolUnknown, &call, b"", Some("timed out"));
+        sim.step("a", unknown, true);
+        assert!(sim.cells[&a].pending_calls.is_empty());
+        assert_eq!(sim.cells[&a].unknown_calls.len(), 1);
+        assert_eq!(last_index_ops(&sim.disk), []);
+        assert_eq!(sim.disk.get(b"p/a").unwrap().as_deref(), Some(&b""[..]));
+        let late = tool_outcome(IncomingKind::ToolResult, &call, b"1", None);
+        sim.step("a", late, true);
+        assert!(sim.cells[&a].unknown_calls.is_empty());
+        assert_eq!(last_index_ops(&sim.disk), [delete("p/a")]);
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn erased_cell_deletes_all_its_rows() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), true);
+        sim.step("b", mix(&MixCmd::All), true);
+        let erase = incoming(IncomingKind::Erase { allowed: true }, b"", None);
+        sim.step("a", erase, true);
+        assert!(sim.cells[&AgentId::from("a")].erased);
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [
+                delete("t/00000000000000005000/a/t:x"),
+                delete("t/00000000000000007000/a/w:a:w1"),
+                delete("p/a"),
+            ]
+        );
+        assert_eq!(index_rows(&sim.disk).len(), 3, "b's rows stay");
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+        // An erased cell implies no row, whatever it holds.
+        let cell = AgentCell {
+            erased: true,
+            ..cell_with_timers(&[("x", 5)])
+        };
+        assert_eq!(cell_index(&cell), CellIndex::default());
+    }
+
+    #[test]
+    fn timer_rows_of_hostile_ids_do_not_collide() {
+        let odd = "50%/of\nit";
+        let cells = [
+            ("a/t:x", cell_with_timers(&[("y", 5_000)])),
+            ("a", cell_with_timers(&[("x/t:y", 5_000), (odd, 5_000)])),
+            ("a%2Fb", cell_with_timers(&[("t", 5_000)])),
+            ("a/b", cell_with_timers(&[("t", 5_000)])),
+        ];
+        let disk = seeded_with(&cells);
+        let named: BTreeSet<(String, String)> = disk
+            .scan_prefix(b"t/")
+            .unwrap()
+            .iter()
+            .map(|(_, value)| {
+                let row: serde_json::Value = serde_json::from_slice(value).unwrap();
+                assert_eq!(row["due"], 5_000);
+                let text = |field: &str| row[field].as_str().unwrap().to_owned();
+                (text("agent"), text("timer"))
+            })
+            .collect();
+        let expected = [
+            ("a/t:x", "y"),
+            ("a", "x/t:y"),
+            ("a", odd),
+            ("a%2Fb", "t"),
+            ("a/b", "t"),
+        ];
+        let expected = expected.map(|(agent, timer)| (agent.to_owned(), timer.to_owned()));
+        assert_eq!(named, BTreeSet::from(expected));
+        assert_eq!(disk.scan_prefix(b"t/").unwrap().len(), 5);
+        assert_index_matches_cells::<Counter>(&disk);
+    }
+
+    #[test]
+    fn negative_due_is_clamped_in_the_key_and_exact_in_the_value() {
+        let disk = seeded_with(&[("a", cell_with_timers(&[("a", 1), ("x", -1)]))]);
+        let rows = disk.scan_prefix(b"t/").unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    b"t/00000000000000000000/a/t:x".to_vec(),
+                    br#"{"due":-1,"agent":"a","timer":"x"}"#.to_vec()
+                ),
+                (
+                    b"t/00000000000000000001/a/t:a".to_vec(),
+                    br#"{"due":1,"agent":"a","timer":"a"}"#.to_vec()
+                ),
+            ]
+        );
+        assert_index_matches_cells::<Counter>(&disk);
+    }
+
+    #[test]
+    fn timer_moved_between_negative_due_times_keeps_its_row() {
+        let a = AgentId::from("a");
+        let index = |due| cell_index(&cell_with_timers(&[("x", due)]));
+        // Both due times have the same key: one put, and no delete that
+        // could undo it.
+        assert_eq!(
+            index_ops(&a, &index(-5), &index(-1)),
+            [put(
+                "t/00000000000000000000/a/t:x",
+                r#"{"due":-1,"agent":"a","timer":"x"}"#
+            )]
+        );
+        let mut sim = Sim::<Mixer>::new();
+        for after in [1, 2] {
+            let input = Incoming {
+                timestamp: Timestamp::from_millis(-10_000),
+                ..mix(&MixCmd::Schedule("x".into(), after))
+            };
+            sim.step("a", input, true);
+        }
+        assert_eq!(index_rows(&sim.disk).len(), 1);
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn timer_keys_sort_by_due() {
+        let timers = [("a", i64::MAX), ("b", 100), ("c", 10), ("d", 9)];
+        let disk = seeded_with(&[("a", cell_with_timers(&timers))]);
+        let dues: Vec<i64> = disk
+            .scan_prefix(b"t/")
+            .unwrap()
+            .iter()
+            .map(|(_, value)| {
+                let row: serde_json::Value = serde_json::from_slice(value).unwrap();
+                row["due"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(dues, [9, 10, 100, i64::MAX]);
+        assert_index_matches_cells::<Counter>(&disk);
+    }
+
+    #[test]
+    fn catch_up_writes_index_rows_at_each_checkpoint() {
+        const RECORDS: usize = 2_500;
+        let mut sim = Sim::<Mixer>::new();
+        let mut n = 0;
+        while sim.journal.len() < RECORDS {
+            let timer = format!("t{}", n / 40 % 3);
+            let cmd = match n / 40 % 5 {
+                4 => MixCmd::Cancel(timer),
+                _ => MixCmd::Schedule(timer, 1 + n as u64),
+            };
+            sim.step(&format!("a{}", n % 40), mix(&cmd), false);
+            n += 1;
+        }
+        sim.disk.batches.lock().unwrap().clear();
+        let mut cells = HashMap::new();
+        sim.store
+            .catch_up::<Mixer>(
+                &mut cells,
+                &sim.journal[..RECORDS],
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(cells.len(), 40);
+        let batches = sim.disk.batches.lock().unwrap().clone();
+        assert_eq!(batches.len(), 3);
+        // As after a crash at each checkpoint.
+        let mut replayed = Shared::default();
+        let mut deletes = 0;
+        for batch in batches {
+            deletes += batch
+                .iter()
+                .filter(|op| matches!(op, WriteOp::Delete { key } if key.starts_with(b"t/")))
+                .count();
+            replayed.write(batch).unwrap();
+            assert!(!index_rows(&replayed).is_empty());
+            assert_index_matches_cells::<Mixer>(&replayed);
+        }
+        assert!(deletes > 0, "no row deleted: the test proves nothing");
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn catch_up_reads_an_absent_cell_from_the_store() {
+        let a = AgentId::from("a");
+        let fold_one = |sim: &mut Sim<Counter>| {
+            let mut cells: HashMap<AgentId, AgentCell<Counter>> = HashMap::new();
+            let record = sim.journal[3].clone();
+            assert_eq!(record.1.seq, 4);
+            let done = sim.store.catch_up(
+                &mut cells,
+                &[record],
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut HashMap::new(),
+            );
+            done.map(|()| cells)
+        };
+        let mut sim = Sim::<Counter>::new();
+        sim.step("a", add(7), true);
+        assert_eq!(sim.cells[&a].next_seq, 4);
+        sim.step("a", add(1), false);
+        let cells = fold_one(&mut sim).unwrap();
+        assert_eq!(cells[&a].next_seq, 5);
+        assert_eq!(cells[&a].state.value, 7, "folded onto the stored cell");
+        let (stored, len) = sim.store.read_cell::<Counter>(&a).unwrap().unwrap();
+        assert_eq!(stored, cells[&a]);
+        assert_eq!(len, sim.disk.get(b"c/a").unwrap().unwrap().len());
+        assert_index_matches_cells::<Counter>(&sim.disk);
+
+        // Without a stored cell the same record leaves a gap.
+        sim.disk.delete(b"c/a");
+        assert!(sim.store.read_cell::<Counter>(&a).unwrap().is_none());
+        let err = fold_one(&mut sim).unwrap_err();
+        assert!(matches!(err, RuntimeError::Replay { .. }), "{err:?}");
+        assert_index_matches_cells::<Counter>(&sim.disk);
+    }
+
+    #[test]
+    fn catch_up_deletes_the_rows_of_a_cell_it_read_from_the_store() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), true);
+        let held = sim.journal.len();
+        sim.step("a", mix(&MixCmd::Cancel("x".into())), false);
+        sim.store
+            .catch_up::<Mixer>(
+                &mut HashMap::new(),
+                &sim.journal[held..],
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            last_index_ops(&sim.disk),
+            [delete("t/00000000000000005000/a/t:x")]
+        );
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn seed_writes_index_rows() {
+        let mut sim = Sim::<Mixer>::new();
+        sim.step("a", mix(&MixCmd::All), false);
+        sim.step("b", mix(&MixCmd::Use), false);
+        sim.step("c", mix(&MixCmd::All), false);
+        let erase = incoming(IncomingKind::Erase { allowed: true }, b"", None);
+        sim.step("c", erase, false);
+        sim.store
+            .seed(&sim.cells, &HashMap::new(), &HashSet::new(), None)
+            .unwrap();
+        let rows = index_rows(&sim.disk);
+        let keys: Vec<&[u8]> = rows.keys().map(Vec::as_slice).collect();
+        assert_eq!(
+            keys,
+            [
+                &b"p/a"[..],
+                b"p/b",
+                b"t/00000000000000005000/a/t:x",
+                b"t/00000000000000007000/a/w:a:w1",
+            ]
+        );
+        assert_index_matches_cells::<Mixer>(&sim.disk);
+    }
+
+    #[test]
+    fn cell_that_does_not_decode_marks_the_store_untrusted() {
+        const SECRET: &str = "SECRET-MARKER";
+        let mut sim = Sim::<Counter>::new();
+        let a = AgentId::from("a");
+        sim.step("a", add(1), true);
+        let good = sim.disk.get(b"c/a").unwrap().unwrap();
+        sim.disk.put(b"c/a", format!(r#""{SECRET}""#).as_bytes());
+        let err = sim.store.read_cell::<Counter>(&a).unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::StoredCell { agent_type, partition: 0, agent, .. }
+                if agent_type == "t" && agent == "a"),
+            "another error"
+        );
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(SECRET), "cell content in the error");
+        assert!(
+            err.to_string()
+                .starts_with("stored cell of t partition 0 agent a does not decode: "),
+            "{err}"
+        );
+        let mark = sim.disk.get(KEY_UNTRUSTED).unwrap().expect("a mark");
+        assert!(!String::from_utf8(mark).unwrap().contains(SECRET));
+
+        // The mark alone wipes the store, all its cells being readable.
+        sim.disk.put(b"c/a", &good);
+        let restored = sim
+            .disk
+            .open()
+            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .unwrap();
+        let reason = restored.wiped.expect("the store is wiped");
+        assert!(reason.starts_with("marked untrusted: "), "{reason}");
+        assert!(!reason.contains(SECRET), "cell content in the reason");
+        assert_eq!(sim.disk.get(KEY_UNTRUSTED).unwrap(), None);
+        assert_eq!(sim.restart(), (sim.journal.len(), false));
+        assert_index_matches_cells::<Counter>(&sim.disk);
     }
 }
