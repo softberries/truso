@@ -12,7 +12,7 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use truso_storage::StorageError;
 
-use crate::error::sql;
+use crate::error::{not_set_up, sql};
 use crate::{COMMANDS_CHANNEL, Db, OUTPUTS_CHANNEL};
 
 /// Longest identifier PostgreSQL keeps whole (`NAMEDATALEN - 1`); a longer
@@ -353,8 +353,11 @@ const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
 /// timestamp kept; a row already blank is not rewritten. Snapshots: `$28`
 /// agent ids and `$29` encoded records to store (replacing an agent's
 /// snapshot; no agent twice), `$30` the watermark, NULL to leave the stored
-/// one unchanged. `p` writes the watermark with the rest of the writer row
-/// (a second update of that row in one statement is not allowed).
+/// one unchanged. Commands to append, to any agent type: `$31` agent types,
+/// `$32` partitions, `$33` keys, `$34` payloads, `$35`/`$36` the first index
+/// and count of each one's headers in `$21` and `$22`. `p` writes the
+/// watermark with the rest of the writer row (a second update of that row
+/// in one statement is not allowed).
 ///
 /// `p` updates the writer row only if its epoch is still `$3`; it holds the
 /// row lock until the statement commits, so offsets are taken in commit
@@ -364,7 +367,22 @@ const OPEN: &str = "UPDATE {s}.partitions SET epoch = epoch + 1 \
 /// no key, no snapshot and no watermark, and blanks no command. The final `SELECT` returns the
 /// journal base offset, one row, or none if the writer was fenced; it also
 /// notifies the outputs channel when outputs were written (`CASE` evaluates
-/// `pg_notify` only then; an unreferenced `WITH` query would not run).
+/// `pg_notify` only then; an unreferenced `WITH` query would not run), and
+/// the commands channel once per partition commands were appended to, with
+/// the payload of `SEND`.
+///
+/// Commands: `t` counts them per target partition, `l` locks the targets'
+/// counter rows, `h` takes their offsets as `SEND` does and `m` stores them,
+/// those of one partition in append order. Two commits that send to the same
+/// partitions must lock the counter rows in the same order, or they
+/// deadlock; an `UPDATE` alone locks in the order its join yields, so `l`
+/// locks first, sorted (`FOR UPDATE` locks after `ORDER BY`), and `h`
+/// updates rows already locked. `l` reads `t`, which reads `p`, so a
+/// commit holds its writer row before any counter row, and a fenced one
+/// locks none. A command whose partition has no counter row has no `h` row;
+/// `m` then divides by zero, which fails the statement: a command is never
+/// dropped in silence, and the error, unlike a violated `NOT NULL`, does not
+/// put the row into the server's log.
 const COMMIT: &str = r#"
 WITH p AS (
     UPDATE {s}.partitions
@@ -416,8 +434,41 @@ WITH p AS (
      WHERE c.agent_type = $1 AND c.partition = $2 AND c.key = ANY($27::bytea[])
        AND (c.payload <> ''::bytea OR cardinality(c.header_names) > 0
             OR cardinality(c.header_values) > 0)
+), t AS (
+    SELECT u.agent_type, u.partition, count(*) AS n
+    FROM p, unnest($31::text[], $32::integer[]) AS u(agent_type, partition)
+    GROUP BY u.agent_type, u.partition
+), l AS MATERIALIZED (
+    SELECT c.agent_type, c.partition, t.n
+    FROM t JOIN {s}.command_heads AS c
+      ON c.agent_type = t.agent_type AND c.partition = t.partition
+    ORDER BY c.agent_type, c.partition
+    FOR UPDATE OF c
+), h AS (
+    UPDATE {s}.command_heads AS c SET next = c.next + l.n
+      FROM l
+     WHERE c.agent_type = l.agent_type AND c.partition = l.partition
+    RETURNING c.agent_type, c.partition, c.next - l.n AS base
+), m AS (
+    INSERT INTO {s}.commands
+        (agent_type, partition, "offset", key, payload, header_names, header_values, timestamp_ms)
+    SELECT u.agent_type, u.partition,
+           h.base + u.rank / (h.base IS NOT NULL)::integer,
+           u.key, u.payload,
+           ($21::text[])[u.hs + 1 : u.hs + u.hc], ($22::bytea[])[u.hs + 1 : u.hs + u.hc],
+           floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint
+    FROM (
+        SELECT c.*, row_number() OVER (PARTITION BY c.agent_type, c.partition ORDER BY c.ord) - 1
+                    AS rank
+        FROM p, unnest($31::text[], $32::integer[], $33::bytea[], $34::bytea[],
+                       $35::integer[], $36::integer[])
+            WITH ORDINALITY AS c(agent_type, partition, key, payload, hs, hc, ord)
+    ) AS u
+    LEFT JOIN h ON h.agent_type = u.agent_type AND h.partition = u.partition
 )
-SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('{outputs}', $1) END FROM p
+SELECT p.jb, CASE WHEN $5::bigint > 0 THEN pg_notify('{outputs}', $1) END,
+       (SELECT count(pg_notify('{commands}', h.agent_type || ':' || h.partition::text)) FROM h)
+FROM p
 "#;
 
 /// The commands at or past each partition's cursor, at most `$4` per
@@ -808,17 +859,35 @@ pub(crate) async fn partition_count(
     stmts: &Statements,
     agent_type: &str,
 ) -> Result<i32, StorageError> {
-    let row = sqlx::query(stmts.select_partitions.sql())
+    select_partitions(pool, stmts, agent_type)
+        .await
+        .map_err(sql)?
+        .ok_or_else(|| StorageError::Config(format!("agent type {agent_type} is not set up")))
+}
+
+/// As [`partition_count`], but `None` if `agent_type` has not been set up,
+/// also because the schema or its tables do not exist.
+pub(crate) async fn find_partitions(
+    pool: &PgPool,
+    stmts: &Statements,
+    agent_type: &str,
+) -> Result<Option<i32>, StorageError> {
+    match select_partitions(pool, stmts, agent_type).await {
+        Err(e) if not_set_up(&e) => Ok(None),
+        res => res.map_err(sql),
+    }
+}
+
+/// The stored partition count of `agent_type`, if it is registered.
+async fn select_partitions(
+    pool: &PgPool,
+    stmts: &Statements,
+    agent_type: &str,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(stmts.select_partitions.sql())
         .bind(agent_type)
         .fetch_optional(pool)
         .await
-        .map_err(sql)?;
-    match row {
-        Some(row) => row.try_get(0).map_err(sql),
-        None => Err(StorageError::Config(format!(
-            "agent type {agent_type} is not set up"
-        ))),
-    }
 }
 
 #[cfg(test)]

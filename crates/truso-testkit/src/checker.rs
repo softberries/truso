@@ -11,7 +11,8 @@
 //!   the agent rejects or panics on is journaled as `InputReceived`, the
 //!   answer record, then `InputRejected`, all with the same cause (decisions
 //!   026 and 030): that `InputRejected` belongs to the step's `InputReceived`
-//!   and is not counted again.
+//!   and is not counted again. So is the `InputRejected` of a rejected reply
+//!   to an ask, after `InputReceived` and `WaitClosed`.
 //! - **C3** Every `LlmResult` or `LlmFailed` answers an `LlmIntent` of the
 //!   same agent, or the `CompactionStarted` without a deferred call that
 //!   starts a regeneration (its envelope's call id), and no intent has more
@@ -41,12 +42,29 @@
 //!   names a timer the agent holds with that due time (scheduled, and not
 //!   cancelled, replaced or fired since), once. A `WaitClosed` record closes
 //!   a wait that is open, once. A `WaitOpened` record has an `OutputEmitted`
-//!   record of its step whose payload names its wait. A firing or timeout
+//!   record of its step whose payload names its wait, unless it names an
+//!   agent asked (`ask`): such a wait is checked by C8. A firing or timeout
 //!   the agent rejects is journaled as `InputReceived`, `TimerFired` or
 //!   `WaitClosed` (timed out), `InputRejected`: one input (C2). An agent
 //!   whose records the checker cannot read is skipped, as below. Violations
 //!   name the agent, the seq and the kind of record, never a timer id (its
 //!   length only) or a payload.
+//! - **C8** Messages and asks, per agent. A `MessageSent` record of an `ask`
+//!   has a `WaitOpened` record of its step for its wait, and a `WaitOpened`
+//!   record of an ask has that `MessageSent`. A step whose input was rejected
+//!   (`InputRejected` or `ResultRejected`) has no `MessageSent`, except the
+//!   one `rejected` reply to the sender of a message that asked. A reply
+//!   that is accepted (`InputReceived` with an outcome in `peer`) answers an
+//!   ask open at that point. A reply's sender is not compared with the agent
+//!   asked.
+//! - **C9** No agent has two `InputReceived` records with one command id
+//!   while it still remembers the first: as the runtime does, an id is
+//!   forgotten once its window has passed, counted by the records'
+//!   timestamps, or once the cap pushes it out ([`DedupeRule`]). Violations
+//!   never name the command id.
+//!
+//!   As for C7, C8 and C9 skip an erased agent and one with a record they
+//!   read that is sealed or offloaded and unreadable.
 //!
 //! A journal record that holds a blob reference in place of its payload
 //! (decision 038) is reported as [`Violation::UnresolvedBlob`] unless the
@@ -67,12 +85,33 @@
 //! a model.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use truso_blob::{BlobError, BlobRef, BlobStore};
 use truso_core::{Compaction, Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
 use truso_storage::{AgentKeys, CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
 use crate::tool_server::Invocation;
+
+/// What [`JournalChecker`] is told about the checked agent type's command
+/// dedupe, for C9. The default is that of an agent type which sets neither
+/// `Agent::DEDUPE_WINDOW` nor `Agent::DEDUPE_MAX_IDS`: 24 hours and 1024.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DedupeRule {
+    /// The type's `Agent::DEDUPE_WINDOW`.
+    pub window: Duration,
+    /// The type's `Agent::DEDUPE_MAX_IDS`; 0 turns the check off.
+    pub max_ids: usize,
+}
+
+impl Default for DedupeRule {
+    fn default() -> Self {
+        DedupeRule {
+            window: Duration::from_secs(24 * 60 * 60),
+            max_ids: 1024,
+        }
+    }
+}
 
 /// One broken invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +375,53 @@ pub enum Violation {
         /// The wait's id.
         wait: String,
     },
+    /// C8: a `MessageSent` record of an `ask` has no `WaitOpened` record of
+    /// its step for its wait: the reply could never be accepted.
+    AskWithoutWait {
+        /// The agent.
+        agent: String,
+        /// The seq of the `MessageSent` record.
+        seq: u64,
+        /// The ask's wait id.
+        wait: String,
+    },
+    /// C8: a `WaitOpened` record of an ask has no `MessageSent` record of its
+    /// step: the agent asked was never told.
+    AskWaitWithoutMessage {
+        /// The agent.
+        agent: String,
+        /// The seq of the `WaitOpened` record.
+        seq: u64,
+        /// The wait's id.
+        wait: String,
+    },
+    /// C8: a step whose input was rejected sends a message other than the
+    /// one `rejected` reply to the sender of a message that asked.
+    MessageFromRejectedStep {
+        /// The agent.
+        agent: String,
+        /// The seq of the `MessageSent` record.
+        seq: u64,
+    },
+    /// C8: a reply was accepted for a wait that was not an open ask.
+    ReplyWithoutOpenAsk {
+        /// The agent.
+        agent: String,
+        /// The seq of the `InputReceived` record.
+        seq: u64,
+        /// The wait id the reply names (empty if it names none).
+        wait: String,
+    },
+    /// C9: an input was handled although the agent still remembered its
+    /// command id from an earlier one. The id is not printed.
+    CommandIdHandledTwice {
+        /// The agent.
+        agent: String,
+        /// The seq of the second `InputReceived` record.
+        seq: u64,
+        /// The seq of the first.
+        first_seq: u64,
+    },
     /// A record that carries `encryption`, of an agent that is not erased,
     /// does not open: the agent has no key, a key with another id, or the
     /// payload or reason does not authenticate. The checks that read its
@@ -372,12 +458,12 @@ impl CheckReport {
 }
 
 /// Reads an agent type's committed history from storage and checks C1, C2,
-/// C3, C4, C6 and C7; checks C5 against a tool server's log.
+/// C3, C4 and C6 to C9; checks C5 against a tool server's log.
 pub struct JournalChecker;
 
 impl JournalChecker {
     /// Reads commands, journal, outputs, dead-letter records and keys for
-    /// `name` and checks C1, C2, C3, C4, C6, C7, sealed records opened first
+    /// `name` and checks C1, C2, C3, C4 and C6 to C9, sealed records opened first
     /// (see the module documentation for encryption and erase).
     ///
     /// Reads committed records only. Run it once the history is quiet:
@@ -392,7 +478,19 @@ impl JournalChecker {
         name: &str,
         partitions: i32,
     ) -> Result<CheckReport, StorageError> {
-        let history = read_history(storage, name, partitions).await?;
+        Self::check_with_dedupe(storage, name, partitions, DedupeRule::default()).await
+    }
+
+    /// As [`JournalChecker::check`], for an agent type whose dedupe window or
+    /// cap is not the default: C9 checks by `dedupe`.
+    pub async fn check_with_dedupe(
+        storage: &dyn Storage,
+        name: &str,
+        partitions: i32,
+        dedupe: DedupeRule,
+    ) -> Result<CheckReport, StorageError> {
+        let mut history = read_history(storage, name, partitions).await?;
+        history.dedupe = dedupe;
         Ok(check_history(&history))
     }
 
@@ -560,6 +658,8 @@ struct History {
     dead: Vec<DeadRecord>,
     /// The committed key of each agent, of every partition.
     keys: AgentKeys,
+    /// The agent type's dedupe window and cap.
+    dedupe: DedupeRule,
 }
 
 /// Reads the committed history of agent type `name`, of `partitions`
@@ -717,6 +817,8 @@ fn check_history(history: &History) -> CheckReport {
     check_llm_results(&journal, &opaque, &mut violations);
     check_tool_calls(&journal, &mut violations);
     check_timers_and_waits(&journal, &opaque, &mut violations);
+    check_messages(&journal, &opaque, &mut violations);
+    check_command_ids(&journal, &opaque, history.dedupe, &mut violations);
     check_outputs(history, &journal, &opaque, &mut violations);
     CheckReport { violations }
 }
@@ -841,8 +943,8 @@ fn check_inputs(history: &History, journal: &[Envelope], violations: &mut Vec<Vi
 /// Whether `rejected`, an `InputRejected` record, ends the step of an
 /// answer the agent rejected or panicked on: the agent's two records before
 /// it are `InputReceived` and an answer record, both with its cause. A
-/// `TimerFired` record and a `WaitClosed` record that timed a wait out are
-/// answers.
+/// `TimerFired` record, a `WaitClosed` record that timed a wait out and the
+/// `WaitClosed` record of an agent's reply are answers.
 fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelope>) -> bool {
     let earlier = |back: u64| {
         let seq = rejected.seq.checked_sub(back)?;
@@ -859,14 +961,209 @@ fn rejects_an_answer(rejected: &Envelope, by_seq: &BTreeMap<(&str, u64), &Envelo
         | Kind::ToolRejected
         | Kind::LateResult
         | Kind::TimerFired => true,
-        // A rejected step closes a wait only when it is a timeout. The
-        // payload may be sealed or erased: then the record before an
-        // `InputRejected` of its own cause can only be a timeout's.
-        Kind::WaitClosed => payload_field(&env.payload, "how").is_none_or(|how| how == "timed_out"),
+        // A rejected step closes a wait only when it is a timeout or an
+        // agent's reply (below). The payload may be sealed or erased: then
+        // the record before an `InputRejected` of its own cause can only be
+        // one of those.
+        Kind::WaitClosed => {
+            payload_field(&env.payload, "how").is_none_or(|how| how == "timed_out")
+                || earlier(2).is_some_and(|input| replied(input))
+        }
         _ => false,
     };
     earlier(1).is_some_and(|env| is_answer(env))
         && earlier(2).is_some_and(|env| env.kind() == Kind::InputReceived)
+}
+
+/// Whether `input`, the record standing for an input, is an agent's reply.
+fn replied(input: &Envelope) -> bool {
+    input.peer.as_ref().is_some_and(|p| p.outcome.is_some())
+}
+
+/// The agent of `env` and the command its step was caused by.
+fn step_of(env: &Envelope) -> (&str, Option<(i32, i64)>) {
+    let cause = env.cause.as_ref();
+    (
+        env.agent_id.as_str(),
+        cause.map(|c| (c.partition, c.offset)),
+    )
+}
+
+/// The agents to skip by a check that reads the payloads of records of the
+/// kinds `reads` picks: those with such a record that is sealed or offloaded
+/// and unreadable, and the erased.
+fn unreadable_agents<'a>(
+    journal: &'a [Envelope],
+    opaque: &Opaque<'_>,
+    reads: impl Fn(Kind) -> bool,
+) -> BTreeSet<&'a str> {
+    let mut skipped = erased_agents(journal);
+    skipped.extend(
+        journal
+            .iter()
+            .filter(|e| {
+                reads(e.kind())
+                    && (e.blob.is_some() || opaque.contains(&(e.agent_id.as_str(), e.seq)))
+            })
+            .map(|e| e.agent_id.as_str()),
+    );
+    skipped
+}
+
+/// The wait id of the ask a `MessageSent` record of an `ask`, or a
+/// `WaitOpened` record of one, names.
+fn ask_of(env: &Envelope) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&env.payload).ok()?;
+    let wait = match env.kind() {
+        Kind::MessageSent if value["what"] == "ask" => &value["ask"],
+        Kind::WaitOpened if value["ask"].is_object() => &value["wait"],
+        _ => return None,
+    };
+    wait.as_str().map(str::to_owned)
+}
+
+/// Whether `sent`, a `MessageSent` record, is the `rejected` reply that
+/// tells the sender of `input`, a rejected message that asked.
+fn is_rejected_reply(sent: &Envelope, input: &Envelope) -> bool {
+    let Some(peer) = input.peer.as_ref().filter(|p| p.outcome.is_none()) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&sent.payload) else {
+        return false;
+    };
+    value["what"] == "rejected"
+        && peer.ask.is_some()
+        && value["ask"].as_str() == peer.ask.as_deref()
+        && value["to"]["type"] == peer.agent_type.as_str()
+        && value["to"]["id"] == peer.agent_id.as_str()
+}
+
+/// C8: every ask has its message and its wait in one step, a rejected step
+/// sends nothing but the `rejected` reply to an asked message, and an
+/// accepted reply answers an open ask.
+fn check_messages(journal: &[Envelope], opaque: &Opaque<'_>, violations: &mut Vec<Violation>) {
+    let skipped = unreadable_agents(journal, opaque, |kind| {
+        matches!(
+            kind,
+            Kind::MessageSent | Kind::WaitOpened | Kind::WaitClosed
+        )
+    });
+    let records = || {
+        journal
+            .iter()
+            .filter(|e| !skipped.contains(e.agent_id.as_str()))
+    };
+    // The asks each step's messages make and its waits are for, and the
+    // record of each step's rejected input.
+    let mut sent = BTreeSet::new();
+    let mut opened = BTreeSet::new();
+    let mut rejected: BTreeMap<_, &Envelope> = BTreeMap::new();
+    for env in records() {
+        match env.kind() {
+            Kind::MessageSent => sent.extend(ask_of(env).map(|ask| (step_of(env), ask))),
+            Kind::WaitOpened => opened.extend(ask_of(env).map(|ask| (step_of(env), ask))),
+            Kind::InputRejected | Kind::ResultRejected => {
+                rejected.insert(step_of(env), env);
+            }
+            _ => {}
+        }
+    }
+    let mut told = BTreeSet::new();
+    let mut open: BTreeSet<(&str, String)> = BTreeSet::new();
+    for env in records() {
+        let agent = env.agent_id.as_str();
+        match env.kind() {
+            Kind::MessageSent => {
+                if let Some(input) = rejected.get(&step_of(env))
+                    && !(is_rejected_reply(env, input) && told.insert(step_of(env)))
+                {
+                    violations.push(Violation::MessageFromRejectedStep {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                    });
+                } else if let Some(wait) = ask_of(env)
+                    && !opened.contains(&(step_of(env), wait.clone()))
+                {
+                    violations.push(Violation::AskWithoutWait {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait,
+                    });
+                }
+            }
+            Kind::WaitOpened => {
+                let Some(wait) = ask_of(env) else { continue };
+                if !sent.contains(&(step_of(env), wait.clone())) {
+                    violations.push(Violation::AskWaitWithoutMessage {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait: wait.clone(),
+                    });
+                }
+                open.insert((agent, wait));
+            }
+            Kind::WaitClosed => {
+                if let Some(wait) = payload_field(&env.payload, "wait") {
+                    open.remove(&(agent, wait));
+                }
+            }
+            Kind::InputReceived if replied(env) => {
+                let ask = env.peer.as_ref().and_then(|p| p.ask.clone());
+                let wait = ask.unwrap_or_default();
+                if !open.contains(&(agent, wait.clone())) {
+                    violations.push(Violation::ReplyWithoutOpenAsk {
+                        agent: agent.to_owned(),
+                        seq: env.seq,
+                        wait,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// C9: no agent handles an input whose command id it still remembers, by the
+/// rule `truso_core` folds `InputReceived` records with.
+fn check_command_ids(
+    journal: &[Envelope],
+    opaque: &Opaque<'_>,
+    rule: DedupeRule,
+    violations: &mut Vec<Violation>,
+) {
+    if rule.max_ids == 0 {
+        return;
+    }
+    let skipped = unreadable_agents(journal, opaque, |kind| kind == Kind::InputReceived);
+    let window = i64::try_from(rule.window.as_millis()).unwrap_or(i64::MAX);
+    // Per agent, the ids remembered: arrival time and seq.
+    let mut seen: BTreeMap<&str, BTreeMap<&str, (i64, u64)>> = BTreeMap::new();
+    for env in journal {
+        let agent = env.agent_id.as_str();
+        let Some(id) = env.command_id.as_deref() else {
+            continue;
+        };
+        if env.kind() != Kind::InputReceived || skipped.contains(agent) {
+            continue;
+        }
+        let at = env.timestamp_ms;
+        let ids = seen.entry(agent).or_default();
+        ids.retain(|_, (arrival, _)| arrival.saturating_add(window) > at);
+        if let Some(&(_, first_seq)) = ids.get(id) {
+            violations.push(Violation::CommandIdHandledTwice {
+                agent: agent.to_owned(),
+                seq: env.seq,
+                first_seq,
+            });
+        }
+        ids.insert(id, (at, env.seq));
+        while ids.len() > rule.max_ids {
+            // The first of equal arrivals: the smallest id.
+            let oldest = ids.iter().min_by_key(|(_, (arrival, _))| *arrival);
+            let Some((&oldest, _)) = oldest else { break };
+            ids.remove(oldest);
+        }
+    }
 }
 
 /// C3: every `LlmResult` or `LlmFailed` has an intent (an `LlmIntent`, or
@@ -968,13 +1265,7 @@ fn check_timers_and_waits(
         .map(|e| e.agent_id.as_str())
         .collect();
     // The waits each step's outputs carry, by (agent, cause).
-    /// An agent and the command a step was caused by.
-    type Step = (String, Option<(i32, i64)>);
-    let step_of = |env: &Envelope| -> Step {
-        let cause = env.cause.as_ref();
-        (env.agent_id.clone(), cause.map(|c| (c.partition, c.offset)))
-    };
-    let mut requests: BTreeMap<Step, BTreeSet<String>> = BTreeMap::new();
+    let mut requests: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
     for env in journal.iter().filter(|e| e.kind() == Kind::OutputEmitted) {
         if let Some(wait) = payload_field(&env.payload, "wait") {
             requests.entry(step_of(env)).or_default().insert(wait);
@@ -1039,9 +1330,11 @@ fn check_timers_and_waits(
             }
             Kind::WaitOpened => {
                 let Some(wait) = field("wait") else { continue };
-                let asked = requests
-                    .get(&step_of(env))
-                    .is_some_and(|waits| waits.contains(&wait));
+                // An ask's request is its message (C8).
+                let asked = ask_of(env).is_some()
+                    || requests
+                        .get(&step_of(env))
+                        .is_some_and(|waits| waits.contains(&wait));
                 if !asked {
                     violations.push(Violation::WaitOpenedWithoutRequest {
                         agent: agent.to_owned(),
@@ -1250,9 +1543,14 @@ mod tests {
     use super::*;
     use truso_blob::ObjectBlobStore;
     use truso_core::envelope::BlobRef as WireRef;
-    use truso_core::{Cause, Encryption, MAX_TOOL_RETRIES, ToolRequest};
+    use truso_core::{
+        Agent, AgentRef, Cause, Ctx, Decision, Encryption, Input, MAX_TOOL_RETRIES, Peer,
+        ReplyOutcome, ToolRequest, WaitId,
+    };
     use truso_crypt::{ALGORITHM, Aad, AgentKey, seal, seal_text};
     use truso_storage::DeadReason;
+
+    use crate::harness::AgentHarness;
 
     const COMMANDS: &str = "truso.t.commands";
 
@@ -3106,5 +3404,400 @@ mod tests {
         fire(&mut b, "a", "SECRET-TIMER-ID", 100, false);
         let text = format!("{:?}", b.check().violations);
         assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    // ---- Messages, asks and command ids ----------------------------------
+
+    /// The `peer` naming the agent `id` of type `t`.
+    fn peer(id: &str, ask: Option<&str>, outcome: Option<&str>) -> Peer {
+        Peer {
+            agent_type: "t".into(),
+            agent_id: id.into(),
+            ask: ask.map(Into::into),
+            outcome: outcome.map(Into::into),
+        }
+    }
+
+    /// The payload of a `MessageSent` record to agent `to` of type `t`.
+    fn message(to: &str, what: &str, ask: Option<&str>) -> Vec<u8> {
+        let mut value = serde_json::json!({ "to": { "type": "t", "id": to }, "what": what });
+        if what != "rejected" {
+            value["body"] = serde_json::json!("SECRET-BODY");
+        }
+        if let Some(ask) = ask {
+            value["ask"] = ask.into();
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    /// The payload of the `WaitOpened` record of an ask of agent `to`.
+    fn asked(wait: &str, to: &str) -> Vec<u8> {
+        format!("{{\"wait\":\"{wait}\",\"due\":50,\"ask\":{{\"type\":\"t\",\"id\":\"{to}\"}}}}")
+            .into_bytes()
+    }
+
+    /// A command whose step asks agent `to`: `InputReceived`, `MessageSent`,
+    /// `WaitOpened`.
+    fn open_ask(b: &mut Builder, agent: &str, wait: &str, to: &str) {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let payload = message(to, "ask", Some(wait));
+        b.record(0, o, agent, Kind::MessageSent, None, &payload);
+        b.record(0, o, agent, Kind::WaitOpened, None, &asked(wait, to));
+    }
+
+    /// Sets the `peer` of the last record.
+    fn with_peer(b: &mut Builder, peer: Peer) {
+        b.h.journal.last_mut().unwrap().peer = Some(peer);
+    }
+
+    /// The reply of agent `from` to `wait`: `InputReceived`, `WaitClosed`
+    /// answered, then an event, or `InputRejected` if `rejected`.
+    fn agent_reply(b: &mut Builder, agent: &str, wait: &str, from: &str, rejected: bool) {
+        let o = b.command(0, agent, "agent_reply", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"1");
+        with_peer(b, peer(from, Some(wait), Some("answered")));
+        let payload = closed(wait, "answered");
+        b.record(0, o, agent, Kind::WaitClosed, None, &payload);
+        if rejected {
+            b.record(0, o, agent, Kind::InputRejected, None, b"agent");
+            with_peer(b, peer(from, Some(wait), Some("answered")));
+        } else {
+            b.record(0, o, agent, Kind::Event, None, b"{}");
+        }
+    }
+
+    /// An ask of `from` that `agent` rejects: `InputRejected` and the
+    /// `rejected` reply.
+    fn rejected_ask(b: &mut Builder, agent: &str, wait: &str, from: &str) -> i64 {
+        let o = b.command(0, agent, "agent_message", None);
+        b.record(0, o, agent, Kind::InputRejected, None, b"agent");
+        with_peer(b, peer(from, Some(wait), None));
+        let payload = message(from, "rejected", Some(wait));
+        b.record(0, o, agent, Kind::MessageSent, None, &payload);
+        o
+    }
+
+    /// An accepted command of `agent` carrying the command id `id`, at `at` ms.
+    fn identified(b: &mut Builder, agent: &str, id: &str, at: i64) {
+        let o = b.command(0, agent, "command", None);
+        b.record(0, o, agent, Kind::InputReceived, None, b"{}");
+        let env = b.h.journal.last_mut().unwrap();
+        env.command_id = Some(id.into());
+        env.timestamp_ms = at;
+    }
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn messages_and_asks_are_clean() {
+        let mut b = clean();
+        // A plain message and a reply.
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let payload = message("b", "message", None);
+        b.record(0, o, "a", Kind::MessageSent, None, &payload);
+        let payload = message("b", "reply", Some("b:w1"));
+        b.record(0, o, "a", Kind::MessageSent, None, &payload);
+        // Asks, answered, answered and refused by the handler, timed out and
+        // closed by the agent. Any agent may answer.
+        for wait in ["a:w1", "a:w2", "a:w3", "a:w4"] {
+            open_ask(&mut b, "a", wait, "b");
+        }
+        agent_reply(&mut b, "a", "a:w1", "b", false);
+        agent_reply(&mut b, "a", "a:w2", "other", false);
+        time_out(&mut b, "a", "a:w3", true);
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let payload = closed("a:w4", "closed");
+        b.record(0, o, "a", Kind::WaitClosed, None, &payload);
+        // A stale reply is a lone InputRejected.
+        let o = b.command(0, "a", "agent_reply", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"wait_not_open");
+        with_peer(&mut b, peer("b", Some("a:w1"), Some("answered")));
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn rejected_agent_reply_is_one_input() {
+        let mut b = clean();
+        open_ask(&mut b, "a", "a:w1", "b");
+        agent_reply(&mut b, "a", "a:w1", "b", true);
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn ask_without_its_wait_is_flagged() {
+        let mut b = clean();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        let payload = message("b", "ask", Some("a:w1"));
+        b.record(0, o, "a", Kind::MessageSent, None, &payload);
+        // A wait of another step does not count.
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"{}");
+        b.record(0, o, "a", Kind::WaitOpened, None, &asked("a:w1", "b"));
+        assert_eq!(
+            b.check().violations,
+            [
+                Violation::AskWithoutWait {
+                    agent: "a".into(),
+                    seq: 11,
+                    wait: "a:w1".into()
+                },
+                Violation::AskWaitWithoutMessage {
+                    agent: "a".into(),
+                    seq: 13,
+                    wait: "a:w1".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn message_from_a_rejected_step_is_flagged() {
+        // A command has no one to tell.
+        let mut b = clean();
+        let o = b.command(0, "a", "command", None);
+        b.record(0, o, "a", Kind::InputRejected, None, b"agent");
+        let payload = message("b", "message", None);
+        b.record(0, o, "a", Kind::MessageSent, None, &payload);
+        assert_eq!(
+            b.check().violations,
+            [Violation::MessageFromRejectedStep {
+                agent: "a".into(),
+                seq: 11
+            }]
+        );
+        // Beside the reply, a second one, a reply to another ask or agent,
+        // and anything but `rejected`.
+        for extra in [
+            message("b", "message", None),
+            message("b", "rejected", Some("b:w1")),
+        ] {
+            let mut b = clean();
+            let o = rejected_ask(&mut b, "a", "b:w1", "b");
+            b.record(0, o, "a", Kind::MessageSent, None, &extra);
+            assert_eq!(
+                b.check().violations,
+                [Violation::MessageFromRejectedStep {
+                    agent: "a".into(),
+                    seq: 12
+                }]
+            );
+        }
+        for wrong in [
+            message("b", "rejected", Some("b:w2")),
+            message("c", "rejected", Some("b:w1")),
+            message("b", "reply", Some("b:w1")),
+        ] {
+            let mut b = clean();
+            let o = b.command(0, "a", "agent_message", None);
+            b.record(0, o, "a", Kind::InputRejected, None, b"agent");
+            with_peer(&mut b, peer("b", Some("b:w1"), None));
+            b.record(0, o, "a", Kind::MessageSent, None, &wrong);
+            assert_eq!(b.check().violations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn automatic_rejected_reply_is_clean() {
+        let mut b = clean();
+        rejected_ask(&mut b, "a", "b:w1", "b");
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn command_id_handled_twice_is_flagged() {
+        let mut b = clean();
+        identified(&mut b, "a", "SECRET-ID", 1_000);
+        // The same id of another agent is another command.
+        identified(&mut b, "b", "SECRET-ID", 1_000);
+        identified(&mut b, "a", "SECRET-ID", 1_000 + DAY_MS - 1);
+        let violations = b.check().violations;
+        assert_eq!(
+            violations,
+            [Violation::CommandIdHandledTwice {
+                agent: "a".into(),
+                seq: 11,
+                first_seq: 10
+            }]
+        );
+        assert!(!format!("{violations:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn command_id_handled_again_after_the_window_is_clean() {
+        let mut b = clean();
+        identified(&mut b, "a", "id", 1_000);
+        identified(&mut b, "a", "id", 1_000 + DAY_MS);
+        b.check().assert_clean();
+        // A told window and cap.
+        let mut b = clean();
+        b.h.dedupe = DedupeRule {
+            window: Duration::from_millis(10),
+            max_ids: 1024,
+        };
+        identified(&mut b, "a", "id", 1_000);
+        identified(&mut b, "a", "id", 1_010);
+        b.check().assert_clean();
+        // The oldest is pushed out by the cap; of equal arrivals the
+        // smallest id.
+        let mut b = clean();
+        b.h.dedupe.max_ids = 2;
+        for (id, at) in [("y", 5), ("x", 5), ("z", 6), ("x", 7)] {
+            identified(&mut b, "a", id, at);
+        }
+        b.check().assert_clean();
+        let mut b = clean();
+        b.h.dedupe.max_ids = 2;
+        for (id, at) in [("y", 5), ("x", 5), ("z", 6), ("y", 7)] {
+            identified(&mut b, "a", id, at);
+        }
+        assert_eq!(b.check().violations.len(), 1);
+        // Dedupe off.
+        let mut b = clean();
+        b.h.dedupe.max_ids = 0;
+        identified(&mut b, "a", "id", 1);
+        identified(&mut b, "a", "id", 2);
+        b.check().assert_clean();
+    }
+
+    #[test]
+    fn reply_without_an_open_ask_is_flagged() {
+        // Never asked.
+        let mut b = clean();
+        let o = b.command(0, "a", "agent_reply", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"1");
+        with_peer(&mut b, peer("b", Some("a:w1"), Some("answered")));
+        let expected = |seq| Violation::ReplyWithoutOpenAsk {
+            agent: "a".into(),
+            seq,
+            wait: "a:w1".into(),
+        };
+        assert_eq!(b.check().violations, [expected(10)]);
+        // A human wait is no ask.
+        let mut b = clean();
+        open_wait(&mut b, "a", "a:w1", None);
+        agent_reply(&mut b, "a", "a:w1", "b", false);
+        assert_eq!(b.check().violations, [expected(13)]);
+        // Answered already.
+        let mut b = clean();
+        open_ask(&mut b, "a", "a:w1", "b");
+        agent_reply(&mut b, "a", "a:w1", "b", false);
+        let o = b.command(0, "a", "agent_reply", None);
+        b.record(0, o, "a", Kind::InputReceived, None, b"1");
+        with_peer(&mut b, peer("b", Some("a:w1"), Some("answered")));
+        assert_eq!(b.check().violations, [expected(16)]);
+    }
+
+    #[test]
+    fn messages_of_unreadable_agents_are_skipped() {
+        let key = AgentKey::generate().unwrap();
+        let history = || {
+            let mut b = clean();
+            let o = b.command(0, "a", "command", None);
+            b.record(0, o, "a", Kind::InputRejected, None, b"agent");
+            let payload = message("b", "ask", Some("a:w1"));
+            b.record(0, o, "a", Kind::MessageSent, None, &payload);
+            identified(&mut b, "a", "id", 1);
+            identified(&mut b, "a", "id", 2);
+            seal_agent(&mut b, "a", &key);
+            b
+        };
+        let violations = history().check().violations;
+        assert!(
+            violations
+                .iter()
+                .all(|v| matches!(v, Violation::Undecryptable { .. })),
+            "{violations:?}"
+        );
+        let mut b = history();
+        erase(&mut b, 0, "a");
+        b.check().assert_clean();
+        let mut b = history();
+        b.h.keys.insert("a".into(), key.clone());
+        let violations = b.check().violations;
+        assert!(
+            matches!(
+                violations[..],
+                [
+                    Violation::MessageFromRejectedStep { seq: 11, .. },
+                    Violation::CommandIdHandledTwice { seq: 13, .. },
+                ]
+            ),
+            "{violations:?}"
+        );
+        assert!(!format!("{violations:?}").contains("SECRET"));
+    }
+
+    /// Asks, tells and replies; rejects the message `"no"`.
+    struct Talk;
+
+    impl Agent for Talk {
+        const TYPE: &'static str = "t";
+        type State = ();
+        type Command = String;
+        type Event = ();
+
+        fn handle(_: &(), input: Input<String>, ctx: &mut Ctx) -> Decision<()> {
+            match input {
+                Input::Command(to) => {
+                    ctx.send("t", &to, &"hi");
+                    ctx.ask("t", &to, &"well?", Duration::from_secs(1));
+                }
+                Input::Message(m) if m.body == "no" => return Decision::Reject("no".into()),
+                Input::Message(m) => {
+                    if let Some(to) = &m.reply_to {
+                        ctx.reply(to, &"yes");
+                    }
+                }
+                Input::Reply(r) if r.outcome == ReplyOutcome::Rejected => {
+                    return Decision::Reject("no".into());
+                }
+                _ => {}
+            }
+            Decision::Accept(vec![])
+        }
+
+        fn apply(_: &mut (), _: &()) {}
+    }
+
+    /// The records the core writes, not hand-built ones, pass the rules.
+    #[test]
+    fn journals_of_the_harness_are_clean() {
+        let from = AgentRef {
+            agent_type: "t".into(),
+            id: "b".into(),
+        };
+        let w = |n: u32| WaitId(format!("a:w{n}"));
+        let mut h = AgentHarness::<Talk>::new("a");
+        for _ in 0..3 {
+            h.send("b".into());
+        }
+        h.answer(&w(1), &"ok")
+            .answer_rejected(&w(2))
+            .time_out(&w(3));
+        h.deliver(&from, &"x").deliver_ask(&from, &w(1), &"x");
+        h.deliver_ask(&from, &w(2), &"no");
+        h.send_with_id(&"b".to_owned(), "id")
+            .send_with_id(&"b".to_owned(), "id");
+        // A refused reply, a refused ask and a duplicate are among them.
+        let rejected = h
+            .journal()
+            .iter()
+            .filter(|e| e.kind() == Kind::InputRejected)
+            .count();
+        assert_eq!(rejected, 3);
+
+        let mut b = Builder::default();
+        for env in h.journal() {
+            let offset = env.cause.as_ref().unwrap().offset;
+            if offset == b.next_offset(0) {
+                b.command(0, "a", "command", None);
+            }
+            b.h.journal.push(env.clone());
+        }
+        b.check().assert_clean();
     }
 }

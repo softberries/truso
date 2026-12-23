@@ -10,8 +10,13 @@ use crate::conversation::{
     Regeneration, Turn, ViewUpdate, choose_cut,
 };
 use crate::ctx::{ConversationDraft, Ctx, DraftOp, Operation};
-use crate::envelope::{Cause, Envelope, Kind};
+use crate::dedupe;
+use crate::envelope::{Cause, Envelope, Kind, Peer};
 use crate::ids::{AgentId, CallId, Timestamp, WaitId};
+use crate::messages::{
+    self, AgentMessage, AgentRef, AgentReply, AskTimedOut, Outgoing, OutgoingKind, ReplyOutcome,
+    ReplyTo,
+};
 use crate::summariser::{ConversationPolicy, render_summary};
 use crate::timers::{self, TimerFired};
 use crate::waits::{self, HumanInput, WaitEnd, WaitTimedOut};
@@ -79,9 +84,16 @@ pub struct AgentCell<A: Agent> {
     /// Waits open, by id, with their due times (`None` for a wait without
     /// a timeout): opened and not yet answered, timed out or closed.
     pub waits: BTreeMap<WaitId, Option<Timestamp>>,
+    /// The open waits that are asks, with the agent asked: a subset of the
+    /// keys of `waits`. The others wait for a human.
+    pub asks: BTreeMap<WaitId, AgentRef>,
     /// The number the agent's next wait takes (`"<agent>:w<n>"`); starts
     /// at 1.
     pub next_wait: u64,
+    /// Command ids remembered, with the arrival times of the inputs that
+    /// carried them: an input repeating one within
+    /// [`Agent::DEDUPE_WINDOW`] is a duplicate.
+    pub seen: BTreeMap<String, Timestamp>,
 }
 
 impl<A: Agent> Default for AgentCell<A> {
@@ -95,7 +107,9 @@ impl<A: Agent> Default for AgentCell<A> {
             conversation: Conversation::default(),
             timers: BTreeMap::new(),
             waits: BTreeMap::new(),
+            asks: BTreeMap::new(),
             next_wait: 1,
+            seen: BTreeMap::new(),
         }
     }
 }
@@ -124,7 +138,9 @@ impl<A: Agent> Clone for AgentCell<A> {
             conversation: self.conversation.clone(),
             timers: self.timers.clone(),
             waits: self.waits.clone(),
+            asks: self.asks.clone(),
             next_wait: self.next_wait,
+            seen: self.seen.clone(),
         }
     }
 }
@@ -142,7 +158,9 @@ where
             && self.conversation == other.conversation
             && self.timers == other.timers
             && self.waits == other.waits
+            && self.asks == other.asks
             && self.next_wait == other.next_wait
+            && self.seen == other.seen
     }
 }
 
@@ -161,7 +179,10 @@ where
             // How many only: a timer id is never printed.
             .field("timers", &self.timers.len())
             .field("waits", &self.waits)
+            .field("asks", &self.asks)
             .field("next_wait", &self.next_wait)
+            // How many only: a command id is never printed.
+            .field("seen", &self.seen.len())
             .finish()
     }
 }
@@ -216,20 +237,42 @@ pub enum IncomingKind {
         due: Timestamp,
     },
     /// A human's reply to the wait `wait`; the payload is the reply as
-    /// JSON. Delivered as [`Input::HumanInput`] if the wait is open, else
-    /// journaled as rejected with reason `wait_not_open`.
+    /// JSON. Delivered as [`Input::HumanInput`] if the wait is open and not
+    /// an ask, else journaled as rejected with reason `wait_not_open`.
     HumanInput {
         /// The wait answered (`truso-wait-id` header).
         wait: WaitId,
     },
     /// The timeout of the wait `wait` came due: delivered as
-    /// [`Input::WaitTimedOut`] if the wait is open with due time `due`,
-    /// else journaled as rejected with reason `wait_not_open`.
+    /// [`Input::WaitTimedOut`], or [`Input::AskTimedOut`] for an ask, if the
+    /// wait is open with due time `due`, else journaled as rejected with reason `wait_not_open`.
     WaitTimedOut {
         /// The wait (`truso-wait-id` header).
         wait: WaitId,
         /// Its due time (`truso-due` header).
         due: Timestamp,
+    },
+    /// A message from another agent; the payload is its body, decoded as a
+    /// command. Delivered as [`Input::Message`].
+    Message {
+        /// The agent that sent it (`truso-from-type` and `truso-from-id`
+        /// headers).
+        from: AgentRef,
+        /// The sender's ask, if it asks for a reply (`truso-ask-id`
+        /// header).
+        ask: Option<WaitId>,
+    },
+    /// Another agent's reply to the ask `ask`; the payload is the reply as
+    /// JSON, ignored if `rejected`. Delivered as [`Input::Reply`] if the ask
+    /// is open, else journaled as rejected with reason `wait_not_open`.
+    Reply {
+        /// The agent that sent it (`truso-from-type` and `truso-from-id`
+        /// headers).
+        from: AgentRef,
+        /// The ask answered (`truso-ask-id` header).
+        ask: WaitId,
+        /// Whether the ask was rejected (`truso-reply-outcome` header).
+        rejected: bool,
     },
     /// A record kind this version does not know, with the kind's name;
     /// journaled as rejected.
@@ -270,6 +313,21 @@ impl fmt::Debug for IncomingKind {
                 .debug_struct("WaitTimedOut")
                 .field("wait", wait)
                 .field("due", due)
+                .finish(),
+            IncomingKind::Message { from, ask } => f
+                .debug_struct("Message")
+                .field("from", from)
+                .field("ask", ask)
+                .finish(),
+            IncomingKind::Reply {
+                from,
+                ask,
+                rejected,
+            } => f
+                .debug_struct("Reply")
+                .field("from", from)
+                .field("ask", ask)
+                .field("rejected", rejected)
                 .finish(),
             IncomingKind::Unknown(name) => f.debug_tuple("Unknown").field(name).finish(),
         }
@@ -323,6 +381,31 @@ pub enum RejectReason {
     /// The agent would hold more than [`MAX_WAITS`](crate::waits::MAX_WAITS)
     /// waits open.
     TooManyWaits,
+    /// An input repeating the command id of one that took effect less than
+    /// [`Agent::DEDUPE_WINDOW`] before.
+    DuplicateCommand,
+    /// An input whose command id is empty, longer than
+    /// [`MAX_COMMAND_ID_BYTES`](crate::dedupe::MAX_COMMAND_ID_BYTES) bytes,
+    /// or holds a control character.
+    CommandIdInvalid,
+    /// The agent sent a message to an agent type that is not set up. Never
+    /// returned by [`step_with`]: the runtime finds out and calls
+    /// [`refuse`].
+    UnknownTarget,
+    /// The agent sent a message to an agent type or id that
+    /// [`check_target`](crate::messages::check_target) refuses, or one that
+    /// names an ask id [`check_ask_id`](crate::messages::check_ask_id)
+    /// refuses; or its own type name or id is one the first refuses: the
+    /// runtime finds that out and calls [`refuse`].
+    TargetInvalid,
+    /// The agent sent a message larger than the target's commands may be.
+    /// Never returned by [`step_with`]: the runtime finds out and calls
+    /// [`refuse`].
+    MessageTooLarge,
+    /// The agent sent more than
+    /// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
+    /// messages in one decision.
+    TooManyMessages,
 }
 
 impl RejectReason {
@@ -344,6 +427,12 @@ impl RejectReason {
             RejectReason::DelayTooLong => "delay_too_long",
             RejectReason::WaitNotOpen => "wait_not_open",
             RejectReason::TooManyWaits => "too_many_waits",
+            RejectReason::DuplicateCommand => "duplicate_command",
+            RejectReason::CommandIdInvalid => "command_id_invalid",
+            RejectReason::UnknownTarget => "unknown_target",
+            RejectReason::TargetInvalid => "target_invalid",
+            RejectReason::MessageTooLarge => "message_too_large",
+            RejectReason::TooManyMessages => "too_many_messages",
         }
     }
 }
@@ -371,7 +460,8 @@ pub struct Incoming {
     pub timestamp: Timestamp,
 }
 
-/// The payload's length only: it may be a reply or plaintext.
+/// The payload's length only: it may be a reply or plaintext. The command
+/// id's length only: it is never printed.
 impl fmt::Debug for Incoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Incoming")
@@ -379,7 +469,7 @@ impl fmt::Debug for Incoming {
             .field("payload_len", &self.payload.len())
             .field("codec", &self.codec)
             .field("call_id", &self.call_id)
-            .field("command_id", &self.command_id)
+            .field("command_id_len", &self.command_id.as_ref().map(String::len))
             .field("reason", &self.reason)
             .field("cause", &self.cause)
             .field("timestamp", &self.timestamp)
@@ -447,7 +537,8 @@ pub enum EffectRequest {
     },
 }
 
-/// Everything one step produces: records to commit, then effects to run.
+/// Everything one step produces: records, outputs and messages to commit,
+/// then effects to run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepOutput {
     /// Journal records, with contiguous seqs starting at the cell's `next_seq`.
@@ -456,6 +547,9 @@ pub struct StepOutput {
     pub outputs: Vec<OutputRecord>,
     /// Effects to run once the transaction commits.
     pub effects: Vec<EffectRequest>,
+    /// Messages to append to their targets' commands in the step's
+    /// transaction, in the order of their `MessageSent` records.
+    pub messages: Vec<Outgoing>,
 }
 
 /// Failure to fold a journal record into an [`AgentCell`].
@@ -543,12 +637,14 @@ impl<'a> Records<'a> {
             call_id: call_id.map(|c| c.as_str().to_owned()),
             reason: reason.map(str::to_owned),
             blob: None,
+            peer: None,
         });
         seq
     }
 
     /// Appends the record that stands for the incoming input itself. It
-    /// carries the incoming call id only if the input is an LLM or tool outcome.
+    /// carries the incoming call id only if the input is an LLM or tool
+    /// outcome, and the sender only if it is a message or an agent's reply.
     fn push_input(&mut self, kind: Kind, payload: Vec<u8>, codec: &str, reason: Option<&str>) {
         let call_id = match self.incoming.kind {
             IncomingKind::LlmResult
@@ -564,9 +660,49 @@ impl<'a> Records<'a> {
             | IncomingKind::TimerFired { .. }
             | IncomingKind::HumanInput { .. }
             | IncomingKind::WaitTimedOut { .. }
+            | IncomingKind::Message { .. }
+            | IncomingKind::Reply { .. }
             | IncomingKind::Unknown(_) => None,
         };
         self.push(kind, payload, codec, call_id.as_ref(), reason);
+        let (from, ask, outcome) = match &self.incoming.kind {
+            IncomingKind::Message { from, ask } => (from, ask.as_ref(), None),
+            IncomingKind::Reply {
+                from,
+                ask,
+                rejected,
+            } => {
+                let outcome = if *rejected { "rejected" } else { "answered" };
+                (from, Some(ask), Some(outcome))
+            }
+            _ => return,
+        };
+        if let Some(env) = self.journal.last_mut() {
+            env.peer = Some(Peer {
+                agent_type: from.agent_type.clone(),
+                agent_id: from.id.clone(),
+                ask: ask.map(|ask| ask.as_str().to_owned()),
+                outcome: outcome.map(str::to_owned),
+            });
+        }
+    }
+
+    /// Appends the `InputReceived` record of the input. Its payload is empty
+    /// if the input has an answer record (`answered`), which holds what
+    /// arrived; but the answer to an ask only closes it, so an agent's reply
+    /// is here (empty if the ask was rejected).
+    fn push_received(&mut self, answered: bool) {
+        let incoming = self.incoming;
+        let empty = match incoming.kind {
+            IncomingKind::Reply { rejected, .. } => rejected,
+            _ => answered,
+        };
+        let payload = if empty {
+            Vec::new()
+        } else {
+            incoming.payload.clone()
+        };
+        self.push_input(Kind::InputReceived, payload, &incoming.codec, None);
     }
 }
 
@@ -588,21 +724,30 @@ enum Delivery<C> {
     HumanInput(HumanInput),
     /// An open wait's timeout, for [`Agent::handle`].
     WaitTimedOut(WaitTimedOut),
+    /// A message from another agent, for [`Agent::handle`].
+    Message(AgentMessage<C>),
+    /// The reply to an open ask, for [`Agent::handle`].
+    Reply(AgentReply),
+    /// An open ask's timeout, for [`Agent::handle`].
+    AskTimedOut(AskTimedOut),
 }
 
 /// The journal record of the call an input answers, of the timer it
-/// fires or of the wait it times out: consumed whatever the agent decides.
+/// fires, or of the wait it times out or the ask it answers: consumed
+/// whatever the agent decides.
 struct Answer {
     /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
     /// `ToolRejected`, `LateResult`, `TimerFired` or `WaitClosed`.
     kind: Kind,
     /// The result: an LLM call's output or a tool's value, as JSON; empty
     /// if the call did not return one. The timer's id and due time for a
-    /// firing; the wait's id and `timed_out` for a timeout.
+    /// firing; the wait's id and how it closed for a timeout or an agent's
+    /// reply.
     payload: Vec<u8>,
     /// Codec of `payload`.
     codec: &'static str,
-    /// The call answered; `None` for a firing or a timeout.
+    /// The call answered; `None` for a firing, a timeout or an agent's
+    /// reply.
     call_id: Option<CallId>,
     /// Why the call did not return a result, if it did not.
     reason: Option<String>,
@@ -614,7 +759,7 @@ impl Answer {
     /// as it arrived.
     fn of<C>(delivery: &Delivery<C>, incoming: &Incoming) -> Option<Answer> {
         let (kind, payload, codec, call_id, reason) = match delivery {
-            Delivery::Command(_) | Delivery::HumanInput(_) => return None,
+            Delivery::Command(_) | Delivery::HumanInput(_) | Delivery::Message(_) => return None,
             Delivery::LlmResult(r) => (
                 Kind::LlmResult,
                 incoming.payload.clone(),
@@ -673,13 +818,13 @@ impl Answer {
                 });
             }
             Delivery::WaitTimedOut(timed_out) => {
-                return Some(Answer {
-                    kind: Kind::WaitClosed,
-                    payload: waits::closed_payload(&timed_out.wait, WaitEnd::TimedOut),
-                    codec: JsonCodec::NAME,
-                    call_id: None,
-                    reason: None,
-                });
+                return Some(Answer::closed(&timed_out.wait, WaitEnd::TimedOut));
+            }
+            Delivery::AskTimedOut(timed_out) => {
+                return Some(Answer::closed(&timed_out.ask, WaitEnd::TimedOut));
+            }
+            Delivery::Reply(reply) => {
+                return Some(Answer::closed(&reply.ask, WaitEnd::Answered));
             }
         };
         Some(Answer {
@@ -689,6 +834,17 @@ impl Answer {
             call_id: Some(call_id.clone()),
             reason: reason.cloned(),
         })
+    }
+
+    /// The answer that closes `wait`, as `how`.
+    fn closed(wait: &WaitId, how: WaitEnd) -> Answer {
+        Answer {
+            kind: Kind::WaitClosed,
+            payload: waits::closed_payload(wait, how),
+            codec: JsonCodec::NAME,
+            call_id: None,
+            reason: None,
+        }
     }
 
     /// Appends the answer record.
@@ -735,12 +891,15 @@ enum Refusal {
 /// order of the agent's `append`, `retract` and `converse` calls (a
 /// `converse` writes `{"call": {call_id, upto_seq}}`), `Event`*,
 /// `OutputEmitted`*, \[`WaitClosed` `answered`\] (when the input is a
-/// reply), (`TimerScheduled` | `TimerCancelled` | `WaitOpened` |
-/// `WaitClosed`)* in the order of the agent's `schedule`, `cancel`,
-/// `await_human` and `close_wait` calls (a `cancel` of a timer not held or
-/// a `close_wait` of a wait not open writes none). The answer is one of
+/// human's reply), (`TimerScheduled` | `TimerCancelled` | `WaitOpened` |
+/// `WaitClosed` | `MessageSent`)* in the order of the agent's `schedule`,
+/// `cancel`, `await_human`, `close_wait`, `send`, `ask` and `reply` calls (an
+/// `ask` writes `MessageSent`, then `WaitOpened`; a `cancel` of a timer not
+/// held or a `close_wait` of a wait not open writes none). The
+/// answer is one of
 /// `LlmResult`, `LlmFailed`, `ToolResult`, `ToolFailed`, `ToolUnknown`,
-/// `ToolRejected`, `LateResult`, `TimerFired`, `WaitClosed` `timed_out`.
+/// `ToolRejected`, `LateResult`, `TimerFired`, `WaitClosed` (`timed_out`,
+/// or `answered` for an agent's reply).
 /// The usage record holds the `usage.input_tokens` of the conversation
 /// call's result, when the input is that result. A `converse`'s request
 /// holds the turns as they were at the call, and the summary of older turns,
@@ -789,8 +948,8 @@ enum Refusal {
 /// `incoming.timestamp + timeout` if it has one (`WaitOpened`
 /// `{"wait"[,"due"]}`). More than [`MAX_WAITS`](crate::waits::MAX_WAITS)
 /// waits open, or too long a timeout, rejects the input (`too_many_waits`,
-/// `delay_too_long`) as an agent rejection. A reply to an open wait records
-/// `InputReceived` with the reply as its payload; accepted, it closes the
+/// `delay_too_long`) as an agent rejection. A human's reply to an open wait
+/// records `InputReceived` with the reply as its payload; accepted, it closes the
 /// wait (`WaitClosed` `answered`), rejected, it records only
 /// `InputRejected` and the wait stays open. A timeout of an open wait with
 /// its due time records `InputReceived` (empty payload) and `WaitClosed`
@@ -798,6 +957,44 @@ enum Refusal {
 /// decides. A reply or timeout for a wait not open records only
 /// `InputRejected` with reason `wait_not_open`; a reply that is not JSON,
 /// with `decode_failed`. Neither calls the agent.
+///
+/// Messages: each `send` of an accepted decision records `MessageSent`
+/// (`{"to":{"type","id"},"what":"message","body"}`) and returns one
+/// [`Outgoing`] with that record's seq. A target that
+/// [`check_target`](crate::messages::check_target) refuses, an ask id that
+/// [`check_ask_id`](crate::messages::check_ask_id) refuses, or more than
+/// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
+/// messages, rejects the input (`target_invalid`, `too_many_messages`) as
+/// an agent rejection. A message received is handled as a command is; the
+/// record that stands for it (`InputReceived` or `InputRejected`) names its
+/// sender in `peer`. A message found undeliverable after the step is
+/// refused with [`refuse`].
+///
+/// Asks: `ask` sends a message with `"what":"ask"` and opens a wait, with an
+/// id and a due time as `await_human` does and under the same limits, whose
+/// `WaitOpened` record names the agent asked (`"ask":{"type","id"}`). The
+/// message asked is received with `reply_to`; `reply` sends one with
+/// `"what":"reply"`. If the step of a message that asks ends in
+/// `InputRejected`, for whatever reason, a `MessageSent` record with
+/// `"what":"rejected"` and no body follows it and its message tells the
+/// sender; not if [`check_target`](crate::messages::check_target) refuses the
+/// sender. A reply to an open ask records `InputReceived` with the reply as
+/// its payload (empty for a rejected ask) and `WaitClosed` `answered` as its
+/// answer, which closes the ask whatever the agent decides; both the timeout
+/// and [`Ctx::close_wait`] act on an ask as on a human wait. A reply for an
+/// ask not open, a human's reply to an ask and an agent's reply to a human
+/// wait record only `InputRejected` with reason `wait_not_open`; a reply that
+/// is not JSON, with `decode_failed`, and the ask stays open.
+///
+/// Command ids: the id of an input that would record `InputReceived` (one
+/// that reaches the agent, or an accepted order to retry or regenerate) is
+/// checked first; any other input keeps its outcome. An id that is empty, too long or holds a control
+/// character records only `InputRejected` with reason `command_id_invalid`;
+/// one remembered less than [`Agent::DEDUPE_WINDOW`] ago, only
+/// `InputRejected` with reason `duplicate_command`. Neither calls the agent.
+/// Folding the input's `InputReceived` record remembers the id, so a
+/// command the agent rejects is not remembered and its retry is evaluated
+/// again.
 ///
 /// Regeneration (only with a policy, [`step_with`]): an order to regenerate
 /// records `InputReceived` and `CompactionStarted` without a deferred call,
@@ -840,6 +1037,9 @@ pub fn step_with<A: Agent>(
         Err(Refusal::UnknownCall) => return result_rejected(records, UNKNOWN_CALL),
         Err(Refusal::KindMismatch) => return result_rejected(records, KIND_MISMATCH),
         Err(Refusal::Retry(call_id, request, retries)) => {
+            if let Err((reason, detail)) = check_command_id(cell, &incoming) {
+                return rejected(records, reason, detail);
+            }
             records.push_input(Kind::InputReceived, Vec::new(), &incoming.codec, None);
             records.push(
                 Kind::ToolRetry,
@@ -856,6 +1056,7 @@ pub fn step_with<A: Agent>(
                     request,
                     retries,
                 }],
+                messages: Vec::new(),
             };
         }
         Err(Refusal::Erase) => {
@@ -867,12 +1068,19 @@ pub fn step_with<A: Agent>(
         }
         Err(Refusal::Rejected(reason, detail)) => return rejected(records, reason, detail),
     };
+    // An erase order never gets here: it is a refusal.
+    if let Err((reason, detail)) = check_command_id(cell, &incoming) {
+        return rejected(records, reason, detail);
+    }
     let answer = Answer::of(&delivery, &incoming);
     // What the input itself consumes: the timer firing, the wait timing
-    // out or the wait answered (closed only if the agent accepts).
+    // out, the ask answered, or the human wait answered (closed only if the
+    // agent accepts).
     let consumed = match &delivery {
         Delivery::TimerFired(fired) => Consumed::Timer(fired.id.clone()),
-        Delivery::WaitTimedOut(timed_out) => Consumed::TimedOut(timed_out.wait.clone()),
+        Delivery::WaitTimedOut(timed_out) => Consumed::Wait(timed_out.wait.clone()),
+        Delivery::AskTimedOut(timed_out) => Consumed::Wait(timed_out.ask.clone()),
+        Delivery::Reply(reply) => Consumed::Wait(reply.ask.clone()),
         Delivery::HumanInput(input) => Consumed::Answered(input.wait.clone()),
         _ => Consumed::Nothing,
     };
@@ -958,6 +1166,9 @@ pub fn step_with<A: Agent>(
             Delivery::TimerFired(t) => A::handle(&cell.state, Input::TimerFired(t), &mut ctx),
             Delivery::HumanInput(h) => A::handle(&cell.state, Input::HumanInput(h), &mut ctx),
             Delivery::WaitTimedOut(w) => A::handle(&cell.state, Input::WaitTimedOut(w), &mut ctx),
+            Delivery::Message(m) => A::handle(&cell.state, Input::Message(m), &mut ctx),
+            Delivery::Reply(r) => A::handle(&cell.state, Input::Reply(r), &mut ctx),
+            Delivery::AskTimedOut(t) => A::handle(&cell.state, Input::AskTimedOut(t), &mut ctx),
         };
         match decision {
             Decision::Accept(events) => events
@@ -990,7 +1201,8 @@ pub fn step_with<A: Agent>(
     if let Some(detail) = ctx.encode_error.take() {
         return rejected_by_agent(records, answer, RejectReason::Agent, detail);
     }
-    let trailing = match trailing_records(cell, &consumed, &ctx.operations, incoming.timestamp) {
+    let operations = std::mem::take(&mut ctx.operations);
+    let trailing = match trailing_records(cell, &consumed, operations, incoming.timestamp) {
         Ok(trailing) => trailing,
         Err((reason, detail)) => return rejected_by_agent(records, answer, reason, detail),
     };
@@ -1081,12 +1293,7 @@ pub fn step_with<A: Agent>(
             }
         }
     }
-    let input_payload = if answer.is_some() {
-        Vec::new()
-    } else {
-        incoming.payload.clone()
-    };
-    records.push_input(Kind::InputReceived, input_payload, &incoming.codec, None);
+    records.push_received(answer.is_some());
     if let Some(answer) = answer {
         answer.push(&mut records);
     }
@@ -1127,15 +1334,59 @@ pub fn step_with<A: Agent>(
             codec: JsonCodec::NAME.to_owned(),
         });
     }
-    for (kind, bytes) in trailing {
-        records.push(kind, bytes, JsonCodec::NAME, None, None);
+    let mut messages = Vec::new();
+    for record in trailing {
+        let seq = records.push(record.kind, record.payload, JsonCodec::NAME, None, None);
+        messages.extend(record.message.map(|message| message.outgoing(seq)));
     }
 
     StepOutput {
         journal: records.journal,
         outputs,
         effects,
+        messages,
     }
+}
+
+/// The step of `incoming` when a message its accepted decision sends cannot
+/// be sent (`reason`: [`RejectReason::UnknownTarget`],
+/// [`RejectReason::MessageTooLarge`], or [`RejectReason::TargetInvalid`] if
+/// the sender's own type name or id is invalid): the records [`step_with`]
+/// would have returned had [`Agent::handle`] rejected the input, with `reason`, and no
+/// messages of the decision's. The answer to a call or an ask, a firing or a
+/// timeout is still consumed.
+///
+/// `cell` and `incoming` are those of a [`step_with`] that returned
+/// messages; the agent is not called again. If `incoming` is an ask, `reply`
+/// says whether its sender is told that it was rejected, as [`step_with`]
+/// tells it; without it nothing is sent, for when that reply itself cannot
+/// be.
+pub fn refuse<A: Agent>(
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+    incoming: &Incoming,
+    reason: RejectReason,
+    reply: bool,
+) -> StepOutput {
+    let mut records = Records::new(agent_id, A::SCHEMA_VERSION, incoming, cell.next_seq);
+    let delivery = classify::<A>(agent_id, cell, incoming).ok();
+    // Only an ask is answered, with a message, though it is not delivered.
+    debug_assert!(
+        delivery.is_some() || matches!(incoming.kind, IncomingKind::Message { ask: Some(_), .. }),
+        "refused an input whose step sent no message"
+    );
+    let answer = delivery.and_then(|delivery| Answer::of(&delivery, incoming));
+    let detail = match reason {
+        RejectReason::UnknownTarget => "a message names an agent type that is not set up",
+        RejectReason::MessageTooLarge => "a message is larger than a command may be",
+        RejectReason::TargetInvalid => "the sending agent's own type name or id is invalid",
+        _ => "a message of the decision was refused",
+    };
+    if reply {
+        return rejected_by_agent(records, answer, reason, detail.to_owned());
+    }
+    push_rejection(&mut records, answer, reason, detail.to_owned());
+    only(records.journal)
 }
 
 /// What an input consumes by itself, before the agent's operations apply.
@@ -1144,54 +1395,83 @@ enum Consumed {
     Nothing,
     /// The timer firing, by id: its `TimerFired` record is the answer.
     Timer(String),
-    /// The wait timing out: its `WaitClosed` record is the answer.
-    TimedOut(WaitId),
-    /// The wait answered: closed if the agent accepts.
+    /// The wait timing out or the ask answered: its `WaitClosed` record is
+    /// the answer.
+    Wait(WaitId),
+    /// The human wait answered: closed if the agent accepts.
     Answered(WaitId),
 }
 
+/// A record an accepted decision writes after its outputs.
+struct Trailing {
+    /// Its kind.
+    kind: Kind,
+    /// Its JSON payload.
+    payload: Vec<u8>,
+    /// The message it records, if it is a `MessageSent`.
+    message: Option<messages::Draft>,
+}
+
+impl From<(Kind, Vec<u8>)> for Trailing {
+    fn from((kind, payload): (Kind, Vec<u8>)) -> Self {
+        Trailing {
+            kind,
+            payload,
+            message: None,
+        }
+    }
+}
+
 /// The records an accepted decision writes after its outputs: `WaitClosed`
-/// `answered` if the input is a reply, then one record per operation that
+/// `answered` if the input is a human's reply, then one record per operation that
 /// changes something, in call order. The operations apply to the cell's
 /// timers and waits less what the input consumes; the cell's maps are
-/// copied only if an operation touches them. The first invalid timer id,
-/// too long a delay, or too many timers or waits at the end refuses them
-/// all.
+/// copied only if an operation touches them. The first invalid timer id
+/// or message target, too long a delay, or too many timers, waits or
+/// messages at the end refuses them all.
 fn trailing_records<A: Agent>(
     cell: &AgentCell<A>,
     consumed: &Consumed,
-    operations: &[Operation],
+    operations: Vec<Operation>,
     now: Timestamp,
-) -> Result<Vec<(Kind, Vec<u8>)>, timers::Refused> {
-    let mut records = Vec::with_capacity(operations.len() + 1);
+) -> Result<Vec<Trailing>, timers::Refused> {
+    let mut records: Vec<Trailing> = Vec::with_capacity(operations.len() + 1);
     if let Consumed::Answered(wait) = consumed {
-        records.push((
-            Kind::WaitClosed,
-            waits::closed_payload(wait, WaitEnd::Answered),
-        ));
+        let payload = waits::closed_payload(wait, WaitEnd::Answered);
+        records.push((Kind::WaitClosed, payload).into());
     }
     if operations.is_empty() {
         return Ok(records);
     }
     let mut held_timers = None;
     let mut held_waits = None;
+    let mut sent = 0;
     for operation in operations {
         match operation {
             Operation::Schedule { id, after } => {
                 let timers = timers_of(cell, consumed, &mut held_timers);
-                records.push(timers::schedule(timers, id, *after, now)?);
+                records.push(timers::schedule(timers, &id, after, now)?.into());
             }
             Operation::Cancel { id } => {
                 let timers = timers_of(cell, consumed, &mut held_timers);
-                records.extend(timers::cancel(timers, id)?);
+                records.extend(timers::cancel(timers, &id)?.map(Trailing::from));
             }
-            Operation::OpenWait { wait, timeout } => {
+            Operation::OpenWait { wait, timeout, ask } => {
                 let waits = waits_of(cell, consumed, &mut held_waits);
-                records.push(waits::open(waits, wait, *timeout, now)?);
+                records.push(waits::open(waits, &wait, timeout, ask.as_ref(), now)?.into());
             }
             Operation::CloseWait { wait } => {
                 let waits = waits_of(cell, consumed, &mut held_waits);
-                records.extend(waits::close(waits, wait));
+                records.extend(waits::close(waits, &wait).map(Trailing::from));
+            }
+            Operation::Send(message) => {
+                messages::check(&message)?;
+                sent += 1;
+                records.push(Trailing {
+                    kind: Kind::MessageSent,
+                    payload: message.payload(),
+                    message: Some(message),
+                });
             }
         }
     }
@@ -1201,6 +1481,7 @@ fn trailing_records<A: Agent>(
     if let Some(waits) = &held_waits {
         waits::check_count(waits)?;
     }
+    messages::check_count(sent)?;
     Ok(records)
 }
 
@@ -1229,7 +1510,7 @@ fn waits_of<'h, A: Agent>(
 ) -> &'h mut BTreeMap<WaitId, Option<Timestamp>> {
     held.get_or_insert_with(|| {
         let mut waits = cell.waits.clone();
-        if let Consumed::TimedOut(wait) | Consumed::Answered(wait) = consumed {
+        if let Consumed::Wait(wait) | Consumed::Answered(wait) = consumed {
             waits.remove(wait);
         }
         waits
@@ -1526,6 +1807,7 @@ fn finish_compaction(
             call_id: deferred.call_id.clone(),
             request,
         }],
+        messages: Vec::new(),
     }
 }
 
@@ -1534,7 +1816,8 @@ fn finish_compaction(
 /// Rejected (`InputRejected` alone) with reason `unknown_generator` without
 /// a policy or a summariser of that name, `no_view` without a view, and
 /// `compaction_running` while a compaction or a regeneration is in
-/// progress. Otherwise records `InputReceived`, then `CompactionStarted`
+/// progress, then as [`check_command_id`] refuses its command id. Otherwise
+/// records `InputReceived`, then `CompactionStarted`
 /// without a deferred call, whose `summary_call` (also its envelope's call
 /// id) derives from the `InputReceived` seq and whose cut is the view's
 /// `covers_up_to`; the effect is the regeneration.
@@ -1569,6 +1852,9 @@ fn start_regeneration<A: Agent>(
         return rejected(records, RejectReason::CompactionRunning, detail.to_owned());
     }
     let incoming = records.incoming;
+    if let Err((reason, detail)) = check_command_id(cell, incoming) {
+        return rejected(records, reason, detail);
+    }
     let input_seq = records.next_seq;
     let call_id = CallId::derive(agent_id, input_seq);
     let compaction = Compaction {
@@ -1608,6 +1894,7 @@ fn start_regeneration<A: Agent>(
                 generator: compaction.generator,
             },
         }],
+        messages: Vec::new(),
     }
 }
 
@@ -1696,6 +1983,43 @@ fn render_by(
     panic::catch_unwind(AssertUnwindSafe(|| renderer.render(summary))).ok()
 }
 
+/// Refuses an input whose command id is invalid or, with dedupe on, repeats
+/// one remembered. An input without an id passes.
+fn check_command_id<A: Agent>(
+    cell: &AgentCell<A>,
+    incoming: &Incoming,
+) -> Result<(), timers::Refused> {
+    let Some(id) = &incoming.command_id else {
+        return Ok(());
+    };
+    dedupe::check_id(id)?;
+    if A::DEDUPE_MAX_IDS > 0
+        && dedupe::is_duplicate(&cell.seen, id, incoming.timestamp, A::DEDUPE_WINDOW)
+    {
+        return Err((
+            RejectReason::DuplicateCommand,
+            "an input with this command id was already accepted".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Remembers the command id of an `InputReceived` record, if it has one and
+/// dedupe is on.
+fn remember_command<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) {
+    if let Some(id) = &env.command_id
+        && A::DEDUPE_MAX_IDS > 0
+    {
+        dedupe::remember(
+            &mut cell.seen,
+            id,
+            Timestamp::from_millis(env.timestamp_ms),
+            A::DEDUPE_WINDOW,
+            A::DEDUPE_MAX_IDS,
+        );
+    }
+}
+
 /// Decides whether the incoming record reaches the agent, and decodes it if so.
 fn classify<A: Agent>(
     agent_id: &AgentId,
@@ -1713,6 +2037,54 @@ fn classify<A: Agent>(
             JsonCodec::decode(&incoming.payload)
                 .map(Delivery::Command)
                 .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("command {e}")))
+        }
+        IncomingKind::Message { from, ask } => {
+            if incoming.codec != JsonCodec::NAME {
+                return Err(Refusal::Rejected(
+                    RejectReason::UnknownCodec,
+                    format!("unsupported message codec: {:?}", incoming.codec),
+                ));
+            }
+            // The fault names no byte of the body.
+            let body = serde_json::from_slice(&incoming.payload).map_err(|e| {
+                Refusal::Rejected(
+                    RejectReason::DecodeFailed,
+                    format!(
+                        "message decode failed: {}",
+                        json_decode_fault(&e, incoming.payload.len())
+                    ),
+                )
+            })?;
+            Ok(Delivery::Message(AgentMessage {
+                from: from.clone(),
+                body,
+                reply_to: ask.as_ref().map(|ask| ReplyTo {
+                    asker: from.clone(),
+                    ask: ask.clone(),
+                }),
+            }))
+        }
+        IncomingKind::Reply {
+            from,
+            ask,
+            rejected,
+        } => {
+            if !cell.asks.contains_key(ask) {
+                return Err(Refusal::Rejected(
+                    RejectReason::WaitNotOpen,
+                    "no ask open with this id".to_owned(),
+                ));
+            }
+            let outcome = if *rejected {
+                ReplyOutcome::Rejected
+            } else {
+                ReplyOutcome::Answered(reply_value(incoming)?)
+            };
+            Ok(Delivery::Reply(AgentReply {
+                ask: ask.clone(),
+                from: from.clone(),
+                outcome,
+            }))
         }
         IncomingKind::Erase { allowed: true } => Err(Refusal::Erase),
         IncomingKind::Erase { allowed: false } => Err(Refusal::Rejected(
@@ -1733,31 +2105,15 @@ fn classify<A: Agent>(
             }))
         }
         IncomingKind::HumanInput { wait } => {
-            if !cell.waits.contains_key(wait) {
+            if !cell.waits.contains_key(wait) || cell.asks.contains_key(wait) {
                 return Err(Refusal::Rejected(
                     RejectReason::WaitNotOpen,
-                    "no wait open with this id".to_owned(),
+                    "no human wait open with this id".to_owned(),
                 ));
             }
-            if incoming.codec != JsonCodec::NAME {
-                return Err(Refusal::Rejected(
-                    RejectReason::UnknownCodec,
-                    format!("unsupported reply codec: {:?}", incoming.codec),
-                ));
-            }
-            // The fault names no byte of the reply.
-            let reply = serde_json::from_slice(&incoming.payload).map_err(|e| {
-                Refusal::Rejected(
-                    RejectReason::DecodeFailed,
-                    format!(
-                        "reply decode failed: {}",
-                        json_decode_fault(&e, incoming.payload.len())
-                    ),
-                )
-            })?;
             Ok(Delivery::HumanInput(HumanInput {
                 wait: wait.clone(),
-                reply,
+                reply: reply_value(incoming)?,
             }))
         }
         IncomingKind::WaitTimedOut { wait, due } => {
@@ -1766,6 +2122,12 @@ fn classify<A: Agent>(
                     RejectReason::WaitNotOpen,
                     "no wait open with this id and due time".to_owned(),
                 ));
+            }
+            if cell.asks.contains_key(wait) {
+                return Ok(Delivery::AskTimedOut(AskTimedOut {
+                    ask: wait.clone(),
+                    due: *due,
+                }));
             }
             Ok(Delivery::WaitTimedOut(WaitTimedOut {
                 wait: wait.clone(),
@@ -1853,6 +2215,8 @@ fn classify_tool<C>(
         | IncomingKind::TimerFired { .. }
         | IncomingKind::HumanInput { .. }
         | IncomingKind::WaitTimedOut { .. }
+        | IncomingKind::Message { .. }
+        | IncomingKind::Reply { .. }
         | IncomingKind::Unknown(_)
         | IncomingKind::LlmResult
         | IncomingKind::LlmFailed => unreachable!("only tool kinds are classified here"),
@@ -1882,6 +2246,26 @@ fn classify_late<C>(incoming: &Incoming, call_id: &CallId) -> Result<Delivery<C>
 fn tool_value(incoming: &Incoming) -> Result<serde_json::Value, Refusal> {
     JsonCodec::decode(&incoming.payload)
         .map_err(|e| Refusal::Rejected(RejectReason::DecodeFailed, format!("tool result {e}")))
+}
+
+/// The value of a human's or an agent's reply, decoded from JSON.
+fn reply_value(incoming: &Incoming) -> Result<serde_json::Value, Refusal> {
+    if incoming.codec != JsonCodec::NAME {
+        return Err(Refusal::Rejected(
+            RejectReason::UnknownCodec,
+            format!("unsupported reply codec: {:?}", incoming.codec),
+        ));
+    }
+    // The fault names no byte of the reply.
+    serde_json::from_slice(&incoming.payload).map_err(|e| {
+        Refusal::Rejected(
+            RejectReason::DecodeFailed,
+            format!(
+                "reply decode failed: {}",
+                json_decode_fault(&e, incoming.payload.len())
+            ),
+        )
+    })
 }
 
 /// The reason an incoming outcome carries; empty if it carries none.
@@ -1917,6 +2301,7 @@ fn only(journal: Vec<Envelope>) -> StepOutput {
         journal,
         outputs: Vec::new(),
         effects: Vec::new(),
+        messages: Vec::new(),
     }
 }
 
@@ -1933,48 +2318,80 @@ fn result_rejected(mut records: Records<'_>, reason: &str) -> StepOutput {
     only(records.journal)
 }
 
-/// A step whose input the agent rejected (or panicked on), with `detail` as
-/// the `InputRejected` payload. The answer to a pending call resolves it
-/// whatever the agent decides (decisions 026 and 030): `InputReceived` and
-/// the answer record are recorded first, then `InputRejected`, and no
-/// records of the agent's (no conversation usage either). `reason` is
-/// [`RejectReason::Agent`] or [`RejectReason::ConversationCallPending`].
+/// A step whose input the agent rejected (or panicked on): the records of
+/// [`push_rejection`] and, if the input is an ask, the `MessageSent` record
+/// and the message telling its sender so ([`reject_ask`]).
 fn rejected_by_agent(
     mut records: Records<'_>,
     answer: Option<Answer>,
     reason: RejectReason,
     detail: String,
 ) -> StepOutput {
-    let Some(answer) = answer else {
-        return rejected(records, reason, detail);
-    };
-    records.push_input(
-        Kind::InputReceived,
-        Vec::new(),
-        &records.incoming.codec,
-        None,
-    );
-    answer.push(&mut records);
-    records.push_input(
-        Kind::InputRejected,
-        detail.into_bytes(),
-        TEXT_CODEC,
-        Some(reason.as_str()),
-    );
-    only(records.journal)
+    push_rejection(&mut records, answer, reason, detail);
+    let messages = reject_ask(&mut records).into_iter().collect();
+    StepOutput {
+        messages,
+        ..only(records.journal)
+    }
 }
 
-/// A step that records only `InputRejected`, with `reason` as its reason and
-/// `detail` as its payload. Called before any record is pushed.
-fn rejected(mut records: Records<'_>, reason: RejectReason, detail: String) -> StepOutput {
+/// A step whose input did not reach the agent or consumed nothing, rejected
+/// as [`rejected_by_agent`] does. Called before any record is pushed.
+fn rejected(records: Records<'_>, reason: RejectReason, detail: String) -> StepOutput {
+    rejected_by_agent(records, None, reason, detail)
+}
+
+/// Appends the `InputRejected` record of the input, with `reason` as its
+/// reason and `detail` as its payload. The answer to a pending call or ask
+/// resolves it whatever the agent decides (decisions 026 and 030):
+/// `InputReceived` and the answer record come first, and no records of the
+/// agent's (no conversation usage either). Called before any record is
+/// pushed.
+fn push_rejection(
+    records: &mut Records<'_>,
+    answer: Option<Answer>,
+    reason: RejectReason,
+    detail: String,
+) {
     debug_assert!(records.journal.is_empty());
+    if let Some(answer) = answer {
+        records.push_received(true);
+        answer.push(records);
+    }
     records.push_input(
         Kind::InputRejected,
         detail.into_bytes(),
         TEXT_CODEC,
         Some(reason.as_str()),
     );
-    only(records.journal)
+}
+
+/// Tells the sender of an input just rejected that its ask was: appends the
+/// `MessageSent` record and returns the message. Nothing for an input that
+/// is not an ask, nor for a sender no message can be sent to (its name comes
+/// from headers).
+fn reject_ask(records: &mut Records<'_>) -> Option<Outgoing> {
+    let IncomingKind::Message {
+        from,
+        ask: Some(ask),
+    } = &records.incoming.kind
+    else {
+        return None;
+    };
+    let draft = messages::Draft {
+        to: from.clone(),
+        what: OutgoingKind::Rejected(ask.clone()),
+        body: None,
+    };
+    messages::check(&draft).ok()?;
+    let seq = records.push(
+        Kind::MessageSent,
+        draft.payload(),
+        JsonCodec::NAME,
+        None,
+        None,
+    );
+    Some(draft.outgoing(seq))
 }
 
 /// The message of a caught panic, if it is a string.
@@ -2024,13 +2441,18 @@ pub fn replay_reads_payload(kind: Kind) -> bool {
 /// call it answers.
 ///
 /// A `TimerScheduled` record sets a timer; `TimerCancelled` and `TimerFired`
-/// remove one. A `WaitOpened` record opens a wait and advances
-/// `next_wait`; `WaitClosed` closes one.
+/// remove one. A `WaitOpened` record opens a wait, one of `asks` if it names
+/// an agent, and advances `next_wait`; `WaitClosed` closes one. A `MessageSent` record only advances
+/// `next_seq`.
+///
+/// An `InputReceived` record with a command id remembers the id with the
+/// record's timestamp, forgets those whose [`Agent::DEDUPE_WINDOW`] has
+/// closed by then and, past [`Agent::DEDUPE_MAX_IDS`], the oldest.
 ///
 /// An `Erased` record resets the state and the conversation to their
-/// defaults, drops pending and unknown calls, timers and waits, resets
-/// `next_wait` and marks the cell erased; an erased cell folds no further
-/// record (`Unsupported`).
+/// defaults, drops pending and unknown calls, timers, waits, asks and remembered
+/// command ids, resets `next_wait` and marks the cell erased; an erased cell
+/// folds no further record (`Unsupported`).
 ///
 /// A record with a schema version newer than `A::SCHEMA_VERSION` is refused
 /// (`NewerSchema`); an `Event` with an older one goes through
@@ -2111,7 +2533,9 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
             cell.conversation = Conversation::default();
             cell.timers.clear();
             cell.waits.clear();
+            cell.asks.clear();
             cell.next_wait = 1;
+            cell.seen.clear();
             cell.erased = true;
         }
         Kind::ConversationChanged => {
@@ -2180,18 +2604,23 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
         }
         Kind::WaitOpened => {
             let record: waits::OpenedRecord = decode_json(env, "wait")?;
+            if let Some(asked) = record.ask {
+                cell.asks.insert(record.wait.clone(), asked);
+            }
             cell.waits.insert(record.wait, record.due);
             cell.next_wait += 1;
         }
         Kind::WaitClosed => {
             let record: waits::ClosedRecord = decode_json(env, "wait")?;
             cell.waits.remove(&record.wait);
+            cell.asks.remove(&record.wait);
         }
-        Kind::InputReceived
-        | Kind::InputRejected
+        Kind::InputReceived => remember_command(cell, env),
+        Kind::InputRejected
         | Kind::DuplicateResultIgnored
         | Kind::ResultRejected
-        | Kind::OutputEmitted => {}
+        | Kind::OutputEmitted
+        | Kind::MessageSent => {}
         Kind::Unspecified => {
             return Err(ReplayError::Unsupported("unspecified kind".to_owned()));
         }
@@ -2202,7 +2631,8 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 
 /// Folds one journal record into the cell without reading its payload or
 /// call id: an `Erased` record folds as in [`apply_journal`] (the state and
-/// the conversation reset); a record of any other known kind, the
+/// the conversation reset), and so does an `InputReceived` record (its
+/// command id remembered); a record of any other known kind, the
 /// conversation, timer and wait kinds included, only advances `next_seq`.
 /// For records whose payload cannot be read: a cell whose timer and wait
 /// records were all skipped holds no timers and no waits, and its
@@ -2214,7 +2644,7 @@ pub fn apply_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Resul
 pub fn skip_journal<A: Agent>(cell: &mut AgentCell<A>, env: &Envelope) -> Result<(), ReplayError> {
     check_next::<A>(cell, env)?;
     match Kind::try_from(env.kind) {
-        Ok(Kind::Erased) => apply_journal(cell, env),
+        Ok(Kind::Erased | Kind::InputReceived) => apply_journal(cell, env),
         Ok(Kind::Unspecified) => Err(ReplayError::Unsupported("unspecified kind".to_owned())),
         Ok(_) => {
             cell.next_seq += 1;
@@ -2435,6 +2865,10 @@ mod tests {
                 Input::HumanInput(_) | Input::WaitTimedOut(_) => {
                     Decision::Reject("tally opens no wait".into())
                 }
+                Input::Message(_) => Decision::Reject("tally takes no message".into()),
+                Input::Reply(_) | Input::AskTimedOut(_) => {
+                    Decision::Reject("tally makes no ask".into())
+                }
             }
         }
 
@@ -2500,7 +2934,7 @@ mod tests {
             payload: json.as_bytes().to_vec(),
             codec: "json".into(),
             call_id: None,
-            command_id: Some("c-1".into()),
+            command_id: None,
             reason: None,
             cause: cause(),
             timestamp: Timestamp::from_millis(1_700_000_000_000),
@@ -2578,6 +3012,7 @@ mod tests {
             call_id: None,
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -2587,7 +3022,7 @@ mod tests {
     /// fold without its payload.
     #[test]
     fn replay_reads_the_payload_of_exactly_the_kinds_named() {
-        let all = (1..=25).map(|n| Kind::try_from(n).unwrap());
+        let all = (1..=26).map(|n| Kind::try_from(n).unwrap());
         for kind in all {
             let mut env = record(1, kind, JsonCodec::NAME, b"\xff not json");
             env.call_id = Some("acct-1:1".into());
@@ -2613,11 +3048,16 @@ mod tests {
         assert!(replay_reads_payload(Kind::TimerFired));
         assert!(replay_reads_payload(Kind::WaitOpened));
         assert!(replay_reads_payload(Kind::WaitClosed));
+        assert!(!replay_reads_payload(Kind::MessageSent));
     }
 
     #[test]
     fn command_yields_input_event_output_in_seq_order() {
-        let out = step::<Tally>(&id(), &AgentCell::default(), cmd(r#"{"Add":2}"#));
+        let incoming = Incoming {
+            command_id: Some("c-1".into()),
+            ..cmd(r#"{"Add":2}"#)
+        };
+        let out = step::<Tally>(&id(), &AgentCell::default(), incoming);
         assert_eq!(
             kinds(&out),
             [Kind::InputReceived, Kind::Event, Kind::OutputEmitted]
@@ -4150,6 +4590,7 @@ mod tests {
             Kind::TimerFired,
             Kind::WaitOpened,
             Kind::WaitClosed,
+            Kind::MessageSent,
         ]
         .into_iter()
         .enumerate()
@@ -4165,15 +4606,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_kind_after_25_is_refused() {
+    fn unknown_kind_after_26_is_refused() {
         let mut cell = talking_cell();
         let before = cell.clone();
         let mut env = record(cell.next_seq, Kind::Event, JsonCodec::NAME, b"{}");
-        env.kind = 26;
+        env.kind = 27;
         for fold in [apply_journal::<Tally>, skip_journal::<Tally>] {
             let err = fold(&mut cell, &env);
             assert!(
-                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 26"),
+                matches!(&err, Err(ReplayError::Unsupported(why)) if why == "unknown kind 27"),
                 "{err:?}"
             );
             assert_eq!(cell, before);
@@ -4650,7 +5091,7 @@ mod tests {
                 payload: json.as_bytes().to_vec(),
                 codec: "json".into(),
                 call_id: None,
-                command_id: Some("r-1".into()),
+                command_id: None,
                 reason: None,
                 cause: cause(),
                 timestamp: Timestamp::from_millis(T + 100),
@@ -5053,7 +5494,7 @@ mod tests {
         }
 
         #[test]
-        fn the_65th_wait_is_rejected() {
+        fn the_1025th_wait_is_rejected() {
             let mut run = Run::default();
             let out = run.command(&format!(r#"{{"AskMany":{{"count":{}}}}}"#, MAX_WAITS + 1));
             assert_rejected(&out, "too_many_waits");
@@ -5144,6 +5585,1497 @@ mod tests {
         fn reject_reasons_are_pinned() {
             assert_eq!(RejectReason::WaitNotOpen.as_str(), "wait_not_open");
             assert_eq!(RejectReason::TooManyWaits.as_str(), "too_many_waits");
+        }
+    }
+
+    /// Messages between agents: `Ctx::send`, deliveries, `refuse`, and the
+    /// records `step_with` writes for them.
+    mod messages {
+        use super::*;
+        use crate::envelope::Peer;
+        use crate::messages::OutgoingKind;
+        use crate::messages::{
+            MAX_MESSAGES_PER_DECISION, MAX_TARGET_ID_BYTES, MAX_TYPE_NAME_BYTES,
+        };
+        use crate::test_support::{Courier, CourierNote};
+        use crate::{AgentRef, ReplyTo, WaitId};
+
+        /// Timestamp of every command.
+        const T: i64 = 1_700_000_000_000;
+
+        /// A cell with its whole journal, so a replay can be compared.
+        #[derive(Default)]
+        struct Run {
+            cell: AgentCell<Courier>,
+            journal: Vec<Envelope>,
+        }
+
+        impl Run {
+            /// Steps `incoming`, folds its records and keeps them.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<Courier>(&id(), &self.cell, incoming);
+                self.fold(&out);
+                out
+            }
+
+            /// Folds the records of `out`; a replay of the whole journal
+            /// must equal the cell.
+            fn fold(&mut self, out: &StepOutput) {
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                let mut replayed = AgentCell::<Courier>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+            }
+
+            fn command(&mut self, json: &str) -> StepOutput {
+                self.step(cmd(json))
+            }
+        }
+
+        fn agent(agent_type: &str, id: &str) -> AgentRef {
+            AgentRef {
+                agent_type: agent_type.into(),
+                id: id.into(),
+            }
+        }
+
+        fn send(to_type: &str, to_id: &str, text: &str) -> String {
+            serde_json::json!({
+                "Send": { "to_type": to_type, "to_id": to_id, "text": text }
+            })
+            .to_string()
+        }
+
+        /// A message `json` from the agent `d-1` of type `desk`.
+        fn message(json: &str, ask: Option<&str>) -> Incoming {
+            Incoming {
+                kind: IncomingKind::Message {
+                    from: agent("desk", "d-1"),
+                    ask: ask.map(|ask| WaitId(ask.into())),
+                },
+                ..cmd(json)
+            }
+        }
+
+        /// The `peer` of a record that stands for a [`message`].
+        fn desk(ask: Option<&str>) -> Option<Peer> {
+            Some(Peer {
+                agent_type: "desk".into(),
+                agent_id: "d-1".into(),
+                ask: ask.map(str::to_owned),
+                outcome: None,
+            })
+        }
+
+        fn payload(env: &Envelope) -> &str {
+            std::str::from_utf8(&env.payload).unwrap()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty() && out.messages.is_empty());
+        }
+
+        #[test]
+        fn send_journals_the_message_and_returns_it() {
+            let mut run = Run::default();
+            let out = run.command(&send("ledger", "l-1", "hi"));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::Event, Kind::MessageSent]
+            );
+            let sent = &out.journal[2];
+            assert_eq!(
+                payload(sent),
+                r#"{"to":{"type":"ledger","id":"l-1"},"what":"message","body":{"Note":{"text":"hi"}}}"#
+            );
+            assert_eq!(sent.payload_codec, "json");
+            assert_eq!((&sent.call_id, &sent.reason), (&None, &None));
+            assert!(out.journal.iter().all(|env| env.peer.is_none()));
+            assert_eq!(
+                out.messages,
+                [Outgoing {
+                    to: agent("ledger", "l-1"),
+                    what: OutgoingKind::Message,
+                    body: br#"{"Note":{"text":"hi"}}"#.to_vec(),
+                    seq: 3,
+                }]
+            );
+            assert_eq!(sent.seq, 3);
+            assert_eq!(run.cell.next_seq, 4);
+            assert_eq!(run.cell.state.sent, [agent("ledger", "l-1")]);
+        }
+
+        #[test]
+        fn messages_keep_call_order() {
+            use Kind::*;
+            let mut run = Run::default();
+            let out = run.command(r#""Interleave""#);
+            assert_eq!(
+                kinds(&out),
+                [
+                    InputReceived,
+                    OutputEmitted,
+                    OutputEmitted,
+                    MessageSent,
+                    TimerScheduled,
+                    MessageSent,
+                    WaitOpened,
+                    TimerCancelled,
+                    MessageSent,
+                    TimerScheduled,
+                ]
+            );
+            let sent: Vec<_> = out
+                .messages
+                .iter()
+                .map(|m| (m.to.id.as_str(), m.body.as_slice(), m.seq))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    ("b", &b"1"[..], 4),
+                    ("a", &b"2"[..], 6),
+                    ("b", &b"3"[..], 9)
+                ]
+            );
+            for m in &out.messages {
+                let env = out.journal.iter().find(|env| env.seq == m.seq).unwrap();
+                assert_eq!(env.kind(), MessageSent);
+                let record: serde_json::Value = serde_json::from_slice(&env.payload).unwrap();
+                assert_eq!(record["to"]["id"], m.to.id.as_str());
+                assert_eq!(record["body"].to_string().as_bytes(), m.body);
+            }
+        }
+
+        #[test]
+        fn send_to_self_is_allowed() {
+            let mut run = Run::default();
+            let out = run.command(&send("courier", "acct-1", "me"));
+            assert_eq!(out.messages.len(), 1);
+            assert_eq!(out.messages[0].to, agent("courier", "acct-1"));
+        }
+
+        #[test]
+        fn rejected_decision_sends_nothing() {
+            let mut run = Run::default();
+            assert_rejected(&run.command(r#""SendThenReject""#), "agent");
+        }
+
+        #[test]
+        fn body_that_does_not_encode_rejects_the_input() {
+            let mut run = Run::default();
+            let out = run.command(r#""SendUnencodable""#);
+            assert_rejected(&out, "agent");
+            assert_eq!(payload(&out.journal[0]), "message encoding failed");
+        }
+
+        #[test]
+        fn invalid_targets_are_rejected() {
+            let mut run = Run::default();
+            let long_id = "i".repeat(MAX_TARGET_ID_BYTES + 1);
+            let long_type = "t".repeat(MAX_TYPE_NAME_BYTES + 1);
+            for (to_type, to_id) in [
+                ("ledger", ""),
+                ("ledger", long_id.as_str()),
+                ("ledger", "a\nb"),
+                ("", "l-1"),
+                (long_type.as_str(), "l-1"),
+                ("a/b", "l-1"),
+                ("a b", "l-1"),
+                ("ż", "l-1"),
+            ] {
+                let out = run.command(&send(to_type, to_id, "hi"));
+                assert_rejected(&out, "target_invalid");
+            }
+            assert!(run.cell.state.sent.is_empty());
+            // The longest type name and id allowed.
+            let every = "ABCXYZabcxyz0189._-";
+            let name = every.repeat(11)[..MAX_TYPE_NAME_BYTES].to_owned();
+            let out = run.command(&send(&name, &long_id[1..], "hi"));
+            assert_eq!(out.messages[0].to, agent(&name, &long_id[1..]));
+        }
+
+        #[test]
+        fn the_65th_message_is_rejected() {
+            let mut run = Run::default();
+            let out = run.command(r#"{"SendMany":{"n":65}}"#);
+            assert_rejected(&out, "too_many_messages");
+            let out = run.command(r#"{"SendMany":{"n":64}}"#);
+            assert_eq!(out.messages.len(), MAX_MESSAGES_PER_DECISION);
+            assert_eq!(out.journal.len(), 1 + MAX_MESSAGES_PER_DECISION);
+        }
+
+        #[test]
+        fn message_is_delivered_with_its_sender() {
+            let mut run = Run::default();
+            let body = r#"{"Note":{"text":"hi"}}"#;
+            for ask in [None, Some("d-1:w2")] {
+                let out = run.step(message(body, ask));
+                assert_eq!(kinds(&out), [Kind::InputReceived, Kind::Event]);
+                let input = &out.journal[0];
+                assert_eq!(input.peer, desk(ask));
+                assert_eq!(payload(input), body);
+                assert_eq!((&input.call_id, &input.command_id), (&None, &None));
+                assert_eq!(out.journal[1].peer, None);
+            }
+            let note = |reply_to| CourierNote {
+                from: Some(agent("desk", "d-1")),
+                text: "hi".into(),
+                reply_to,
+            };
+            let to = ReplyTo {
+                asker: agent("desk", "d-1"),
+                ask: WaitId("d-1:w2".into()),
+            };
+            assert_eq!(run.cell.state.notes, [note(None), note(Some(to))]);
+        }
+
+        #[test]
+        fn command_carries_no_peer() {
+            let mut run = Run::default();
+            let out = run.command(r#"{"Note":{"text":"hi"}}"#);
+            assert_eq!(out.journal[0].peer, None);
+            assert_eq!(run.cell.state.notes[0].from, None);
+        }
+
+        #[test]
+        fn message_the_agent_rejects_carries_its_peer() {
+            let mut run = Run::default();
+            let out = run.step(message(r#""SendThenReject""#, None));
+            assert_rejected(&out, "agent");
+            assert_eq!(out.journal[0].peer, desk(None));
+        }
+
+        #[test]
+        fn message_that_does_not_decode_is_rejected() {
+            let mut run = Run::default();
+            let out = run.step(message(r#"{"Note":{"text":["SECRET"]}}"#, None));
+            assert_rejected(&out, "decode_failed");
+            assert_eq!(out.journal[0].peer, desk(None));
+            let out = run.step(message(r#""SECRET""#, None));
+            assert_rejected(&out, "decode_failed");
+            assert_eq!(out.journal[0].peer, desk(None));
+            let detail = payload(&out.journal[0]);
+            assert!(!detail.contains("SECRET"), "{detail}");
+            let out = run.step(Incoming {
+                codec: "cbor".into(),
+                ..message(r#"{"Note":{"text":"hi"}}"#, None)
+            });
+            assert_rejected(&out, "unknown_codec");
+            assert_eq!(out.journal[0].peer, desk(None));
+        }
+
+        #[test]
+        fn refuse_journals_a_lone_rejection() {
+            let mut run = Run::default();
+            let incoming = cmd(&send("nobody", "n-1", "SECRET"));
+            for (reason, text) in [
+                (RejectReason::UnknownTarget, "unknown_target"),
+                (RejectReason::MessageTooLarge, "message_too_large"),
+            ] {
+                let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, false);
+                assert_rejected(&out, text);
+                assert!(!payload(&out.journal[0]).contains("SECRET"));
+                run.fold(&out);
+            }
+            assert!(run.cell.state.sent.is_empty());
+            // A refused message names its sender.
+            let incoming = message(&send("nobody", "n-1", "hi"), None);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "unknown_target");
+            assert_eq!(out.journal[0].peer, desk(None));
+        }
+
+        #[test]
+        fn refuse_on_a_firing_still_consumes_the_timer() {
+            let mut run = Run::default();
+            run.command(r#""Interleave""#);
+            let due = Timestamp::from_millis(T + 1_000);
+            assert_eq!(run.cell.timers.get("fire"), Some(&due));
+            let firing = Incoming {
+                kind: IncomingKind::TimerFired {
+                    id: "fire".into(),
+                    due,
+                },
+                payload: Vec::new(),
+                codec: TEXT_CODEC.into(),
+                timestamp: due,
+                ..cmd("")
+            };
+            let accepted = step::<Courier>(&id(), &run.cell, firing.clone());
+            assert_eq!(accepted.messages.len(), 1);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Courier>(&id(), &run.cell, &firing, reason, false);
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::TimerFired, Kind::InputRejected]
+            );
+            assert_eq!(out.journal[2].reason.as_deref(), Some("unknown_target"));
+            assert!(out.outputs.is_empty() && out.effects.is_empty() && out.messages.is_empty());
+            run.fold(&out);
+            assert!(run.cell.timers.is_empty());
+        }
+
+        /// `refuse` journals what the step does when `handle` rejects, but
+        /// for the reason and the detail.
+        #[test]
+        fn refuse_matches_a_rejection_by_the_agent() {
+            let run = Run::default();
+            for incoming in [
+                cmd(r#""SendThenReject""#),
+                message(r#""SendThenReject""#, Some("d-1:w2")),
+            ] {
+                let mut expected = step::<Courier>(&id(), &run.cell, incoming.clone());
+                let reason = RejectReason::MessageTooLarge;
+                let out = refuse::<Courier>(&id(), &run.cell, &incoming, reason, true);
+                let rejected = &mut expected.journal[0];
+                rejected.reason = Some("message_too_large".into());
+                rejected.payload = out.journal[0].payload.clone();
+                assert_eq!(out, expected);
+            }
+        }
+
+        #[test]
+        fn outgoing_debug_hides_the_body() {
+            let mut run = Run::default();
+            let out = run.command(&send("ledger", "l-1", "SECRET"));
+            let text = format!("{:?}", out.messages[0]);
+            assert!(!text.contains("SECRET"), "{text}");
+            // Nor as a list of bytes: "S" is 83.
+            assert!(!text.contains("83, 69"), "{text}");
+            assert!(text.contains("body_len: 26"), "{text}");
+            assert!(text.contains("ledger") && text.contains("l-1"), "{text}");
+            let received = crate::AgentMessage {
+                from: agent("desk", "d-1"),
+                body: "SECRET",
+                reply_to: None,
+            };
+            let text = format!("{received:?}");
+            assert!(!text.contains("SECRET") && text.contains("d-1"), "{text}");
+        }
+
+        #[test]
+        fn reject_reasons_are_pinned() {
+            for (reason, text) in [
+                (RejectReason::UnknownTarget, "unknown_target"),
+                (RejectReason::TargetInvalid, "target_invalid"),
+                (RejectReason::MessageTooLarge, "message_too_large"),
+                (RejectReason::TooManyMessages, "too_many_messages"),
+            ] {
+                assert_eq!(reason.as_str(), text);
+            }
+        }
+    }
+
+    /// Asks and replies: `Ctx::ask` and `reply`, the reply, rejection and
+    /// timeout of an ask, and the rejected reply an ask gets by itself.
+    mod asks {
+        use super::*;
+        use crate::envelope::Peer;
+        use crate::messages::OutgoingKind;
+        use crate::test_support::{Asker, Oracle, Questioner};
+        use crate::waits::{MAX_WAITS, opened_payload};
+        use crate::{AgentReply, ReplyOutcome, ReplyTo};
+
+        /// Timestamp of every command.
+        const T: i64 = 1_700_000_000_000;
+        /// An ask made by the agent `d-1` of type `desk`.
+        const DESK_ASK: &str = "d-1:w2";
+
+        /// A cell with its whole journal, so a replay can be compared.
+        struct Run<A: Agent> {
+            cell: AgentCell<A>,
+            journal: Vec<Envelope>,
+        }
+
+        impl<A: Agent> Run<A>
+        where
+            A::State: PartialEq + fmt::Debug,
+        {
+            fn new() -> Self {
+                Run {
+                    cell: AgentCell::default(),
+                    journal: Vec::new(),
+                }
+            }
+
+            /// Steps `incoming` and folds its records.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<A>(&id(), &self.cell, incoming);
+                self.fold(&out);
+                out
+            }
+
+            /// Folds the records of `out` and keeps them. A replay of the
+            /// whole journal must equal the cell, and the asks are waits.
+            fn fold(&mut self, out: &StepOutput) {
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                let mut replayed = AgentCell::<A>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+                let waits = &self.cell.waits;
+                assert!(self.cell.asks.keys().all(|ask| waits.contains_key(ask)));
+            }
+
+            fn command(&mut self, json: &str) -> StepOutput {
+                self.step(cmd(json))
+            }
+        }
+
+        /// A questioner that asked the oracle `o-1` with a timeout of 1 s.
+        fn asked() -> Run<Questioner> {
+            let mut run = Run::new();
+            run.command(&ask_json("oracle", "o-1", 1_000));
+            assert_eq!(run.cell.asks, asks_of(&[1]));
+            run
+        }
+
+        fn ask_json(to_type: &str, to_id: &str, timeout_ms: u64) -> String {
+            serde_json::json!({ "Ask": {
+                "to_type": to_type, "to_id": to_id, "text": "hi", "timeout_ms": timeout_ms
+            }})
+            .to_string()
+        }
+
+        fn agent(agent_type: &str, id: &str) -> AgentRef {
+            AgentRef {
+                agent_type: agent_type.into(),
+                id: id.into(),
+            }
+        }
+
+        /// The wait id `"acct-1:w<n>"`.
+        fn w(n: u64) -> WaitId {
+            WaitId::derive(&id(), n)
+        }
+
+        /// The asks `ns`, all made to the oracle `o-1`.
+        fn asks_of(ns: &[u64]) -> BTreeMap<WaitId, AgentRef> {
+            ns.iter().map(|n| (w(*n), agent("oracle", "o-1"))).collect()
+        }
+
+        /// The oracle's reply `json` to the ask `ask`.
+        fn reply(ask: &WaitId, json: &str) -> Incoming {
+            Incoming {
+                kind: IncomingKind::Reply {
+                    from: agent("oracle", "o-1"),
+                    ask: ask.clone(),
+                    rejected: false,
+                },
+                ..cmd(json)
+            }
+        }
+
+        /// The oracle's rejection of the ask `ask`.
+        fn rejection(ask: &WaitId) -> Incoming {
+            Incoming {
+                kind: IncomingKind::Reply {
+                    from: agent("oracle", "o-1"),
+                    ask: ask.clone(),
+                    rejected: true,
+                },
+                ..cmd("")
+            }
+        }
+
+        /// A human's reply `json` to the wait `wait`.
+        fn human(wait: &WaitId, json: &str) -> Incoming {
+            Incoming {
+                kind: IncomingKind::HumanInput { wait: wait.clone() },
+                ..cmd(json)
+            }
+        }
+
+        /// The timeout of the ask `ask`, due 1 s after [`T`].
+        fn timeout(ask: &WaitId) -> Incoming {
+            let due = Timestamp::from_millis(T + 1_000);
+            Incoming {
+                kind: IncomingKind::WaitTimedOut {
+                    wait: ask.clone(),
+                    due,
+                },
+                codec: TEXT_CODEC.into(),
+                timestamp: due,
+                ..cmd("")
+            }
+        }
+
+        /// A message `json` from the desk `d-1`, asking [`DESK_ASK`] if `ask`.
+        fn message(json: &str, ask: bool) -> Incoming {
+            Incoming {
+                kind: IncomingKind::Message {
+                    from: agent("desk", "d-1"),
+                    ask: ask.then(|| WaitId(DESK_ASK.into())),
+                },
+                ..cmd(json)
+            }
+        }
+
+        fn payload(env: &Envelope) -> &str {
+            std::str::from_utf8(&env.payload).unwrap()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty() && out.messages.is_empty());
+        }
+
+        /// Asserts `out` rejects the desk's ask with `reason` and tells it.
+        fn assert_ask_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected, Kind::MessageSent]);
+            let [rejected, sent] = &out.journal[..] else {
+                unreachable!()
+            };
+            assert_eq!(rejected.reason.as_deref(), Some(reason));
+            assert_eq!(
+                rejected.peer.as_ref().unwrap().ask.as_deref(),
+                Some(DESK_ASK)
+            );
+            assert_eq!(
+                payload(sent),
+                r#"{"to":{"type":"desk","id":"d-1"},"what":"rejected","ask":"d-1:w2"}"#
+            );
+            assert_eq!(sent.payload_codec, "json");
+            assert_eq!((&sent.reason, &sent.peer), (&None, &None));
+            assert_eq!(
+                out.messages,
+                [Outgoing {
+                    to: agent("desk", "d-1"),
+                    what: OutgoingKind::Rejected(WaitId(DESK_ASK.into())),
+                    body: Vec::new(),
+                    seq: sent.seq,
+                }]
+            );
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+        }
+
+        #[test]
+        fn ask_journals_the_message_and_opens_the_wait() {
+            let mut run = Run::<Questioner>::new();
+            let out = run.command(&ask_json("oracle", "o-1", 1_500));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::MessageSent, Kind::WaitOpened]
+            );
+            assert_eq!(
+                payload(&out.journal[1]),
+                concat!(
+                    r#"{"to":{"type":"oracle","id":"o-1"},"what":"ask","#,
+                    r#""body":{"Answer":{"text":"hi"}},"ask":"acct-1:w1"}"#
+                )
+            );
+            assert_eq!(
+                payload(&out.journal[2]),
+                format!(
+                    r#"{{"wait":"acct-1:w1","due":{},"ask":{{"type":"oracle","id":"o-1"}}}}"#,
+                    T + 1_500
+                )
+            );
+            assert_eq!(
+                out.messages,
+                [Outgoing {
+                    to: agent("oracle", "o-1"),
+                    what: OutgoingKind::Ask(w(1)),
+                    body: br#"{"Answer":{"text":"hi"}}"#.to_vec(),
+                    seq: 2,
+                }]
+            );
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+            let due = Timestamp::from_millis(T + 1_500);
+            assert_eq!(run.cell.waits, BTreeMap::from([(w(1), Some(due))]));
+            assert_eq!(run.cell.asks, asks_of(&[1]));
+            assert_eq!(run.cell.next_wait, 2);
+        }
+
+        #[test]
+        fn refused_asks_open_nothing() {
+            let mut run = Run::<Questioner>::new();
+            let out = run.command(r#""AskUnencodable""#);
+            assert_rejected(&out, "agent");
+            assert_eq!(payload(&out.journal[0]), "message encoding failed");
+            let out = run.command(&ask_json("a/b", "o-1", 10));
+            assert_rejected(&out, "target_invalid");
+            let out = run.command(r#"{"OpenMany":{"humans":0,"asks":65}}"#);
+            assert_rejected(&out, "too_many_messages");
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            assert_eq!(run.cell.next_wait, 1);
+        }
+
+        #[test]
+        fn asks_and_human_waits_share_the_counter_and_the_limit() {
+            let mut run = Run::<Questioner>::new();
+            let out = run.command(r#"{"OpenMany":{"humans":1,"asks":2}}"#);
+            assert_eq!(out.messages[0].what, OutgoingKind::Ask(w(2)));
+            assert_eq!(out.messages[1].what, OutgoingKind::Ask(w(3)));
+            assert_eq!(run.cell.waits.len(), 3);
+            assert_eq!(run.cell.asks, asks_of(&[2, 3]));
+            assert_eq!(MAX_WAITS, 1024);
+            // One over the limit, whichever kind it is.
+            for (humans, asks) in [(1_020, 2), (1_021, 1), (1_022, 0)] {
+                let json = serde_json::json!({ "OpenMany": { "humans": humans, "asks": asks }});
+                assert_rejected(&run.command(&json.to_string()), "too_many_waits");
+            }
+            run.command(r#"{"OpenMany":{"humans":1020,"asks":1}}"#);
+            assert_eq!(run.cell.waits.len(), MAX_WAITS);
+            assert_eq!(run.cell.next_wait, 1_025);
+            let one_more = ask_json("oracle", "o-1", 10);
+            assert_rejected(&run.command(&one_more), "too_many_waits");
+            // A reply frees the slot it answers for a new ask.
+            let out = run.step(reply(&w(2), r#"{"again":true}"#));
+            assert_eq!(out.messages[0].what, OutgoingKind::Ask(w(1_025)));
+            assert_eq!(run.cell.waits.len(), MAX_WAITS);
+        }
+
+        #[test]
+        fn ask_with_too_long_a_timeout_is_rejected() {
+            let mut run = Run::<Questioner>::new();
+            let max = crate::timers::MAX_DELAY.as_millis() as u64;
+            let out = run.command(&ask_json("oracle", "o-1", max + 1));
+            assert_rejected(&out, "delay_too_long");
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            let out = run.command(&ask_json("oracle", "o-1", max));
+            assert_eq!(out.messages.len(), 1);
+        }
+
+        #[test]
+        fn asked_message_carries_a_reply_to_and_reply_goes_to_the_asker() {
+            let mut run = Run::<Oracle>::new();
+            let out = run.step(message(r#"{"Answer":{"text":"hi"}}"#, true));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::MessageSent]);
+            assert_eq!(
+                payload(&out.journal[1]),
+                concat!(
+                    r#"{"to":{"type":"desk","id":"d-1"},"what":"reply","#,
+                    r#""body":{"answer":"hi"},"ask":"d-1:w2"}"#
+                )
+            );
+            assert_eq!(
+                out.messages,
+                [Outgoing {
+                    to: agent("desk", "d-1"),
+                    what: OutgoingKind::Reply(WaitId(DESK_ASK.into())),
+                    body: br#"{"answer":"hi"}"#.to_vec(),
+                    seq: 2,
+                }]
+            );
+            // Two replies are two messages: the asker refuses the second.
+            let out = run.step(message(r#""AnswerTwice""#, true));
+            let bodies: Vec<_> = out.messages.iter().map(|m| m.body.as_slice()).collect();
+            assert_eq!(bodies, [b"1", b"2"]);
+            // A plain message has nobody to reply to.
+            let out = run.step(message(r#"{"Answer":{"text":"hi"}}"#, false));
+            assert_eq!(kinds(&out), [Kind::InputReceived]);
+        }
+
+        #[test]
+        fn reply_from_a_stored_reply_to_in_a_later_step() {
+            let mut run = Run::<Oracle>::new();
+            let out = run.step(message(r#""Later""#, true));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::Event]);
+            assert!(out.messages.is_empty());
+            let out = run.command(r#""Flush""#);
+            assert_eq!(out.messages.len(), 1);
+            assert_eq!(out.messages[0].to, agent("desk", "d-1"));
+            assert_eq!(
+                out.messages[0].what,
+                OutgoingKind::Reply(WaitId(DESK_ASK.into()))
+            );
+            assert_eq!(out.messages[0].body, br#""late""#);
+        }
+
+        #[test]
+        fn rejecting_an_ask_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            assert_ask_rejected(&run.step(message(r#""Refuse""#, true)), "agent");
+        }
+
+        #[test]
+        fn panicking_on_an_ask_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            assert_ask_rejected(&run.step(message(r#""Boom""#, true)), "agent");
+        }
+
+        #[test]
+        fn undecodable_ask_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            let out = run.step(message(r#""SECRET""#, true));
+            assert_ask_rejected(&out, "decode_failed");
+            for env in &out.journal {
+                assert!(!payload(env).contains("SECRET"));
+            }
+        }
+
+        #[test]
+        fn ask_with_an_unknown_codec_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            let out = run.step(Incoming {
+                codec: "cbor".into(),
+                ..message(r#""Later""#, true)
+            });
+            assert_ask_rejected(&out, "unknown_codec");
+        }
+
+        #[test]
+        fn ask_refused_by_its_command_id_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            let ask = |command_id: &str| Incoming {
+                command_id: Some(command_id.into()),
+                ..message(r#""Later""#, true)
+            };
+            run.step(ask("x"));
+            assert_ask_rejected(&run.step(ask("x")), "duplicate_command");
+            assert_ask_rejected(&run.step(ask("")), "command_id_invalid");
+        }
+
+        #[test]
+        fn refuse_with_reply_sends_the_rejected_reply() {
+            let mut run = Run::<Oracle>::new();
+            let incoming = message(r#"{"Answer":{"text":"hi"}}"#, true);
+            for (reason, text) in [
+                (RejectReason::UnknownTarget, "unknown_target"),
+                (RejectReason::MessageTooLarge, "message_too_large"),
+            ] {
+                let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, true);
+                assert_ask_rejected(&out, text);
+                run.fold(&out);
+            }
+            // Only an ask gets one.
+            let reason = RejectReason::UnknownTarget;
+            for plain in [message(r#""Flush""#, false), cmd(r#""Flush""#)] {
+                let out = refuse::<Oracle>(&id(), &run.cell, &plain, reason, true);
+                assert_rejected(&out, "unknown_target");
+            }
+        }
+
+        /// An ask that does not decode sends its rejected reply, which may
+        /// turn out undeliverable: the one refused input that never reached
+        /// the agent.
+        #[test]
+        fn refuse_of_an_ask_that_does_not_decode_journals_the_rejection() {
+            let run = Run::<Oracle>::new();
+            let incoming = message(r#""SECRET""#, true);
+            let out = step::<Oracle>(&id(), &run.cell, incoming.clone());
+            assert_ask_rejected(&out, "decode_failed");
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, true);
+            assert_ask_rejected(&out, "unknown_target");
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "unknown_target");
+        }
+
+        #[test]
+        fn refuse_for_an_invalid_target_blames_the_senders_own_name() {
+            let run = Run::<Oracle>::new();
+            let incoming = message(r#"{"Answer":{"text":"hi"}}"#, true);
+            let reason = RejectReason::TargetInvalid;
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "target_invalid");
+            assert_eq!(
+                payload(&out.journal[0]),
+                "the sending agent's own type name or id is invalid"
+            );
+        }
+
+        #[test]
+        fn refuse_without_reply_sends_nothing() {
+            let run = Run::<Oracle>::new();
+            let incoming = message(r#"{"Answer":{"text":"hi"}}"#, true);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "unknown_target");
+        }
+
+        #[test]
+        fn rejecting_a_plain_message_sends_nothing() {
+            let mut run = Run::<Oracle>::new();
+            assert_rejected(&run.step(message(r#""Refuse""#, false)), "agent");
+            assert_rejected(&run.step(message(r#""Boom""#, false)), "agent");
+            assert_rejected(&run.step(message(r#""SECRET""#, false)), "decode_failed");
+        }
+
+        /// The sender comes from headers: one that cannot be sent to gets
+        /// no rejected reply.
+        #[test]
+        fn rejecting_an_ask_of_an_invalid_sender_sends_nothing() {
+            let mut run = Run::<Oracle>::new();
+            for from in [agent("a/b", "d-1"), agent("desk", ""), agent("desk", "a\n")] {
+                let out = run.step(Incoming {
+                    kind: IncomingKind::Message {
+                        from,
+                        ask: Some(WaitId(DESK_ASK.into())),
+                    },
+                    ..cmd(r#""Refuse""#)
+                });
+                assert_rejected(&out, "agent");
+            }
+        }
+
+        #[test]
+        fn reply_is_delivered_and_closes_the_ask() {
+            let mut run = asked();
+            let out = run.step(reply(&w(1), r#"{"answer":"hi"}"#));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::WaitClosed, Kind::Event]
+            );
+            let input = &out.journal[0];
+            assert_eq!(payload(input), r#"{"answer":"hi"}"#);
+            assert_eq!(input.payload_codec, "json");
+            assert_eq!(
+                input.peer,
+                Some(Peer {
+                    agent_type: "oracle".into(),
+                    agent_id: "o-1".into(),
+                    ask: Some("acct-1:w1".into()),
+                    outcome: Some("answered".into()),
+                })
+            );
+            let closed = &out.journal[1];
+            assert_eq!(payload(closed), r#"{"wait":"acct-1:w1","how":"answered"}"#);
+            assert_eq!((&closed.peer, &closed.call_id), (&None, &None));
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            assert_eq!(
+                run.cell.state.answers["acct-1:w1"],
+                [serde_json::json!({ "answer": "hi" })]
+            );
+            // Closing the ask being answered writes nothing more.
+            let mut run = asked();
+            let out = run.step(reply(&w(1), r#"{"again":true}"#));
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::WaitClosed,
+                    Kind::Event,
+                    Kind::MessageSent,
+                    Kind::WaitOpened
+                ]
+            );
+            assert_eq!(run.cell.asks, asks_of(&[2]));
+        }
+
+        #[test]
+        fn rejected_outcome_is_delivered_as_rejected() {
+            let mut run = asked();
+            // A rejected reply has no body: one that came is not kept, and
+            // its codec does not matter.
+            let out = run.step(Incoming {
+                payload: b"stray".to_vec(),
+                codec: TEXT_CODEC.into(),
+                ..rejection(&w(1))
+            });
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::WaitClosed, Kind::Event]
+            );
+            assert!(out.journal[0].payload.is_empty());
+            let peer = out.journal[0].peer.as_ref().unwrap();
+            assert_eq!(peer.outcome.as_deref(), Some("rejected"));
+            assert_eq!(peer.ask.as_deref(), Some("acct-1:w1"));
+            assert_eq!(
+                payload(&out.journal[1]),
+                r#"{"wait":"acct-1:w1","how":"answered"}"#
+            );
+            assert_eq!(
+                run.cell.state.rejections["acct-1:w1"],
+                [agent("oracle", "o-1")]
+            );
+            assert!(run.cell.asks.is_empty() && run.cell.state.answers.is_empty());
+        }
+
+        #[test]
+        fn ask_is_closed_even_if_the_asker_rejects_the_reply() {
+            let mut run = asked();
+            let out = run.step(reply(&w(1), r#"{"ok":false}"#));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::WaitClosed, Kind::InputRejected]
+            );
+            assert_eq!(payload(&out.journal[0]), r#"{"ok":false}"#);
+            assert_eq!(out.journal[2].reason.as_deref(), Some("agent"));
+            assert!(out.messages.is_empty());
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            assert!(run.cell.state.answers.is_empty());
+            let out = run.step(reply(&w(1), r#"{"ok":true}"#));
+            assert_rejected(&out, "wait_not_open");
+        }
+
+        /// A reply whose decision sends an undeliverable message is
+        /// refused, and still closes its ask.
+        #[test]
+        fn refuse_on_a_reply_still_closes_the_ask() {
+            let mut run = asked();
+            let incoming = reply(&w(1), r#"{"again":true}"#);
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Questioner>(&id(), &run.cell, &incoming, reason, true);
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::WaitClosed, Kind::InputRejected]
+            );
+            assert_eq!(payload(&out.journal[0]), r#"{"again":true}"#);
+            assert!(out.messages.is_empty());
+            run.fold(&out);
+            assert!(run.cell.waits.is_empty());
+        }
+
+        #[test]
+        fn late_reply_is_rejected() {
+            let mut run = asked();
+            run.step(timeout(&w(1)));
+            for late in [reply(&w(1), "1"), rejection(&w(1))] {
+                assert_rejected(&run.step(late), "wait_not_open");
+            }
+            assert!(run.cell.state.answers.is_empty() && run.cell.state.rejections.is_empty());
+        }
+
+        #[test]
+        fn second_reply_is_rejected() {
+            let mut run = asked();
+            run.step(reply(&w(1), "1"));
+            for second in [reply(&w(1), "2"), rejection(&w(1))] {
+                let out = run.step(second);
+                assert_rejected(&out, "wait_not_open");
+                assert!(out.journal[0].peer.is_some());
+            }
+            assert_eq!(run.cell.state.answers["acct-1:w1"], [serde_json::json!(1)]);
+        }
+
+        #[test]
+        fn reply_to_a_closed_ask_is_rejected() {
+            let mut run = asked();
+            run.command(r#"{"Close":{"wait":"acct-1:w1"}}"#);
+            assert_rejected(&run.step(reply(&w(1), "1")), "wait_not_open");
+        }
+
+        #[test]
+        fn reply_to_an_unknown_ask_is_rejected() {
+            let mut run = asked();
+            for ask in [w(2), WaitId("other:w1".into()), WaitId(String::new())] {
+                assert_rejected(&run.step(reply(&ask, "1")), "wait_not_open");
+            }
+            assert_eq!(run.cell.asks, asks_of(&[1]));
+        }
+
+        #[test]
+        fn reply_that_is_not_json_is_rejected_and_the_ask_stays_open() {
+            let mut run = asked();
+            let out = run.step(reply(&w(1), "REPLY-SECRET not json"));
+            assert_rejected(&out, "decode_failed");
+            assert!(!payload(&out.journal[0]).contains("SECRET"));
+            let out = run.step(Incoming {
+                codec: "cbor".into(),
+                ..reply(&w(1), "1")
+            });
+            assert_rejected(&out, "unknown_codec");
+            assert_eq!(run.cell.asks, asks_of(&[1]));
+            run.step(reply(&w(1), "1"));
+            assert!(run.cell.asks.is_empty());
+        }
+
+        #[test]
+        fn ask_timeout_is_delivered_as_ask_timed_out() {
+            let mut run = asked();
+            let out = run.step(timeout(&w(1)));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::WaitClosed, Kind::Event]
+            );
+            assert!(out.journal[0].payload.is_empty() && out.journal[0].peer.is_none());
+            assert_eq!(
+                payload(&out.journal[1]),
+                r#"{"wait":"acct-1:w1","how":"timed_out"}"#
+            );
+            assert_eq!(run.cell.state.timeouts["acct-1:w1"], [T + 1_000]);
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+        }
+
+        #[test]
+        fn reply_and_timeout_race_closes_once() {
+            for reply_first in [true, false] {
+                let mut run = asked();
+                let (first, second) = (reply(&w(1), "1"), timeout(&w(1)));
+                let (first, second) = match reply_first {
+                    true => (first, second),
+                    false => (second, first),
+                };
+                run.step(first);
+                assert_rejected(&run.step(second), "wait_not_open");
+                assert_eq!(run.cell.state.answers.len(), usize::from(reply_first));
+                assert_eq!(run.cell.state.timeouts.len(), usize::from(!reply_first));
+                let closes = run
+                    .journal
+                    .iter()
+                    .filter(|env| env.kind() == Kind::WaitClosed);
+                assert_eq!(closes.count(), 1);
+            }
+        }
+
+        #[test]
+        fn human_reply_to_an_ask_and_agent_reply_to_a_human_wait_are_rejected() {
+            let mut run = Run::<Questioner>::new();
+            run.command(r#"{"OpenMany":{"humans":1,"asks":1}}"#);
+            assert_rejected(&run.step(human(&w(2), "1")), "wait_not_open");
+            assert_rejected(&run.step(reply(&w(1), "1")), "wait_not_open");
+            assert_rejected(&run.step(rejection(&w(1))), "wait_not_open");
+            assert_eq!(run.cell.waits.len(), 2);
+            assert_eq!(run.cell.asks, asks_of(&[2]));
+        }
+
+        #[test]
+        fn close_wait_closes_an_ask() {
+            let mut run = asked();
+            let out = run.command(r#"{"Close":{"wait":"acct-1:w1"}}"#);
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::WaitClosed]);
+            assert_eq!(
+                payload(&out.journal[1]),
+                r#"{"wait":"acct-1:w1","how":"closed"}"#
+            );
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            assert_rejected(&run.step(timeout(&w(1))), "wait_not_open");
+            // Closed in the decision that asks: the message still goes out.
+            let out = run.command(r#""AskAndClose""#);
+            assert_eq!(
+                kinds(&out),
+                [
+                    Kind::InputReceived,
+                    Kind::MessageSent,
+                    Kind::WaitOpened,
+                    Kind::WaitClosed
+                ]
+            );
+            assert_eq!(out.messages.len(), 1);
+            assert!(run.cell.waits.is_empty() && run.cell.asks.is_empty());
+            assert_eq!(run.cell.next_wait, 3);
+        }
+
+        #[test]
+        fn erase_drops_asks() {
+            let mut run = asked();
+            run.step(erase(true));
+            assert!(run.cell.erased && run.cell.asks.is_empty() && run.cell.waits.is_empty());
+            let out = step::<Questioner>(&id(), &run.cell, reply(&w(1), "1"));
+            assert_rejected(&out, "wait_not_open");
+        }
+
+        #[test]
+        fn reply_with_an_invalid_reply_to_is_rejected() {
+            let to = r#"{"asker":{"type":"a/b","id":"x"},"ask":"x:w1"}"#;
+            assert!(serde_json::from_str::<ReplyTo>(to).is_ok());
+            let body = format!(r#"{{"To":{to}}}"#);
+            let mut run = Run::<Oracle>::new();
+            assert_rejected(&run.command(&body), "target_invalid");
+            // Sent while handling an ask, the asker is told.
+            assert_ask_rejected(&run.step(message(&body, true)), "target_invalid");
+            // An ask id the asker would refuse.
+            let to_ask = |ask: &str| {
+                let asker = serde_json::json!({ "type": "desk", "id": "d-1" });
+                serde_json::json!({ "To": { "asker": asker, "ask": ask } }).to_string()
+            };
+            let longest = "x".repeat(crate::MAX_ASK_ID_BYTES);
+            for ask in [format!("{longest}x"), "d-1\n:w1".into(), String::new()] {
+                let out = run.command(&to_ask(&ask));
+                assert_rejected(&out, "target_invalid");
+                assert_eq!(
+                    payload(&out.journal[0]),
+                    "a message names an invalid ask id",
+                    "the detail does not quote the id"
+                );
+                assert_ask_rejected(&run.step(message(&to_ask(&ask), true)), "target_invalid");
+            }
+            assert_eq!(crate::MAX_ASK_ID_BYTES, 600);
+            let out = run.command(&to_ask(&longest));
+            assert_eq!(out.messages.len(), 1);
+            assert_eq!(out.messages[0].what, OutgoingKind::Reply(WaitId(longest)));
+        }
+
+        #[test]
+        fn reply_debug_hides_the_value() {
+            let incoming = reply(&w(1), r#""SECRET""#);
+            let reply = AgentReply {
+                ask: w(1),
+                from: agent("oracle", "o-1"),
+                outcome: ReplyOutcome::Answered(serde_json::json!("SECRET")),
+            };
+            for text in [
+                format!("{reply:?}"),
+                format!("{:?}", Input::<()>::Reply(reply.clone())),
+                format!("{incoming:?}"),
+            ] {
+                assert!(!text.contains("SECRET"), "{text}");
+                assert!(text.contains("acct-1:w1") && text.contains("o-1"), "{text}");
+            }
+            assert!(format!("{reply:?}").contains("value_len: 8"), "{reply:?}");
+        }
+
+        fn bytes(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        /// Asserts the wire bytes `hex` are a `WaitOpened` record holding
+        /// `payload`, and encode back to themselves.
+        fn assert_golden(hex: &str, payload: &[u8]) {
+            let env = Envelope::decode_from(&bytes(hex)).unwrap();
+            assert_eq!(env.kind(), Kind::WaitOpened);
+            assert_eq!(env.payload, payload);
+            assert_eq!(env.encode_to_vec(), bytes(hex));
+        }
+
+        #[test]
+        fn wait_opened_for_an_ask_round_trips_its_golden_bytes() {
+            let wait = WaitId("agent-1:w1".into());
+            let due = Some(Timestamp::from_millis(1_700_000_060_000));
+            let to = agent("oracle", "o-1");
+            assert_golden(
+                concat!(
+                    "080112076167656e742d31183820182a170a10747275736f2e742e636f6d6d61",
+                    "6e6473100318d6093080d095ffbc314a4c7b2277616974223a226167656e742d",
+                    "313a7731222c22647565223a313730303030303036303030302c2261736b223a",
+                    "7b2274797065223a226f7261636c65222c226964223a226f2d31227d7d52046a",
+                    "736f6e",
+                ),
+                &opened_payload(&wait, due, Some(&to)),
+            );
+        }
+
+        /// The bytes M4a wrote, and what a human wait's step writes now.
+        #[test]
+        fn human_wait_opened_encodes_as_before() {
+            let wait = WaitId("agent-1:w1".into());
+            let due = Some(Timestamp::from_millis(1_700_000_060_000));
+            assert_golden(
+                concat!(
+                    "080112076167656e742d31183620182a170a10747275736f2e742e636f6d6d61",
+                    "6e6473100318d6093080d095ffbc314a297b2277616974223a226167656e742d",
+                    "313a7731222c22647565223a313730303030303036303030307d52046a736f6e",
+                ),
+                &opened_payload(&wait, due, None),
+            );
+            let mut run = Run::<Asker>::new();
+            let out = run.command(r#"{"Ask":{"question":"pay?","timeout_ms":5}}"#);
+            assert_eq!(
+                payload(out.journal.last().unwrap()),
+                format!(r#"{{"wait":"acct-1:w1","due":{}}}"#, T + 5)
+            );
+            assert!(run.cell.asks.is_empty());
+        }
+    }
+
+    /// Command dedupe: ids checked and remembered by `step_with`,
+    /// `apply_journal` and `skip_journal`.
+    mod dedupe {
+        use super::*;
+        use crate::WaitId;
+        use crate::dedupe::MAX_COMMAND_ID_BYTES;
+        use crate::test_support::{Asker, Narrow, Off};
+
+        /// Arrival time of the first command.
+        const T: i64 = 1_700_000_000_000;
+        /// The default window, in milliseconds.
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+
+        /// A cell with its whole journal, so a replay can be compared.
+        struct Run<A: Agent> {
+            cell: AgentCell<A>,
+            journal: Vec<Envelope>,
+        }
+
+        impl<A: Agent> Run<A>
+        where
+            A::State: PartialEq + fmt::Debug,
+        {
+            fn new() -> Self {
+                Run {
+                    cell: AgentCell::default(),
+                    journal: Vec::new(),
+                }
+            }
+
+            /// Steps `incoming`, folds its records and keeps them. A replay
+            /// of the whole journal must equal the cell, and one that skips
+            /// every record must remember the same ids.
+            fn step(&mut self, incoming: Incoming) -> StepOutput {
+                let out = step::<A>(&id(), &self.cell, incoming);
+                for env in &out.journal {
+                    apply_journal(&mut self.cell, env).unwrap();
+                    self.journal.push(env.clone());
+                }
+                let mut replayed = AgentCell::<A>::default();
+                let mut skipped = AgentCell::<A>::default();
+                for env in &self.journal {
+                    apply_journal(&mut replayed, env).unwrap();
+                    skip_journal(&mut skipped, env).unwrap();
+                }
+                assert_eq!(replayed, self.cell);
+                assert_eq!(skipped.seen, self.cell.seen);
+                out
+            }
+
+            /// Steps the command `json` with `command_id`, arriving at `at`.
+            fn send(&mut self, json: &str, command_id: &str, at: i64) -> StepOutput {
+                self.step(with_id(cmd(json), command_id, at))
+            }
+        }
+
+        fn with_id(incoming: Incoming, command_id: &str, at: i64) -> Incoming {
+            Incoming {
+                command_id: Some(command_id.to_owned()),
+                timestamp: Timestamp::from_millis(at),
+                ..incoming
+            }
+        }
+
+        fn reply(wait: &WaitId, json: &str) -> Incoming {
+            Incoming {
+                kind: IncomingKind::HumanInput { wait: wait.clone() },
+                ..cmd(json)
+            }
+        }
+
+        fn seen_of(pairs: &[(&str, i64)]) -> BTreeMap<String, Timestamp> {
+            pairs
+                .iter()
+                .map(|(id, at)| ((*id).to_owned(), Timestamp::from_millis(*at)))
+                .collect()
+        }
+
+        /// Asserts `out` is one `InputRejected` record with `reason`.
+        fn assert_rejected(out: &StepOutput, reason: &str) {
+            assert_eq!(kinds(out), [Kind::InputRejected]);
+            assert_eq!(out.journal[0].reason.as_deref(), Some(reason));
+            assert!(out.outputs.is_empty() && out.effects.is_empty());
+        }
+
+        /// Asserts `out` is an accepted `Add` of [`Tally`], [`Narrow`] or
+        /// [`Off`].
+        fn assert_added(out: &StepOutput) {
+            assert_eq!(kinds(out)[..2], [Kind::InputReceived, Kind::Event]);
+        }
+
+        #[test]
+        fn repeat_inside_the_window_is_a_duplicate() {
+            let mut run = Run::<Tally>::new();
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T));
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            assert_rejected(&run.send(r#"{"Add":2}"#, "x", T + 5), "duplicate_command");
+            assert_eq!(run.cell.state.total, 2);
+            // The duplicate does not extend the window.
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            assert_added(&run.send(r#"{"Add":2}"#, "y", T + 6));
+            assert_eq!(run.cell.state.total, 4);
+        }
+
+        #[test]
+        fn repeat_after_the_window_is_handled() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "x", T);
+            let early = run.send(r#"{"Add":2}"#, "x", T + DAY - 1);
+            assert_rejected(&early, "duplicate_command");
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T + DAY));
+            assert_eq!(run.cell.state.total, 4);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T + DAY)]));
+            // Another id's input drops the ids out of the window.
+            assert_added(&run.send(r#"{"Add":2}"#, "y", T + 2 * DAY));
+            assert_eq!(run.cell.seen, seen_of(&[("y", T + 2 * DAY)]));
+        }
+
+        #[test]
+        fn same_id_for_two_agents_is_not_a_duplicate() {
+            let mut cells = BTreeMap::new();
+            for agent in ["acct-1", "acct-2"] {
+                let cell = cells
+                    .entry(agent)
+                    .or_insert_with(AgentCell::<Tally>::default);
+                let incoming = with_id(cmd(r#"{"Add":2}"#), "x", T);
+                let out = step::<Tally>(&AgentId::from(agent), cell, incoming);
+                assert_added(&out);
+                fold(cell, &out);
+                assert_eq!(cell.state.total, 2);
+                assert_eq!(cell.seen, seen_of(&[("x", T)]));
+            }
+        }
+
+        #[test]
+        fn command_without_an_id_is_never_a_duplicate() {
+            let mut run = Run::<Tally>::new();
+            for _ in 0..3 {
+                assert_added(&run.step(cmd(r#"{"Add":2}"#)));
+            }
+            assert_eq!(run.cell.state.total, 6);
+            assert!(run.cell.seen.is_empty());
+        }
+
+        #[test]
+        fn rejected_command_is_not_remembered() {
+            let mut run = Run::<Tally>::new();
+            // The retry gets the agent's own rejection: `handle` ran again.
+            for at in [T, T + 1] {
+                let out = run.send(r#""Refuse""#, "x", at);
+                assert_rejected(&out, "agent");
+                assert_eq!(out.journal[0].payload, b"refused by tally");
+                assert!(run.cell.seen.is_empty());
+            }
+            assert_added(&run.send(r#"{"Add":2}"#, "x", T + 2));
+            assert_eq!(run.cell.seen, seen_of(&[("x", T + 2)]));
+        }
+
+        #[test]
+        fn invalid_ids_are_rejected() {
+            let long = "SECRET".repeat(43)[..MAX_COMMAND_ID_BYTES + 1].to_owned();
+            let mut run = Run::<Tally>::new();
+            for bad in ["", &long, "SECRET\nid"] {
+                let out = run.send(r#"{"Add":2}"#, bad, T);
+                assert_rejected(&out, "command_id_invalid");
+                let detail = std::str::from_utf8(&out.journal[0].payload).unwrap();
+                assert!(!detail.contains("SECRET"), "{detail}");
+            }
+            assert_eq!(run.cell.state.total, 0);
+            assert!(run.cell.seen.is_empty());
+            // The longest id allowed.
+            assert_added(&run.send(r#"{"Add":2}"#, &long[1..], T));
+        }
+
+        #[test]
+        fn the_cap_evicts_the_oldest() {
+            let mut run = Run::<Narrow>::new();
+            // The oldest arrival goes first, whatever the order of the ids.
+            assert_added(&run.send("1", "c", T));
+            assert_added(&run.send("1", "a", T + 1));
+            assert_rejected(&run.send("1", "c", T + 2), "duplicate_command");
+            assert_added(&run.send("1", "b", T + 2));
+            assert_eq!(run.cell.seen, seen_of(&[("a", T + 1), ("b", T + 2)]));
+            assert_added(&run.send("1", "c", T + 3));
+            assert_eq!(run.cell.state, 4);
+            // Of two ids that arrived together the smallest goes.
+            let mut run = Run::<Narrow>::new();
+            for id in ["b", "a", "c"] {
+                assert_added(&run.send("1", id, T));
+            }
+            assert_eq!(run.cell.seen, seen_of(&[("b", T), ("c", T)]));
+        }
+
+        #[test]
+        fn window_survives_time_going_backwards() {
+            let mut run = Run::<Narrow>::new();
+            run.send("1", "x", T);
+            for at in [T - 60_000, -1, i64::MIN] {
+                assert_rejected(&run.send("1", "x", at), "duplicate_command");
+            }
+            // Remembered at the end of time: the window does not overflow.
+            assert_added(&run.send("1", "y", i64::MAX - 1));
+            assert_rejected(&run.send("1", "y", i64::MAX - 1), "duplicate_command");
+            assert_eq!(run.cell.state, 2);
+        }
+
+        #[test]
+        fn human_reply_with_a_repeated_id_is_a_duplicate() {
+            let mut run = Run::<Asker>::new();
+            run.step(cmd(r#""AskTwice""#));
+            let [first, second] = [1, 2].map(|n| WaitId::derive(&id(), n));
+            let out = run.step(with_id(reply(&first, "1"), "r", T));
+            assert_eq!(
+                kinds(&out),
+                [Kind::InputReceived, Kind::Event, Kind::WaitClosed]
+            );
+            let out = run.step(with_id(reply(&second, "2"), "r", T + 1));
+            assert_rejected(&out, "duplicate_command");
+            assert!(run.cell.waits.contains_key(&second));
+            assert_eq!(run.cell.state.answers.len(), 1);
+            let out = run.step(with_id(reply(&second, "2"), "r2", T + 2));
+            assert_eq!(kinds(&out)[0], Kind::InputReceived);
+            assert!(run.cell.waits.is_empty());
+        }
+
+        #[test]
+        fn erase_with_a_command_id_is_not_deduped_and_clears_the_window() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "x", T);
+            let out = run.step(with_id(erase(false), "x", T + 1));
+            assert_rejected(&out, "not_encrypted");
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            let out = run.step(with_id(erase(true), "x", T + 1));
+            assert_eq!(kinds(&out), [Kind::Erased]);
+            assert!(run.cell.erased && run.cell.seen.is_empty());
+        }
+
+        #[test]
+        fn dedupe_off_remembers_nothing() {
+            let mut run = Run::<Off>::new();
+            for _ in 0..2 {
+                assert_added(&run.send("1", "x", T));
+                assert!(run.cell.seen.is_empty());
+            }
+            assert_eq!(run.cell.state, 2);
+            // An id is still checked.
+            assert_rejected(&run.send("1", "", T), "command_id_invalid");
+            // Ids remembered before dedupe was turned off do not count.
+            run.cell.seen = seen_of(&[("x", T)]);
+            let incoming = with_id(cmd("1"), "x", T + 1);
+            assert_added(&step::<Off>(&id(), &run.cell, incoming));
+        }
+
+        #[test]
+        fn retry_order_is_checked_and_remembered() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Use":"lookup"}"#, "x", T);
+            let before = run.cell.pending_calls.clone();
+            let retry = |ordinal, id| with_id(tool_retry(TOOL_CALL, Some(ordinal)), id, T + 1);
+            assert_rejected(&run.step(retry(1, "x")), "duplicate_command");
+            assert_rejected(&run.step(retry(1, "bad\n")), "command_id_invalid");
+            assert_eq!(run.cell.pending_calls, before);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T)]));
+            let out = run.step(retry(1, "y"));
+            assert_eq!(kinds(&out), [Kind::InputReceived, Kind::ToolRetry]);
+            assert_eq!(out.effects.len(), 1);
+            assert_eq!(run.cell.seen, seen_of(&[("x", T), ("y", T + 1)]));
+            // A stray order journals no `InputReceived`: its id is not checked.
+            let out = run.step(retry(1, "bad\n"));
+            assert_eq!(kinds(&out), [Kind::DuplicateResultIgnored]);
+            assert_eq!(run.cell.seen.len(), 2);
+        }
+
+        #[test]
+        fn duplicate_debug_and_detail_hide_the_id() {
+            let mut run = Run::<Tally>::new();
+            run.send(r#"{"Add":2}"#, "SECRET-ID", T);
+            let incoming = with_id(cmd(r#"{"Add":2}"#), "SECRET-ID", T + 1);
+            let out = run.step(incoming.clone());
+            assert_rejected(&out, "duplicate_command");
+            for text in [
+                format!("{:?}", run.cell),
+                format!("{incoming:?}"),
+                String::from_utf8(out.journal[0].payload.clone()).unwrap(),
+            ] {
+                assert!(!text.contains("SECRET"), "{text}");
+            }
+        }
+
+        #[test]
+        fn reject_reasons_are_pinned() {
+            for (reason, text) in [
+                (RejectReason::DuplicateCommand, "duplicate_command"),
+                (RejectReason::CommandIdInvalid, "command_id_invalid"),
+            ] {
+                assert_eq!(reason.as_str(), text);
+            }
         }
     }
 
@@ -6305,7 +8237,10 @@ mod tests {
                         Input::LateResult(_)
                         | Input::TimerFired(_)
                         | Input::HumanInput(_)
-                        | Input::WaitTimedOut(_) => {
+                        | Input::WaitTimedOut(_)
+                        | Input::Message(_)
+                        | Input::Reply(_)
+                        | Input::AskTimedOut(_) => {
                             return Decision::Reject("mix takes no late result".into());
                         }
                     })
@@ -6707,6 +8642,29 @@ mod tests {
                     assert!(conversation.compacting.is_none() && conversation.call.is_none());
                     assert_eq!(conversation.view.as_ref().unwrap().version, 1);
                     assert_eq!(live.cell.state.replies, replies);
+                    live.assert_replays();
+                }
+
+                #[test]
+                fn regenerate_order_id_is_checked_and_remembered() {
+                    let with_id = |incoming: Incoming, id: &str| Incoming {
+                        command_id: Some(id.to_owned()),
+                        ..incoming
+                    };
+                    let p = policy(4, 2);
+                    let (mut live, _) = viewed();
+                    live.step(with_id(talk(TalkCmd::Note("6".into())), "x"), Some(&p));
+                    let order = |id| with_id(regenerate(None), id);
+                    assert_rejected(&live.step(order("x"), Some(&p)), "duplicate_command");
+                    assert_rejected(&live.step(order("bad\n"), Some(&p)), "command_id_invalid");
+                    assert_eq!(live.cell.regenerating(), None);
+                    assert_eq!(live.cell.seen.len(), 1);
+                    // An order refused for another reason keeps that reason.
+                    let unknown = with_id(regenerate(Some("nobody")), "bad\n");
+                    assert_rejected(&live.step(unknown, Some(&p)), "unknown_generator");
+                    let out = live.step(order("y"), Some(&p));
+                    assert_eq!(kinds(&out), [Kind::InputReceived, Kind::CompactionStarted]);
+                    assert!(live.cell.seen.contains_key("y"));
                     live.assert_replays();
                 }
 
@@ -7216,6 +9174,7 @@ mod schema_tests {
             call_id: Some("acct-1:1".into()),
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -7260,7 +9219,7 @@ mod schema_tests {
 
     #[test]
     fn newer_record_of_every_kind_is_refused() {
-        for n in 1..=25 {
+        for n in 1..=26 {
             let kind = Kind::try_from(n).unwrap();
             if kind == Kind::Unspecified {
                 continue;

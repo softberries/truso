@@ -25,12 +25,11 @@
 //! (the test prints the seed it used).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use assignment::owned;
 use common::{
     OutputCount, T, all_outputs, assert_store_trusted, assert_store_used, field, fixture, setup,
     store,
@@ -38,9 +37,9 @@ use common::{
 use env_usize::env_usize;
 use history::{assert_clean, journals, snapshots};
 use mixed::{NO_SNAPSHOTS, Subject, previous_node_refuses};
+use nodes::{Commits, Live, assert_all_running, log_of, logged_at, number, stop_all, wait_settled};
 use rng::Rng;
 use serde_json::{Value, json};
-use settled::is_settled;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use truso_core::{AgentCell, AgentId, Envelope, Kind, WaitId, apply_journal};
@@ -57,6 +56,8 @@ mod env_usize;
 mod history;
 #[path = "common/mixed.rs"]
 mod mixed;
+#[path = "common/nodes.rs"]
+mod nodes;
 mod rng;
 #[path = "common/settled.rs"]
 mod settled;
@@ -101,99 +102,20 @@ const STREAM_MIN: Duration = Duration::from_secs(10);
 const KILL_SHARE: f64 = 0.9;
 /// The sender sends a slice of the stream this often.
 const SEND_TICK: Duration = Duration::from_millis(100);
-/// How often node logs are read while a firing or the group is awaited.
+/// How often node logs are read while a firing is awaited.
 const POLL: Duration = Duration::from_millis(20);
 /// How long the nodes run on after the last output awaited, for a duplicate
 /// to show.
 const QUIET: Duration = Duration::from_secs(3);
 /// Message of the runner's debug line for a firing it sends.
 const FIRING: &str = "sending its firing";
-/// Message of the runner's debug line for a unit of work it committed.
-const COMMITTED: &str = " transaction committed ";
 /// Held by each test for its whole run: the tests time node work on a shared
 /// backend, so they run one at a time even without `--test-threads=1`.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
-/// The number in field `key` of a log line.
-fn number(line: &str, key: &str) -> i64 {
-    field(line, key)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| panic!("no number {key} in {line:?}"))
-}
-
-/// The time a log line starts with (`2026-12-22T10:04:05.123456Z`), in Unix
-/// milliseconds, rounded down.
-fn logged_at(line: &str) -> i64 {
-    let digits = |from: usize, to: usize| -> i64 {
-        line.get(from..to)
-            .and_then(|d| d.parse().ok())
-            .unwrap_or_else(|| panic!("no timestamp in {line:?}"))
-    };
-    let (year, month, day) = (digits(0, 4), digits(5, 7), digits(8, 10));
-    // Days since 1970-01-01, counting years from March so that a leap day
-    // is the last of its year.
-    let (y, m) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
-    let seconds = ((days * 24 + digits(11, 13)) * 60 + digits(14, 16)) * 60 + digits(17, 19);
-    seconds * 1_000 + digits(20, 23)
-}
-
 /// Whether the wait of the `i`-th waiter is answered by the test.
 fn is_answered(i: usize) -> bool {
     i.is_multiple_of(2)
-}
-
-/// A running node and its state directory's label.
-struct Live {
-    handle: NodeHandle,
-    label: String,
-}
-
-/// The log file of node `id` of `cluster`.
-fn log_path(cluster: &ProcessCluster, id: u64) -> PathBuf {
-    cluster.log_dir().join(format!("node-{id}.log"))
-}
-
-/// Panics if a node of `live` has exited: the test stops nodes only itself.
-fn assert_all_running(cluster: &mut ProcessCluster, live: &[Live], seed: u64) {
-    for n in live {
-        if let Some(status) = cluster.exit_status(&n.handle) {
-            panic!(
-                "node {} exited ({status}) although the test did not kill it; seed {seed}:\n{}",
-                n.handle.id(),
-                cluster.log(&n.handle)
-            );
-        }
-    }
-}
-
-/// Waits until every node of `live` owns a partition of agent type `name`
-/// and together they own all of them.
-///
-/// # Panics
-///
-/// If a node exits, or that does not happen within `T`.
-async fn wait_settled(cluster: &mut ProcessCluster, live: &[Live], name: &str, seed: u64) {
-    let deadline = Instant::now() + T;
-    loop {
-        assert_all_running(cluster, live, seed);
-        let owned: Vec<BTreeSet<i32>> = live
-            .iter()
-            .map(|n| owned(&cluster.log(&n.handle), name))
-            .collect();
-        if is_settled(&owned, PARTITIONS) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the group did not settle within {T:?}: live nodes own {owned:?}; seed {seed}"
-        );
-        tokio::time::sleep(POLL * 10).await;
-    }
 }
 
 /// Waits until a node of `live` sends a firing of agent type `name` and
@@ -262,69 +184,35 @@ async fn answer(storage: Arc<dyn Storage>, name: String, mut agents: BTreeSet<St
     }
 }
 
-/// What the logs of the nodes say of agent type `name`.
-#[derive(Default)]
-struct Logs {
-    /// Per partition, the units of work committed: the node, and the first
-    /// and last offset of the commands each covers.
-    commits: BTreeMap<i32, Vec<(u64, i64, i64)>>,
-    /// The nodes that sent each firing, by agent and due time, one entry
-    /// per send.
-    sends: BTreeMap<(String, i64), Vec<u64>>,
-}
+/// The nodes that sent each firing, by agent and due time, one entry per
+/// send.
+type Sends = BTreeMap<(String, i64), Vec<u64>>;
 
-impl Logs {
-    /// Reads the logs of nodes `ids` of `cluster`.
-    ///
-    /// # Panics
-    ///
-    /// If a node logged a firing before its due time: the line is written
-    /// after the node read its clock to find the firing due.
-    fn read(cluster: &ProcessCluster, ids: &BTreeSet<u64>, name: &str) -> Logs {
-        let mut logs = Logs::default();
-        for &id in ids {
-            let bytes = std::fs::read(log_path(cluster, id)).expect("read node log");
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let (commit, firing) = (line.contains(COMMITTED), line.contains(FIRING));
-                if !(commit || firing) || field(line, "agent_type") != Some(name) {
-                    continue;
-                }
-                if commit {
-                    let last = number(line, "offset");
-                    let first = last - number(line, "commands") + 1;
-                    logs.commits
-                        .entry(number(line, "partition") as i32)
-                        .or_default()
-                        .push((id, first, last));
-                } else {
-                    let (at, due) = (logged_at(line), number(line, "due"));
-                    assert!(
-                        at >= due,
-                        "node {id} sent a firing {} ms before its due time: {line}",
-                        due - at
-                    );
-                    let agent = field(line, "agent").expect("the firing's agent");
-                    logs.sends
-                        .entry((agent.to_owned(), due))
-                        .or_default()
-                        .push(id);
-                }
+/// Reads the firings of agent type `name` from the logs of nodes `ids` of
+/// `cluster`.
+///
+/// # Panics
+///
+/// If a node logged a firing before its due time: the line is written after
+/// the node read its clock to find the firing due.
+fn firings_sent(cluster: &ProcessCluster, ids: &BTreeSet<u64>, name: &str) -> Sends {
+    let mut sends = Sends::default();
+    for &id in ids {
+        for line in log_of(cluster, id).lines() {
+            if !line.contains(FIRING) || field(line, "agent_type") != Some(name) {
+                continue;
             }
+            let (at, due) = (logged_at(line), number(line, "due"));
+            assert!(
+                at >= due,
+                "node {id} sent a firing {} ms before its due time: {line}",
+                due - at
+            );
+            let agent = field(line, "agent").expect("the firing's agent");
+            sends.entry((agent.to_owned(), due)).or_default().push(id);
         }
-        logs
     }
-
-    /// The node whose log says it committed the unit of work that consumed
-    /// the command `env` was caused by; `None` if none does (a node killed
-    /// between a commit and its log line).
-    fn committed_by(&self, env: &Envelope) -> Option<u64> {
-        let cause = env.cause.as_ref().expect("a cause");
-        self.commits
-            .get(&cause.partition)?
-            .iter()
-            .find(|(_, first, last)| (*first..=*last).contains(&cause.offset))
-            .map(|(id, _, _)| *id)
-    }
+    sends
 }
 
 /// The outputs of an agent, counted by what they are and the id they name.
@@ -412,7 +300,7 @@ async fn timers_and_waits_survive_kills() {
             ("TRUSO_SNAPSHOTS", EVERY_RECORD),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", dir.to_str().expect("UTF-8 state dir")),
-            // The lines `Logs` reads.
+            // The lines `Commits` and `firings_sent` read.
             ("RUST_LOG", "info,truso_runtime::runner=debug"),
         ]);
         ids.insert(handle.id());
@@ -422,7 +310,7 @@ async fn timers_and_waits_survive_kills() {
     let mut live: Vec<Live> = (0..NODES)
         .map(|i| spawn(&mut cluster, format!("n{i}")))
         .collect();
-    wait_settled(&mut cluster, &live, &name, seed).await;
+    wait_settled(&mut cluster, &live, &name, PARTITIONS, seed).await;
 
     // The stream arms each waiter once, at an even pace; the replies go out
     // as the requests are committed.
@@ -474,7 +362,7 @@ async fn timers_and_waits_survive_kills() {
     let mut killed: Vec<u64> = Vec::new();
     for (i, point) in kill_points.iter().enumerate() {
         let kill = i + 1;
-        wait_settled(&mut cluster, &live, &name, seed).await;
+        wait_settled(&mut cluster, &live, &name, PARTITIONS, seed).await;
         while sent.load(Ordering::Relaxed) < *point {
             assert!(!sender.is_finished(), "the sender stopped early");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -513,20 +401,10 @@ async fn timers_and_waits_survive_kills() {
         .expect("the answers did not end")
         .expect("the answers failed");
     tokio::time::sleep(QUIET).await;
-    wait_settled(&mut cluster, &live, &name, seed).await;
+    wait_settled(&mut cluster, &live, &name, PARTITIONS, seed).await;
     // Stopped, so that the journals and the snapshots read below are of the
     // same moment.
-    for n in &live {
-        cluster.terminate(&n.handle);
-    }
-    for n in live {
-        let id = n.handle.id();
-        let status = cluster.wait_exit(n.handle, T);
-        assert!(
-            status.success(),
-            "node {id} did not stop cleanly: {status}; seed {seed}"
-        );
-    }
+    stop_all(&mut cluster, live, seed);
     assert_eq!(killed.len(), kills, "kills performed; seed {seed}");
 
     // Every timer fired once, every wait had its one outcome, and nothing
@@ -618,17 +496,17 @@ async fn timers_and_waits_survive_kills() {
     assert_store_trusted(&store, &cluster);
 
     // Every firing that was accepted had been sent by a node, at or after
-    // its due time (`Logs::read`). For each kill, timers the killed node
+    // its due time (`firings_sent`). For each kill, timers the killed node
     // scheduled were fired by other nodes only.
-    let logs = Logs::read(&cluster, &ids, &name);
+    let commits = Commits::read(&cluster, &ids, &name);
+    let sends_of = firings_sent(&cluster, &ids, &name);
     let mut moved: BTreeMap<u64, usize> = killed.iter().map(|id| (*id, 0)).collect();
     for (agent, records) in &journals {
         for env in records.iter().filter(|e| e.kind() == Kind::TimerScheduled) {
-            let senders = logs
-                .sends
+            let senders = sends_of
                 .get(&(agent.clone(), due(env)))
                 .unwrap_or_else(|| panic!("{agent}: a timer fired that no node sent; seed {seed}"));
-            if let Some(scheduler) = logs.committed_by(env)
+            if let Some(scheduler) = commits.of(env).map(|(node, _)| node)
                 && !senders.contains(&scheduler)
                 && let Some(n) = moved.get_mut(&scheduler)
             {
@@ -636,13 +514,13 @@ async fn timers_and_waits_survive_kills() {
             }
         }
     }
-    let sends: usize = logs.sends.values().map(Vec::len).sum();
+    let sends: usize = sends_of.values().map(Vec::len).sum();
     eprintln!(
         "timers_and_waits_survive_kills: TRUSO_CHAOS_SEED={seed}: {expected} outputs, {} kills, \
          {sends} firings sent for {} timers and timeouts, inputs rejected {rejected:?}, timers \
          scheduled by each killed node and fired by another {moved:?}, {:.1} s",
         killed.len(),
-        logs.sends.len(),
+        sends_of.len(),
         started.elapsed().as_secs_f64()
     );
     assert!(
@@ -657,7 +535,7 @@ async fn timers_and_waits_survive_kills() {
 /// and opens one wait, both due before the next.
 const WAITER: Subject = Subject {
     variable: WAITER_VARIABLE,
-    command: |_, _| {
+    command: |_, _, _| {
         let arm = json!({"Arm": {"timers": 1, "delay_ms": 200, "timeout_ms": 300}});
         (arm, timer_id(1))
     },
@@ -691,17 +569,4 @@ async fn previous_node_refuses_timer_records() {
         }
         assert_eq!(by_agent[agent], expected, "{agent}: outputs");
     }
-}
-
-#[test]
-fn log_timestamps_are_unix_milliseconds() {
-    assert_eq!(logged_at("1970-01-01T00:00:00.000000Z  INFO"), 0);
-    assert_eq!(
-        logged_at("2024-02-29T12:34:56.789999Z DEBUG"),
-        1_709_210_096_789
-    );
-    assert_eq!(
-        logged_at("2026-12-22T00:00:00.001000Z DEBUG"),
-        1_797_897_600_001
-    );
 }

@@ -30,7 +30,8 @@ pub fn commands_store(agent_type: &str) -> String {
 }
 pub use partitioner::partition_for;
 pub use records::{
-    CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner,
+    CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage,
+    Owner,
 };
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
 pub use traits::{

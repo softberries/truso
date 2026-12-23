@@ -284,10 +284,18 @@ async fn ensure_specs(
 /// Partition count of an existing agent type's topics (read from its
 /// commands topic). Fails with [`StorageError::Config`] if the topic does not exist.
 pub async fn partition_count(cfg: &KafkaConfig, name: &str) -> Result<i32, StorageError> {
-    let topic = TopicSet::new(name).commands;
-    topic_partitions(cfg, &topic)
-        .await?
-        .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))
+    find_partitions(cfg, name).await?.ok_or_else(|| {
+        let topic = TopicSet::new(name).commands;
+        StorageError::Config(format!("topic {topic} does not exist"))
+    })
+}
+
+/// As [`partition_count`], but `None` if the commands topic does not exist.
+pub(crate) async fn find_partitions(
+    cfg: &KafkaConfig,
+    name: &str,
+) -> Result<Option<i32>, StorageError> {
+    topic_partitions(cfg, &TopicSet::new(name).commands).await
 }
 
 /// Partition count of `topic`, or `None` if the cluster does not know it.

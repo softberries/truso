@@ -1,7 +1,8 @@
 //! Mixed-version tests: this release's chaos node and the previous
 //! release's ([`prev_node`]) on one agent type ([`Mixed`]), and the check
 //! that the previous node refuses what this one writes
-//! ([`previous_node_refuses`]). Used by `conversation.rs` and `waits.rs`.
+//! ([`previous_node_refuses`]). Used by `conversation.rs`, `messages.rs`
+//! and `waits.rs`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,9 +40,9 @@ pub struct Subject {
     /// The variable that registers it with the chaos node, its value the
     /// agent type's name.
     pub variable: &'static str,
-    /// The `n`-th command (from 0) to an agent, and a text of it that its
-    /// journal records hold and no node may log.
-    pub command: fn(agent: &str, n: usize) -> (Value, String),
+    /// The `n`-th command (from 0) to an agent of the type named `name`, and
+    /// a text that the journal records it leads to hold and no node may log.
+    pub command: fn(name: &str, agent: &str, n: usize) -> (Value, String),
     /// How many outputs each command leads to.
     pub outputs: usize,
     /// A kind of record it writes that the previous node does not know.
@@ -170,7 +171,7 @@ impl Mixed {
     async fn round(&mut self, agents: &[String], outputs: &mut OutputCount, node: &NodeHandle) {
         for agent in agents {
             let sent = self.sent.entry(agent.clone()).or_default();
-            let (command, text) = (self.subject.command)(agent, sent.len());
+            let (command, text) = (self.subject.command)(&self.name, agent, sent.len());
             sent.push(text);
             self.client.send_json(agent, &command).await;
         }
@@ -259,17 +260,22 @@ pub async fn previous_node_refuses(
         log.contains(refusal),
         "the previous node's log does not hold {refusal:?}:\n{log}"
     );
-    for text in run.sent.values().flatten() {
+    let texts = run.sent.iter().flat_map(|(agent, texts)| {
+        let rounds = texts.iter().enumerate();
+        rounds.map(move |(round, text)| (agent, round, text))
+    });
+    for (agent, round, text) in texts {
         let held = records
             .iter()
             .any(|env| String::from_utf8_lossy(&env.payload).contains(text.as_str()));
         assert!(
             held,
-            "the journal holds no record of {text:?}: the check proves nothing"
+            "the journal holds no record of the text of {agent}'s command {round}: the check \
+             proves nothing"
         );
         assert!(
             !log.contains(text.as_str()),
-            "the previous node's log holds {text:?}"
+            "the previous node's log holds the text of {agent}'s command {round}"
         );
     }
     assert_eq!(

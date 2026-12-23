@@ -1206,7 +1206,7 @@ async fn regenerations_survive_kills() {
 /// answered by one reply.
 const TALKER: Subject = Subject {
     variable: "TRUSO_TALKER_AGENT_NAME",
-    command: |agent, n| {
+    command: |_, agent, n| {
         let text = say_text(agent, n);
         (json!({"Say": {"text": text}}), text)
     },

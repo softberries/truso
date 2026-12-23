@@ -1,6 +1,6 @@
 //! Readers of an agent type's committed history, shared by the chaos tests
-//! that fold journals (`conversation.rs`, `waits.rs`), apart from `common`
-//! because not every test file uses them.
+//! that fold journals (`conversation.rs`, `messages.rs`, `waits.rs`),
+//! apart from `common` because not every test file uses them.
 
 use std::collections::BTreeMap;
 

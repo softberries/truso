@@ -103,6 +103,17 @@
 //! timeout emits `{"what": "fired" | "answered" | "timed_out", "id"}`, `id`
 //! being the timer's or the wait's.
 //!
+//! `TRUSO_CALLER_AGENT_NAME` and `TRUSO_CALLEE_AGENT_NAME` register the
+//! [`pair`] agents under those names. The caller's command, as JSON:
+//! `{"Round": {"n": <n>, "to": "<type>/<id>", "timeout_ms": <t>}}` sends
+//! `<n>` messages and one ask that times out after `<t>` ms to the agent
+//! `<id>` of type `<type>`, a callee, numbered on from its last round; each
+//! reply and each timeout emits
+//! `{"end": "answered" | "rejected" | "timed_out", "ask", "number"}`,
+//! `number` being the one an answer holds. The callee takes messages only:
+//! it emits `{"from": {"type", "id"}, "number", "ask"}` for each, answers
+//! every second ask and leaves the others to time out.
+//!
 //! `TRUSO_TRANSACTION_TIMEOUT_MS` sets, on Kafka only, the producers'
 //! transaction timeout (librdkafka's default is 60 s): how long the broker
 //! lets a transaction stay open before it aborts it, which by itself fences
@@ -124,6 +135,8 @@ use truso_kafka::{KafkaConfig, KafkaStorage};
 use truso_runtime::{AgentOptions, BatchOptions, Node, SnapshotPolicy, StoreKind};
 use truso_storage::Storage;
 
+#[path = "../pair.rs"]
+mod pair;
 #[path = "../waiter.rs"]
 mod waiter;
 
@@ -222,6 +235,12 @@ struct Args {
     /// Agent type name of the waiter agent; not registered if unset.
     #[arg(long, env = "TRUSO_WAITER_AGENT_NAME")]
     waiter_agent_name: Option<String>,
+    /// Agent type name of the caller agent; not registered if unset.
+    #[arg(long, env = "TRUSO_CALLER_AGENT_NAME")]
+    caller_agent_name: Option<String>,
+    /// Agent type name of the callee agent; not registered if unset.
+    #[arg(long, env = "TRUSO_CALLEE_AGENT_NAME")]
+    callee_agent_name: Option<String>,
 }
 
 #[tokio::main]
@@ -329,6 +348,22 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(name) = args.waiter_agent_name {
         builder = builder.register::<waiter::Waiter>(
+            AgentOptions::new(args.partitions)
+                .name(name)
+                .batch(batch)
+                .snapshots(snapshots),
+        );
+    }
+    if let Some(name) = args.caller_agent_name {
+        builder = builder.register::<pair::Caller>(
+            AgentOptions::new(args.partitions)
+                .name(name)
+                .batch(batch)
+                .snapshots(snapshots),
+        );
+    }
+    if let Some(name) = args.callee_agent_name {
+        builder = builder.register::<pair::Callee>(
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)

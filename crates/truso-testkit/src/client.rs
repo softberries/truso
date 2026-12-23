@@ -52,6 +52,20 @@ impl CommandClient {
             .expect("send command");
     }
 
+    /// Sends `json` unchanged to `agent_id` with the header
+    /// `truso-command-id: <command_id>`: a second command with an id the
+    /// agent remembers is journaled as rejected. Returns the partition and
+    /// offset of the command.
+    pub async fn send_with_id(
+        &self,
+        agent_id: &str,
+        json: &[u8],
+        command_id: &str,
+    ) -> Result<(i32, i64), StorageError> {
+        let id = [(headers::COMMAND_ID, command_id)];
+        self.sink.send(agent_id, json, &id).await
+    }
+
     /// Orders the erasure of `agent_id`: sends it an empty command with the
     /// header `truso-control: erase`. Returns the partition and offset of
     /// the command.

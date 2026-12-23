@@ -1,6 +1,6 @@
 //! Helpers of the node tests of timers and human waits (`waits.rs`): the
-//! [`Sleeper`] agent, test nodes on a shared [`ManualClock`] with batching
-//! off ([`Setup`], [`start`], [`stop`]), the output and journal readers.
+//! [`Sleeper`] agent, its nodes on a shared [`ManualClock`] with batching
+//! off ([`Setup`], [`start`]), the output and journal readers.
 //!
 //! Included by path from `waits.rs` only, so that every item here is used
 //! and the other test crates do not build it.
@@ -12,52 +12,24 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tempfile::TempDir;
-use tokio::sync::{OnceCell, oneshot};
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use truso_core::{
-    Agent, AgentCell, AgentId, Ctx, Decision, Envelope, Input, Kind, WaitId, apply_journal,
+use truso_core::{Agent, AgentCell, Ctx, Decision, Envelope, Input, WaitId};
+use truso_runtime::{AgentOptions, SnapshotPolicy};
+use truso_storage::{Storage, headers};
+use truso_testkit::{CommandClient, JournalChecker, ManualClock};
+
+use crate::node::{
+    EVERY_RECORD, NO_BATCH, QUIET, Running, T, cell_in, fixture, fold, journal_of,
+    journal_of_until, recovered_n, run, snapshot_of,
 };
-use truso_runtime::{AgentOptions, BatchOptions, Clock, Node, RuntimeError, SnapshotPolicy};
-use truso_storage::{Storage, headers, partition_for};
-use truso_testkit::{CommandClient, JournalChecker, ManualClock, StorageFixture};
+use crate::support::{Log, Recovery};
 
-use crate::support::{Log, Recovery, node_id};
-
-static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
-
-/// The storage fixture of the test process, started on first use.
-async fn fixture() -> &'static StorageFixture {
-    STORAGE.get_or_init(StorageFixture::start).await
-}
-
-/// On Kafka, the group session timeout of every node: the broker's
-/// minimum, so a partition moves soon after its owner leaves.
-const LIVENESS_TIMEOUT: Duration = Duration::from_secs(6);
 /// Partition count of the agent type in these tests.
 pub const PARTITIONS: i32 = 2;
-/// Upper bound on any wait for a node or the backend; rebalances wait for
-/// every member to rejoin.
-pub const T: Duration = Duration::from_secs(120);
-/// How long a test waits, in real time, for something that must not come.
-pub const QUIET: Duration = Duration::from_secs(2);
 /// The agent every test talks to.
 pub const AGENT: &str = "sleeper";
 /// One day.
 pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-/// Every unit of work snapshots the agents it touches, so the committed
-/// snapshot of [`AGENT`] is the node's own cell after its last input.
-const EVERY_RECORD: SnapshotPolicy = SnapshotPolicy {
-    every: 1,
-    max_lag: 100_000,
-};
-/// Batching off: one command per transaction and no batch deadline, so no
-/// batch waits on the manual clock.
-const NO_BATCH: BatchOptions = BatchOptions {
-    max_commands: 1,
-    max_wait: Duration::ZERO,
-};
 
 // ---- The agent -------------------------------------------------------------
 
@@ -213,12 +185,6 @@ impl Agent for Sleeper {
 
 // ---- Nodes -----------------------------------------------------------------
 
-/// A node running in a spawned task.
-pub struct Running {
-    stop: oneshot::Sender<()>,
-    handle: JoinHandle<Result<(), RuntimeError>>,
-}
-
 /// How a test node runs [`Sleeper`].
 #[derive(Clone, Copy, Default)]
 pub struct Setup {
@@ -256,69 +222,16 @@ impl Setup {
 /// batching off, its state stores in `dir`, with its own storage clients.
 pub fn start(name: &str, label: &str, dir: &Path, setup: &Setup, clock: &ManualClock) -> Running {
     let opts = AgentOptions::new(PARTITIONS)
-        .name(name)
         .encrypted(setup.encrypted)
         .snapshots(setup.snapshots)
         .batch(NO_BATCH);
-    let storage = STORAGE
-        .get()
-        .expect("the fixture is started")
-        .storage_with_liveness_timeout(LIVENESS_TIMEOUT);
-    let node = Node::builder()
-        .storage(storage)
-        .node_id(node_id(name, label))
-        .state_dir(dir)
-        .clock(clock.clone())
-        .register::<Sleeper>(opts)
-        .build()
-        .unwrap();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let handle = tokio::spawn(node.run(async move {
-        let _ = stopped.await;
-    }));
-    Running { stop, handle }
-}
-
-/// Stops `node` and waits until its run has ended cleanly.
-pub async fn stop(node: Running) {
-    node.stop.send(()).unwrap();
-    timeout(T, node.handle)
-        .await
-        .expect("node did not stop")
-        .unwrap()
-        .unwrap();
-}
-
-/// Waits until node `label` has logged `n` partition recoveries; returns
-/// them all.
-pub async fn recovered_n(name: &str, label: &str, n: usize) -> Vec<Recovery> {
-    timeout(T, async {
-        loop {
-            let found = Log::global().recovered(name, label);
-            if found.len() >= n {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the node did not recover its partitions")
+    run::<Sleeper>(name, label, dir, opts, clock)
 }
 
 /// Waits until node `label` has recovered every partition; returns the
 /// recoveries.
 pub async fn recovered(name: &str, label: &str) -> Vec<Recovery> {
     recovered_n(name, label, PARTITIONS as usize).await
-}
-
-/// Asserts that a node recovered [`AGENT`] by replaying the journal, not
-/// from a snapshot or a local store.
-pub fn assert_replayed(recoveries: &[Recovery]) {
-    assert!(recoveries.iter().any(|r| r.replayed > 0), "{recoveries:?}");
-    assert!(
-        recoveries.iter().all(|r| r.from_snapshots == 0),
-        "{recoveries:?}"
-    );
 }
 
 /// The partitions node `label` recovered so far, in order.
@@ -330,17 +243,6 @@ pub fn recovered_partitions(name: &str, label: &str) -> Vec<i32> {
         .collect()
 }
 
-/// How many firings node `label` sent.
-pub fn firings_sent(name: &str, label: &str) -> usize {
-    let message = "timer or wait timeout due; sending its firing";
-    Log::global().lines(name, label, message).len()
-}
-
-/// The state directory of a node.
-pub fn state_dir() -> TempDir {
-    tempfile::tempdir().expect("a state directory")
-}
-
 /// Sets up a new agent type; returns a storage instance for readers, its
 /// name and a client.
 pub async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
@@ -350,17 +252,6 @@ pub async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
     storage.ensure(&name, PARTITIONS).await.unwrap();
     let client = CommandClient::new(Arc::clone(&storage), &name);
     (storage, name, client)
-}
-
-/// Moves `clock` forward until its wall-clock time is `at_ms`.
-///
-/// # Panics
-///
-/// If the clock is already past `at_ms`.
-pub fn advance_to(clock: &ManualClock, at_ms: i64) {
-    let now = clock.now().as_millis();
-    assert!(at_ms >= now, "the clock is past {at_ms}: {now}");
-    clock.advance(Duration::from_millis((at_ms - now) as u64));
 }
 
 // ---- Commands and outputs --------------------------------------------------
@@ -468,18 +359,7 @@ pub fn note(what: &str, id: &str, due: Option<i64>, reply: Option<Value>, counts
 
 /// Every journal record of [`AGENT`], in seq order.
 pub async fn agent_journal(storage: &Arc<dyn Storage>, name: &str) -> Vec<Envelope> {
-    let p = partition_for(AGENT, PARTITIONS);
-    let records = timeout(T, storage.reader().read_partition(name, p, 0))
-        .await
-        .expect("journal read did not reach the end")
-        .unwrap();
-    let mut of: Vec<Envelope> = records
-        .into_iter()
-        .map(|(_, env)| env)
-        .filter(|env| env.agent_id == AGENT)
-        .collect();
-    of.sort_by_key(|env| env.seq);
-    of
+    journal_of(storage, name, PARTITIONS, AGENT).await
 }
 
 /// Waits until the journal of [`AGENT`] satisfies `done`; returns it then.
@@ -488,76 +368,14 @@ pub async fn journal_until(
     name: &str,
     done: impl Fn(&[Envelope]) -> bool,
 ) -> Vec<Envelope> {
-    timeout(T, async {
-        loop {
-            let records = agent_journal(storage, name).await;
-            if done(&records) {
-                return records;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the journal did not reach the expected state")
-}
-
-/// Whether `records` hold at least `n` of `kind`.
-pub fn has(kind: Kind, n: usize) -> impl Fn(&[Envelope]) -> bool {
-    move |records| of_kind(records, kind).len() >= n
-}
-
-/// The records of `kind` in `records`, in order.
-pub fn of_kind(records: &[Envelope], kind: Kind) -> Vec<&Envelope> {
-    records.iter().filter(|e| e.kind() == kind).collect()
-}
-
-/// The records of `records` caused by the same input as `env`, in order.
-pub fn input_of<'a>(records: &'a [Envelope], env: &Envelope) -> Vec<&'a Envelope> {
-    records.iter().filter(|e| e.cause == env.cause).collect()
-}
-
-/// The kinds of `records`, in order.
-pub fn kinds(records: &[&Envelope]) -> Vec<Kind> {
-    records.iter().map(|e| e.kind()).collect()
-}
-
-/// The payload of a plaintext record, decoded as JSON.
-pub fn json(env: &Envelope) -> Value {
-    serde_json::from_slice(&env.payload).expect("a plaintext JSON payload")
-}
-
-/// The `due` of a plaintext `TimerScheduled`, `TimerFired` or `WaitOpened`
-/// record.
-pub fn due(env: &Envelope) -> i64 {
-    json(env)["due"].as_i64().expect("a due time")
-}
-
-/// The cell of [`AGENT`] folded from the whole journal `records`.
-pub fn fold(records: &[Envelope]) -> AgentCell<Sleeper> {
-    let mut cell = AgentCell::default();
-    for env in records {
-        apply_journal(&mut cell, env).unwrap();
-    }
-    cell
+    journal_of_until(storage, name, PARTITIONS, AGENT, done).await
 }
 
 /// The node's own cell of [`AGENT`] after the last input of a node run with
 /// [`Setup::snapshotting`]: its committed snapshot, opened as recovery
 /// opens it.
 pub async fn node_cell(storage: &Arc<dyn Storage>, name: &str) -> AgentCell<Sleeper> {
-    let p = partition_for(AGENT, PARTITIONS);
-    let loaded = timeout(T, storage.snapshots().load(name, p))
-        .await
-        .expect("the snapshot load did not end")
-        .unwrap();
-    let record = loaded
-        .snapshots
-        .into_iter()
-        .find_map(|(agent, record)| (agent == AGENT).then_some(record))
-        .expect("a snapshot of the agent");
-    truso_runtime::golden::restore::<Sleeper>(&AgentId::from(AGENT), record)
-        .expect("the snapshot opens")
-        .expect("the snapshot is at the node's schema version")
+    cell_in(AGENT, snapshot_of(storage, name, PARTITIONS, AGENT).await)
 }
 
 /// Asserts that the node's cell ([`node_cell`]) is the fold of the whole
@@ -583,7 +401,7 @@ pub async fn assert_cell_is_the_fold(
 /// counted before its step was applied, and the timers and waits are the
 /// fold's own. [`assert_cell_is_the_fold`] compares the two.
 pub fn assert_fold(records: &[Envelope], last: &Note) {
-    let cell = fold(records);
+    let cell = fold::<Sleeper>(records);
     assert_eq!(cell.state, last.counts, "the fold has other counts");
     assert!(cell.timers.is_empty(), "the fold holds a timer");
     assert!(cell.waits.is_empty(), "the fold holds an open wait");

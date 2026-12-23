@@ -40,6 +40,13 @@
 //!   per agent of a partition) and blanks the commands
 //!   [`truso_storage::PartitionWriter::erase_commands`] names, so these
 //!   commit or vanish with the records.
+//! - The same statement stores the commands
+//!   [`truso_storage::PartitionWriter::append_command`] added, as a send
+//!   does: it takes the counter rows of their partitions, always in the
+//!   same order, so that commits sending to each other's partitions cannot
+//!   deadlock, and notifies [`COMMANDS_CHANNEL`] once per partition. A
+//!   command for a partition that is not set up fails the whole commit
+//!   ([`StorageError::Abortable`]).
 //! - Membership is a row per command source, heartbeated by a background
 //!   task on the database clock; partitions are shared out round-robin over
 //!   the sorted live member ids, and a partition is gained by taking its
@@ -86,7 +93,7 @@ use crate::keys::PgKeys;
 use crate::outputs::PgOutputSource;
 use crate::owners::PgOwners;
 use crate::reader::PgReader;
-use crate::schema::{Statements, ensure, partition_count};
+use crate::schema::{Statements, ensure, find_partitions, partition_count};
 use crate::sink::PgCommandSink;
 use crate::snapshots::PgSnapshots;
 use crate::source::PgCommandSource;
@@ -118,7 +125,8 @@ pub const MIN_LIVENESS_TIMEOUT: Duration = Duration::from_millis(100);
 /// timeout of 10 s, so this bound applies only to liveness timeouts above
 /// 33.3 s.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Channel notified by each send, with payload `<agent_type>:<partition>`.
+/// Channel notified by each send, and by each commit for every partition it
+/// appended commands to, with payload `<agent_type>:<partition>`.
 pub const COMMANDS_CHANNEL: &str = "truso_commands";
 /// Channel on which output sources wait for new outputs.
 pub const OUTPUTS_CHANNEL: &str = "truso_outputs";
@@ -302,6 +310,17 @@ impl Storage for PostgresStorage {
         Box::pin(async move {
             check_agent_type(agent_type)?;
             partition_count(&self.db.pool, &self.db.stmts, agent_type).await
+        })
+    }
+
+    /// `None` too if the schema or its tables do not exist yet.
+    fn find_partitions<'a>(
+        &'a self,
+        agent_type: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i32>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            find_partitions(&self.db.pool, &self.db.stmts, agent_type).await
         })
     }
 

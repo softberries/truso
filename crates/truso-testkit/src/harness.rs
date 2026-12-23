@@ -5,10 +5,10 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 use truso_core::{
-    Agent, AgentCell, AgentId, Block, CallId, Cause, Codec, ContextView, ConversationPolicy,
-    Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest, Message, PendingCall,
-    Regeneration, Role, StepOutput, StopReason, TEXT_CODEC, Timestamp, ToolRequest, Usage, WaitId,
-    apply_journal, step_with,
+    Agent, AgentCell, AgentId, AgentRef, Block, CallId, Cause, Codec, ContextView,
+    ConversationPolicy, Envelope, Incoming, IncomingKind, JsonCodec, LlmOutput, LlmRequest,
+    Message, Outgoing, PendingCall, Regeneration, Role, StepOutput, StopReason, TEXT_CODEC,
+    Timestamp, ToolRequest, Usage, WaitId, apply_journal, step_with,
 };
 
 use crate::golden::{self, GoldenError, GoldenFixture, JOURNAL};
@@ -32,6 +32,11 @@ const HARNESS_TOPIC: &str = "harness";
 /// ([`AgentHarness::fire_due`], [`AgentHarness::fire_timer`],
 /// [`AgentHarness::time_out`]) or a reply ([`AgentHarness::reply`]).
 ///
+/// Messages are not carried anywhere: what the agent sends is kept in
+/// [`AgentHarness::sent`], and the test delivers what another agent would
+/// send ([`AgentHarness::deliver`], [`AgentHarness::deliver_ask`],
+/// [`AgentHarness::answer`], [`AgentHarness::answer_rejected`]).
+///
 /// All methods that deliver an input panic if `handle` is not deterministic,
 /// because they run `step` twice on the same input and compare the outputs.
 pub struct AgentHarness<A: Agent> {
@@ -39,6 +44,7 @@ pub struct AgentHarness<A: Agent> {
     cell: AgentCell<A>,
     journal: Vec<Envelope>,
     outputs: Vec<Vec<u8>>,
+    sent: Vec<Outgoing>,
     now: Timestamp,
     next_offset: i64,
     policy: Option<ConversationPolicy>,
@@ -52,6 +58,7 @@ impl<A: Agent> AgentHarness<A> {
             cell: AgentCell::default(),
             journal: Vec::new(),
             outputs: Vec::new(),
+            sent: Vec::new(),
             now: Timestamp::from_millis(START_MS),
             next_offset: 0,
             policy: None,
@@ -118,13 +125,80 @@ impl<A: Agent> AgentHarness<A> {
     ///
     /// Panics if `handle` is not deterministic.
     pub fn send_raw(&mut self, payload: &[u8]) -> &mut Self {
-        self.deliver(
+        self.input(
             IncomingKind::Command,
             payload.to_vec(),
             JsonCodec::NAME,
             None,
             None,
         )
+    }
+
+    /// Delivers `command`, encoded as JSON, carrying the command id
+    /// `command_id`, as a command with the `truso-command-id` header
+    /// arrives. An id the agent remembers is journaled as rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the command cannot be encoded or `handle` is not
+    /// deterministic.
+    pub fn send_with_id<C: Serialize>(&mut self, command: &C, command_id: &str) -> &mut Self {
+        let payload = JsonCodec::encode(command).expect("command must be encodable as JSON");
+        let mut incoming = self.incoming(IncomingKind::Command, payload, JsonCodec::NAME);
+        incoming.command_id = Some(command_id.to_owned());
+        self.run(incoming)
+    }
+
+    /// Delivers the message `body`, encoded as JSON, from the agent `from`,
+    /// expecting no reply.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `body` cannot be encoded as JSON or the step is not
+    /// deterministic.
+    pub fn deliver<T: Serialize>(&mut self, from: &AgentRef, body: &T) -> &mut Self {
+        self.message(from, None, body)
+    }
+
+    /// Delivers the message `body`, encoded as JSON, from the agent `from`,
+    /// which asks for a reply with its ask `ask`. A reply, or that the ask
+    /// was rejected, shows in [`AgentHarness::sent`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `body` cannot be encoded as JSON or the step is not
+    /// deterministic.
+    pub fn deliver_ask<T: Serialize>(
+        &mut self,
+        from: &AgentRef,
+        ask: &WaitId,
+        body: &T,
+    ) -> &mut Self {
+        self.message(from, Some(ask.clone()), body)
+    }
+
+    /// Delivers the reply `body`, encoded as JSON, to the open ask `ask`,
+    /// from the agent asked. The ask is closed, whatever the agent decides.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ask` is not an open ask, `body` cannot be encoded as JSON
+    /// or the step is not deterministic.
+    pub fn answer<T: Serialize>(&mut self, ask: &WaitId, body: &T) -> &mut Self {
+        let from = self.asked("answer", ask);
+        let payload = JsonCodec::encode(body).expect("reply must be encodable as JSON");
+        self.agent_reply(from, ask, false, payload)
+    }
+
+    /// Delivers that the open ask `ask` was rejected, from the agent asked.
+    /// The ask is closed, whatever the agent decides.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ask` is not an open ask or the step is not deterministic.
+    pub fn answer_rejected(&mut self, ask: &WaitId) -> &mut Self {
+        let from = self.asked("answer_rejected", ask);
+        self.agent_reply(from, ask, true, Vec::new())
     }
 
     /// Delivers an assistant message of one text block `text` as the result
@@ -169,7 +243,7 @@ impl<A: Agent> AgentHarness<A> {
     /// Panics if `handle` is not deterministic.
     pub fn resolve_llm_with(&mut self, call_id: &CallId, output: LlmOutput) -> &mut Self {
         let payload = JsonCodec::encode(&output).expect("an LLM output encodes as JSON");
-        self.deliver(
+        self.input(
             IncomingKind::LlmResult,
             payload,
             JsonCodec::NAME,
@@ -186,7 +260,7 @@ impl<A: Agent> AgentHarness<A> {
     ///
     /// Panics if `on_llm_failed` is not deterministic.
     pub fn fail_llm(&mut self, call_id: &CallId, reason: &str) -> &mut Self {
-        self.deliver(
+        self.input(
             IncomingKind::LlmFailed,
             Vec::new(),
             TEXT_CODEC,
@@ -206,7 +280,7 @@ impl<A: Agent> AgentHarness<A> {
     /// Panics if `handle` is not deterministic.
     pub fn resolve_tool(&mut self, call_id: &CallId, value: serde_json::Value) -> &mut Self {
         let payload = JsonCodec::encode(&value).expect("a JSON value encodes as JSON");
-        self.deliver(
+        self.input(
             IncomingKind::ToolResult,
             payload,
             JsonCodec::NAME,
@@ -283,7 +357,7 @@ impl<A: Agent> AgentHarness<A> {
         let kind = IncomingKind::Regenerate {
             generator: generator.map(str::to_owned),
         };
-        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
+        self.input(kind, Vec::new(), TEXT_CODEC, None, None)
     }
 
     /// The regeneration in progress, if any: its call id and what it
@@ -303,13 +377,27 @@ impl<A: Agent> AgentHarness<A> {
             .collect()
     }
 
-    /// The waits the agent has open, as `(wait, due time of its timeout if
-    /// it has one)` in wait id order.
+    /// The waits the agent has open, its asks included, as `(wait, due time
+    /// of its timeout if it has one)` in wait id order.
     pub fn open_waits(&self) -> Vec<(WaitId, Option<Timestamp>)> {
         self.cell
             .waits
             .iter()
             .map(|(wait, due)| (wait.clone(), *due))
+            .collect()
+    }
+
+    /// The asks the agent has open, as `(ask, agent asked, due time)` in
+    /// wait id order.
+    pub fn open_asks(&self) -> Vec<(WaitId, AgentRef, Timestamp)> {
+        self.cell
+            .asks
+            .iter()
+            .filter_map(|(ask, to)| {
+                // Every ask has a timeout.
+                let due = self.cell.waits.get(ask).copied().flatten()?;
+                Some((ask.clone(), to.clone(), due))
+            })
             .collect()
     }
 
@@ -354,7 +442,7 @@ impl<A: Agent> AgentHarness<A> {
     pub fn reply<T: Serialize>(&mut self, wait: &WaitId, reply: &T) -> &mut Self {
         let payload = JsonCodec::encode(reply).expect("reply must be encodable as JSON");
         let kind = IncomingKind::HumanInput { wait: wait.clone() };
-        self.deliver(kind, payload, JsonCodec::NAME, None, None)
+        self.input(kind, payload, JsonCodec::NAME, None, None)
     }
 
     /// Delivers the timeout of the open wait `wait`, with the due time it
@@ -446,6 +534,12 @@ impl<A: Agent> AgentHarness<A> {
             .collect()
     }
 
+    /// Every message sent so far, in the order sent, the automatic
+    /// `rejected` replies included.
+    pub fn sent(&self) -> &[Outgoing] {
+        &self.sent
+    }
+
     /// LLM calls whose intent is journaled and that have no result or failure yet.
     pub fn pending_llm(&self) -> Vec<(CallId, LlmRequest)> {
         self.cell
@@ -525,7 +619,8 @@ impl<A: Agent> AgentHarness<A> {
     /// calls pending at the end of the journal are pending here. Its agent
     /// is the fixture's (that of the first journal record, else of the
     /// first snapshot); later inputs take command offsets after the last
-    /// record's and its timestamp. No outputs are known. The fixture's
+    /// record's and its timestamp. No outputs or sent messages are
+    /// known. The fixture's
     /// snapshots and expected state are not used.
     ///
     /// Fails as [`GoldenFixture::load`] does, with [`GoldenError::Replay`]
@@ -552,6 +647,7 @@ impl<A: Agent> AgentHarness<A> {
             cell,
             journal,
             outputs: Vec::new(),
+            sent: Vec::new(),
             now,
             next_offset,
             policy: None,
@@ -565,7 +661,7 @@ impl<A: Agent> AgentHarness<A> {
         call_id: &CallId,
         reason: Option<&str>,
     ) -> &mut Self {
-        self.deliver(
+        self.input(
             kind,
             Vec::new(),
             TEXT_CODEC,
@@ -580,7 +676,7 @@ impl<A: Agent> AgentHarness<A> {
             id: id.to_owned(),
             due,
         };
-        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
+        self.input(kind, Vec::new(), TEXT_CODEC, None, None)
     }
 
     /// Delivers a wait timeout, with an empty payload.
@@ -589,10 +685,70 @@ impl<A: Agent> AgentHarness<A> {
             wait: wait.clone(),
             due,
         };
-        self.deliver(kind, Vec::new(), TEXT_CODEC, None, None)
+        self.input(kind, Vec::new(), TEXT_CODEC, None, None)
     }
 
-    fn deliver(
+    /// A message from `from`, making the ask `ask` if any.
+    fn message<T: Serialize>(
+        &mut self,
+        from: &AgentRef,
+        ask: Option<WaitId>,
+        body: &T,
+    ) -> &mut Self {
+        let payload = JsonCodec::encode(body).expect("message must be encodable as JSON");
+        let kind = IncomingKind::Message {
+            from: from.clone(),
+            ask,
+        };
+        self.input(kind, payload, JsonCodec::NAME, None, None)
+    }
+
+    /// The agent asked by the open ask `ask`; panics, naming `method`, if
+    /// it is not open.
+    fn asked(&self, method: &str, ask: &WaitId) -> AgentRef {
+        self.cell
+            .asks
+            .get(ask)
+            .unwrap_or_else(|| panic!("{method}: ask {ask} is not open"))
+            .clone()
+    }
+
+    /// The reply of `from` to `ask`.
+    fn agent_reply(
+        &mut self,
+        from: AgentRef,
+        ask: &WaitId,
+        rejected: bool,
+        payload: Vec<u8>,
+    ) -> &mut Self {
+        let kind = IncomingKind::Reply {
+            from,
+            ask: ask.clone(),
+            rejected,
+        };
+        self.input(kind, payload, JsonCodec::NAME, None, None)
+    }
+
+    /// The next input, without a command id.
+    fn incoming(&self, kind: IncomingKind, payload: Vec<u8>, codec: &str) -> Incoming {
+        Incoming {
+            kind,
+            payload,
+            codec: codec.to_owned(),
+            call_id: None,
+            command_id: None,
+            reason: None,
+            cause: Cause {
+                topic: HARNESS_TOPIC.to_owned(),
+                partition: 0,
+                offset: self.next_offset,
+            },
+            timestamp: self.now,
+        }
+    }
+
+    /// Runs the next input, with no command id.
+    fn input(
         &mut self,
         kind: IncomingKind,
         payload: Vec<u8>,
@@ -600,20 +756,14 @@ impl<A: Agent> AgentHarness<A> {
         call_id: Option<CallId>,
         reason: Option<String>,
     ) -> &mut Self {
-        let incoming = Incoming {
-            kind,
-            payload,
-            codec: codec.to_owned(),
-            call_id,
-            command_id: None,
-            reason,
-            cause: Cause {
-                topic: HARNESS_TOPIC.to_owned(),
-                partition: 0,
-                offset: self.next_offset,
-            },
-            timestamp: self.now,
-        };
+        let mut incoming = self.incoming(kind, payload, codec);
+        incoming.call_id = call_id;
+        incoming.reason = reason;
+        self.run(incoming)
+    }
+
+    /// Runs `incoming` through the agent twice and applies the result.
+    fn run(&mut self, incoming: Incoming) -> &mut Self {
         self.next_offset += 1;
         let out = step_with::<A>(
             &self.agent_id,
@@ -635,6 +785,7 @@ impl<A: Agent> AgentHarness<A> {
             apply_journal(&mut self.cell, record).expect("step output folds into the cell");
         }
         self.journal.extend(out.journal);
+        self.sent.extend(out.messages);
         self.outputs
             .extend(out.outputs.into_iter().map(|o| o.payload));
     }
@@ -646,8 +797,8 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use std::time::{SystemTime, UNIX_EPOCH};
     use truso_core::{
-        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Kind, Summariser,
-        ToolRequest,
+        Agent, ConversationPolicy, ConverseRequest, Ctx, Decision, Input, Kind, OutgoingKind,
+        ReplyOutcome, Summariser, ToolRequest,
     };
 
     struct Clocky;
@@ -1280,5 +1431,204 @@ mod tests {
         let mut h = AgentHarness::<Clockwork>::new("a");
         let wait = ask(&mut h, None);
         h.time_out(&wait);
+    }
+
+    // ---- Messages --------------------------------------------------------
+
+    /// Sends, asks and replies on command; logs what it receives.
+    struct Courier;
+
+    #[derive(Serialize, Deserialize)]
+    enum Parcel {
+        Tell(String),
+        Ask(String),
+        Note(String),
+        Refuse,
+    }
+
+    impl Agent for Courier {
+        const TYPE: &'static str = "courier";
+        type State = Vec<String>;
+        type Command = Parcel;
+        type Event = String;
+
+        fn handle(_: &Vec<String>, input: Input<Parcel>, ctx: &mut Ctx) -> Decision<String> {
+            let log = |line: String| Decision::Accept(vec![line]);
+            match input {
+                Input::Command(Parcel::Tell(to)) => {
+                    ctx.send("courier", &to, &Parcel::Note("hi".into()));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(Parcel::Ask(to)) => {
+                    ctx.ask(
+                        "courier",
+                        &to,
+                        &Parcel::Note("well?".into()),
+                        Duration::from_secs(5),
+                    );
+                    Decision::Accept(vec![])
+                }
+                Input::Command(Parcel::Note(text)) => log(format!("command {text}")),
+                Input::Message(message) => match message.body {
+                    Parcel::Note(text) => {
+                        if let Some(to) = &message.reply_to {
+                            ctx.reply(to, &text);
+                        }
+                        log(format!("message {} {text}", message.from.id))
+                    }
+                    _ => Decision::Reject("refused".into()),
+                },
+                Input::Reply(reply) => {
+                    let outcome = match reply.outcome {
+                        ReplyOutcome::Answered(value) => value.to_string(),
+                        ReplyOutcome::Rejected => "rejected".into(),
+                    };
+                    log(format!("reply {} {} {outcome}", reply.ask, reply.from.id))
+                }
+                Input::AskTimedOut(out) => log(format!("timed out {}", out.ask)),
+                _ => Decision::Reject("unexpected".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    fn courier(id: &str) -> AgentRef {
+        AgentRef {
+            agent_type: "courier".into(),
+            id: id.into(),
+        }
+    }
+
+    #[test]
+    fn harness_records_what_was_sent() {
+        let mut h = AgentHarness::<Courier>::new("a");
+        assert!(h.sent().is_empty());
+        h.send(Parcel::Tell("b".into()));
+        h.send(Parcel::Ask("c".into()));
+        // A rejected input sends nothing.
+        h.send(Parcel::Refuse);
+        let sent: Vec<_> = h
+            .sent()
+            .iter()
+            .map(|m| (m.to.clone(), m.what.clone(), m.body.clone()))
+            .collect();
+        let ask = WaitId("a:w1".into());
+        assert_eq!(
+            sent,
+            [
+                (
+                    courier("b"),
+                    OutgoingKind::Message,
+                    br#"{"Note":"hi"}"#.to_vec()
+                ),
+                (
+                    courier("c"),
+                    OutgoingKind::Ask(ask),
+                    br#"{"Note":"well?"}"#.to_vec()
+                ),
+            ]
+        );
+        for message in h.sent() {
+            let record = &h.journal()[usize::try_from(message.seq).unwrap() - 1];
+            assert_eq!(record.kind(), Kind::MessageSent);
+        }
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn harness_delivers_a_message_and_an_ask() {
+        let mut h = AgentHarness::<Courier>::new("b");
+        h.deliver(&courier("a"), &Parcel::Note("one".into()));
+        assert_eq!(h.state(), &["message a one"]);
+        assert!(h.sent().is_empty());
+        let peer = h.journal()[0].peer.as_ref().unwrap();
+        assert_eq!((peer.agent_id.as_str(), peer.ask.as_deref()), ("a", None));
+
+        let ask = WaitId("a:w7".into());
+        h.deliver_ask(&courier("a"), &ask, &Parcel::Note("two".into()));
+        h.deliver_ask(&courier("a"), &ask, &Parcel::Refuse);
+        let sent: Vec<_> = h
+            .sent()
+            .iter()
+            .map(|m| (m.to.clone(), m.what.clone(), m.body.clone()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    courier("a"),
+                    OutgoingKind::Reply(ask.clone()),
+                    br#""two""#.to_vec()
+                ),
+                (courier("a"), OutgoingKind::Rejected(ask), Vec::new()),
+            ]
+        );
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    fn harness_answers_and_times_out_an_ask() {
+        let mut h = AgentHarness::<Courier>::new("a");
+        for to in ["b", "c", "d", "e"] {
+            h.send(Parcel::Ask(to.into()));
+        }
+        let w = |n: u32| WaitId(format!("a:w{n}"));
+        let due = Timestamp::from_millis(START_MS + 5_000);
+        assert_eq!(
+            h.open_asks(),
+            [
+                (w(1), courier("b"), due),
+                (w(2), courier("c"), due),
+                (w(3), courier("d"), due),
+                (w(4), courier("e"), due),
+            ]
+        );
+        h.answer(&w(1), &serde_json::json!({ "ok": true }));
+        h.answer_rejected(&w(2));
+        h.time_out(&w(3));
+        h.advance(Duration::from_secs(5)).fire_due();
+        assert_eq!(
+            h.state(),
+            &[
+                r#"reply a:w1 b {"ok":true}"#,
+                "reply a:w2 c rejected",
+                "timed out a:w3",
+                "timed out a:w4",
+            ]
+        );
+        assert!(h.open_asks().is_empty() && h.open_waits().is_empty());
+        assert_eq!(h.sent().len(), 4, "closing an ask sends nothing");
+        h.assert_replay_matches();
+    }
+
+    #[test]
+    #[should_panic(expected = "answer: ask a:w9 is not open")]
+    fn answer_panics_for_an_ask_not_open() {
+        AgentHarness::<Courier>::new("a").answer(&WaitId("a:w9".into()), &"SECRET");
+    }
+
+    #[test]
+    fn harness_send_with_id_dedupes() {
+        let mut h = AgentHarness::<Courier>::new("a");
+        let note = |text: &str| Parcel::Note(text.into());
+        h.send_with_id(&note("one"), "id-1");
+        h.send_with_id(&note("two"), "id-1");
+        h.send_with_id(&note("three"), "id-2");
+        assert_eq!(h.state(), &["command one", "command three"]);
+        let rejected = h
+            .journal()
+            .iter()
+            .find(|e| e.kind() == Kind::InputRejected)
+            .unwrap();
+        assert_eq!(rejected.reason.as_deref(), Some("duplicate_command"));
+        assert_eq!(rejected.command_id.as_deref(), Some("id-1"));
+        // Past the window the id is new again.
+        h.advance(Courier::DEDUPE_WINDOW);
+        h.send_with_id(&note("four"), "id-1");
+        assert_eq!(h.state().len(), 3);
+        h.assert_replay_matches();
     }
 }

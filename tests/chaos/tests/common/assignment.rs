@@ -1,8 +1,8 @@
 //! Which partitions a node owns, read from its log. Shared by the chaos
 //! tests that wait for an assignment (`cluster.rs`, `graceful.rs`,
-//! `waits.rs`), apart from `common` because `graceful.rs` does not use that
-//! module: the including file has `field` in its root (`common::field`, or
-//! its own).
+//! `messages.rs`, `waits.rs`), apart from `common` because `graceful.rs` does
+//! not use that module: the including file has `field` in its root
+//! (`common::field`, or its own).
 
 use std::collections::BTreeSet;
 

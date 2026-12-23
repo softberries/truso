@@ -36,14 +36,19 @@ use truso_testkit::{JournalChecker, ManualClock, Violation, change_keys};
 mod support;
 use support::{Log, MARKER};
 
+#[path = "support/node.rs"]
+mod node;
+use node::{
+    QUIET, T, advance_to, assert_lone_rejection, assert_replayed, due, firings_sent, has, input_of,
+    json, kinds, of_kind, recovered_n, state_dir, stop,
+};
+
 #[path = "support/wait.rs"]
 mod wait;
 use wait::{
-    AGENT, Counts, DAY, PARTITIONS, QUIET, Setup, T, advance_to, agent_journal, ask,
-    assert_cell_is_the_fold, assert_checked, assert_fold, assert_replayed, cancel, dead_letters,
-    due, exactly, firings_sent, has, input_of, journal_until, json, kinds, note, notes, of_kind,
-    outputs, recovered, recovered_n, recovered_partitions, send_firing, send_wait_timeout, setup,
-    start, state_dir, stop, timer,
+    AGENT, Counts, DAY, PARTITIONS, Setup, agent_journal, ask, assert_cell_is_the_fold,
+    assert_checked, assert_fold, cancel, dead_letters, exactly, journal_until, note, notes,
+    outputs, recovered, recovered_partitions, send_firing, send_wait_timeout, setup, start, timer,
 };
 
 /// The wait id of the `n`-th wait of [`AGENT`].
@@ -54,18 +59,6 @@ fn wait_id(n: u64) -> WaitId {
 /// The JSON of `text`, as a reply's bytes.
 fn reply_bytes(text: &str) -> Vec<u8> {
     serde_json::to_vec(text).unwrap()
-}
-
-/// Asserts that the record of `records` caused by the same input as `env`
-/// is `env` alone: a lone `InputRejected` of `reason`.
-fn assert_lone_rejection(
-    records: &[truso_core::Envelope],
-    env: &truso_core::Envelope,
-    reason: &str,
-) {
-    let input = input_of(records, env);
-    assert_eq!(kinds(&input), [Kind::InputRejected], "seq {}", env.seq);
-    assert_eq!(env.reason.as_deref(), Some(reason), "seq {}", env.seq);
 }
 
 #[tokio::test]

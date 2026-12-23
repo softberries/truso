@@ -20,8 +20,8 @@ use truso_postgres::{
     COMMANDS_CHANNEL, OUTPUTS_CHANNEL, POLL_BATCH, PostgresConfig, PostgresStorage,
 };
 use truso_storage::{
-    CommandSource, ConsumerEvent, DeadReason, DeadRecord, OutputMessage, Owner, Storage,
-    StorageError, headers, partition_for,
+    CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage, Owner,
+    Storage, StorageError, headers, partition_for,
 };
 use truso_testkit::PostgresFixture;
 
@@ -2496,6 +2496,11 @@ async fn a_live_members_claim_is_not_taken_over() {
                 e = a.next() => apply(&mut owned.0, e.unwrap()),
                 e = b.next() => apply(&mut owned.1, e.unwrap()),
             }
+            // `a.next` may have been reading commands when its release was
+            // queued, and so not have yielded it before `b` gained.
+            while let Some(e) = a.try_rebalance() {
+                apply(&mut owned.0, e);
+            }
             assert!(
                 owned.0.is_disjoint(&owned.1),
                 "both hold a partition: {owned:?}"
@@ -3001,4 +3006,219 @@ async fn read_while_committing_returns_exactly_a_prefix() {
         "read {} records while {units} units of {UNIT} were committed",
         read.len()
     );
+}
+
+/// A command for agent `a` with `payload` and one header.
+fn new_command(payload: &str) -> NewCommand {
+    NewCommand {
+        agent_id: "a".into(),
+        payload: payload.as_bytes().to_vec(),
+        headers: vec![("x-secret".into(), b"header-marker".to_vec())],
+    }
+}
+
+/// A commit that appended commands wakes the target type's waiting source
+/// by a notification: with a 60 s poll interval, only that delivers within
+/// 10 s.
+#[tokio::test]
+async fn commit_with_commands_notifies_the_commands_channel() {
+    let p = pg().await;
+    let (sender, target) = (p.unique_name("from"), p.unique_name("to"));
+    let s = PostgresStorage::connect(PostgresConfig {
+        poll_interval: Duration::from_secs(60),
+        ..config().await
+    })
+    .await
+    .unwrap();
+    s.ensure(&sender, 1).await.unwrap();
+    s.ensure(&target, 1).await.unwrap();
+    let from = s.commands(&sender).await.unwrap();
+    let w = from.open_partition(0).await.unwrap();
+    let to = s.commands(&target).await.unwrap();
+    wait_owned(to.as_ref(), &mut BTreeSet::new(), &[0].into()).await;
+    let _t = to.open_partition(0).await.unwrap();
+    let commit = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.begin().unwrap();
+        w.append_command(&target, 0, &new_command("wake")).unwrap();
+        w.commit(0).await.unwrap();
+    };
+    let (got, ()) = tokio::join!(timeout(Duration::from_secs(10), to.next()), commit);
+    match got {
+        Ok(Ok(ConsumerEvent::Command(c))) => assert_eq!(c.payload, b"wake"),
+        other => panic!("expected a command within 10 s, got {other:?}"),
+    }
+}
+
+/// Commits that each append commands to the same partitions of two agent
+/// types, in opposite orders and next to plain sends, never deadlock, and
+/// no command is lost or reordered: each partition's offsets are dense and
+/// each sender's commands are in the order it appended them.
+#[tokio::test]
+async fn commits_sending_to_each_others_partitions_do_not_deadlock() {
+    const PARTITIONS: i32 = 4;
+    const UNITS: usize = 60;
+    let p = pg().await;
+    let types = [p.unique_name("cross_a"), p.unique_name("cross_b")];
+    let s = storage().await;
+    for t in &types {
+        s.ensure(t, PARTITIONS).await.unwrap();
+    }
+    let mut tasks = Vec::new();
+    for own in 0..2usize {
+        for partition in 0..PARTITIONS {
+            let types = types.clone();
+            tasks.push(tokio::spawn(async move {
+                let s = storage().await;
+                let source = s.commands(&types[own]).await.unwrap();
+                let w = source.open_partition(partition).await.unwrap();
+                for unit in 0..UNITS {
+                    let mut targets: Vec<(usize, i32)> = (0..2)
+                        .flat_map(|t| (0..PARTITIONS).map(move |p| (t, p)))
+                        .collect();
+                    // Every writer a rotation of its own, half of them backwards.
+                    let by = (usize::try_from(partition).unwrap() + unit) % targets.len();
+                    targets.rotate_left(by);
+                    if (own + unit) % 2 == 1 {
+                        targets.reverse();
+                    }
+                    w.begin().unwrap();
+                    for (t, target) in targets {
+                        let cmd = new_command(&format!("{own}-{partition} {unit}"));
+                        w.append_command(&types[t], target, &cmd).unwrap();
+                    }
+                    w.commit(0)
+                        .await
+                        .unwrap_or_else(|e| panic!("writer {own}-{partition}, unit {unit}: {e:?}"));
+                }
+            }));
+        }
+    }
+    let sink = s.command_sink(&types[0]).unwrap();
+    for unit in 0..UNITS {
+        sink.send_to_partition(0, "a", format!("sink {unit}").as_bytes(), &[])
+            .await
+            .unwrap();
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    let writers = 2 * usize::try_from(PARTITIONS).unwrap();
+    for (t, name) in types.iter().enumerate() {
+        for partition in 0..PARTITIONS {
+            let read = s.reader().read_commands(name, partition).await.unwrap();
+            let senders = writers + usize::from(t == 0 && partition == 0);
+            assert_eq!(read.len(), senders * UNITS, "{name} {partition}");
+            let mut next: std::collections::BTreeMap<String, usize> = Default::default();
+            for (offset, c) in (0..).zip(read) {
+                let c = c.unwrap();
+                assert_eq!(c.offset, offset);
+                let text = String::from_utf8(c.payload).unwrap();
+                let (sender, unit) = text.split_once(' ').unwrap();
+                let want = next.entry(sender.to_owned()).or_default();
+                assert_eq!(unit, want.to_string(), "{sender} in {name} {partition}");
+                *want += 1;
+            }
+            assert_eq!(next.len(), senders);
+        }
+    }
+}
+
+/// A command for an agent type or partition that is not set up fails the
+/// whole commit as `Abortable`, naming no content: nothing of the unit is
+/// stored, the command to a partition that exists included, and the writer
+/// commits the next unit.
+#[tokio::test]
+async fn command_to_a_missing_partition_fails_the_whole_commit() {
+    let p = pg().await;
+    let (name, missing) = (p.unique_name("lost"), p.unique_name("missing"));
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    let w = source.open_partition(0).await.unwrap();
+    let db = admin().await;
+    let before = writer_row(&db, &name, 0).await;
+    for (agent_type, partition) in [(&missing, 0), (&name, 1), (&name, -1)] {
+        w.begin().unwrap();
+        w.append_journal(&env(1, 16)).unwrap();
+        w.append_command(&name, 0, &new_command("beside")).unwrap();
+        w.append_command(agent_type, partition, &new_command("payload-marker"))
+            .unwrap();
+        match w.commit(1).await {
+            Err(StorageError::Abortable(m)) => assert!(!m.contains("marker"), "{m}"),
+            other => panic!("{agent_type} {partition}: {other:?}"),
+        }
+        w.abort().await.unwrap();
+        assert_eq!(writer_row(&db, &name, 0).await, before);
+        assert_eq!(record_counts(&db, &name).await, (0, 0, 0));
+        assert!(s.reader().read_commands(&name, 0).await.unwrap().is_empty());
+    }
+    w.begin().unwrap();
+    w.append_command(&name, 0, &new_command("kept")).unwrap();
+    w.commit(1).await.unwrap();
+    let read = s.reader().read_commands(&name, 0).await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].as_ref().unwrap().offset, 0);
+}
+
+/// Dead letters and commands of one unit share the header arrays: each
+/// record reads back with its own headers.
+#[tokio::test]
+async fn dead_letters_and_commands_of_one_unit_keep_their_own_headers() {
+    let name = pg().await.unique_name("mixed_headers");
+    let s = storage().await;
+    s.ensure(&name, 1).await.unwrap();
+    let source = s.commands(&name).await.unwrap();
+    let w = source.open_partition(0).await.unwrap();
+    let headers = |tag: &str, n: usize| -> Vec<(String, Vec<u8>)> {
+        (0..n)
+            .map(|i| (format!("{tag}-{i}"), format!("{tag}={i}").into_bytes()))
+            .collect()
+    };
+    w.begin().unwrap();
+    for i in 0..3usize {
+        let command = NewCommand {
+            headers: headers(&format!("c{i}"), i),
+            ..new_command("c")
+        };
+        w.append_command(&name, 0, &command).unwrap();
+        w.append_dead(&DeadRecord {
+            partition: 0,
+            offset: i64::try_from(i).unwrap(),
+            key: None,
+            payload: Vec::new(),
+            headers: headers(&format!("d{i}"), 2 - i),
+            reason: DeadReason::NoKey,
+            truncated: None,
+        })
+        .unwrap();
+    }
+    w.commit(0).await.unwrap();
+    let commands = s.reader().read_commands(&name, 0).await.unwrap();
+    let dead = s.reader().read_dead(&name).await.unwrap();
+    assert_eq!((commands.len(), dead.len()), (3, 3));
+    for i in 0..3usize {
+        let got = &commands[i].as_ref().unwrap().headers;
+        assert_eq!(got, &headers(&format!("c{i}"), i));
+        assert_eq!(
+            dead[i].headers[..2 - i],
+            headers(&format!("d{i}"), 2 - i)[..]
+        );
+    }
+}
+
+/// `find_partitions` on a database where nothing was ever set up is `None`,
+/// while `partition_count` stays a configuration error.
+#[tokio::test]
+async fn find_partitions_without_a_schema_is_none() {
+    let s = PostgresStorage::connect(PostgresConfig {
+        schema: pg().await.unique_name("no_schema"),
+        ..config().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.find_partitions("t").await.unwrap(), None);
+    let res = s.partition_count("t").await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
 }

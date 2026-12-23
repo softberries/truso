@@ -35,7 +35,7 @@ pub fn snapshot_record<A: Agent>(
 ///
 /// A record with a schema version or format newer than the node's is
 /// [`RuntimeError::SnapshotVersion`], as recovery refuses it. Formats 1
-/// to 3 are read (a format 1 payload opens with an empty conversation); a
+/// to 5 are read (a format 1 payload opens with an empty conversation); a
 /// format older than any the node reads is [`RuntimeError::Snapshot`]
 /// (recovery ignores the partition's snapshots then). A sealed
 /// record, one naming a key or one whose payload is in the blob store is
@@ -151,10 +151,10 @@ mod tests {
     }
 
     #[test]
-    fn restore_reads_formats_1_to_4_and_refuses_0() {
+    fn restore_reads_formats_1_to_5_and_refuses_0() {
         let id = AgentId::from("a");
         let plain = snapshot_record(&id, &v1_cell(5)).unwrap();
-        for format in [1, 2, 3, 4] {
+        for format in [1, 2, 3, 4, 5] {
             let record = SnapshotRecord {
                 format,
                 ..plain.clone()
@@ -170,12 +170,12 @@ mod tests {
             refused(record),
             "snapshot format 0 is older than any this node reads"
         );
-        let record = SnapshotRecord { format: 5, ..plain };
+        let record = SnapshotRecord { format: 6, ..plain };
         assert!(matches!(
             restore::<V1>(&id, record),
             Err(RuntimeError::SnapshotVersion {
-                found_format: 5,
-                node_format: 4,
+                found_format: 6,
+                node_format: 5,
                 ..
             })
         ));

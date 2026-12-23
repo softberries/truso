@@ -7,7 +7,7 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/truso.v1.rs"));
 }
 
-pub use generated::{BlobRef, Cause, Encryption, Envelope, Kind};
+pub use generated::{BlobRef, Cause, Encryption, Envelope, Kind, Peer};
 
 /// Failure to decode an [`Envelope`].
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +57,7 @@ mod tests {
             call_id: None,
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -118,6 +119,7 @@ mod tests {
             call_id: Some("call-9".into()),
             reason: None,
             blob: None,
+            peer: None,
         }
     }
 
@@ -482,6 +484,7 @@ mod tests {
         assert_eq!(Kind::TimerFired as i32, 23);
         assert_eq!(Kind::WaitOpened as i32, 24);
         assert_eq!(Kind::WaitClosed as i32, 25);
+        assert_eq!(Kind::MessageSent as i32, 26);
     }
 
     /// Payload of the golden `WaitOpened` record without a timeout.
@@ -546,10 +549,13 @@ mod tests {
         }
         // The pinned payloads are the payload types' JSON.
         let wait = WaitId::derive(&AgentId::from("agent-1"), 1);
-        assert_eq!(opened_payload(&wait, None), GOLDEN_WAIT_JSON.as_bytes());
+        assert_eq!(
+            opened_payload(&wait, None, None),
+            GOLDEN_WAIT_JSON.as_bytes()
+        );
         let due = Timestamp::from_millis(1_700_000_060_000);
         assert_eq!(
-            opened_payload(&wait, Some(due)),
+            opened_payload(&wait, Some(due), None),
             GOLDEN_WAIT_DUE_JSON.as_bytes()
         );
         for json in [GOLDEN_WAIT_JSON, GOLDEN_WAIT_DUE_JSON] {
@@ -630,6 +636,73 @@ mod tests {
         );
         let id: crate::timers::IdRecord = serde_json::from_str(GOLDEN_TIMER_ID_JSON).unwrap();
         assert_eq!(serde_json::to_string(&id).unwrap(), GOLDEN_TIMER_ID_JSON);
+    }
+
+    /// Payload of the golden `MessageSent` record.
+    const GOLDEN_MESSAGE_JSON: &str =
+        r#"{"to":{"type":"ledger","id":"l-1"},"what":"message","body":{"n":5}}"#;
+
+    /// Wire bytes of a `MessageSent` record (seq 56, payload
+    /// [`GOLDEN_MESSAGE_JSON`]); holds the kind as `20 1a`. Encoded by hand
+    /// from the Protobuf wire format, then checked against this code.
+    const GOLDEN_MESSAGE_SENT_HEX: &str = concat!(
+        "080112076167656e742d311838201a2a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a437b22746f223a7b2274797065223a22",
+        "6c6564676572222c226964223a226c2d31227d2c2277686174223a226d657373",
+        "616765222c22626f6479223a7b226e223a357d7d52046a736f6e",
+    );
+    /// Wire bytes of an `InputReceived` record (seq 57, payload `{"n":5}`)
+    /// standing for a message from the agent `d-1` of type `desk` with the
+    /// ask `d-1:w2`: field 16 follows the codec, as `82 01`. Encoded by
+    /// hand, as above.
+    const GOLDEN_PEER_HEX: &str = concat!(
+        "080112076167656e742d31183920012a170a10747275736f2e742e636f6d6d61",
+        "6e6473100318d6093080d095ffbc314a077b226e223a357d52046a736f6e8201",
+        "130a046465736b1203642d311a06642d313a7732",
+    );
+
+    #[test]
+    fn message_sent_round_trips_its_golden_bytes() {
+        let envelope =
+            golden_conversation_envelope(Kind::MessageSent, 56, GOLDEN_MESSAGE_JSON, None);
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_MESSAGE_SENT_HEX)).unwrap();
+        assert_eq!(decoded, envelope);
+        assert_eq!(decoded.kind(), Kind::MessageSent);
+        assert_eq!(to_hex(&envelope.encode_to_vec()), GOLDEN_MESSAGE_SENT_HEX);
+    }
+
+    #[test]
+    fn peer_round_trips_its_golden_bytes() {
+        let envelope = Envelope {
+            peer: Some(Peer {
+                agent_type: "desk".into(),
+                agent_id: "d-1".into(),
+                ask: Some("d-1:w2".into()),
+                outcome: None,
+            }),
+            ..golden_conversation_envelope(Kind::InputReceived, 57, r#"{"n":5}"#, None)
+        };
+        let decoded = Envelope::decode_from(&from_hex(GOLDEN_PEER_HEX)).unwrap();
+        assert_eq!(decoded, envelope);
+        assert_eq!(to_hex(&envelope.encode_to_vec()), GOLDEN_PEER_HEX);
+    }
+
+    /// Field 16 is additive: an envelope without a peer encodes to the bytes
+    /// it had in M4a.
+    #[test]
+    fn envelope_without_a_peer_encodes_as_before() {
+        for (envelope, hex) in [
+            (golden_envelope(), GOLDEN_HEX),
+            (golden_failed_envelope(), GOLDEN_FAILED_HEX),
+            (golden_tool_intent_envelope(), GOLDEN_TOOL_INTENT_HEX),
+            (golden_blob_envelope(), GOLDEN_BLOB_HEX),
+            (golden_erased_envelope(), GOLDEN_ERASED_HEX),
+        ] {
+            assert!(envelope.peer.is_none());
+            assert_eq!(to_hex(&envelope.encode_to_vec()), hex);
+            let decoded = Envelope::decode_from(&from_hex(hex)).unwrap();
+            assert!(decoded.peer.is_none());
+        }
     }
 
     #[test]

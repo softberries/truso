@@ -6,7 +6,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// One record of an agent type's commands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` output holds the agent id, the record's place and time, the
+/// payload's length and the header names, never the payload or anything
+/// read from a header's value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRecord {
     /// Target agent (the record key).
     pub agent_id: String,
@@ -36,6 +40,24 @@ pub struct CommandRecord {
     pub headers: Vec<(String, Vec<u8>)>,
 }
 
+impl fmt::Debug for CommandRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandRecord")
+            .field("agent_id", &self.agent_id)
+            .field("partition", &self.partition)
+            .field("offset", &self.offset)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("payload_len", &self.payload.len())
+            .field("header_names", &header_names(&self.headers))
+            .finish()
+    }
+}
+
+/// The names of `headers`, in order: what `Debug` output holds of them.
+fn header_names(headers: &[(String, Vec<u8>)]) -> Vec<&str> {
+    headers.iter().map(|(name, _)| name.as_str()).collect()
+}
+
 impl CommandRecord {
     /// The record as received (key, payload and headers), to dead-letter for `reason`.
     pub fn into_dead(self, reason: DeadReason) -> DeadRecord {
@@ -48,6 +70,31 @@ impl CommandRecord {
             reason,
             truncated: None,
         }
+    }
+}
+
+/// A command to append in a unit of work
+/// ([`crate::PartitionWriter::append_command`]).
+///
+/// Its `Debug` output holds the agent id, the payload's length and the
+/// header names, never the payload or a header value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewCommand {
+    /// Target agent (the record key).
+    pub agent_id: String,
+    /// Raw payload.
+    pub payload: Vec<u8>,
+    /// Headers, in order, as [`CommandRecord::headers`] returns them.
+    pub headers: Vec<(String, Vec<u8>)>,
+}
+
+impl fmt::Debug for NewCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewCommand")
+            .field("agent_id", &self.agent_id)
+            .field("payload_len", &self.payload.len())
+            .field("header_names", &header_names(&self.headers))
+            .finish()
     }
 }
 
@@ -146,7 +193,11 @@ impl fmt::Display for DeadReason {
 }
 
 /// A commands record the runtime cannot process, as received, with the reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` output holds the record's place, the reason, the lengths of
+/// the key and the payload and the header names, never the key's or the
+/// payload's bytes or a header's value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeadRecord {
     /// Partition of the commands the record was in.
     pub partition: i32,
@@ -166,6 +217,20 @@ pub struct DeadRecord {
     /// too large with it: the original payload length in bytes
     /// ([`crate::headers::DEAD_TRUNCATED`]). `payload` is then empty.
     pub truncated: Option<usize>,
+}
+
+impl fmt::Debug for DeadRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeadRecord")
+            .field("partition", &self.partition)
+            .field("offset", &self.offset)
+            .field("reason", &self.reason)
+            .field("truncated", &self.truncated)
+            .field("key_len", &self.key.as_ref().map(Vec::len))
+            .field("payload_len", &self.payload.len())
+            .field("header_names", &header_names(&self.headers))
+            .finish()
+    }
 }
 
 impl DeadRecord {
@@ -219,6 +284,64 @@ pub struct CommitInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_command_debug_hides_the_payload_and_header_values() {
+        let cmd = NewCommand {
+            agent_id: "agent-1".into(),
+            payload: b"body".to_vec(),
+            headers: vec![("x-name".into(), b"value".to_vec())],
+        };
+        assert_eq!(
+            format!("{cmd:?}"),
+            r#"NewCommand { agent_id: "agent-1", payload_len: 4, header_names: ["x-name"] }"#
+        );
+    }
+
+    /// A command and a dead letter carry the bodies of messages and command
+    /// ids: neither prints a payload, a key's bytes or a header's value.
+    #[test]
+    fn command_and_dead_record_debug_hide_the_payload_and_header_values() {
+        let cmd = CommandRecord {
+            agent_id: "agent-1".into(),
+            payload: b"MARKER".to_vec(),
+            kind: "MARKER".into(),
+            codec: "MARKER".into(),
+            call_id: Some("MARKER".into()),
+            command_id: Some("MARKER".into()),
+            reason: Some("MARKER".into()),
+            partition: 2,
+            offset: 7,
+            timestamp_ms: 9,
+            headers: vec![(crate::headers::COMMAND_ID.into(), b"MARKER".to_vec())],
+        };
+        let mut dead = cmd.clone().into_dead(DeadReason::TooLarge);
+        dead.key = Some(b"MARKER".to_vec());
+        // As text, or as a list of bytes.
+        let bytes = format!("{:?}", b"MARKER");
+        for text in [
+            format!("{cmd:?}"),
+            format!("{:?}", ConsumerEvent::Command(cmd.clone())),
+            format!("{dead:?}"),
+            format!("{:?}", ConsumerEvent::Dead(dead.clone())),
+        ] {
+            assert!(
+                !text.contains("MARKER") && !text.contains(bytes.trim_matches(['[', ']'])),
+                "{text}"
+            );
+            assert!(text.contains("payload_len: 6"), "{text}");
+        }
+        assert_eq!(
+            format!("{cmd:?}"),
+            "CommandRecord { agent_id: \"agent-1\", partition: 2, offset: 7, timestamp_ms: 9, \
+             payload_len: 6, header_names: [\"truso-command-id\"] }"
+        );
+        assert_eq!(
+            format!("{dead:?}"),
+            "DeadRecord { partition: 2, offset: 7, reason: TooLarge, truncated: None, \
+             key_len: Some(6), payload_len: 6, header_names: [\"truso-command-id\"] }"
+        );
+    }
 
     #[test]
     fn reasons_round_trip_through_their_names() {

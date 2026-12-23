@@ -5,21 +5,24 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use futures::future::join_all;
 use tokio::sync::watch;
 use truso_blob::{BlobError, BlobStore};
 use truso_core::{
-    Agent, AgentCell, AgentId, CallId, Cause, Codec, ConversationPolicy, EffectRequest, Envelope,
-    Incoming, IncomingKind, JsonCodec, OutputRecord, StepOutput, TEXT_CODEC, Timestamp, WaitId,
-    apply_journal, step_with,
+    Agent, AgentCell, AgentId, AgentRef, CallId, Cause, Codec, ConversationPolicy, EffectRequest,
+    Envelope, Incoming, IncomingKind, JsonCodec, Outgoing, OutgoingKind, OutputRecord,
+    RejectReason, ReplayError, StepOutput, TEXT_CODEC, Timestamp, WaitId, apply_journal,
+    check_ask_id, check_target, refuse, step_with,
 };
 use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
 use truso_storage::{
-    AgentKeys, CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, Owner, OwnerMap,
-    PartitionWriter, SnapshotRecord, Storage, StorageError, commands_store, headers, partition_for,
+    AgentKeys, CommandRecord, CommandSource, CommitInfo, DeadReason, DeadRecord, NewCommand, Owner,
+    OwnerMap, PartitionWriter, SnapshotRecord, Storage, StorageError, commands_store, headers,
+    partition_for,
 };
 
 use crate::RuntimeError;
@@ -33,6 +36,7 @@ use crate::node::StoreFactory;
 use crate::partition::PartitionState;
 use crate::snapshots::{self, Dirty, SNAPSHOT_UNIT_MAX, SnapshotPolicy};
 use crate::store::{SnapshotEntries, commit_ops};
+use crate::targets::Targets;
 use crate::tools::{self, Origin};
 
 /// Attempts at one transaction before an abortable error stops the node.
@@ -43,6 +47,11 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// encoded record is longer than [`Storage::max_record_bytes`] less this is
 /// not written.
 const SNAPSHOT_HEADROOM: usize = 4096;
+/// Room left for the headers and framing of a message's command and for the
+/// rest of its journal record: a message whose agent ids, type names and
+/// body are together longer than [`Storage::max_record_bytes`] less this is
+/// not sent.
+const MESSAGE_HEADROOM: usize = 4096;
 /// How often, at most, the forced pass warns about one straggler whose
 /// snapshot it cannot write.
 const BLOCKED_WARN_EVERY: Duration = Duration::from_secs(60);
@@ -95,6 +104,9 @@ pub(crate) struct RunnerConfig {
     /// The agent type's conversation policy, passed to every step; `None`
     /// compacts nothing. See [`crate::AgentOptions::conversation`].
     pub conversation: Option<ConversationPolicy>,
+    /// Where the agents' messages go; one for the node, shared by its
+    /// runners.
+    pub targets: Arc<Targets>,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -108,6 +120,15 @@ pub(crate) trait TxnWrite: Send + Sync {
 
     /// Adds an output record of `agent_id` to the open transaction.
     fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError>;
+
+    /// Adds `cmd` to the commands of partition `partition` of `agent_type`
+    /// in the open transaction ([`PartitionWriter::append_command`]).
+    fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError>;
 
     /// Adds a dead-lettered commands record to the open transaction.
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError>;
@@ -159,6 +180,15 @@ impl TxnWrite for Writer {
 
     fn append_output(&self, agent_id: &str, out: &OutputRecord) -> Result<(), StorageError> {
         self.0.append_output(agent_id, out)
+    }
+
+    fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError> {
+        self.0.append_command(agent_type, partition, cmd)
     }
 
     fn append_dead(&self, rec: &DeadRecord) -> Result<(), StorageError> {
@@ -551,6 +581,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// key) and processed as above; once it commits, the agent is no longer
     /// quarantined.
     ///
+    /// The messages a step sends are commands of their targets
+    /// ([`outgoing_commands`]), appended by the transaction after the step's
+    /// outputs, so they are sent if and only if the step commits. A step
+    /// one of whose messages cannot be sent is replaced by the rejection of
+    /// its input ([`refuse`]), folded in its place. That tells the sender of
+    /// an ask that it was rejected; if this message cannot be sent either,
+    /// the rejection commits without it. A failed lookup of a target's
+    /// partitions stops the runner with nothing committed.
+    ///
     /// The transaction also puts, after its items, the snapshot of each of
     /// its agents that is due under the type's [`SnapshotPolicy`] and, under
     /// every policy, the erased marker of each agent it erases
@@ -699,25 +738,41 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                     continue;
                 }
             }
-            let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
             let clock = cfg.clock.as_ref();
             let policy = cfg.conversation.as_ref();
-            // Agent code runs here: `apply` and the state's `Clone` and
-            // `Deserialize` while folding (`step` catches panics in `handle`
-            // itself). The current cell is only read; on a panic the copy is
-            // dropped.
-            let folded = panic::catch_unwind(AssertUnwindSafe(|| {
-                let mut cell: AgentCell<A> = current.cloned().unwrap_or_default();
-                let started = clock.monotonic();
-                let out = step_with(&agent_id, &cell, input, policy);
-                let took = clock.monotonic().saturating_sub(started);
-                for env in &out.journal {
-                    apply_journal(&mut cell, env)?;
-                }
-                Ok((out, cell, took))
-            }));
+            let mut took = Duration::ZERO;
+            let mut folded = {
+                let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
+                // The input is kept: it is stepped again if it is refused.
+                let stepped = input.clone();
+                fold_step(current, |cell| {
+                    let started = clock.monotonic();
+                    let out = step_with(&agent_id, cell, stepped, policy);
+                    took = clock.monotonic().saturating_sub(started);
+                    out
+                })
+            };
+            // At most two replacements: the last sends nothing.
+            let mut commands = Vec::new();
+            let mut refused = None;
+            while let Ok(Ok((out, _))) = &folded {
+                let reason = match outgoing_commands(cfg, &agent_id, &out.messages).await? {
+                    Ok(sent) => {
+                        commands = sent;
+                        break;
+                    }
+                    Err(reason) => reason,
+                };
+                let reply = refused.is_none();
+                let reason = *refused.get_or_insert(reason);
+                // The cell before the step, as the step saw it.
+                let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
+                folded = fold_step(current, |cell| {
+                    refuse(&agent_id, cell, &input, reason, reply)
+                });
+            }
             match folded {
-                Ok(Ok((out, cell, took))) => {
+                Ok(Ok((out, cell))) => {
                     observe_step(cfg, &agent_id, took);
                     // Only an allowed erase order folds an `Erased` record.
                     let erase = cell.erased;
@@ -725,6 +780,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                     items.push(Item::Step {
                         agent_id,
                         out,
+                        commands,
                         new_key: None,
                         erase,
                     });
@@ -764,6 +820,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                     out,
                     new_key,
                     erase,
+                    ..
                 } => {
                     // The `Erased` record is not encrypted (it has no
                     // payload), and an erase creates no key.
@@ -993,6 +1050,14 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         for item in items {
             if let Item::Step { agent_id, out, .. } = item {
+                for message in &out.messages {
+                    tracing::debug!(
+                        agent = %agent_id,
+                        target_type = message.to.agent_type,
+                        seq = message.seq,
+                        "message sent"
+                    );
+                }
                 // A call of an agent erased later in this transaction is
                 // not started.
                 if erased.contains(&agent_id) {
@@ -1485,6 +1550,9 @@ enum Item {
         agent_id: AgentId,
         /// The step.
         out: StepOutput,
+        /// The step's messages as commands, in order: the target's agent
+        /// type and partition, and the command.
+        commands: Vec<(String, i32, NewCommand)>,
         /// The agent's key, new in this transaction: stored before the
         /// step's records.
         new_key: Option<AgentKey>,
@@ -1682,6 +1750,103 @@ fn protect_dead(
     }
 }
 
+/// Runs `step` on a copy of `current` (a new cell if there is none) and folds
+/// the journal records it returns into the copy.
+///
+/// Agent code runs here: `apply` and the state's `Clone` and `Deserialize`
+/// (`step_with` catches panics in `handle` itself). `current` is only read;
+/// on a panic, the outer `Err`, the copy is dropped.
+fn fold_step<A: Agent>(
+    current: Option<&AgentCell<A>>,
+    step: impl FnOnce(&AgentCell<A>) -> StepOutput,
+) -> thread::Result<Result<(StepOutput, AgentCell<A>), ReplayError>> {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut cell = current.cloned().unwrap_or_default();
+        let out = step(&cell);
+        for env in &out.journal {
+            apply_journal(&mut cell, env)?;
+        }
+        Ok((out, cell))
+    }))
+}
+
+/// The commands that carry `messages`, sent by `sender`, an agent of `cfg`'s
+/// type, in order: each with its target's agent type and partition
+/// ([`crate::targets::Targets`]). The inner `Err` says why the first message
+/// that cannot be sent cannot: its target's type is not set up, or it is
+/// too large ([`MESSAGE_HEADROOM`]). Before any lookup, a sender whose own
+/// type name or id [`check_target`] refuses cannot send at all
+/// ([`RejectReason::TargetInvalid`]): its messages would commit here and be
+/// refused by their receivers ([`incoming`]). A failed lookup is the outer
+/// one.
+async fn outgoing_commands(
+    cfg: &RunnerConfig,
+    sender: &AgentId,
+    messages: &[Outgoing],
+) -> Result<Result<Vec<(String, i32, NewCommand)>, RejectReason>, StorageError> {
+    if !messages.is_empty() && !check_target(&cfg.name, sender.as_str()) {
+        return Ok(Err(RejectReason::TargetInvalid));
+    }
+    let mut commands = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let to = &msg.to;
+        let Some(count) = cfg.targets.partitions(&to.agent_type).await? else {
+            return Ok(Err(RejectReason::UnknownTarget));
+        };
+        let size = to.id.len()
+            + msg.body.len()
+            + sender.as_str().len()
+            + cfg.name.len()
+            + to.agent_type.len()
+            + MESSAGE_HEADROOM;
+        if size > cfg.storage.max_record_bytes() {
+            return Ok(Err(RejectReason::MessageTooLarge));
+        }
+        commands.push((
+            to.agent_type.clone(),
+            partition_for(&to.id, count),
+            outgoing_command(cfg, sender, msg),
+        ));
+    }
+    Ok(Ok(commands))
+}
+
+/// The command that carries `msg`, sent by `sender`, an agent of `cfg`'s
+/// type: the body in plaintext, also if the sender's type is encrypted,
+/// since the target holds no key of the sender's.
+fn outgoing_command(cfg: &RunnerConfig, sender: &AgentId, msg: &Outgoing) -> NewCommand {
+    let (kind, ask, outcome) = match &msg.what {
+        OutgoingKind::Message => (headers::KIND_AGENT_MESSAGE, None, None),
+        OutgoingKind::Ask(ask) => (headers::KIND_AGENT_MESSAGE, Some(ask), None),
+        OutgoingKind::Reply(ask) => (
+            headers::KIND_AGENT_REPLY,
+            Some(ask),
+            Some(headers::OUTCOME_ANSWERED),
+        ),
+        OutgoingKind::Rejected(ask) => (
+            headers::KIND_AGENT_REPLY,
+            Some(ask),
+            Some(headers::OUTCOME_REJECTED),
+        ),
+    };
+    let named = [
+        (headers::KIND, Some(kind)),
+        (headers::CODEC, Some(JsonCodec::NAME)),
+        (headers::FROM_TYPE, Some(cfg.name.as_str())),
+        (headers::FROM_ID, Some(sender.as_str())),
+        (headers::ASK_ID, ask.map(|ask| ask.0.as_str())),
+        (headers::REPLY_OUTCOME, outcome),
+    ];
+    NewCommand {
+        agent_id: msg.to.id.clone(),
+        payload: msg.body.clone(),
+        headers: named
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.as_bytes().to_vec())))
+            .collect(),
+    }
+}
+
 /// How [`Runner::process_batch`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -1815,6 +1980,7 @@ async fn transaction<W: TxnWrite>(
             Item::Step {
                 agent_id,
                 out,
+                commands,
                 new_key,
                 erase,
             } => {
@@ -1826,6 +1992,9 @@ async fn transaction<W: TxnWrite>(
                 }
                 for output in &out.outputs {
                     writer.append_output(agent_id.as_str(), output)?;
+                }
+                for (agent_type, partition, cmd) in commands {
+                    writer.append_command(agent_type, *partition, cmd)?;
                 }
                 if *erase {
                     writer.delete_key(agent_id.as_str())?;
@@ -2207,9 +2376,15 @@ async fn command_blob(cfg: &RunnerConfig, rec: &CommandRecord) -> Result<Fetched
 /// [`headers::DUE`]; both with codec `text` and an empty payload, whatever
 /// the record holds. `human_input` becomes [`IncomingKind::HumanInput`] with
 /// the last [`headers::WAIT_ID`], with codec `json` whatever the codec header
-/// says. One of these three whose header is missing, not UTF-8 or (a due
-/// time) not a decimal `i64` becomes [`IncomingKind::Unknown`] naming its
-/// kind. Any other kind than these and `command` becomes
+/// says. `agent_message` becomes [`IncomingKind::Message`] and `agent_reply`
+/// [`IncomingKind::Reply`], from the agent the last [`headers::FROM_TYPE`] and
+/// [`headers::FROM_ID`] name, with the last [`headers::ASK_ID`] (which a
+/// message may lack) and, for a reply, [`headers::REPLY_OUTCOME`]; both with
+/// codec `json` whatever the codec header says. One of these five whose
+/// header is missing, not UTF-8 or invalid (a due time that is not a decimal
+/// `i64`, a sender [`check_target`] refuses, an ask id [`ask_id`] refuses,
+/// an outcome that is neither value) becomes [`IncomingKind::Unknown`] naming
+/// its kind. Any other kind than these and `command` becomes
 /// [`IncomingKind::Unknown`], which `step` journals as rejected.
 ///
 /// The last [`headers::CONTROL`] header, if any, decides over the kind:
@@ -2257,6 +2432,14 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
                 JsonCodec::NAME.to_owned(),
             )
         }
+        headers::KIND_AGENT_MESSAGE => (
+            agent_message(rec).unwrap_or_else(|| unknown(rec)),
+            JsonCodec::NAME.to_owned(),
+        ),
+        headers::KIND_AGENT_REPLY => (
+            agent_reply(rec).unwrap_or_else(|| unknown(rec)),
+            JsonCodec::NAME.to_owned(),
+        ),
         _ => (unknown(rec), rec.codec.clone()),
     };
     let (kind, payload) = match control(rec).as_deref() {
@@ -2294,6 +2477,45 @@ fn incoming(commands_store: &str, rec: &CommandRecord, erasable: bool) -> Incomi
 /// [`IncomingKind::Unknown`] naming `rec`'s kind.
 fn unknown(rec: &CommandRecord) -> IncomingKind {
     IncomingKind::Unknown(rec.kind.clone())
+}
+
+/// The message `rec` carries; `None` if a header it needs is missing or one
+/// is invalid.
+fn agent_message(rec: &CommandRecord) -> Option<IncomingKind> {
+    let asks = rec.headers.iter().any(|(k, _)| k == headers::ASK_ID);
+    Some(IncomingKind::Message {
+        from: sender(rec)?,
+        ask: if asks { Some(ask_id(rec)?) } else { None },
+    })
+}
+
+/// The reply `rec` carries; `None` if a header it needs is missing or
+/// invalid.
+fn agent_reply(rec: &CommandRecord) -> Option<IncomingKind> {
+    Some(IncomingKind::Reply {
+        from: sender(rec)?,
+        ask: ask_id(rec)?,
+        rejected: match utf8_header(rec, headers::REPLY_OUTCOME)?.as_str() {
+            headers::OUTCOME_ANSWERED => false,
+            headers::OUTCOME_REJECTED => true,
+            _ => return None,
+        },
+    })
+}
+
+/// The agent that sent `rec`, if its headers name one a message could be
+/// sent to ([`check_target`]).
+fn sender(rec: &CommandRecord) -> Option<AgentRef> {
+    let agent_type = utf8_header(rec, headers::FROM_TYPE)?;
+    let id = utf8_header(rec, headers::FROM_ID)?;
+    check_target(&agent_type, &id).then_some(AgentRef { agent_type, id })
+}
+
+/// The ask `rec` names, if it is one a message could be sent with
+/// ([`check_ask_id`]).
+fn ask_id(rec: &CommandRecord) -> Option<WaitId> {
+    let id = utf8_header(rec, headers::ASK_ID)?;
+    check_ask_id(&id).then_some(WaitId(id))
 }
 
 /// Whether `kind` is a firing: a timer or a wait timeout that came due.
@@ -2359,6 +2581,7 @@ mod tests {
     use crate::clock::{SystemClock, TestClock};
     use crate::snapshots::{Tracker, open_cell};
     use crate::store::{BlockingStore, PartitionStore, Restored};
+    use crate::test_support::TypesStorage;
 
     /// Partition count of the runner under test.
     const PARTS: i32 = 4;
@@ -2378,6 +2601,9 @@ mod tests {
         truso_crypt::open_text(key, &aad, env.reason.as_deref().expect("a reason"))
             .expect("the reason opens")
     }
+
+    /// A command appended to an agent type's partition.
+    type Appended = (String, i32, NewCommand);
 
     /// What a [`FakeWriter`] was asked to do.
     #[derive(Debug, Default)]
@@ -2411,7 +2637,8 @@ mod tests {
         /// Every agent whose commands were erased, as erased.
         commands_erased: Vec<String>,
         /// The calls of the open transaction, in order: as `order`, plus
-        /// `delete_key <agent>` and `erase_commands <agent>`.
+        /// `delete_key <agent>`, `erase_commands <agent>` and
+        /// `command <type> <partition> <agent>`.
         txn_calls: Vec<String>,
         /// The calls of each committed transaction, as `txn_calls`.
         units: Vec<Vec<String>>,
@@ -2429,6 +2656,10 @@ mod tests {
         watermarks: Vec<i64>,
         /// Journal records of the committed transactions, with their offsets.
         records: Vec<(i64, Envelope)>,
+        /// Commands added to the open transaction.
+        txn_commands: Vec<Appended>,
+        /// Commands of the committed transactions.
+        commands: Vec<Appended>,
     }
 
     /// A writer whose commits return scripted results (then `Ok`), and which
@@ -2478,6 +2709,7 @@ mod tests {
             log.txn_calls.clear();
             log.txn_snapshots.clear();
             log.txn_watermarks.clear();
+            log.txn_commands.clear();
             Ok(())
         }
 
@@ -2518,6 +2750,20 @@ mod tests {
 
         fn append_output(&self, _agent_id: &str, _out: &OutputRecord) -> Result<(), StorageError> {
             self.log.lock().unwrap().appended += 1;
+            Ok(())
+        }
+
+        fn append_command(
+            &self,
+            agent_type: &str,
+            partition: i32,
+            cmd: &NewCommand,
+        ) -> Result<(), StorageError> {
+            let mut log = self.log.lock().unwrap();
+            log.txn_calls
+                .push(format!("command {agent_type} {partition} {}", cmd.agent_id));
+            log.txn_commands
+                .push((agent_type.to_owned(), partition, cmd.clone()));
             Ok(())
         }
 
@@ -2578,6 +2824,8 @@ mod tests {
             log.snapshots.extend(snapshots);
             let watermarks = std::mem::take(&mut log.txn_watermarks);
             log.watermarks.extend(watermarks);
+            let commands = std::mem::take(&mut log.txn_commands);
+            log.commands.extend(commands);
             let first = log.next_journal_offset;
             let journal_offsets: Vec<i64> = (first..first + log.txn_journal).collect();
             let appended = log.journal.len() - journal_offsets.len();
@@ -2628,11 +2876,13 @@ mod tests {
     /// The configuration of a runner under test with `clock` and the tools
     /// `tools`, of which the agent type may call those on `allowed`.
     fn test_config(clock: Arc<dyn Clock>, tools: ToolRegistry, allowed: AllowList) -> RunnerConfig {
+        let storage = Arc::new(KafkaStorage::new(KafkaConfig {
+            bootstrap_servers: "127.0.0.1:9".into(),
+            overrides: Vec::new(),
+        }));
         RunnerConfig {
-            storage: Arc::new(KafkaStorage::new(KafkaConfig {
-                bootstrap_servers: "127.0.0.1:9".into(),
-                overrides: Vec::new(),
-            })),
+            targets: Arc::new(Targets::new(storage.clone())),
+            storage,
             node_id: "node-1".into(),
             advertise: String::new(),
             name: "t".into(),
@@ -3108,7 +3358,7 @@ mod tests {
             kind: kind.into(),
             codec: codec.into(),
             call_id: Some("a:2".into()),
-            command_id: Some("cmd-1".into()),
+            command_id: None,
             reason: None,
             partition: 3,
             offset: 41,
@@ -3138,7 +3388,9 @@ mod tests {
 
     #[test]
     fn command_record_maps_to_incoming() {
-        let i = incoming("truso.t.commands", &record("command", "json"), false);
+        let mut rec = record("command", "json");
+        rec.command_id = Some("cmd-1".into());
+        let i = incoming("truso.t.commands", &rec, false);
         assert_eq!(i.kind, IncomingKind::Command);
         assert_eq!(i.codec, "json");
         assert_eq!(i.payload, b"p");
@@ -8449,6 +8701,769 @@ mod tests {
         );
         for line in &all {
             assert!(!line.contains(ID), "{line}");
+        }
+    }
+
+    // ---- Messages between agents -------------------------------------------
+
+    /// An agent that sends what it is told to and records the notes, messages
+    /// and replies it gets.
+    struct Post;
+
+    /// A command or message body of [`Post`].
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    enum Mail {
+        /// Sends each message, in order.
+        Do(Vec<Letter>),
+        /// Recorded; the reply to an ask with the same text.
+        Note(String),
+        /// Rejected.
+        Refuse,
+    }
+
+    /// One message [`Post`] sends, a [`Mail::Note`] unless said otherwise.
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct Letter {
+        to_type: String,
+        to_id: String,
+        text: String,
+        ask: bool,
+    }
+
+    impl Agent for Post {
+        const TYPE: &'static str = "post";
+        type State = Vec<String>;
+        type Command = Mail;
+        type Event = String;
+
+        fn handle(
+            _state: &Vec<String>,
+            input: truso_core::Input<Mail>,
+            ctx: &mut truso_core::Ctx,
+        ) -> truso_core::Decision<String> {
+            use truso_core::{Decision, Input, ReplyOutcome};
+            let (mail, reply_to) = match input {
+                Input::Command(mail) => (mail, None),
+                Input::Message(message) => (message.body, message.reply_to),
+                Input::Reply(reply) => {
+                    return Decision::Accept(vec![match reply.outcome {
+                        ReplyOutcome::Answered(value) => format!("answered {value}"),
+                        ReplyOutcome::Rejected => "rejected".to_owned(),
+                    }]);
+                }
+                _ => return Decision::Reject("unexpected".into()),
+            };
+            match mail {
+                Mail::Do(letters) => {
+                    for l in letters {
+                        let body = Mail::Note(l.text);
+                        if l.ask {
+                            ctx.ask(&l.to_type, &l.to_id, &body, Duration::from_secs(60));
+                        } else {
+                            ctx.send(&l.to_type, &l.to_id, &body);
+                        }
+                    }
+                    Decision::Accept(vec![])
+                }
+                Mail::Note(text) => {
+                    if let Some(to) = &reply_to {
+                        ctx.reply(to, &text);
+                    }
+                    Decision::Accept(vec![text])
+                }
+                Mail::Refuse => Decision::Reject("refused".into()),
+            }
+        }
+
+        fn apply(state: &mut Vec<String>, event: &String) {
+            state.push(event.clone());
+        }
+    }
+
+    /// Partition count of the agent type `ledger`, not that of the runner's
+    /// own type `t`.
+    const LEDGER_PARTS: i32 = 7;
+
+    /// Makes `runner` find the agent types `t` and `ledger`, in the storage
+    /// returned.
+    fn with_types<A: Agent>(runner: &mut Runner<A, FakeWriter>) -> Arc<TypesStorage> {
+        let types = Arc::new(TypesStorage::new(&[("t", PARTS), ("ledger", LEDGER_PARTS)]));
+        runner.config.targets = Arc::new(Targets::new(types.clone()));
+        types
+    }
+
+    /// A [`Post`] runner of agent type `t`, encrypted if `encrypted`, owning
+    /// the partition of agent `a`.
+    async fn post_runner(
+        writer: FakeWriter,
+        encrypted: bool,
+    ) -> (Runner<Post, FakeWriter>, i32, Arc<TypesStorage>) {
+        let (mut runner, p) = runner_of::<Post>(writer, encrypted).await;
+        let types = with_types(&mut runner);
+        (runner, p, types)
+    }
+
+    fn letter(to_type: &str, to_id: &str, text: &str) -> Letter {
+        Letter {
+            to_type: to_type.into(),
+            to_id: to_id.into(),
+            text: text.into(),
+            ask: false,
+        }
+    }
+
+    fn asking(to_type: &str, to_id: &str, text: &str) -> Letter {
+        Letter {
+            ask: true,
+            ..letter(to_type, to_id, text)
+        }
+    }
+
+    /// `mail` as a command for agent `a` at `offset` of partition `p`.
+    fn mail(p: i32, offset: i64, mail: &Mail) -> CommandRecord {
+        command("a", p, offset, &serde_json::to_vec(mail).unwrap())
+    }
+
+    /// `mail` as a message to agent `a` from `from` (type and id), asking
+    /// with `ask` if it is set.
+    fn message(
+        p: i32,
+        offset: i64,
+        from: (&str, &str),
+        ask: Option<&str>,
+        mail: &Mail,
+    ) -> CommandRecord {
+        let mut headers = vec![
+            (headers::FROM_TYPE, from.0.as_bytes()),
+            (headers::FROM_ID, from.1.as_bytes()),
+        ];
+        headers.extend(ask.map(|ask| (headers::ASK_ID, ask.as_bytes())));
+        let body = serde_json::to_vec(mail).unwrap();
+        let mut rec = with_headers(headers::KIND_AGENT_MESSAGE, &body, &headers);
+        (rec.partition, rec.offset) = (p, offset);
+        rec
+    }
+
+    /// Command `cmd` as its target's runner reads it at `offset`.
+    fn delivered(cmd: &Appended, offset: i64) -> CommandRecord {
+        let (_, partition, cmd) = cmd;
+        let header = |name: &str| {
+            let (_, value) = cmd.headers.iter().find(|(k, _)| k == name).unwrap();
+            String::from_utf8(value.clone()).unwrap()
+        };
+        let mut rec = record(&header(headers::KIND), &header(headers::CODEC));
+        rec.agent_id = cmd.agent_id.clone();
+        rec.payload = cmd.payload.clone();
+        rec.call_id = None;
+        rec.headers = cmd.headers.clone();
+        (rec.partition, rec.offset) = (*partition, offset);
+        rec
+    }
+
+    /// The headers of a sent command, as text.
+    fn header_text(cmd: &NewCommand) -> Vec<(&str, &str)> {
+        cmd.headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), std::str::from_utf8(v).unwrap()))
+            .collect()
+    }
+
+    /// The reasons of the rejections in `log`, in append order.
+    fn rejections(log: &WriterLog) -> Vec<String> {
+        log.journal
+            .iter()
+            .filter(|env| env.kind() == truso_core::Kind::InputRejected)
+            .map(|env| env.reason.clone().unwrap())
+            .collect()
+    }
+
+    fn state_of(runner: &Runner<Post, FakeWriter>, p: i32) -> Vec<String> {
+        runner.parts[&p].cells[&AgentId::from("a")].state.clone()
+    }
+
+    #[tokio::test]
+    async fn message_is_appended_in_the_senders_transaction() {
+        for encrypted in [false, true] {
+            let writer = FakeWriter::new([]);
+            let log = Arc::clone(&writer.log);
+            let (mut runner, p, _) = post_runner(writer, encrypted).await;
+            let send = Mail::Do(vec![
+                letter("ledger", "l-1", MARKER),
+                asking("ledger", "l-2", "q"),
+            ]);
+            runner
+                .process("t.commands", vec![mail(p, 0, &send)])
+                .await
+                .unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [1]);
+            let (to1, to2) = (
+                partition_for("l-1", LEDGER_PARTS),
+                partition_for("l-2", LEDGER_PARTS),
+            );
+            let mut unit = vec![
+                "journal a 1".to_owned(),
+                "journal a 2".to_owned(),
+                "journal a 3".to_owned(),
+                "journal a 4".to_owned(),
+                format!("command ledger {to1} l-1"),
+                format!("command ledger {to2} l-2"),
+            ];
+            if encrypted {
+                unit.insert(0, "put_key a".to_owned());
+            }
+            assert_eq!(log.units, [unit]);
+            let [(_, _, first), (_, _, second)] = &log.commands[..] else {
+                panic!("two commands: {:?}", log.commands);
+            };
+            // Plaintext, whatever the sender's type; its journal is sealed.
+            assert_eq!(first.agent_id, "l-1");
+            assert_eq!(
+                first.payload,
+                format!(r#"{{"Note":"{MARKER}"}}"#).into_bytes()
+            );
+            assert_eq!(
+                log.journal.iter().any(|env| holds(&env.payload)),
+                !encrypted
+            );
+            assert_eq!(
+                header_text(first),
+                [
+                    ("truso-kind", "agent_message"),
+                    ("truso-codec", "json"),
+                    ("truso-from-type", "t"),
+                    ("truso-from-id", "a"),
+                ]
+            );
+            assert_eq!(second.payload, br#"{"Note":"q"}"#);
+            assert_eq!(
+                header_text(second),
+                [
+                    ("truso-kind", "agent_message"),
+                    ("truso-codec", "json"),
+                    ("truso-from-type", "t"),
+                    ("truso-from-id", "a"),
+                    ("truso-ask-id", "a:w1"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_keep_call_order_in_the_transaction() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, types) = post_runner(writer, false).await;
+        let first = Mail::Do(vec![
+            letter("ledger", "z", "1"),
+            letter("t", "b", "2"),
+            letter("ledger", "z", "3"),
+        ]);
+        let second = Mail::Do(vec![letter("ledger", "z", "4")]);
+        runner
+            .process("t.commands", vec![mail(p, 0, &first), mail(p, 1, &second)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [2], "one transaction");
+        let texts: Vec<_> = log
+            .commands
+            .iter()
+            .map(|(to, _, cmd)| (to.as_str(), String::from_utf8_lossy(&cmd.payload)))
+            .collect();
+        let expected = [("ledger", 1), ("t", 2), ("ledger", 3), ("ledger", 4)]
+            .map(|(to, n)| (to, format!(r#"{{"Note":"{n}"}}"#).into()));
+        assert_eq!(texts, expected);
+        assert_eq!(types.lookups(), ["ledger", "t"], "each type once");
+    }
+
+    #[tokio::test]
+    async fn unknown_target_rejects_the_input_and_the_next_command_is_processed() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, false).await;
+        // One target that is not set up rejects the whole decision.
+        let send = Mail::Do(vec![
+            asking("ledger", "l-1", "x"),
+            letter("nowhere", "n", "x"),
+        ]);
+        let batch = vec![
+            mail(p, 0, &Mail::Note("before".into())),
+            mail(p, 1, &send),
+            mail(p, 2, &Mail::Note("after".into())),
+        ];
+        runner.process("t.commands", batch).await.unwrap();
+        let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(cell.state, ["before", "after"]);
+        assert!(cell.waits.is_empty(), "the ask was not made");
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [3]);
+        assert_eq!(rejections(&log), ["unknown_target"]);
+        assert!(log.commands.is_empty(), "{:?}", log.commands);
+        let seqs: Vec<u64> = log.journal.iter().map(|env| env.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5], "contiguous");
+    }
+
+    /// Sends from agent `id` of `runner`, in partition `p`, whose own name no
+    /// receiver would accept: a message, an ask it rejects and an ask it
+    /// answers are each rejected alone, and the next command is processed.
+    async fn assert_cannot_send(
+        mut runner: Runner<Post, FakeWriter>,
+        p: i32,
+        types: &TypesStorage,
+        id: &str,
+    ) {
+        let asked =
+            |offset, body: &Mail| message(p, offset, ("ledger", "l-1"), Some("l-1:w1"), body);
+        let mut batch = vec![
+            mail(p, 0, &Mail::Do(vec![letter("ledger", "l-1", "x")])),
+            asked(1, &Mail::Refuse),
+            asked(2, &Mail::Note("answer".into())),
+            mail(p, 3, &Mail::Note("next".into())),
+        ];
+        for rec in &mut batch {
+            rec.agent_id = id.into();
+        }
+        runner.process("t.commands", batch).await.unwrap();
+        let part = &runner.parts[&p];
+        assert_eq!(part.cells[&AgentId::from(id)].state, ["next"]);
+        let log = part.writer.log.lock().unwrap();
+        assert_eq!(log.committed, [4]);
+        assert_eq!(rejections(&log), ["target_invalid"; 3]);
+        assert_eq!(
+            kinds_of(&log, id),
+            [
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputRejected,
+                truso_core::Kind::InputReceived,
+                truso_core::Kind::Event,
+            ]
+        );
+        assert!(log.commands.is_empty(), "{:?}", log.commands);
+        assert!(log.dead.is_empty());
+        assert!(types.lookups().is_empty(), "checked before any lookup");
+    }
+
+    #[tokio::test]
+    async fn sender_with_an_invalid_id_cannot_send_and_the_input_is_rejected() {
+        for bad in ["a\nb".to_owned(), "x".repeat(257)] {
+            let (runner, p, types) = post_runner(FakeWriter::new([]), false).await;
+            // The bad id, extended until it is placed in the open partition.
+            let id = (0..)
+                .map(|n| format!("{bad}{n}"))
+                .find(|id| partition_for(id, PARTS) == p)
+                .unwrap();
+            assert_cannot_send(runner, p, &types, &id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_with_an_invalid_type_name_cannot_send_and_the_input_is_rejected() {
+        for bad in ["no spaces".to_owned(), "x".repeat(201)] {
+            let (mut runner, p, types) = post_runner(FakeWriter::new([]), false).await;
+            runner.config.name = bad;
+            assert_cannot_send(runner, p, &types, "a").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_message_rejects_the_input() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p) = small_records_runner::<Post>(writer).await;
+        with_types(&mut runner);
+        // The journal record of the largest message is over the fake's own
+        // limit; storage takes it, within the headroom.
+        runner.parts.get_mut(&p).unwrap().writer.max_payload = None;
+        // 5 000 - 4 096 bytes hold the target `ledger` `l-1`, the sender `t`
+        // `a` and the body, `{"Note":"..."}`.
+        let most = 904 - "ledgerl-1ta".len() - r#"{"Note":""}"#.len();
+        let of = |n: usize| Mail::Do(vec![letter("ledger", "l-1", &"x".repeat(n))]);
+        runner
+            .process("t.commands", vec![mail(p, 0, &of(most + 1))])
+            .await
+            .unwrap();
+        assert_eq!(rejections(&log.lock().unwrap()), ["message_too_large"]);
+        assert!(log.lock().unwrap().commands.is_empty());
+        runner
+            .process("t.commands", vec![mail(p, 1, &of(most))])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.commands.len(), 1);
+        assert_eq!(rejections(&log).len(), 1);
+        assert_eq!(log.committed, [1, 2]);
+        assert!(log.dead.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_ask_reply_is_appended_with_the_rejection() {
+        // The agent rejects the ask, or accepts it with a message that
+        // cannot be sent: the asker is told either way.
+        for (body, reason) in [
+            (Mail::Refuse, "agent"),
+            (
+                Mail::Do(vec![letter("nowhere", "n", "x")]),
+                "unknown_target",
+            ),
+        ] {
+            let writer = FakeWriter::new([]);
+            let log = Arc::clone(&writer.log);
+            let (mut runner, p, _) = post_runner(writer, false).await;
+            let rec = message(p, 0, ("ledger", "l-1"), Some("l-1:w4"), &body);
+            runner.process("t.commands", vec![rec]).await.unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(rejections(&log), [reason]);
+            let to = partition_for("l-1", LEDGER_PARTS);
+            assert_eq!(
+                log.units,
+                [[
+                    "journal a 1".to_owned(),
+                    "journal a 2".to_owned(),
+                    format!("command ledger {to} l-1"),
+                ]]
+            );
+            let (_, _, cmd) = &log.commands[0];
+            assert!(cmd.payload.is_empty());
+            assert_eq!(
+                header_text(cmd),
+                [
+                    ("truso-kind", "agent_reply"),
+                    ("truso-codec", "json"),
+                    ("truso-from-type", "t"),
+                    ("truso-from-id", "a"),
+                    ("truso-ask-id", "l-1:w4"),
+                    ("truso-reply-outcome", "rejected"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_reply_to_an_unknown_asker_type_is_dropped_and_the_rejection_commits() {
+        for body in [
+            Mail::Refuse,
+            Mail::Note("answer".into()),
+            Mail::Do(vec![letter("nowhere", "n", "x")]),
+        ] {
+            let writer = FakeWriter::new([]);
+            let log = Arc::clone(&writer.log);
+            let (mut runner, p, _) = post_runner(writer, false).await;
+            let batch = vec![
+                message(p, 0, ("ghost", "g"), Some("g:w1"), &body),
+                mail(p, 1, &Mail::Note("next".into())),
+            ];
+            runner.process("t.commands", batch).await.unwrap();
+            assert_eq!(state_of(&runner, p), ["next"]);
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [2]);
+            assert_eq!(rejections(&log), ["unknown_target"]);
+            assert_eq!(
+                kinds_of(&log, "a"),
+                [
+                    truso_core::Kind::InputRejected,
+                    truso_core::Kind::InputReceived,
+                    truso_core::Kind::Event,
+                ]
+            );
+            assert!(log.commands.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_failure_commits_nothing() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, types) = post_runner(writer, false).await;
+        types.fail(true);
+        let batch = vec![
+            mail(p, 0, &Mail::Note("n".into())),
+            mail(p, 1, &Mail::Do(vec![letter("ledger", "l-1", "x")])),
+        ];
+        let err = runner
+            .process("t.commands", batch.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
+            "{err:?}"
+        );
+        assert_eq!(log.lock().unwrap().begun, 0);
+        assert!(runner.parts[&p].cells.is_empty(), "nothing changed");
+        // Delivered again once storage is back.
+        types.fail(false);
+        runner.process("t.commands", batch).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [2]);
+        assert_eq!(log.commands.len(), 1);
+        assert!(rejections(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_transaction_sends_nothing() {
+        let writer = FakeWriter::new([
+            Err(StorageError::Abortable("again".into())),
+            Ok(()),
+            Err(StorageError::Fenced),
+        ]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, false).await;
+        let send = Mail::Do(vec![letter("ledger", "l-1", "x")]);
+        // Aborted once, then committed: sent once.
+        runner
+            .process("t.commands", vec![mail(p, 0, &send)])
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap().aborted, 1);
+        assert_eq!(log.lock().unwrap().commands.len(), 1);
+        // Fenced: not sent.
+        runner
+            .process("t.commands", vec![mail(p, 1, &send)])
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.begun, &log.committed[..]), (3, &[1][..]));
+        assert_eq!(log.commands.len(), 1);
+    }
+
+    #[test]
+    fn incoming_maps_message_and_reply_headers() {
+        let from = || truso_core::AgentRef {
+            agent_type: "ledger".into(),
+            id: "l-1".into(),
+        };
+        let sender = [
+            (headers::FROM_TYPE, &b"ledger"[..]),
+            (headers::FROM_ID, b"l-1"),
+        ];
+        let mut rec = with_headers(headers::KIND_AGENT_MESSAGE, b"{}", &sender);
+        rec.codec = "text".into();
+        let i = incoming("t", &rec, false);
+        assert_eq!(
+            i.kind,
+            IncomingKind::Message {
+                from: from(),
+                ask: None
+            }
+        );
+        assert_eq!(i.payload, b"{}");
+        assert_eq!(
+            i.codec, "json",
+            "a message is JSON whatever the codec header"
+        );
+
+        // The last header wins, as for the other headers.
+        let mut all = vec![(headers::ASK_ID, &b"old"[..]), (headers::ASK_ID, b"l-1:w2")];
+        all.extend(sender);
+        let rec = with_headers(headers::KIND_AGENT_MESSAGE, b"{}", &all);
+        assert_eq!(
+            incoming("t", &rec, false).kind,
+            IncomingKind::Message {
+                from: from(),
+                ask: Some(WaitId("l-1:w2".into())),
+            }
+        );
+
+        for (outcome, rejected) in [
+            (headers::OUTCOME_ANSWERED, false),
+            (headers::OUTCOME_REJECTED, true),
+        ] {
+            let mut all = vec![
+                (headers::ASK_ID, &b"a:w1"[..]),
+                (headers::REPLY_OUTCOME, outcome.as_bytes()),
+            ];
+            all.extend(sender);
+            let i = incoming(
+                "t",
+                &with_headers(headers::KIND_AGENT_REPLY, b"7", &all),
+                false,
+            );
+            assert_eq!(
+                i.kind,
+                IncomingKind::Reply {
+                    from: from(),
+                    ask: WaitId("a:w1".into()),
+                    rejected,
+                }
+            );
+            assert_eq!(i.codec, "json");
+            assert_eq!(i.payload, b"7");
+        }
+    }
+
+    #[test]
+    fn message_with_a_bad_sender_header_is_an_unknown_kind() {
+        let long = "x".repeat(601);
+        let longest = "x".repeat(600);
+        let bad_type: &[&[u8]] = &[b"", b"no spaces", b"\xff", &long.as_bytes()[..201]];
+        let bad_id: &[&[u8]] = &[b"", b"a\nb", b"\xff", &long.as_bytes()[..257]];
+        let bad_ask: &[&[u8]] = &[b"", b"w\0", b"\xff", long.as_bytes()];
+        let bad_outcome: &[&[u8]] = &[b"", b"Answered", b"\xff"];
+        let good = [
+            (headers::FROM_TYPE, &b"ledger"[..]),
+            (headers::FROM_ID, b"l-1"),
+            (headers::ASK_ID, longest.as_bytes()),
+            (headers::REPLY_OUTCOME, b"answered"),
+        ];
+        let kinds = [headers::KIND_AGENT_MESSAGE, headers::KIND_AGENT_REPLY];
+        for kind in kinds {
+            let rec = with_headers(kind, b"{}", &good);
+            let mapped = incoming("t", &rec, false).kind;
+            assert!(!matches!(mapped, IncomingKind::Unknown(_)), "{mapped:?}");
+            for (at, values) in [bad_type, bad_id, bad_ask, bad_outcome].iter().enumerate() {
+                // A message carries no outcome: one is ignored.
+                if at == 3 && kind == headers::KIND_AGENT_MESSAGE {
+                    continue;
+                }
+                for value in *values {
+                    let mut headers = good;
+                    headers[at].1 = value;
+                    let rec = with_headers(kind, b"{}", &headers);
+                    assert_eq!(
+                        incoming("t", &rec, false).kind,
+                        IncomingKind::Unknown(kind.into()),
+                        "{kind} {headers:?}"
+                    );
+                }
+                // Missing; only a message may do without an ask.
+                if at == 2 && kind == headers::KIND_AGENT_MESSAGE {
+                    continue;
+                }
+                let mut headers = good.to_vec();
+                headers.remove(at);
+                let rec = with_headers(kind, b"{}", &headers);
+                assert_eq!(
+                    incoming("t", &rec, false).kind,
+                    IncomingKind::Unknown(kind.into()),
+                    "{kind} {headers:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn message_to_self_is_delivered_once() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, false).await;
+        let send = Mail::Do(vec![letter("t", "a", "hi")]);
+        runner
+            .process("t.commands", vec![mail(p, 0, &send)])
+            .await
+            .unwrap();
+        assert!(state_of(&runner, p).is_empty(), "not handled in the step");
+        let sent = log.lock().unwrap().commands.clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0.as_str(), sent[0].1), ("t", p));
+        runner
+            .process("t.commands", vec![delivered(&sent[0], 1)])
+            .await
+            .unwrap();
+        assert_eq!(state_of(&runner, p), ["hi"]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.commands.len(), 1, "nothing more was sent");
+        assert_eq!(log.committed, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn message_to_an_erased_agent_is_dead_lettered_without_payload() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, true).await;
+        let batch = vec![mail(p, 0, &Mail::Note("n".into())), erase("a", p, 1)];
+        runner.process("t.commands", batch).await.unwrap();
+        let body = Mail::Note(MARKER.into());
+        let rec = message(p, 2, ("ledger", "l-1"), Some("l-1:w1"), &body);
+        runner.process("t.commands", vec![rec]).await.unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.dead_records.len(), 1);
+        assert_erased_dead(&log.dead_records[0]);
+        assert_eq!(
+            log.units.last().unwrap()[..],
+            ["dead 2", "erase_commands a"]
+        );
+        assert!(log.commands.is_empty(), "no reply is sent");
+    }
+
+    #[tokio::test]
+    async fn duplicate_command_id_is_committed_and_not_handled() {
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, false).await;
+        for offset in 0..2 {
+            let mut rec = mail(p, offset, &Mail::Do(vec![letter("ledger", "l-1", "x")]));
+            rec.command_id = Some("cmd-1".into());
+            runner.process("t.commands", vec![rec]).await.unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.committed, [1, 2]);
+        assert_eq!(rejections(&log), ["duplicate_command"]);
+        assert_eq!(log.commands.len(), 1, "sent once");
+        assert!(log.dead.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_message_body_or_command_id_in_logs() {
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let writer = FakeWriter::new([]);
+        let log = Arc::clone(&writer.log);
+        let (mut runner, p, _) = post_runner(writer, false).await;
+        let id = format!("id-{MARKER}");
+        let note = || Mail::Note(MARKER.into());
+        // A send and an ask, then the same command again.
+        let send = Mail::Do(vec![
+            letter("ledger", "target-9", MARKER),
+            asking("ledger", "target-9", MARKER),
+        ]);
+        for offset in 0..2 {
+            let mut rec = mail(p, offset, &send);
+            rec.command_id = Some(id.clone());
+            runner.process("t.commands", vec![rec]).await.unwrap();
+        }
+        let reply = with_headers(
+            headers::KIND_AGENT_REPLY,
+            format!("\"{MARKER}\"").as_bytes(),
+            &[
+                (headers::FROM_TYPE, b"ledger"),
+                (headers::FROM_ID, b"target-9"),
+                (headers::ASK_ID, b"a:w1"),
+                (headers::REPLY_OUTCOME, b"answered"),
+            ],
+        );
+        let rest = vec![
+            CommandRecord {
+                partition: p,
+                offset: 2,
+                ..reply
+            },
+            // An ask that is answered, and messages that cannot be sent.
+            message(p, 3, ("ledger", "target-9"), Some("x:w1"), &note()),
+            message(p, 4, ("ghost", "g"), Some("g:w1"), &note()),
+            mail(p, 5, &Mail::Do(vec![letter("nowhere", "n", MARKER)])),
+        ];
+        runner.process("t.commands", rest).await.unwrap();
+        assert_eq!(state_of(&runner, p).len(), 2, "the reply and the ask");
+        let log = log.lock().unwrap();
+        assert_eq!(
+            rejections(&log),
+            ["duplicate_command", "unknown_target", "unknown_target"]
+        );
+        assert_eq!(log.commands.len(), 3);
+        let all = lines.all();
+        let sent: Vec<&String> = all
+            .iter()
+            .filter(|line| line.contains("message sent"))
+            .collect();
+        assert_eq!(sent.len(), 3, "{all:#?}");
+        for (line, seq) in sent.iter().zip([2, 3]) {
+            assert!(line.starts_with("DEBUG"), "{line}");
+            assert!(line.contains("agent=a target_type=ledger"), "{line}");
+            assert!(line.contains(&format!("seq={seq}")), "{line}");
+        }
+        for line in &all {
+            assert!(!line.contains(MARKER), "{line}");
+            assert!(!line.contains("target-9"), "{line}");
         }
     }
 }

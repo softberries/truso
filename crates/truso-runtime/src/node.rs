@@ -22,6 +22,7 @@ use crate::blobs::BlobOptions;
 use crate::clock::{Clock, SystemClock};
 use crate::runner::{Runner, RunnerConfig};
 use crate::snapshots::SnapshotPolicy;
+use crate::targets::Targets;
 
 /// Opens the local state store of (agent type name, partition).
 pub(crate) type StoreFactory =
@@ -527,6 +528,7 @@ impl Node {
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send) -> Result<(), RuntimeError> {
         let (stop, stopped) = watch::channel(false);
         let mut runners = JoinSet::new();
+        let targets = Arc::new(Targets::new(Arc::clone(&self.storage)));
         for a in self.agents {
             let config = RunnerConfig {
                 storage: Arc::clone(&self.storage),
@@ -546,6 +548,7 @@ impl Node {
                 encrypted: a.encrypted,
                 snapshots: a.snapshots,
                 conversation: a.conversation,
+                targets: Arc::clone(&targets),
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }

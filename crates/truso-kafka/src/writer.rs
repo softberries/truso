@@ -1,5 +1,5 @@
-//! The transactional writer: journal, outputs, dead letters, keys and command
-//! offset in one Kafka transaction.
+//! The transactional writer: journal, outputs, dead letters, keys, commands
+//! to other agents and command offset in one Kafka transaction.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +14,10 @@ use truso_storage::headers::{
     CODEC as HEADER_CODEC, DEAD_REASON as HEADER_DEAD_REASON, DEAD_SOURCE as HEADER_DEAD_SOURCE,
     DEAD_TRUNCATED as HEADER_DEAD_TRUNCATED, SEQ as HEADER_SEQ,
 };
-use truso_storage::{CommitInfo, DeadRecord, SnapshotRecord, StorageError, check_agent_id};
+use truso_storage::{
+    CommitInfo, DeadRecord, NewCommand, SnapshotRecord, StorageError, check_agent_id,
+    check_agent_type, check_header_names, commands_store,
+};
 
 use crate::config::KafkaConfig;
 use crate::consumer::CommandConsumer;
@@ -215,6 +218,55 @@ impl TxnWriter {
             .payload(&rec.payload)
             .headers(headers);
         record.key = rec.key.as_deref();
+        let delivery = self
+            .producer
+            .send_result(record)
+            .map_err(|(e, _)| txn_error(&self.producer, e))?;
+        self.deliveries().push(Pending {
+            journal: false,
+            delivery,
+        });
+        Ok(())
+    }
+
+    /// Adds a command to the open transaction, keyed by its agent id, on
+    /// `partition` of `truso.<agent_type>.commands`: the topic of this
+    /// writer's agent type or of another.
+    ///
+    /// Fails with [`StorageError::Config`], adding nothing, if the agent
+    /// type name, the agent id or a header name holds U+0000 or `partition`
+    /// is negative (librdkafka takes -1 for any partition of its choice),
+    /// and with [`StorageError::RecordTooLarge`] if the record is over the
+    /// client's `message.max.bytes`; the transaction must then be aborted.
+    pub fn append_command(
+        &self,
+        agent_type: &str,
+        partition: i32,
+        cmd: &NewCommand,
+    ) -> Result<(), StorageError> {
+        check_agent_type(agent_type)?;
+        check_agent_id(&cmd.agent_id)?;
+        check_header_names(cmd.headers.iter().map(|(k, _)| k.as_str()))?;
+        if partition < 0 {
+            return Err(StorageError::Config(format!(
+                "a command cannot be sent to partition {partition}"
+            )));
+        }
+        let topic = commands_store(agent_type);
+        let headers = cmd.headers.iter().fold(
+            OwnedHeaders::new_with_capacity(cmd.headers.len()),
+            |h, (key, value)| {
+                h.insert(Header {
+                    key,
+                    value: Some(value),
+                })
+            },
+        );
+        let record = FutureRecord::to(&topic)
+            .partition(partition)
+            .key(cmd.agent_id.as_str())
+            .payload(&cmd.payload)
+            .headers(headers);
         let delivery = self
             .producer
             .send_result(record)
