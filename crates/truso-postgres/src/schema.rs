@@ -21,9 +21,6 @@ const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// Creates the schema and its tables if absent. Run inside `ensure`'s
 /// transaction, under its advisory lock.
-///
-/// `snapshots.agent_id` is collated by bytes, so that the primary key
-/// serves [`SELECT_SNAPSHOTS_PAGE_AFTER`] whatever the database's collation.
 const CREATE: &str = r#"
 CREATE SCHEMA IF NOT EXISTS {s};
 CREATE TABLE IF NOT EXISTS {s}.agent_types (
@@ -122,7 +119,7 @@ CREATE TABLE IF NOT EXISTS {s}.keys (
 CREATE TABLE IF NOT EXISTS {s}.snapshots (
     agent_type text NOT NULL,
     partition integer NOT NULL,
-    agent_id text COLLATE "C" NOT NULL,
+    agent_id text NOT NULL,
     record bytea NOT NULL,
     PRIMARY KEY (agent_type, partition, agent_id)
 );
@@ -134,7 +131,7 @@ CREATE TABLE IF NOT EXISTS {s}.layout (
 /// The version of the layout [`CREATE`] makes, stored in `layout` when the
 /// schema is created and checked by every `ensure`. Raised whenever a
 /// table changes; there is no migration (nothing has been released).
-pub(crate) const LAYOUT_VERSION: i32 = 4;
+pub(crate) const LAYOUT_VERSION: i32 = 3;
 
 /// Stores the layout version of a schema just created. `$1` version.
 const INSERT_VERSION: &str =
@@ -339,25 +336,24 @@ const SELECT_SNAPSHOTS: &str = "SELECT s.agent_id, s.record, p.watermark FROM {s
 const SELECT_WATERMARK: &str =
     "SELECT watermark FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
 
-/// The first page of a partition's snapshots (agent id, record), by the
-/// bytes of the agent id, at most `$3`. `$1` agent type, `$2` partition.
+/// The first page of a partition's snapshots (agent id, record), at most
+/// `$3`. `$1` agent type, `$2` partition.
 ///
 /// Has no lower bound: the empty id is an agent id, and none is below it. A
 /// statement of its own, so that [`SELECT_SNAPSHOTS_PAGE_AFTER`] needs no
 /// `$3 IS NULL OR`, which would keep a generic plan from starting its index
 /// scan at `$3`.
-const SELECT_SNAPSHOTS_PAGE: &str = r#"SELECT agent_id, record FROM {s}.snapshots
-     WHERE agent_type = $1 AND partition = $2
-     ORDER BY agent_id COLLATE "C" LIMIT $3"#;
+const SELECT_SNAPSHOTS_PAGE: &str = "SELECT agent_id, record FROM {s}.snapshots \
+     WHERE agent_type = $1 AND partition = $2 ORDER BY agent_id LIMIT $3";
 
 /// A later page: as [`SELECT_SNAPSHOTS_PAGE`], the agents after `$3`, at
 /// most `$4`.
 ///
-/// The comparison and the sort must use one order, or a page passes agents
-/// over; both name the column's collation, which is the primary key's.
-const SELECT_SNAPSHOTS_PAGE_AFTER: &str = r#"SELECT agent_id, record FROM {s}.snapshots
-     WHERE agent_type = $1 AND partition = $2 AND agent_id COLLATE "C" > $3
-     ORDER BY agent_id COLLATE "C" LIMIT $4"#;
+/// The comparison and the sort must use one collation, or a page passes
+/// agents over. Both use the column's, the database's default, which is also
+/// the primary key's, so that the key serves both.
+const SELECT_SNAPSHOTS_PAGE_AFTER: &str = "SELECT agent_id, record FROM {s}.snapshots \
+     WHERE agent_type = $1 AND partition = $2 AND agent_id > $3 ORDER BY agent_id LIMIT $4";
 
 /// Fences every earlier writer of one partition. `$1` agent type, `$2`
 /// partition. Returns the new epoch and the committed command position, or
@@ -960,8 +956,8 @@ mod tests {
     }
 
     #[test]
-    fn every_relation_of_layout_4_is_listed() {
-        assert_eq!(LAYOUT_VERSION, 4);
+    fn every_relation_of_layout_3_is_listed() {
+        assert_eq!(LAYOUT_VERSION, 3);
         assert_eq!(RELATIONS.len(), 15);
         let create = Statements::new("x").unwrap().create.0;
         for r in RELATIONS {

@@ -55,7 +55,9 @@ impl SnapshotRead for PgSnapshots {
 
     /// Reads the watermark here and one page per statement later, so that
     /// the watermark is never newer than the snapshots returned. A partition
-    /// that is not set up scans as empty, as it loads.
+    /// that is not set up scans as empty, as it loads. The page order is the
+    /// database collation's, and it relies on the primary key index being
+    /// valid for that collation.
     fn scan<'a>(
         &'a self,
         agent_type: &'a str,
