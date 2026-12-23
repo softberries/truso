@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{
@@ -116,6 +116,10 @@ const KILL_TO: f64 = 0.7;
 /// happened, however long the nodes take to build up a backlog: every
 /// kill comes with rounds still to send.
 const HOLD_AT: f64 = 0.9;
+/// How long, once the sender holds and a node sends messages, a node has to
+/// build up the backlog a kill wants before the largest there is will do
+/// ([`sending_node`]). Measured on Kafka: about 1.5 s to 300 messages.
+const HELD_GRACE: Duration = Duration::from_secs(3);
 /// A kill comes up to this long after the victim's log shows its backlog, so
 /// that it falls at any point of a unit of work.
 const KILL_JITTER: Duration = Duration::from_millis(40);
@@ -196,9 +200,18 @@ fn copies(i: usize, volley: usize, rounds: usize) -> Vec<usize> {
 /// offset, in the order sent.
 type Sent = BTreeMap<(usize, usize), Vec<(i32, i64)>>;
 
+/// What a volley's sender and the kill during it tell each other.
+#[derive(Default)]
+struct Hold {
+    /// The sender has come to [`HOLD_AT`] and waits for the kill.
+    held: AtomicBool,
+    /// Notified once the kill has happened.
+    killed: Notify,
+}
+
 /// Sends volley `volley` of `rounds` to `agents` callers at an even pace
 /// and returns where each command went; `progress` holds how many callers
-/// were sent theirs. With `kill`, stops at [`HOLD_AT`] until it is notified.
+/// were sent theirs. With `hold`, stops at [`HOLD_AT`] until the kill.
 async fn send_volley(
     client: Arc<CommandClient>,
     callees: String,
@@ -206,7 +219,7 @@ async fn send_volley(
     volley: usize,
     rounds: usize,
     progress: Arc<AtomicUsize>,
-    mut kill: Option<Arc<Notify>>,
+    mut hold: Option<Arc<Hold>>,
 ) -> Vec<((usize, usize), (i32, i64))> {
     let ticks = (VOLLEY.as_millis() / SEND_TICK.as_millis()) as usize;
     let mut tick = tokio::time::interval(SEND_TICK);
@@ -214,9 +227,10 @@ async fn send_volley(
     for t in 1..=ticks {
         tick.tick().await;
         if t as f64 > ticks as f64 * HOLD_AT
-            && let Some(kill) = kill.take()
+            && let Some(hold) = hold.take()
         {
-            kill.notified().await;
+            hold.held.store(true, Ordering::Relaxed);
+            hold.killed.notified().await;
         }
         let mut sends = JoinSet::new();
         while next < agents * t / ticks {
@@ -287,10 +301,28 @@ fn outgoing(cluster: &ProcessCluster, nodes: &[u64], callees: &str) -> BTreeMap<
     by_node
 }
 
+/// The node [`sending_node`] chose.
+struct Chosen {
+    /// Its index among the live nodes.
+    index: usize,
+    /// How many of its messages are unhandled.
+    unhandled: usize,
+    /// Chosen for the largest backlog there was, not for one of the size
+    /// wanted.
+    fallback: bool,
+}
+
 /// Waits until a node of `live` has sent messages to agents of type
-/// `callees` since the call and has `backlog` of its messages unhandled.
-/// Returns its index and how many are (of a random one of those that do, if
-/// several do in the same look). `dead` are the nodes killed before.
+/// `callees` since the call and has `backlog` of its messages unhandled, and
+/// returns it (a random one of those that do, if several do in the same
+/// look).
+///
+/// Once `hold` is held no more rounds come, and the backlog grows only until
+/// the callers have handled theirs. If no node reaches `backlog` then, the
+/// one with the largest is returned, if that is at least `least`: as soon as
+/// the largest has fallen by a quarter from the most it was, or
+/// [`HELD_GRACE`] after the first look that found the sender holding and a
+/// node sending. `dead` are the nodes killed before.
 ///
 /// # Panics
 ///
@@ -300,28 +332,55 @@ async fn sending_node(
     live: &[Live],
     dead: &[u64],
     callees: &str,
-    backlog: usize,
+    (backlog, least): (usize, usize),
+    hold: &Hold,
     rng: &mut Rng,
-) -> (usize, usize) {
+) -> Chosen {
     let running: Vec<u64> = live.iter().map(|n| n.handle.id()).collect();
     let nodes = [dead, &running].concat();
     let before = outgoing(cluster, &nodes, callees);
     let deadline = Instant::now() + T;
+    // When the sender was first seen to hold with a node sending, and the
+    // largest backlog since.
+    let (mut held, mut most) = (None, 0);
     loop {
         assert_all_running(cluster, live, rng.seed);
         let now = outgoing(cluster, &nodes, callees);
-        let loaded: Vec<(usize, usize)> = running
+        let sending: Vec<(usize, usize)> = running
             .iter()
             .enumerate()
-            .filter(|(_, id)| now[id].sent > before[id].sent && now[id].unhandled >= backlog)
-            .map(|(i, id)| (i, now[id].unhandled))
+            .filter(|(_, id)| now[id].sent > before[id].sent)
+            .map(|(index, id)| (index, now[id].unhandled))
             .collect();
+        let mut loaded = sending.clone();
+        loaded.retain(|(_, unhandled)| *unhandled >= backlog);
         if !loaded.is_empty() {
-            return loaded[rng.range(0, loaded.len() as u64) as usize];
+            let (index, unhandled) = loaded[rng.range(0, loaded.len() as u64) as usize];
+            return Chosen {
+                index,
+                unhandled,
+                fallback: false,
+            };
+        }
+        let largest = sending.into_iter().max_by_key(|(_, unhandled)| *unhandled);
+        if hold.held.load(Ordering::Relaxed)
+            && let Some((index, unhandled)) = largest
+        {
+            let held = held.get_or_insert_with(Instant::now);
+            most = most.max(unhandled);
+            let falling = unhandled * 4 <= most * 3;
+            if unhandled >= least && (falling || held.elapsed() > HELD_GRACE) {
+                return Chosen {
+                    index,
+                    unhandled,
+                    fallback: true,
+                };
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "no node had {backlog} messages sent and not handled within {T:?}, but {:?}; seed {}",
+            "no node had {backlog} messages sent and not handled within {T:?}, nor {least} once \
+             the sender held, when the most was {most}; now {:?}; seed {}",
             running
                 .iter()
                 .map(|id| now[id].unhandled)
@@ -688,10 +747,13 @@ async fn messages_asks_and_command_ids_survive_kills() {
     // second copies of the first come after others.
     let rounds = (kills + 1).max(2);
     // A victim is killed only once this many of its messages wait for their
-    // callee, however late the nodes began to work (on a new Kafka broker,
-    // when all of a volley may already be sent): a volley leads to 5 per
-    // caller.
+    // callee; a volley leads to 5 per caller. The nodes may begin to work
+    // late (on a new Kafka broker, several seconds after they get their
+    // partitions), when the sender already holds at `HOLD_AT`: they then
+    // have only the rounds sent so far to build it up from, and if they do
+    // not, the largest backlog there is will do, down to `least`.
     let backlog = (agents * 3 / 10).max(1);
+    let least = (agents / 10).max(1);
     let store = store("redb");
     let mut rng = Rng::new("messages_asks_and_command_ids_survive_kills");
     let seed = rng.seed;
@@ -746,7 +808,7 @@ async fn messages_asks_and_command_ids_survive_kills() {
             wait_settled(&mut cluster, &live, name, PARTITIONS, seed).await;
         }
         let progress = Arc::new(AtomicUsize::new(0));
-        let happened = Arc::new(Notify::new());
+        let hold = Arc::new(Hold::default());
         let sender = tokio::spawn(send_volley(
             Arc::clone(&client),
             callees.clone(),
@@ -754,7 +816,7 @@ async fn messages_asks_and_command_ids_survive_kills() {
             volley,
             rounds,
             Arc::clone(&progress),
-            (volley < kills).then(|| Arc::clone(&happened)),
+            (volley < kills).then(|| Arc::clone(&hold)),
         ));
         if volley < kills {
             let kill = volley + 1;
@@ -765,18 +827,25 @@ async fn messages_asks_and_command_ids_survive_kills() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let dead: Vec<u64> = killed.keys().copied().collect();
-            let (index, unhandled) =
-                sending_node(&mut cluster, &live, &dead, &callees, backlog, &mut rng).await;
+            let sizes = (backlog, least);
+            let chosen =
+                sending_node(&mut cluster, &live, &dead, &callees, sizes, &hold, &mut rng).await;
             let jitter = rng.range(0, KILL_JITTER.as_micros() as u64);
             tokio::time::sleep(Duration::from_micros(jitter)).await;
-            let victim = live.swap_remove(index);
+            let victim = live.swap_remove(chosen.index);
             let node = victim.handle.id();
             cluster.kill9(victim.handle);
             killed.insert(node, unix_ms());
             let at = progress.load(Ordering::Relaxed);
             eprintln!(
-                "kill {kill}: node {node} at {at} of {agents} rounds sent, about {unhandled} of its \
-                 messages unhandled, at {:.1} s",
+                "kill {kill}: node {node} at {at} of {agents} rounds sent, about {} of its messages \
+                 unhandled{}, at {:.1} s",
+                chosen.unhandled,
+                if chosen.fallback {
+                    " (the largest backlog there was)"
+                } else {
+                    ""
+                },
                 started.elapsed().as_secs_f64()
             );
             assert!(
@@ -789,7 +858,7 @@ async fn messages_asks_and_command_ids_survive_kills() {
                 format!("r{kill}")
             };
             live.push(spawn(&mut cluster, label));
-            happened.notify_one();
+            hold.killed.notify_one();
         }
         for (round, at) in sender.await.expect("the sender failed") {
             sent.entry(round).or_default().push(at);

@@ -260,17 +260,22 @@ pub async fn previous_node_refuses(
         log.contains(refusal),
         "the previous node's log does not hold {refusal:?}:\n{log}"
     );
-    for text in run.sent.values().flatten() {
+    let texts = run.sent.iter().flat_map(|(agent, texts)| {
+        let rounds = texts.iter().enumerate();
+        rounds.map(move |(round, text)| (agent, round, text))
+    });
+    for (agent, round, text) in texts {
         let held = records
             .iter()
             .any(|env| String::from_utf8_lossy(&env.payload).contains(text.as_str()));
         assert!(
             held,
-            "the journal holds no record of {text:?}: the check proves nothing"
+            "the journal holds no record of the text of {agent}'s command {round}: the check \
+             proves nothing"
         );
         assert!(
             !log.contains(text.as_str()),
-            "the previous node's log holds {text:?}"
+            "the previous node's log holds the text of {agent}'s command {round}"
         );
     }
     assert_eq!(
