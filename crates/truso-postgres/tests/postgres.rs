@@ -21,7 +21,7 @@ use truso_postgres::{
 };
 use truso_storage::{
     CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage, Owner,
-    Storage, StorageError, headers, partition_for,
+    SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError, headers, partition_for,
 };
 use truso_testkit::PostgresFixture;
 
@@ -284,9 +284,11 @@ async fn ensure_behind_a_stalled_ensure_times_out() {
 }
 
 /// A schema whose stored layout version is not this build's is a layout
-/// mismatch: one of layout 2 (before snapshots), one of layout 1 (no `keys` table or `commands_key` index, as
-/// layout 1 made it), one of another version, and one with tables but no
-/// version (made before versioning); nothing is migrated.
+/// mismatch: one of layout 3 (snapshots in the database's collation), one of
+/// layout 2 (before snapshots), one of layout 1 (no `keys` table or
+/// `commands_key` index, as layout 1 made it), one of another version, and
+/// one with tables but no version (made before versioning); nothing is
+/// migrated.
 #[tokio::test]
 async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
     let p = pg().await;
@@ -308,10 +310,20 @@ async fn ensure_on_a_schema_of_another_layout_version_is_a_layout_mismatch() {
         }) => {
             assert_eq!(object, format!("schema {schema}"));
             assert_eq!(setting, "version");
-            assert_eq!((expected.as_str(), f.as_str()), ("3", found));
+            assert_eq!((expected.as_str(), f.as_str()), ("4", found));
         }
         other => panic!("expected a version mismatch, got {other:?}"),
     };
+    // Layout 3 has every relation of this one; only the collation of
+    // `snapshots.agent_id` differs, so the version alone tells.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "ALTER TABLE \"{schema}\".snapshots ALTER COLUMN agent_id TYPE text COLLATE \"default\"; \
+         UPDATE \"{schema}\".layout SET version = 3"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    expect(s.ensure(&p.unique_name("t"), 1).await, "3");
     // Layout 2 (no `snapshots` table, no watermark): not migrated.
     sqlx::raw_sql(AssertSqlSafe(format!(
         "DROP TABLE \"{schema}\".snapshots; \
@@ -3225,4 +3237,62 @@ async fn find_partitions_without_a_schema_is_none() {
     assert_eq!(s.find_partitions("t").await.unwrap(), None);
     let res = s.partition_count("t").await;
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+}
+
+/// A scan returns agents in the byte order of their ids across its pages,
+/// where the server's collation orders them otherwise, and the column that
+/// the primary key pages by is collated so.
+#[tokio::test]
+async fn snapshot_pages_come_in_byte_order_of_the_agent_ids() {
+    let s = storage().await;
+    let name = pg().await.unique_name("scan-order");
+    s.ensure(&name, 1).await.unwrap();
+    let db = admin().await;
+    let collation: Option<String> = sqlx::query_scalar(
+        "SELECT collation_name::text FROM information_schema.columns \
+         WHERE table_schema = 'truso' AND table_name = 'snapshots' AND column_name = 'agent_id'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(collation.as_deref(), Some("C"));
+
+    let mut ids = ["b", "ż", "", "Z", "a", "_x", "B", "a/%", "1"];
+    let source = s.commands(&name).await.unwrap();
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for id in ids {
+        let record = SnapshotRecord {
+            next_seq: 1,
+            schema_version: 1,
+            format: SNAPSHOT_FORMAT,
+            erased: false,
+            key_id: None,
+            encryption: None,
+            payload: Vec::new(),
+            blob: None,
+        };
+        w.put_snapshot(id, &record).unwrap();
+    }
+    w.commit(0).await.unwrap();
+
+    ids.sort_unstable();
+    let by_server: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM unnest($1::text[]) AS u(id) ORDER BY id")
+            .bind(ids.map(String::from).to_vec())
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_ne!(by_server, ids, "the server sorts by bytes: nothing tested");
+
+    let mut scan = s.snapshots().scan(&name, 0).await.unwrap();
+    let mut read = Vec::new();
+    loop {
+        let page = scan.next_page(2).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        read.extend(page.into_iter().map(|(agent_id, _)| agent_id));
+    }
+    assert_eq!(read, ids);
 }

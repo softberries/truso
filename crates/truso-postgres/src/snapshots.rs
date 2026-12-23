@@ -116,11 +116,19 @@ impl SnapshotScan for PgSnapshotScan {
             if self.ended {
                 return Ok(Vec::new());
             }
-            let rows = sqlx::query(self.db.stmts.select_snapshots_page.sql())
-                .bind(&self.agent_type)
-                .bind(self.partition)
-                .bind(&self.after)
-                .bind(i64::try_from(max).unwrap_or(i64::MAX))
+            let stmts = &self.db.stmts;
+            let limit = i64::try_from(max).unwrap_or(i64::MAX);
+            let query = match &self.after {
+                None => sqlx::query(stmts.select_snapshots_page.sql())
+                    .bind(&self.agent_type)
+                    .bind(self.partition),
+                Some(after) => sqlx::query(stmts.select_snapshots_page_after.sql())
+                    .bind(&self.agent_type)
+                    .bind(self.partition)
+                    .bind(after),
+            };
+            let rows = query
+                .bind(limit)
                 .fetch_all(&self.db.pool)
                 .await
                 .map_err(sql)?;
