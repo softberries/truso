@@ -14,7 +14,7 @@ use crate::common::{T, field};
 use crate::settled::is_settled;
 
 /// Message of the runner's debug line for a unit of work it committed.
-const COMMITTED: &str = " transaction committed ";
+pub const COMMITTED: &str = " transaction committed ";
 /// How often node logs are read while the group is awaited.
 const POLL: Duration = Duration::from_millis(200);
 

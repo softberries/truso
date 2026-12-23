@@ -6,10 +6,10 @@
 //! (`src/pair.rs`), every node both types. The test sends every caller one
 //! round per volley, twice with one command id: a few numbered messages and
 //! an ask to one callee. A volley is paced so that the nodes are at work
-//! all through it, and in each volley but the last a node that has just
-//! sent messages is killed. Every message must then have exactly one output
-//! of its callee, in order per pair, every ask one end, and every record of
-//! a message sent one input of its target, the replies included.
+//! all through it, and in each volley but the last a node with messages sent
+//! and not yet handled is killed. Every message must then have exactly one
+//! output of its callee, in order per pair, every ask one end, and every
+//! record of a message sent one input of its target, the replies included.
 //!
 //! What the kills proved is read from the nodes' debug logs: for each kill,
 //! messages whose `MessageSent` record the killed node committed (its
@@ -35,7 +35,9 @@ use common::{
 use env_usize::env_usize;
 use history::{assert_clean, journals, snapshots};
 use mixed::{NO_SNAPSHOTS, Subject, previous_node_refuses};
-use nodes::{Commits, Live, assert_all_running, log_of, stop_all, wait_settled};
+use nodes::{
+    COMMITTED, Commits, Live, assert_all_running, log_of, logged_at, number, stop_all, wait_settled,
+};
 use pair::{Called, Callee, Caller, CallerCmd, Calls, End, Handled, Heard, say_text};
 use rng::Rng;
 use serde::de::DeserializeOwned;
@@ -111,11 +113,11 @@ const KILL_FROM: f64 = 0.2;
 /// See [`KILL_FROM`].
 const KILL_TO: f64 = 0.7;
 /// The sender sends no more than this share of a volley before its kill has
-/// happened, however long the nodes take to send their first message: every
+/// happened, however long the nodes take to build up a backlog: every
 /// kill comes with rounds still to send.
 const HOLD_AT: f64 = 0.9;
-/// A kill comes up to this long after the victim's log shows a message
-/// sent, so that it falls at any point of a unit of work.
+/// A kill comes up to this long after the victim's log shows its backlog, so
+/// that it falls at any point of a unit of work.
 const KILL_JITTER: Duration = Duration::from_millis(40);
 /// How long after a kill a receiver's unit of work must be logged for the
 /// message to count as handled after it: far longer than a step and its
@@ -247,45 +249,83 @@ fn unix_ms() -> i64 {
     now.expect("a clock after 1970").as_millis() as i64
 }
 
-/// Waits until a node of `live` has logged `n` messages sent to agents of
-/// type `callees` and returns its index (a random one of those that did, if
-/// several did in the same look). Only lines logged after the call count.
+/// What the logs say of the messages to callees each node sent.
+#[derive(Default)]
+struct Outgoing {
+    /// How many it sent.
+    sent: usize,
+    /// How many of them no callee has handled yet: those among the last
+    /// messages sent, as many as were sent and not handled in all. An
+    /// estimate, as only a partition's messages are handled in order.
+    unhandled: usize,
+}
+
+/// Reads [`Outgoing`] of each of `nodes`, which are all that ever ran, from
+/// their logs; `callees` is the callees' type.
+fn outgoing(cluster: &ProcessCluster, nodes: &[u64], callees: &str) -> BTreeMap<u64, Outgoing> {
+    let (mut sends, mut handled) = (Vec::new(), 0);
+    for &node in nodes {
+        let log = log_of(cluster, node);
+        // Not the line that a running node may be writing.
+        let whole = log.rfind('\n').map_or("", |end| &log[..end]);
+        for line in whole.lines() {
+            if line.contains(SENT) && field(line, "target_type") == Some(callees) {
+                sends.push((logged_at(line), node));
+            } else if line.contains(COMMITTED) && field(line, "agent_type") == Some(callees) {
+                handled += number(line, "commands") as usize;
+            }
+        }
+    }
+    sends.sort_unstable();
+    let mut by_node: BTreeMap<u64, Outgoing> =
+        nodes.iter().map(|n| (*n, Outgoing::default())).collect();
+    for (i, (_, node)) in sends.iter().enumerate() {
+        let of = by_node.get_mut(node).expect("a node of `nodes`");
+        of.sent += 1;
+        of.unhandled += usize::from(i >= handled);
+    }
+    by_node
+}
+
+/// Waits until a node of `live` has sent messages to agents of type
+/// `callees` since the call and has `backlog` of its messages unhandled.
+/// Returns its index and how many are (of a random one of those that do, if
+/// several do in the same look). `dead` are the nodes killed before.
 ///
 /// # Panics
 ///
-/// If a node exits, or none sends that many within `T`.
+/// If a node exits, or none gets there within `T`.
 async fn sending_node(
     cluster: &mut ProcessCluster,
     live: &[Live],
+    dead: &[u64],
     callees: &str,
-    n: usize,
+    backlog: usize,
     rng: &mut Rng,
-) -> usize {
-    let lines = |cluster: &ProcessCluster| -> Vec<usize> {
-        live.iter()
-            .map(|n| {
-                cluster
-                    .log(&n.handle)
-                    .lines()
-                    .filter(|l| l.contains(SENT) && field(l, "target_type") == Some(callees))
-                    .count()
-            })
-            .collect()
-    };
-    let before = lines(cluster);
+) -> (usize, usize) {
+    let running: Vec<u64> = live.iter().map(|n| n.handle.id()).collect();
+    let nodes = [dead, &running].concat();
+    let before = outgoing(cluster, &nodes, callees);
     let deadline = Instant::now() + T;
     loop {
         assert_all_running(cluster, live, rng.seed);
-        let now = lines(cluster);
-        let sending: Vec<usize> = (0..live.len())
-            .filter(|&i| now[i] >= before[i] + n)
+        let now = outgoing(cluster, &nodes, callees);
+        let loaded: Vec<(usize, usize)> = running
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| now[id].sent > before[id].sent && now[id].unhandled >= backlog)
+            .map(|(i, id)| (i, now[id].unhandled))
             .collect();
-        if !sending.is_empty() {
-            return sending[rng.range(0, sending.len() as u64) as usize];
+        if !loaded.is_empty() {
+            return loaded[rng.range(0, loaded.len() as u64) as usize];
         }
         assert!(
             Instant::now() < deadline,
-            "no node sent {n} messages within {T:?}; seed {}",
+            "no node had {backlog} messages sent and not handled within {T:?}, but {:?}; seed {}",
+            running
+                .iter()
+                .map(|id| now[id].unhandled)
+                .collect::<Vec<_>>(),
             rng.seed
         );
         tokio::time::sleep(POLL).await;
@@ -647,9 +687,11 @@ async fn messages_asks_and_command_ids_survive_kills() {
     // The last round has no kill, and there are two at least, so that the
     // second copies of the first come after others.
     let rounds = (kills + 1).max(2);
-    // A victim is at full work, not at its first message: far fewer than its
-    // share of the messages still to come at any kill point.
-    let before_kill = (agents / 10).max(1);
+    // A victim is killed only once this many of its messages wait for their
+    // callee, however late the nodes began to work (on a new Kafka broker,
+    // when all of a volley may already be sent): a volley leads to 5 per
+    // caller.
+    let backlog = (agents * 3 / 10).max(1);
     let store = store("redb");
     let mut rng = Rng::new("messages_asks_and_command_ids_survive_kills");
     let seed = rng.seed;
@@ -693,8 +735,8 @@ async fn messages_asks_and_command_ids_survive_kills() {
     let client = Arc::new(CommandClient::new(Arc::clone(&storage), &callers));
 
     // Each volley starts once every node owns partitions of both types.
-    // During each of the first `kills`, a node that has just sent messages
-    // is killed and its replacement started, on the killed node's state
+    // During each of the first `kills`, a node that sends messages, with a
+    // backlog of them, is killed and its replacement started, on the killed node's state
     // directory after an odd numbered kill and on a fresh one after an even
     // numbered kill. The volley after the last round sends second copies.
     let mut sent = Sent::new();
@@ -722,7 +764,9 @@ async fn messages_asks_and_command_ids_survive_kills() {
                 assert!(!sender.is_finished(), "the sender stopped early");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let index = sending_node(&mut cluster, &live, &callees, before_kill, &mut rng).await;
+            let dead: Vec<u64> = killed.keys().copied().collect();
+            let (index, unhandled) =
+                sending_node(&mut cluster, &live, &dead, &callees, backlog, &mut rng).await;
             let jitter = rng.range(0, KILL_JITTER.as_micros() as u64);
             tokio::time::sleep(Duration::from_micros(jitter)).await;
             let victim = live.swap_remove(index);
@@ -731,7 +775,8 @@ async fn messages_asks_and_command_ids_survive_kills() {
             killed.insert(node, unix_ms());
             let at = progress.load(Ordering::Relaxed);
             eprintln!(
-                "kill {kill}: node {node} at {at} of {agents} rounds sent, at {:.1} s",
+                "kill {kill}: node {node} at {at} of {agents} rounds sent, about {unhandled} of its \
+                 messages unhandled, at {:.1} s",
                 started.elapsed().as_secs_f64()
             );
             assert!(
