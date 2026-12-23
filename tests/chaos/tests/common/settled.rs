@@ -1,5 +1,5 @@
 //! When a group of nodes has settled, shared by the chaos tests that kill
-//! nodes one after the other (`cluster.rs`, `waits.rs`).
+//! nodes one after the other (`cluster.rs`, `messages.rs`, `waits.rs`).
 
 use std::collections::BTreeSet;
 
