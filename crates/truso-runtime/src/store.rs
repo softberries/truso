@@ -929,6 +929,14 @@ mod tests {
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.store.lock().unwrap().scan_prefix(prefix)
         }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.store.lock().unwrap().scan_range(start, end, limit)
+        }
         fn clear(&mut self) -> Result<(), StateError> {
             self.store.lock().unwrap().clear()
         }

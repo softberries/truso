@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
+use rocksdb::{DB, Direction, IteratorMode, Options, ReadOptions, WriteBatch, WriteOptions};
 
 use crate::{Entry, StateError, StateStore, WriteOp};
 
@@ -66,6 +66,28 @@ impl StateStore for RocksDbStore {
             }
             entries.push((key.into_vec(), value.into_vec()));
         }
+        Ok(entries)
+    }
+
+    fn scan_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<Entry>, StateError> {
+        let mut entries = Vec::new();
+        if limit == 0 || start >= end {
+            return Ok(entries);
+        }
+        let mut options = ReadOptions::default();
+        options.set_iterate_upper_bound(end);
+        // Not `DB::iterator`: it moves on to the next key before it returns
+        // one, so it would read past `limit`.
+        let mut iter = self.db.raw_iterator_opt(options);
+        iter.seek(start);
+        while let Some((key, value)) = iter.item() {
+            entries.push((key.to_vec(), value.to_vec()));
+            if entries.len() == limit {
+                break;
+            }
+            iter.next();
+        }
+        iter.status().map_err(|e| backend("iterate", e))?;
         Ok(entries)
     }
 

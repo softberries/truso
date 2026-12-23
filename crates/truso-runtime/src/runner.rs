@@ -3166,6 +3166,14 @@ mod tests {
         fn scan_prefix(&self, _prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             Ok(Vec::new())
         }
+        fn scan_range(
+            &self,
+            _start: &[u8],
+            _end: &[u8],
+            _limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            Ok(Vec::new())
+        }
         fn clear(&mut self) -> Result<(), StateError> {
             Ok(())
         }
@@ -5812,6 +5820,14 @@ mod tests {
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.0.lock().unwrap().scan_prefix(prefix)
         }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.0.lock().unwrap().scan_range(start, end, limit)
+        }
         fn clear(&mut self) -> Result<(), StateError> {
             self.0.lock().unwrap().clear()
         }
@@ -6751,6 +6767,14 @@ mod tests {
         }
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.store.scan_prefix(prefix)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.store.scan_range(start, end, limit)
         }
         fn clear(&mut self) -> Result<(), StateError> {
             self.store.clear()
