@@ -1,6 +1,6 @@
 //! Helpers shared by the unit tests of this crate: a panic silencer, the
-//! schema-evolution test agents, a conversation test agent and a storage of
-//! agent types.
+//! schema-evolution test agents, a conversation test agent, a storage of
+//! agent types and the chunks of a fake journal.
 
 use std::collections::HashMap;
 use std::panic;
@@ -9,11 +9,29 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use truso_core::{Agent, Ctx, Decision, Input, SchemaError};
+use truso_core::{Agent, Ctx, Decision, Envelope, Input, SchemaError};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
-    SnapshotRead, Storage, StorageError,
+    BoxFuture, CommandSink, CommandSource, JournalChunk, JournalRead, KeyRead, OutputSource,
+    OwnerMap, SnapshotRead, Storage, StorageError,
 };
+
+/// The chunk of at most `max` records a fake journal returns, where
+/// `records` are all of its records from the offset asked.
+pub(crate) fn chunk_of(
+    mut records: Vec<(i64, Envelope)>,
+    max: usize,
+) -> Result<JournalChunk, StorageError> {
+    if max == 0 {
+        return Err(StorageError::Config("a chunk of 0 records".into()));
+    }
+    let more = records.len() > max;
+    records.truncate(max);
+    let next = records
+        .last()
+        .filter(|_| more)
+        .map(|(offset, _)| offset + 1);
+    Ok(JournalChunk { records, next })
+}
 
 /// The message of every panic a test raises on purpose.
 pub(crate) const BOOM: &str = "test boom";

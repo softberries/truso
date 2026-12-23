@@ -10,7 +10,7 @@
 //! `#[tokio::test]` each; the calling crate needs `tokio` with its `macros`
 //! and `rt` features.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::Duration;
 
@@ -19,9 +19,9 @@ use truso_core::{Envelope, Kind, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand,
-    OutputMessage, Owner, PartitionSnapshots, PartitionWriter, SNAPSHOT_FORMAT, SnapshotRecord,
-    Storage, StorageError, StorageFactory, headers, partition_for,
+    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, JournalChunk,
+    JournalRead, NewCommand, OutputMessage, Owner, PartitionSnapshots, PartitionWriter,
+    SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError, StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
@@ -50,6 +50,12 @@ macro_rules! conformance_tests {
             reader_sees_only_committed_records,
             journal_offsets_increase_in_append_order,
             read_partition_from_an_offset_returns_that_record_onward,
+            read_chunk_pages_the_journal_in_order,
+            read_chunk_from_an_offset_starts_at_that_record,
+            read_chunk_at_the_end_is_empty_and_ended,
+            read_chunk_of_exactly_max_records_ends_on_the_next_call,
+            read_chunk_sees_only_committed_records,
+            read_chunk_with_max_zero_is_refused,
             offsets_bracket_the_partition,
             second_writer_fences_the_first,
             fenced_writer_stays_fenced,
@@ -171,6 +177,12 @@ macro_rules! snapshot_conformance_tests {
             hostile_agent_ids_round_trip_and_are_not_the_watermark,
             snapshot_for_an_agent_id_with_nul_is_refused,
             large_snapshot_payload_round_trips,
+            scan_returns_each_agents_latest_snapshot_once,
+            scan_of_an_empty_partition_is_empty,
+            scan_skips_aborted_and_fenced_snapshots,
+            scan_is_per_partition,
+            scan_page_of_one_works_and_zero_is_refused,
+            two_scans_of_one_partition_agree,
         );
     };
 }
@@ -574,6 +586,162 @@ pub async fn read_partition_from_an_offset_returns_that_record_onward(
             .unwrap()
             .is_empty()
     );
+}
+
+/// The chunks of at most `max` records of partition 0 of `name`, read on from
+/// each one's `next` until it is `None`, starting at offset 0.
+async fn chunks_of(reader: &dyn JournalRead, name: &str, max: usize) -> Vec<JournalChunk> {
+    let mut chunks = Vec::new();
+    let mut from = Some(0);
+    while let Some(offset) = from {
+        let chunk = timeout(WAIT, reader.read_chunk(name, 0, offset, max))
+            .await
+            .expect("chunk within timeout")
+            .expect("read_chunk");
+        from = chunk.next;
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+/// Following `next` from 0 yields the whole journal in order, an aborted
+/// unit of work left out, in chunks of at most `max` records; every chunk
+/// but the last is full.
+pub async fn read_chunk_pages_the_journal_in_order(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_journal(w.as_ref(), 1..=3, 0).await;
+    commit_journal(w.as_ref(), 4..=12, 0).await;
+    w.begin().unwrap();
+    for seq in 100..104 {
+        w.append_journal(&env(seq)).unwrap();
+    }
+    sleep(SETTLE).await;
+    w.abort().await.unwrap();
+    commit_journal(w.as_ref(), [13], 0).await;
+    commit_journal(w.as_ref(), 14..=25, 0).await;
+
+    let reader = storage.reader();
+    let all = reader.read_partition(&name, 0, 0).await.unwrap();
+    assert_eq!(seqs(&all), (1..=25).collect::<Vec<_>>());
+    for max in [1, 10, 25, 1_000] {
+        let chunks = chunks_of(reader.as_ref(), &name, max).await;
+        for chunk in &chunks {
+            assert!(chunk.records.len() <= max, "max {max}: {chunk:?}");
+            if chunk.next.is_some() {
+                assert_eq!(chunk.records.len(), max, "{chunk:?}");
+            }
+        }
+        let read: Vec<(i64, Envelope)> = chunks.into_iter().flat_map(|c| c.records).collect();
+        assert!(read == all, "max {max}: got seqs {:?}", seqs(&read));
+    }
+}
+
+/// `read_chunk` from a record's offset starts at that record, whatever was
+/// read before; below the first stored offset it fails, as `read_partition`.
+pub async fn read_chunk_from_an_offset_starts_at_that_record(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_journal(w.as_ref(), 1..=2, 0).await;
+    commit_journal(w.as_ref(), 3..=6, 0).await;
+    let reader = storage.reader();
+    let all = reader.read_partition(&name, 0, 0).await.unwrap();
+    // Forwards, where a read may continue the one before, then backwards,
+    // where it may not.
+    for (offset, envelope) in all.iter().chain(all.iter().rev()) {
+        let chunk = reader.read_chunk(&name, 0, *offset, 1).await.unwrap();
+        assert_eq!(chunk.records[0].0, *offset);
+        assert!(chunk.records[0].1 == *envelope, "offset {offset}");
+        assert_eq!(chunk.records.len(), 1);
+    }
+    let res = reader.read_chunk(&name, 0, -1, 1).await;
+    assert!(res.is_err(), "{res:?}");
+}
+
+/// A chunk read from the partition's end is empty, has no `next` and ends
+/// promptly, also on a partition never written.
+pub async fn read_chunk_at_the_end_is_empty_and_ended(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let reader = storage.reader();
+    let assert_ended = async |what: &str| {
+        let (_, end) = reader.offsets(&name, 0).await.unwrap();
+        let chunk = timeout(PROMPT, reader.read_chunk(&name, 0, end, 10))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: not ended within {PROMPT:?}"))
+            .unwrap();
+        assert!(chunk.records.is_empty(), "{what}: {chunk:?}");
+        assert_eq!(chunk.next, None, "{what}");
+    };
+    assert_ended("never written").await;
+    commit_journal(w.as_ref(), 1..=3, 0).await;
+    assert_ended("after three records").await;
+}
+
+/// A chunk that takes the last record exactly at `max` either says it is the
+/// last or is followed by an empty one that does.
+pub async fn read_chunk_of_exactly_max_records_ends_on_the_next_call(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_journal(w.as_ref(), 1..=10, 0).await;
+    let reader = storage.reader();
+    let chunk = reader.read_chunk(&name, 0, 0, 10).await.unwrap();
+    assert_eq!(seqs(&chunk.records), (1..=10).collect::<Vec<_>>());
+    if let Some(next) = chunk.next {
+        let rest = timeout(PROMPT, reader.read_chunk(&name, 0, next, 10))
+            .await
+            .expect("the read from the end did not end")
+            .unwrap();
+        assert!(rest.records.is_empty(), "{rest:?}");
+        assert_eq!(rest.next, None);
+    }
+}
+
+/// Chunks hold no record of a unit of work still open; after its commit they
+/// do, also for a reader that stood at the end when the commit came.
+pub async fn read_chunk_sees_only_committed_records(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let last = commit_journal(w.as_ref(), 1..=2, 0).await[1];
+    let reader = storage.reader();
+    let standing = storage.reader();
+    // A full chunk: this reader has not been told that the partition ends.
+    let chunk = standing.read_chunk(&name, 0, 0, 2).await.unwrap();
+    assert_eq!(seqs(&chunk.records), [1, 2]);
+
+    w.begin().unwrap();
+    w.append_journal(&env(3)).unwrap();
+    w.append_journal(&env(4)).unwrap();
+    sleep(SETTLE).await;
+    let chunk = reader.read_chunk(&name, 0, 0, 10).await.unwrap();
+    assert_eq!(seqs(&chunk.records), [1, 2]);
+    assert_eq!(chunk.next, None);
+
+    w.commit(0).await.unwrap();
+    let chunk = reader.read_chunk(&name, 0, 0, 10).await.unwrap();
+    assert_eq!(seqs(&chunk.records), [1, 2, 3, 4]);
+    assert_eq!(chunk.next, None);
+    let chunk = standing.read_chunk(&name, 0, last + 1, 10).await.unwrap();
+    assert_eq!(seqs(&chunk.records), [3, 4], "after standing at the end");
+    assert_eq!(chunk.next, None);
+}
+
+/// A chunk of no records is refused with [`StorageError::Config`].
+pub async fn read_chunk_with_max_zero_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_journal(w.as_ref(), 1..=2, 0).await;
+    let res = storage.reader().read_chunk(&name, 0, 0, 0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
 }
 
 /// `offsets` brackets the records: the start is at or below the first
@@ -3038,6 +3206,223 @@ pub async fn large_snapshot_payload_round_trips(make: StorageFactory, name: Stri
     commit_snapshot(w.as_ref(), "big", &r).await;
     let loaded = snapshots_of(make().await.as_ref(), &name, 0).await;
     assert_eq!(loaded.snapshots, [("big".to_string(), r)]);
+}
+
+/// Scans partition `partition` of `name` in pages of `max` up to the first
+/// one that is shorter; returns the watermark and the pages. Panics if a
+/// page is longer than `max` or the page after the last is not empty.
+async fn scan_of(
+    storage: &dyn Storage,
+    name: &str,
+    partition: i32,
+    max: usize,
+) -> (Option<i64>, Vec<Vec<(String, SnapshotRecord)>>) {
+    let mut scan = storage
+        .snapshots()
+        .scan(name, partition)
+        .await
+        .expect("scan");
+    let mut pages = Vec::new();
+    loop {
+        let page = timeout(WAIT, scan.next_page(max))
+            .await
+            .expect("page within timeout")
+            .expect("next_page");
+        assert!(page.len() <= max, "{} entries, max {max}", page.len());
+        let last = page.len() < max;
+        pages.push(page);
+        if last {
+            break;
+        }
+    }
+    let after = timeout(WAIT, scan.next_page(max))
+        .await
+        .expect("page after the last within timeout")
+        .expect("page after the last");
+    assert!(after.is_empty(), "{after:?} after the last page");
+    (scan.watermark(), pages)
+}
+
+/// The entries of `pages` by agent id; panics if an agent comes twice.
+fn by_agent(pages: Vec<Vec<(String, SnapshotRecord)>>) -> BTreeMap<String, SnapshotRecord> {
+    let mut agents = BTreeMap::new();
+    for (agent_id, record) in pages.into_iter().flatten() {
+        assert!(
+            agents.insert(agent_id.clone(), record).is_none(),
+            "{agent_id:?} came twice"
+        );
+    }
+    agents
+}
+
+/// The id of agent `i` of the scan cases: the empty id, and ids whose order
+/// differs between a language's collation and their bytes, so that a backend
+/// paging by agent id must use one order throughout.
+fn scan_agent(i: u64) -> String {
+    match i % 5 {
+        0 if i == 0 => String::new(),
+        0 => format!("a-{i}"),
+        1 => format!("B-{i}"),
+        2 => format!("ż/%-{i}"),
+        3 => format!("{i}"),
+        _ => format!("_c{i}"),
+    }
+}
+
+/// Over all pages a scan returns the latest snapshot of each agent once, and
+/// the last watermark, as `load` does.
+pub async fn scan_returns_each_agents_latest_snapshot_once(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..25 {
+        w.put_snapshot(&scan_agent(i), &snap(1, format!("first-{i}").as_bytes()))
+            .unwrap();
+    }
+    w.put_watermark(10).unwrap();
+    w.commit(0).await.unwrap();
+    w.begin().unwrap();
+    for i in (0..25).step_by(5) {
+        w.put_snapshot(&scan_agent(i), &snap(2, format!("second-{i}").as_bytes()))
+            .unwrap();
+    }
+    w.put_watermark(20).unwrap();
+    w.commit(0).await.unwrap();
+
+    let loaded = snapshots_of(storage.as_ref(), &name, 0).await;
+    assert_eq!(loaded.watermark, Some(20));
+    let want: BTreeMap<String, SnapshotRecord> = loaded.snapshots.into_iter().collect();
+    assert_eq!(want.len(), 25);
+    assert_eq!(want.values().filter(|r| r.next_seq == 2).count(), 5);
+
+    let (watermark, pages) = scan_of(make().await.as_ref(), &name, 0, 10).await;
+    assert_eq!(watermark, loaded.watermark);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [10, 10, 5]);
+    assert_eq!(by_agent(pages), want);
+    // A last page that is full is followed by an empty one.
+    let (_, pages) = scan_of(storage.as_ref(), &name, 0, 5).await;
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        [5, 5, 5, 5, 5, 0]
+    );
+    assert_eq!(by_agent(pages), want);
+}
+
+/// A scan of an empty partition has no watermark and an empty first page.
+pub async fn scan_of_an_empty_partition_is_empty(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let _w = source.open_partition(0).await.unwrap();
+    let (watermark, pages) = scan_of(storage.as_ref(), &name, 0, 10).await;
+    assert_eq!(watermark, None);
+    assert_eq!(pages, [Vec::new()]);
+}
+
+/// Snapshots and watermarks of an aborted unit of work, and of a writer
+/// fenced before its commit, are not scanned; the ones they would have
+/// replaced are.
+pub async fn scan_skips_aborted_and_fenced_snapshots(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w1 = source.open_partition(0).await.unwrap();
+    w1.begin().unwrap();
+    w1.put_snapshot("kept", &snap(1, b"kept")).unwrap();
+    w1.put_watermark(5).unwrap();
+    w1.commit(0).await.unwrap();
+
+    w1.begin().unwrap();
+    w1.put_snapshot("aborted", &snap(3, b"x")).unwrap();
+    w1.put_snapshot("kept", &snap(8, b"aborted")).unwrap();
+    w1.put_watermark(98).unwrap();
+    sleep(SETTLE).await;
+    w1.abort().await.unwrap();
+
+    w1.begin().unwrap();
+    w1.put_snapshot("fenced", &snap(4, b"x")).unwrap();
+    w1.put_snapshot("kept", &snap(9, b"fenced")).unwrap();
+    w1.put_watermark(99).unwrap();
+    sleep(SETTLE).await;
+    let _w2 = source.open_partition(0).await.unwrap();
+    let res = w1.commit(0).await;
+    assert!(matches!(res, Err(StorageError::Fenced)), "{res:?}");
+
+    let (watermark, pages) = scan_of(make().await.as_ref(), &name, 0, 10).await;
+    assert_eq!(watermark, Some(5));
+    assert_eq!(pages, [[("kept".to_string(), snap(1, b"kept"))]]);
+}
+
+/// A scan returns the snapshots and watermark of its partition only.
+pub async fn scan_is_per_partition(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    for (p, payload) in [(0, b"zero"), (1, b"one!")] {
+        let w = source.open_partition(p).await.unwrap();
+        w.begin().unwrap();
+        w.put_snapshot("a", &snap(1, payload)).unwrap();
+        w.put_watermark(10 + i64::from(p)).unwrap();
+        w.commit(0).await.unwrap();
+    }
+    for (p, payload) in [(0, b"zero"), (1, b"one!")] {
+        let (watermark, pages) = scan_of(storage.as_ref(), &name, p, 10).await;
+        assert_eq!(watermark, Some(10 + i64::from(p)));
+        assert_eq!(pages, [[("a".to_string(), snap(1, payload))]]);
+    }
+}
+
+/// Pages of one entry cover every agent; a page of none is refused with
+/// [`StorageError::Config`] and moves nothing.
+pub async fn scan_page_of_one_works_and_zero_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..7 {
+        w.put_snapshot(&scan_agent(i), &snap(i, b"x")).unwrap();
+    }
+    w.commit(0).await.unwrap();
+    let (_, pages) = scan_of(storage.as_ref(), &name, 0, 1).await;
+    assert_eq!(pages.len(), 8);
+    assert_eq!(by_agent(pages).len(), 7);
+
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+    let res = scan.next_page(0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    assert_eq!(scan.next_page(10).await.unwrap().len(), 7);
+    let res = scan.next_page(0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+}
+
+/// A scan leaves nothing behind that another would see: a second one, of
+/// the same [`crate::SnapshotRead`], returns the same.
+pub async fn two_scans_of_one_partition_agree(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..12 {
+        w.put_snapshot(&scan_agent(i), &snap(i, b"x")).unwrap();
+    }
+    w.put_watermark(3).unwrap();
+    w.commit(0).await.unwrap();
+
+    let snapshots = storage.snapshots();
+    let mut seen = Vec::new();
+    for max in [5, 100] {
+        let mut scan = snapshots.scan(&name, 0).await.unwrap();
+        let mut pages = Vec::new();
+        loop {
+            let page = scan.next_page(max).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            pages.push(page);
+        }
+        seen.push((scan.watermark(), by_agent(pages)));
+    }
+    assert_eq!(seen[0].0, Some(3));
+    assert_eq!(seen[0].1.len(), 12);
+    assert_eq!(seen[0], seen[1]);
 }
 
 /// Lowercase hex of `bytes`.

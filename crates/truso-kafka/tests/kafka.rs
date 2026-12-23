@@ -23,7 +23,8 @@ use truso_kafka::{
     KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
 use truso_storage::{
-    CommandRecord, ConsumerEvent, KeyRead, NewCommand, Storage, StorageError, partition_for,
+    CommandRecord, ConsumerEvent, KeyRead, NewCommand, SNAPSHOT_FORMAT, SnapshotRecord, Storage,
+    StorageError, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -1232,4 +1233,109 @@ async fn command_to_a_missing_partition_fails_the_whole_transaction() {
     let reader = storage.reader();
     assert!(reader.read_partition(&name, 0, 0).await.unwrap().is_empty());
     assert!(reader.read_commands(&name, 0).await.unwrap().is_empty());
+}
+
+/// Sets up `name` with one partition and commits a snapshot of
+/// `payload_bytes` bytes for each of `agents` agents, one unit of work each.
+async fn storage_with_snapshots(
+    cfg: &KafkaConfig,
+    name: &str,
+    agents: u64,
+    payload_bytes: usize,
+) -> KafkaStorage {
+    // Not `Storage::ensure`: it checks the cluster topic too, which another
+    // test of this file misconfigures.
+    ensure_topics(cfg, name, 1).await.unwrap();
+    let storage = KafkaStorage::new(cfg.clone());
+    let source = storage.commands(name).await.unwrap();
+    let assigned = timeout(WAIT, source.next()).await.unwrap().unwrap();
+    assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+    let w = source.open_partition(0).await.unwrap();
+    for i in 0..agents {
+        let record = SnapshotRecord {
+            next_seq: i,
+            schema_version: 1,
+            format: SNAPSHOT_FORMAT,
+            erased: false,
+            key_id: None,
+            encryption: None,
+            payload: vec![b'x'; payload_bytes],
+            blob: None,
+        };
+        w.begin().unwrap();
+        w.put_snapshot(&format!("agent-{i}"), &record).unwrap();
+        w.commit(0).await.unwrap();
+    }
+    storage
+}
+
+/// A page whose future is dropped while it waits for the broker loses no
+/// snapshot: the pages after it return every agent once.
+#[tokio::test]
+async fn a_cancelled_snapshot_page_loses_nothing() {
+    const AGENTS: u64 = 40;
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("scan-cancel"));
+    // Several fetches' worth, so that pages wait in the middle.
+    let storage = storage_with_snapshots(&cfg, &name, AGENTS, 300_000).await;
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+    let mut cancelled = 0;
+    let page = timeout(WAIT, async {
+        loop {
+            match timeout(Duration::from_millis(1), scan.next_page(1_000)).await {
+                Ok(page) => break page.unwrap(),
+                Err(_) => cancelled += 1,
+            }
+        }
+    })
+    .await
+    .expect("no page within timeout");
+    assert!(cancelled > 1, "no page was cancelled");
+    let mut seqs: Vec<u64> = page.iter().map(|(_, r)| r.next_seq).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..AGENTS).collect::<Vec<_>>());
+}
+
+/// Snapshots that are gone from the topic when their page is read (as after
+/// the cleaner removed records a writer replaced during the scan) fail the
+/// scan; it never ends as if every agent had been returned.
+#[tokio::test]
+async fn snapshots_gone_during_a_scan_fail_it() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("scan-gone"));
+    let storage = storage_with_snapshots(&cfg, &name, 4, 10).await;
+    let topic = TopicSet::new(&name).snapshots;
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &cfg.bootstrap_servers)
+        .create()
+        .unwrap();
+    // The broker refuses to delete records of a compacted topic otherwise.
+    let policy =
+        AlterConfig::new(ResourceSpecifier::Topic(&topic)).set("cleanup.policy", "compact,delete");
+    for res in admin
+        .alter_configs([&policy], &AdminOptions::new())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+    let mut below = TopicPartitionList::new();
+    below
+        .add_partition_offset(&topic, 0, Offset::Offset(3))
+        .unwrap();
+    let deleted = admin
+        .delete_records(&below, &AdminOptions::new())
+        .await
+        .unwrap();
+    deleted.find_partition(&topic, 0).unwrap().error().unwrap();
+
+    for attempt in 0..2 {
+        let res = timeout(WAIT, scan.next_page(10)).await.expect("page");
+        match res {
+            Err(StorageError::Fatal(msg)) => assert!(msg.contains("gone"), "{msg}"),
+            other => panic!("attempt {attempt}: expected Fatal, got {other:?}"),
+        }
+    }
 }

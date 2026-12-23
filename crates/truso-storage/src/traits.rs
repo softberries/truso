@@ -39,6 +39,7 @@
 //!   are bytes and are not checked.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -431,6 +432,28 @@ pub trait CommandSink: Send + Sync {
     ) -> BoxFuture<'a, Result<(i32, i64), StorageError>>;
 }
 
+/// Some of a journal partition's records, as [`JournalRead::read_chunk`]
+/// returns them.
+#[derive(Clone, PartialEq)]
+pub struct JournalChunk {
+    /// The records with their offsets, in offset order.
+    pub records: Vec<(i64, Envelope)>,
+    /// The offset to read on from; `None` once the read reached the
+    /// partition's end.
+    pub next: Option<i64>,
+}
+
+/// Shows how many records the chunk holds, never the records: their
+/// payloads are the agents' data.
+impl fmt::Debug for JournalChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JournalChunk")
+            .field("records", &self.records.len())
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
 /// Reads an agent type's records up to their current end, then stops. Every
 /// read returns committed records only, each partition in offset order.
 ///
@@ -453,6 +476,27 @@ pub trait JournalRead: Send + Sync {
         partition: i32,
         from_offset: i64,
     ) -> BoxFuture<'a, Result<Vec<(i64, Envelope)>, StorageError>>;
+
+    /// Reads at most `max` journal records of one partition from
+    /// `from_offset`, for a caller that must not hold the whole partition.
+    ///
+    /// Reading on from each chunk's [`JournalChunk::next`], starting at 0,
+    /// yields exactly what [`JournalRead::read_partition`] from 0 returns. A
+    /// chunk holds fewer than `max` records only if its `next` is `None`; one
+    /// of exactly `max` may be the last and still have a `next`, whose read
+    /// is then empty with `next` `None`.
+    ///
+    /// The end, the precondition (open the partition's writer first) and the
+    /// failure for a `from_offset` below the first offset still stored are
+    /// those of [`JournalRead::read_partition`]. Fails with
+    /// [`StorageError::Config`] if `max` is 0.
+    fn read_chunk<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from_offset: i64,
+        max: usize,
+    ) -> BoxFuture<'a, Result<JournalChunk, StorageError>>;
 
     /// The (start, end) offsets of one journal partition: the first offset
     /// still stored, and an offset above every record written so far, at
@@ -552,6 +596,27 @@ pub struct PartitionSnapshots {
     pub snapshots: Vec<(String, SnapshotRecord)>,
 }
 
+/// The committed snapshots of one partition, read a page at a time, as
+/// [`SnapshotRead::scan`] starts it.
+pub trait SnapshotScan: Send {
+    /// The partition's last committed watermark, as [`SnapshotRead::load`]
+    /// gives it; never newer than the snapshots of the pages.
+    fn watermark(&self) -> Option<i64>;
+
+    /// The next at most `max` snapshots. Over all pages, the latest committed
+    /// snapshot of each agent comes exactly once, by agent id, in no fixed
+    /// order. A page shorter than `max` is the last; every page after the
+    /// last is empty.
+    ///
+    /// Dropping the future before it completes, or an error, loses no
+    /// snapshot: the next call returns what this one would have. Fails with
+    /// [`StorageError::Config`] if `max` is 0.
+    fn next_page(
+        &mut self,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>>;
+}
+
 /// Reads the committed snapshots and watermarks, which
 /// [`PartitionWriter::put_snapshot`] and [`PartitionWriter::put_watermark`]
 /// write.
@@ -568,6 +633,17 @@ pub trait SnapshotRead: Send + Sync {
         agent_type: &'a str,
         partition: i32,
     ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>>;
+
+    /// Starts reading what [`SnapshotRead::load`] returns a page at a time,
+    /// for a caller that must not hold every snapshot. The precondition (open
+    /// the partition's writer first) and the errors are those of
+    /// [`SnapshotRead::load`]; a stored record that cannot be read may fail
+    /// the page that would hold it instead of the start.
+    fn scan<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+    ) -> BoxFuture<'a, Result<Box<dyn SnapshotScan>, StorageError>>;
 }
 
 /// Follows an agent type's committed outputs.
@@ -588,12 +664,32 @@ mod tests {
         let writer: Option<Box<dyn PartitionWriter>> = None;
         let keys: Option<Arc<dyn KeyRead>> = None;
         let snapshots: Option<Arc<dyn SnapshotRead>> = None;
+        let scan: Option<Box<dyn SnapshotScan>> = None;
         assert!(
             storage.is_none()
                 && source.is_none()
                 && writer.is_none()
                 && keys.is_none()
                 && snapshots.is_none()
+                && scan.is_none()
+        );
+    }
+
+    #[test]
+    fn journal_chunk_debug_shows_no_payload() {
+        let chunk = JournalChunk {
+            records: vec![(
+                4,
+                Envelope {
+                    payload: b"secret".to_vec(),
+                    ..Default::default()
+                },
+            )],
+            next: Some(5),
+        };
+        assert_eq!(
+            format!("{chunk:?}"),
+            "JournalChunk { records: 1, next: Some(5) }"
         );
     }
 }

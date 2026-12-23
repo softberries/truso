@@ -903,6 +903,10 @@ async fn offsets_start_at_the_first_stored_journal_row() {
             Err(StorageError::Config(msg)) => assert!(msg.contains("below"), "{msg}"),
             other => panic!("read from {below} below the start 2: {other:?}"),
         }
+        match r.read_chunk(&name, 1, below, 1).await {
+            Err(StorageError::Config(msg)) => assert!(msg.contains("below"), "{msg}"),
+            other => panic!("chunk from {below} below the start 2: {other:?}"),
+        }
     }
     assert_eq!(offsets_from(2).await.unwrap(), [2, 3, 4]);
     assert_eq!(offsets_from(3).await.unwrap(), [3, 4]);

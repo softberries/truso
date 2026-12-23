@@ -2,6 +2,8 @@
 //! read-only views of the commands and outputs topics and of the consumer
 //! group's committed offsets, for checking an agent type's history.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rdkafka::client::{ClientContext, DefaultClientContext};
@@ -10,7 +12,7 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::BorrowedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use truso_core::Envelope;
-use truso_storage::{CommandRecord, DeadRecord, OutputMessage, StorageError};
+use truso_storage::{CommandRecord, DeadRecord, JournalChunk, OutputMessage, StorageError};
 
 use crate::config::KafkaConfig;
 use crate::consumer::command_record;
@@ -50,12 +52,7 @@ impl JournalReader {
             &topic,
             partition,
             Offset::Offset(from_offset),
-            |m| {
-                let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
-                    StorageError::Fatal(format!("journal {partition}/{}: {e}", m.offset()))
-                })?;
-                Ok((m.offset(), env))
-            },
+            journal_record,
         )
         .await
     }
@@ -193,6 +190,106 @@ impl JournalReader {
     }
 }
 
+/// A record of the journal topic with its offset.
+fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageError> {
+    let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
+        StorageError::Fatal(format!("journal {}/{}: {e}", m.partition(), m.offset()))
+    })?;
+    Ok((m.offset(), env))
+}
+
+/// Reads journal partitions in chunks
+/// ([`truso_storage::JournalRead::read_chunk`]).
+///
+/// Keeps the consumer of a partition between chunks, so that a read of many
+/// chunks does not connect and fetch anew for each. A consumer is kept only
+/// while its partition's end has not been reached; it is dropped at the end
+/// and on an error, and one left by a read that was given up stays until the
+/// partition is read again or the reader is dropped.
+pub(crate) struct ChunkReader {
+    cfg: KafkaConfig,
+    /// At most one consumer per (agent type, partition). A chunk being read
+    /// has taken its consumer out, so no lock is held while reading.
+    standing: Mutex<HashMap<(String, i32), Standing>>,
+}
+
+/// A consumer that has delivered every record below `at` and none from it on.
+struct Standing {
+    consumer: EndConsumer,
+    at: i64,
+}
+
+impl ChunkReader {
+    /// Reads the journals of the cluster `cfg` reaches.
+    pub(crate) fn new(cfg: KafkaConfig) -> ChunkReader {
+        ChunkReader {
+            cfg,
+            standing: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// At most `max` committed records of the journal partition from
+    /// `from_offset`, as [`JournalReader::read_partition`] reads them.
+    pub(crate) async fn read(
+        &self,
+        name: &str,
+        partition: i32,
+        from_offset: i64,
+        max: usize,
+    ) -> Result<JournalChunk, StorageError> {
+        if max == 0 {
+            return Err(StorageError::Config(
+                "a journal chunk of at most 0 records".into(),
+            ));
+        }
+        let topic = TopicSet::new(name).journal;
+        let key = (name.to_owned(), partition);
+        let open = |at: i64| open_at(&self.cfg, name, &topic, partition, Offset::Offset(at));
+        // Consumers are dropped outside the lock: closing one takes a while.
+        let kept = self.lock().remove(&key);
+        let kept = kept.filter(|standing| standing.at == from_offset);
+        // Whether the consumer was opened by an earlier call.
+        let mut continued = kept.is_some();
+        let mut consumer = match kept {
+            Some(standing) => standing.consumer,
+            None => open(from_offset)?,
+        };
+        let mut records = Vec::new();
+        let mut at = from_offset;
+        while records.len() < max {
+            match next_or_end(&consumer).await? {
+                Some(m) => {
+                    records.push(journal_record(&m)?);
+                    at = m.offset() + 1;
+                }
+                // An end this consumer reached before this call: records may
+                // have been committed since. Only a consumer opened by this
+                // call tells the end as of now.
+                None if continued => {
+                    consumer = open(at)?;
+                    continued = false;
+                }
+                None => {
+                    return Ok(JournalChunk {
+                        records,
+                        next: None,
+                    });
+                }
+            }
+        }
+        let replaced = self.lock().insert(key, Standing { consumer, at });
+        drop(replaced);
+        Ok(JournalChunk {
+            records,
+            next: Some(at),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, i32), Standing>> {
+        self.standing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Reads committed records of `topic` partition `partition` from `from` to
 /// the end, decoding each with `decode`. The end is the last stable offset
 /// (`read_committed`), signalled by partition EOF. Fails if `from` is an
@@ -232,6 +329,26 @@ pub(crate) async fn fold_to_end<S>(
     mut acc: S,
     mut fold: impl FnMut(&mut S, &BorrowedMessage<'_>) -> Result<(), StorageError>,
 ) -> Result<S, StorageError> {
+    let consumer = open_at(cfg, name, topic, partition, from)?;
+    while let Some(m) = next_or_end(&consumer).await? {
+        fold(&mut acc, &m)?;
+    }
+    Ok(acc)
+}
+
+/// A consumer that reports the end of its partition ([`next_or_end`]).
+pub(crate) type EndConsumer = StreamConsumer<EndIsNotAnError>;
+
+/// A consumer of the committed records of `topic` partition `partition` from
+/// `from`. It joins no group. An offset that is not in the partition's log
+/// fails the first [`next_or_end`], not this call.
+pub(crate) fn open_at(
+    cfg: &KafkaConfig,
+    name: &str,
+    topic: &str,
+    partition: i32,
+    from: Offset,
+) -> Result<EndConsumer, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
@@ -244,19 +361,25 @@ pub(crate) async fn fold_to_end<S>(
         .set("enable.partition.eof", "true")
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error");
-    let consumer: StreamConsumer<EndIsNotAnError> =
-        c.create_with_context(EndIsNotAnError).map_err(kafka)?;
+    let consumer: EndConsumer = c.create_with_context(EndIsNotAnError).map_err(kafka)?;
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, partition, from)
         .map_err(kafka)?;
     consumer.assign(&tpl).map_err(kafka)?;
+    Ok(consumer)
+}
 
-    loop {
-        match consumer.recv().await {
-            Ok(m) => fold(&mut acc, &m)?,
-            Err(KafkaError::PartitionEOF(_)) => return Ok(acc),
-            Err(e) => return Err(kafka(e)),
-        }
+/// The next committed record of a consumer of [`open_at`], or `None` at the
+/// partition's end: the last stable offset, as of when the consumer last
+/// fetched. The end is reported once; a further call waits until records
+/// are committed. Cancelling the future loses no record.
+pub(crate) async fn next_or_end(
+    consumer: &EndConsumer,
+) -> Result<Option<BorrowedMessage<'_>>, StorageError> {
+    match consumer.recv().await {
+        Ok(m) => Ok(Some(m)),
+        Err(KafkaError::PartitionEOF(_)) => Ok(None),
+        Err(e) => Err(kafka(e)),
     }
 }
 
@@ -277,7 +400,7 @@ pub(crate) fn coordinator_not_ready(error: &KafkaError) -> bool {
 /// ends, yet librdkafka also reports it as a client-level error, which the
 /// default context logs at ERROR; this context drops it and reports every
 /// other client error as the default context does.
-struct EndIsNotAnError;
+pub(crate) struct EndIsNotAnError;
 
 impl ClientContext for EndIsNotAnError {
     fn error(&self, error: KafkaError, reason: &str) {
@@ -300,6 +423,10 @@ fn is_partition_eof(error: &KafkaError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use truso_storage::{ConsumerEvent, Storage};
+
     use super::*;
 
     #[test]
@@ -329,5 +456,69 @@ mod tests {
         assert!(!is_partition_eof(&KafkaError::MessageConsumption(
             RDKafkaErrorCode::AutoOffsetReset
         )));
+    }
+
+    /// The context, one per consumer, and the position of the consumer
+    /// `reader` keeps, if any.
+    fn standing(reader: &ChunkReader) -> Option<(Arc<EndIsNotAnError>, i64)> {
+        let standing = reader.lock();
+        assert!(standing.len() <= 1);
+        standing
+            .values()
+            .next()
+            .map(|s| (Arc::clone(s.consumer.context()), s.at))
+    }
+
+    /// Chunks read one after another share one consumer; another offset
+    /// replaces it, and the end and an error drop it.
+    #[tokio::test]
+    async fn consecutive_chunks_share_a_consumer() {
+        let kafka = truso_testkit::KafkaFixture::start().await;
+        let cfg = KafkaConfig {
+            bootstrap_servers: kafka.config().bootstrap_servers,
+            overrides: Vec::new(),
+        };
+        let name = kafka.unique_name("chunks");
+        let storage = crate::KafkaStorage::new(cfg.clone());
+        storage.ensure(&name, 1).await.unwrap();
+        let source = storage.commands(&name).await.unwrap();
+        let assigned = source.next().await.unwrap();
+        assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+        let writer = source.open_partition(0).await.unwrap();
+        writer.begin().unwrap();
+        for seq in 0..10 {
+            let env = Envelope {
+                seq,
+                ..Default::default()
+            };
+            writer.append_journal(&env).unwrap();
+        }
+        let offsets = writer.commit(0).await.unwrap().journal_offsets;
+
+        let reader = ChunkReader::new(cfg);
+        assert!(standing(&reader).is_none());
+        let chunk = reader.read(&name, 0, offsets[0], 2).await.unwrap();
+        assert_eq!(chunk.next, Some(offsets[2]));
+        let (first, at) = standing(&reader).expect("kept after a full chunk");
+        assert_eq!(at, offsets[2]);
+        for i in [2, 4] {
+            reader.read(&name, 0, offsets[i], 2).await.unwrap();
+            let (kept, at) = standing(&reader).expect("kept after a full chunk");
+            assert!(Arc::ptr_eq(&kept, &first), "another consumer");
+            assert_eq!(at, offsets[i + 2]);
+        }
+
+        let chunk = reader.read(&name, 0, offsets[1], 2).await.unwrap();
+        assert_eq!(chunk.records[0].0, offsets[1]);
+        assert_eq!(standing(&reader).unwrap().1, offsets[3]);
+
+        let chunk = reader.read(&name, 0, offsets[3], 100).await.unwrap();
+        assert_eq!((chunk.records.len(), chunk.next), (7, None));
+        assert!(standing(&reader).is_none(), "kept after the end");
+
+        reader.read(&name, 0, offsets[0], 2).await.unwrap();
+        let res = reader.read(&name, 0, 1_000_000, 2).await;
+        assert!(res.is_err(), "{res:?}");
+        assert!(standing(&reader).is_none(), "kept after an error");
     }
 }

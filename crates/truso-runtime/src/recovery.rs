@@ -1404,7 +1404,8 @@ mod tests {
 
     use serde::{Deserialize, Serialize};
     use truso_storage::{
-        BoxFuture, CommandRecord, DeadRecord, OutputMessage, PartitionSnapshots, StorageError,
+        BoxFuture, CommandRecord, DeadRecord, OutputMessage, PartitionSnapshots, SnapshotScan,
+        StorageError,
     };
 
     use crate::SnapshotPolicy;
@@ -1469,6 +1470,21 @@ mod tests {
             Box::pin(async move { read })
         }
 
+        fn read_chunk<'a>(
+            &'a self,
+            agent_type: &'a str,
+            partition: i32,
+            from_offset: i64,
+            max: usize,
+        ) -> BoxFuture<'a, Result<truso_storage::JournalChunk, StorageError>> {
+            Box::pin(async move {
+                let records = self
+                    .read_partition(agent_type, partition, from_offset)
+                    .await?;
+                crate::test_support::chunk_of(records, max)
+            })
+        }
+
         fn offsets<'a>(
             &'a self,
             _agent_type: &'a str,
@@ -1510,7 +1526,8 @@ mod tests {
         }
     }
 
-    /// The snapshots and watermark of a partition in memory; counts its loads.
+    /// The snapshots and watermark of a partition in memory; counts its loads
+    /// and scans together.
     struct MemSnapshots {
         loaded: PartitionSnapshots,
         loads: AtomicUsize,
@@ -1545,6 +1562,39 @@ mod tests {
             self.loads.fetch_add(1, Ordering::SeqCst);
             let loaded = self.loaded.clone();
             Box::pin(async move { Ok(loaded) })
+        }
+
+        fn scan<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> BoxFuture<'a, Result<Box<dyn SnapshotScan>, StorageError>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            let scan: Box<dyn SnapshotScan> = Box::new(MemScan(self.loaded.clone()));
+            Box::pin(async move { Ok(scan) })
+        }
+    }
+
+    /// A scan of [`MemSnapshots`]: the watermark, and the snapshots not yet
+    /// returned.
+    struct MemScan(PartitionSnapshots);
+
+    impl SnapshotScan for MemScan {
+        fn watermark(&self) -> Option<i64> {
+            self.0.watermark
+        }
+
+        fn next_page(
+            &mut self,
+            max: usize,
+        ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>> {
+            let page = if max == 0 {
+                Err(StorageError::Config("a page of 0 entries".into()))
+            } else {
+                let len = self.0.snapshots.len().min(max);
+                Ok(self.0.snapshots.drain(..len).collect())
+            };
+            Box::pin(async move { page })
         }
     }
 

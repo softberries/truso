@@ -331,6 +331,23 @@ const SELECT_SNAPSHOTS: &str = "SELECT s.agent_id, s.record, p.watermark FROM {s
      LEFT JOIN {s}.snapshots s ON s.agent_type = p.agent_type AND s.partition = p.partition \
      WHERE p.agent_type = $1 AND p.partition = $2";
 
+/// The watermark of one partition, NULL if none; no row if the partition is
+/// not set up. `$1` agent type, `$2` partition.
+const SELECT_WATERMARK: &str =
+    "SELECT watermark FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
+
+/// One page of a partition's snapshots (agent id, record): those of the
+/// agents after `$3` (NULL: from the first; the empty id is an agent id), at
+/// most `$4`. `$1` agent type, `$2` partition.
+///
+/// Compares and sorts by the bytes of the id. Both must use one collation:
+/// under the database's, `'a' > 'B'` may be false while the bytes sort `a`
+/// after `B`, and the page after `B` would pass `a` over.
+const SELECT_SNAPSHOTS_PAGE: &str = r#"SELECT agent_id, record FROM {s}.snapshots
+     WHERE agent_type = $1 AND partition = $2
+       AND ($3::text IS NULL OR agent_id COLLATE "C" > $3)
+     ORDER BY agent_id COLLATE "C" LIMIT $4"#;
+
 /// Fences every earlier writer of one partition. `$1` agent type, `$2`
 /// partition. Returns the new epoch and the committed command position, or
 /// no row if the partition is not set up.
@@ -646,6 +663,8 @@ pub(crate) struct Statements {
     pub(crate) select_owners: Stmt,
     pub(crate) select_keys: Stmt,
     pub(crate) select_snapshots: Stmt,
+    pub(crate) select_watermark: Stmt,
+    pub(crate) select_snapshots_page: Stmt,
     pub(crate) open: Stmt,
     pub(crate) commit: Stmt,
     pub(crate) poll_commands: Stmt,
@@ -684,6 +703,8 @@ impl Statements {
             select_owners: s(SELECT_OWNERS),
             select_keys: s(SELECT_KEYS),
             select_snapshots: s(SELECT_SNAPSHOTS),
+            select_watermark: s(SELECT_WATERMARK),
+            select_snapshots_page: s(SELECT_SNAPSHOTS_PAGE),
             open: s(OPEN),
             commit: s(COMMIT),
             poll_commands: s(POLL_COMMANDS),

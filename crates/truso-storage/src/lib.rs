@@ -35,8 +35,9 @@ pub use records::{
 };
 pub use snapshot::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
 pub use traits::{
-    AgentKeys, BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
-    Owners, PartitionSnapshots, PartitionWriter, SnapshotRead, Storage, StorageFactory,
+    AgentKeys, BoxFuture, CommandSink, CommandSource, JournalChunk, JournalRead, KeyRead,
+    OutputSource, OwnerMap, Owners, PartitionSnapshots, PartitionWriter, SnapshotRead,
+    SnapshotScan, Storage, StorageFactory,
 };
 
 #[cfg(test)]
