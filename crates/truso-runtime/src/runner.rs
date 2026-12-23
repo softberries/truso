@@ -15,7 +15,7 @@ use truso_core::{
     Agent, AgentCell, AgentId, AgentRef, CallId, Cause, Codec, ConversationPolicy, EffectRequest,
     Envelope, Incoming, IncomingKind, JsonCodec, Outgoing, OutgoingKind, OutputRecord,
     RejectReason, ReplayError, StepOutput, TEXT_CODEC, Timestamp, WaitId, apply_journal,
-    check_target, refuse, step_with,
+    check_ask_id, check_target, refuse, step_with,
 };
 use truso_crypt::AgentKey;
 use truso_effects::{AllowList, LlmProvider, ToolRegistry};
@@ -52,8 +52,6 @@ const SNAPSHOT_HEADROOM: usize = 4096;
 /// body are together longer than [`Storage::max_record_bytes`] less this is
 /// not sent.
 const MESSAGE_HEADROOM: usize = 4096;
-/// Longest ask id accepted in a [`headers::ASK_ID`] header, in bytes.
-const MAX_ASK_ID_BYTES: usize = 600;
 /// How often, at most, the forced pass warns about one straggler whose
 /// snapshot it cannot write.
 const BLOCKED_WARN_EVERY: Duration = Duration::from_secs(60);
@@ -745,10 +743,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             let mut took = Duration::ZERO;
             let mut folded = {
                 let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
+                // The input is kept: it is stepped again if it is refused.
+                let stepped = input.clone();
                 fold_step(current, |cell| {
                     let started = clock.monotonic();
-                    // The input is kept: it is stepped again if it is refused.
-                    let out = step_with(&agent_id, cell, input.clone(), policy);
+                    let out = step_with(&agent_id, cell, stepped, policy);
                     took = clock.monotonic().saturating_sub(started);
                     out
                 })
@@ -2512,12 +2511,11 @@ fn sender(rec: &CommandRecord) -> Option<AgentRef> {
     check_target(&agent_type, &id).then_some(AgentRef { agent_type, id })
 }
 
-/// The ask `rec` names: 1 to [`MAX_ASK_ID_BYTES`] bytes without a control
-/// character, else `None`.
+/// The ask `rec` names, if it is one a message could be sent with
+/// ([`check_ask_id`]).
 fn ask_id(rec: &CommandRecord) -> Option<WaitId> {
     let id = utf8_header(rec, headers::ASK_ID)?;
-    let valid = (1..=MAX_ASK_ID_BYTES).contains(&id.len()) && !id.chars().any(char::is_control);
-    valid.then_some(WaitId(id))
+    check_ask_id(&id).then_some(WaitId(id))
 }
 
 /// Whether `kind` is a firing: a timer or a wait timeout that came due.

@@ -770,7 +770,8 @@ async fn assert_sealed<A: truso_core::Agent>(
 
 /// The documented plaintext is the commands, a message's body included, and
 /// the outputs, which the agents emit for readers outside (never sealed,
-/// M2c): the marker is in both, and nowhere else.
+/// M2c): the marker is in both, and not in the journals, the snapshots, the
+/// commands' headers or the log. The nodes' state stores are not read.
 #[tokio::test]
 async fn encrypted_types_leak_only_the_documented_plaintext() {
     let world = World::new().await;

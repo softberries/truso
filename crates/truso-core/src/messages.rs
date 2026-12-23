@@ -15,6 +15,9 @@ pub const MAX_MESSAGES_PER_DECISION: usize = 64;
 pub const MAX_TARGET_ID_BYTES: usize = 256;
 /// Longest agent type name a message may be sent to, in bytes.
 pub const MAX_TYPE_NAME_BYTES: usize = 200;
+/// Longest ask id a message may name, in bytes: enough for the ask of an
+/// agent with an id of [`MAX_TARGET_ID_BYTES`].
+pub const MAX_ASK_ID_BYTES: usize = 600;
 
 /// One agent, of any type: its type name and its id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,16 +234,30 @@ pub fn check_target(agent_type: &str, id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
-/// Refuses a message whose target [`check_target`] refuses. The detail
-/// names neither the type nor the id.
+/// Whether a message may name `id` as the ask it makes, answers or rejects:
+/// 1 to [`MAX_ASK_ID_BYTES`] bytes and no control character. The sender and
+/// the receiver of a message both decide by this. Whether the ask is open is
+/// not checked.
+pub fn check_ask_id(id: &str) -> bool {
+    (1..=MAX_ASK_ID_BYTES).contains(&id.len()) && !id.chars().any(char::is_control)
+}
+
+/// Refuses a message whose target [`check_target`] refuses, or whose ask
+/// [`check_ask_id`] does: its receiver would not take it. The detail names
+/// neither the type nor an id.
 pub(crate) fn check(draft: &Draft) -> Result<(), Refused> {
-    if check_target(&draft.to.agent_type, &draft.to.id) {
-        return Ok(());
-    }
-    Err((
-        RejectReason::TargetInvalid,
-        "a message names an invalid agent type or agent id".to_owned(),
-    ))
+    let detail = match &draft.what {
+        _ if !check_target(&draft.to.agent_type, &draft.to.id) => {
+            "a message names an invalid agent type or agent id"
+        }
+        OutgoingKind::Ask(ask) | OutgoingKind::Reply(ask) | OutgoingKind::Rejected(ask)
+            if !check_ask_id(&ask.0) =>
+        {
+            "a message names an invalid ask id"
+        }
+        _ => return Ok(()),
+    };
+    Err((RejectReason::TargetInvalid, detail.to_owned()))
 }
 
 /// Refuses more than [`MAX_MESSAGES_PER_DECISION`] messages.

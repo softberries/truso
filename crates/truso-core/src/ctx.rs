@@ -349,7 +349,8 @@ impl Ctx {
     /// [`Input::Reply`](crate::Input::Reply) if its ask is still open; a
     /// second reply to one ask is refused there. Sent only if the input is
     /// accepted; it counts as a message, and rejects the input as in
-    /// [`Ctx::send`].
+    /// [`Ctx::send`], with `target_invalid` also if `to` names an ask id
+    /// that [`check_ask_id`](crate::messages::check_ask_id) refuses.
     pub fn reply<T: Serialize>(&mut self, to: &ReplyTo, body: &T) {
         let what = OutgoingKind::Reply(to.ask.clone());
         self.push_message(to.asker.clone(), what, body);

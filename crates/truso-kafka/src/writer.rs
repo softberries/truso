@@ -234,9 +234,10 @@ impl TxnWriter {
     /// writer's agent type or of another.
     ///
     /// Fails with [`StorageError::Config`], adding nothing, if the agent
-    /// type name, the agent id or a header name holds U+0000, and with
-    /// [`StorageError::RecordTooLarge`] if the record is over the client's
-    /// `message.max.bytes`; the transaction must then be aborted.
+    /// type name, the agent id or a header name holds U+0000 or `partition`
+    /// is negative (librdkafka takes -1 for any partition of its choice),
+    /// and with [`StorageError::RecordTooLarge`] if the record is over the
+    /// client's `message.max.bytes`; the transaction must then be aborted.
     pub fn append_command(
         &self,
         agent_type: &str,
@@ -246,6 +247,11 @@ impl TxnWriter {
         check_agent_type(agent_type)?;
         check_agent_id(&cmd.agent_id)?;
         check_header_names(cmd.headers.iter().map(|(k, _)| k.as_str()))?;
+        if partition < 0 {
+            return Err(StorageError::Config(format!(
+                "a command cannot be sent to partition {partition}"
+            )));
+        }
         let topic = commands_store(agent_type);
         let headers = cmd.headers.iter().fold(
             OwnedHeaders::new_with_capacity(cmd.headers.len()),

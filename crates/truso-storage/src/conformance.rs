@@ -94,6 +94,7 @@ macro_rules! conformance_tests {
             appended_command_wakes_a_waiting_source,
             oversize_command_is_refused_and_the_unit_aborts_cleanly,
             append_command_refuses_nul_in_names,
+            command_to_a_negative_partition_fails_the_unit,
             find_partitions_tells_a_missing_type_from_a_set_up_one,
         );
     };
@@ -2417,6 +2418,43 @@ pub async fn append_command_refuses_nul_in_names(make: StorageFactory, name: Str
     w.append_command(&target, 0, &kept).unwrap();
     w.commit(0).await.unwrap();
     assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+}
+
+/// A command to a negative partition fails the unit of work, at the append
+/// or at the commit, with an error that quotes nothing of the command:
+/// neither it nor the unit's other records become visible, on any partition
+/// of the target, and the writer commits the next unit.
+pub async fn command_to_a_negative_partition_fails_the_unit(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let target = target_of(&name);
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let (receiver, _t) = receiving(storage.as_ref(), &target).await;
+
+    let cmd = NewCommand {
+        agent_id: "marker-id".into(),
+        ..new_command("marker-body")
+    };
+    // -1 is what a Kafka client takes for "any partition".
+    for partition in [-1, i32::MIN] {
+        w.begin().unwrap();
+        w.append_journal(&env(1)).unwrap();
+        w.append_command(&target, 0, &new_command("beside"))
+            .unwrap();
+        let res = match w.append_command(&target, partition, &cmd) {
+            Ok(()) => w.commit(0).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        let error = res.expect_err("a command to a negative partition was accepted");
+        let text = format!("{error:?} {error}");
+        assert!(!text.contains("marker"), "partition {partition}: {text}");
+        w.abort().await.unwrap();
+    }
+
+    commit_command(w.as_ref(), &target, 0, &new_command("kept")).await;
+    assert_only_command(storage.as_ref(), receiver.as_ref(), &target, b"kept").await;
+    let journal = storage.reader().read_partition(&name, 0, 0).await.unwrap();
+    assert!(journal.is_empty(), "a refused unit left journal records");
 }
 
 /// `find_partitions` is `None` for an agent type never set up, also after

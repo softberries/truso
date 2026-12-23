@@ -393,9 +393,10 @@ pub enum RejectReason {
     /// [`refuse`].
     UnknownTarget,
     /// The agent sent a message to an agent type or id that
-    /// [`check_target`](crate::messages::check_target) refuses,
-    /// or its own type name or id is one: the runtime finds that out and
-    /// calls [`refuse`].
+    /// [`check_target`](crate::messages::check_target) refuses, or one that
+    /// names an ask id [`check_ask_id`](crate::messages::check_ask_id)
+    /// refuses; or its own type name or id is one the first refuses: the
+    /// runtime finds that out and calls [`refuse`].
     TargetInvalid,
     /// The agent sent a message larger than the target's commands may be.
     /// Never returned by [`step_with`]: the runtime finds out and calls
@@ -960,7 +961,8 @@ enum Refusal {
 /// Messages: each `send` of an accepted decision records `MessageSent`
 /// (`{"to":{"type","id"},"what":"message","body"}`) and returns one
 /// [`Outgoing`] with that record's seq. A target that
-/// [`check_target`](crate::messages::check_target) refuses, or more than
+/// [`check_target`](crate::messages::check_target) refuses, an ask id that
+/// [`check_ask_id`](crate::messages::check_ask_id) refuses, or more than
 /// [`MAX_MESSAGES_PER_DECISION`](crate::messages::MAX_MESSAGES_PER_DECISION)
 /// messages, rejects the input (`target_invalid`, `too_many_messages`) as
 /// an agent rejection. A message received is handled as a command is; the
@@ -1367,12 +1369,17 @@ pub fn refuse<A: Agent>(
     reply: bool,
 ) -> StepOutput {
     let mut records = Records::new(agent_id, A::SCHEMA_VERSION, incoming, cell.next_seq);
-    let answer = classify::<A>(agent_id, cell, incoming)
-        .ok()
-        .and_then(|delivery| Answer::of(&delivery, incoming));
+    let delivery = classify::<A>(agent_id, cell, incoming).ok();
+    // Only an ask is answered, with a message, though it is not delivered.
+    debug_assert!(
+        delivery.is_some() || matches!(incoming.kind, IncomingKind::Message { ask: Some(_), .. }),
+        "refused an input whose step sent no message"
+    );
+    let answer = delivery.and_then(|delivery| Answer::of(&delivery, incoming));
     let detail = match reason {
         RejectReason::UnknownTarget => "a message names an agent type that is not set up",
         RejectReason::MessageTooLarge => "a message is larger than a command may be",
+        RejectReason::TargetInvalid => "the sending agent's own type name or id is invalid",
         _ => "a message of the decision was refused",
     };
     if reply {
@@ -6356,6 +6363,35 @@ mod tests {
             }
         }
 
+        /// An ask that does not decode sends its rejected reply, which may
+        /// turn out undeliverable: the one refused input that never reached
+        /// the agent.
+        #[test]
+        fn refuse_of_an_ask_that_does_not_decode_journals_the_rejection() {
+            let run = Run::<Oracle>::new();
+            let incoming = message(r#""SECRET""#, true);
+            let out = step::<Oracle>(&id(), &run.cell, incoming.clone());
+            assert_ask_rejected(&out, "decode_failed");
+            let reason = RejectReason::UnknownTarget;
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, true);
+            assert_ask_rejected(&out, "unknown_target");
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "unknown_target");
+        }
+
+        #[test]
+        fn refuse_for_an_invalid_target_blames_the_senders_own_name() {
+            let run = Run::<Oracle>::new();
+            let incoming = message(r#"{"Answer":{"text":"hi"}}"#, true);
+            let reason = RejectReason::TargetInvalid;
+            let out = refuse::<Oracle>(&id(), &run.cell, &incoming, reason, false);
+            assert_rejected(&out, "target_invalid");
+            assert_eq!(
+                payload(&out.journal[0]),
+                "the sending agent's own type name or id is invalid"
+            );
+        }
+
         #[test]
         fn refuse_without_reply_sends_nothing() {
             let run = Run::<Oracle>::new();
@@ -6646,6 +6682,26 @@ mod tests {
             assert_rejected(&run.command(&body), "target_invalid");
             // Sent while handling an ask, the asker is told.
             assert_ask_rejected(&run.step(message(&body, true)), "target_invalid");
+            // An ask id the asker would refuse.
+            let to_ask = |ask: &str| {
+                let asker = serde_json::json!({ "type": "desk", "id": "d-1" });
+                serde_json::json!({ "To": { "asker": asker, "ask": ask } }).to_string()
+            };
+            let longest = "x".repeat(crate::MAX_ASK_ID_BYTES);
+            for ask in [format!("{longest}x"), "d-1\n:w1".into(), String::new()] {
+                let out = run.command(&to_ask(&ask));
+                assert_rejected(&out, "target_invalid");
+                assert_eq!(
+                    payload(&out.journal[0]),
+                    "a message names an invalid ask id",
+                    "the detail does not quote the id"
+                );
+                assert_ask_rejected(&run.step(message(&to_ask(&ask), true)), "target_invalid");
+            }
+            assert_eq!(crate::MAX_ASK_ID_BYTES, 600);
+            let out = run.command(&to_ask(&longest));
+            assert_eq!(out.messages.len(), 1);
+            assert_eq!(out.messages[0].what, OutgoingKind::Reply(WaitId(longest)));
         }
 
         #[test]

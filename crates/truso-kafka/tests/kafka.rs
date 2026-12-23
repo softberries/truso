@@ -1168,6 +1168,38 @@ async fn keys_load_without_the_keys_topic_is_an_error_naming_it() {
     );
 }
 
+/// A command for a negative partition, which librdkafka would take for "any
+/// partition" (-1), is refused at the append, naming nothing of it; the unit
+/// of work goes on without it.
+#[tokio::test]
+async fn command_to_a_negative_partition_is_refused_at_the_append() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("negative"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let storage = KafkaStorage::new(cfg);
+    let source = storage.commands(&name).await.unwrap();
+    let assigned = timeout(WAIT, source.next()).await.unwrap().unwrap();
+    assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+    let w = source.open_partition(0).await.unwrap();
+    let command = |payload: &[u8]| NewCommand {
+        agent_id: "marker-id".into(),
+        payload: payload.to_vec(),
+        headers: Vec::new(),
+    };
+    w.begin().unwrap();
+    for partition in [-1, i32::MIN] {
+        match w.append_command(&name, partition, &command(b"marker-body")) {
+            Err(StorageError::Config(msg)) => assert!(!msg.contains("marker"), "{msg}"),
+            other => panic!("partition {partition}: expected a Config error, got {other:?}"),
+        }
+    }
+    w.append_command(&name, 0, &command(b"kept")).unwrap();
+    w.commit(0).await.unwrap();
+    let commands = storage.reader().read_commands(&name, 0).await.unwrap();
+    let payloads: Vec<Vec<u8>> = commands.into_iter().map(|c| c.unwrap().payload).collect();
+    assert_eq!(payloads, [b"kept"]);
+}
+
 /// A command for a partition the target's commands topic does not have
 /// fails the unit of work, at the append or at the commit: neither its
 /// journal record nor its command to a partition that exists becomes

@@ -30,9 +30,9 @@ pub use dedupe::MAX_COMMAND_ID_BYTES;
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind, Peer};
 pub use ids::{AgentId, CallId, Timestamp, WaitId};
 pub use messages::{
-    AgentMessage, AgentRef, AgentReply, AskTimedOut, MAX_MESSAGES_PER_DECISION,
+    AgentMessage, AgentRef, AgentReply, AskTimedOut, MAX_ASK_ID_BYTES, MAX_MESSAGES_PER_DECISION,
     MAX_TARGET_ID_BYTES, MAX_TYPE_NAME_BYTES, Outgoing, OutgoingKind, ReplyOutcome, ReplyTo,
-    check_target,
+    check_ask_id, check_target,
 };
 pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
