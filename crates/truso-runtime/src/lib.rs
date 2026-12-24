@@ -50,6 +50,8 @@ mod node;
 mod partition;
 mod recovery;
 mod regenerate;
+#[cfg(test)]
+mod resident;
 mod runner;
 mod signal;
 mod snapshots;
