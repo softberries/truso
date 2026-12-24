@@ -26,6 +26,9 @@
 //! size the first two tests; `TRUSO_TAKEOVER_BOUND_MS` replaces the takeover
 //! bound; `TRUSO_CHAOS_SEED` replays a run's random choices (the test prints
 //! the seed it used). `TRUSO_PREV_NODE` names a prebuilt previous node.
+//! `TRUSO_MAX_RESIDENT` runs those two with at most that many agents of a
+//! type in memory per partition, and checks that the nodes evicted agents
+//! and read them back (`common/passivation.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +43,7 @@ use common::{
 use env_usize::env_usize;
 use history::{assert_clean, journals, partition_journal, snapshots};
 use mixed::{Mixed, NO_SNAPSHOTS, REFUSAL_AGENTS, Subject, previous_node_refuses, summary};
+use passivation::{assert_passivation_happened, limit_for, node_logs};
 use rng::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,6 +62,8 @@ mod env_usize;
 mod history;
 #[path = "common/mixed.rs"]
 mod mixed;
+#[path = "common/passivation.rs"]
+mod passivation;
 mod rng;
 mod takeover;
 
@@ -414,7 +420,7 @@ fn spawn_talker_node(
         ("TRUSO_STORE", store),
         ("TRUSO_STATE_DIR", dir),
         ("TRUSO_SUMMARY_GATE", gate.to_str().expect("UTF-8 log dir")),
-        // `dispatching effect` lines.
+        // `dispatching effect` lines, and those `passivation` reads.
         ("RUST_LOG", "info,truso_runtime::runner=debug"),
     ]);
     (node, label.to_owned())
@@ -528,6 +534,7 @@ async fn talkers_survive_kills_during_compaction() {
     let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
     let total = agents * SAYS;
     let store = store("redb");
+    let limit = limit_for(&store, agents);
     let mut rng = Rng::new("talkers_survive_kills_during_compaction");
     let (storage, [name, counter, echo]) = setup(
         ["conv-kills", "conv-kills-counter", "conv-kills-echo"],
@@ -715,6 +722,11 @@ async fn talkers_survive_kills_during_compaction() {
         "calls found pending and sent again: {summaries} summary calls, {delayed} delayed \
          calls, {other} other conversation calls"
     );
+    // Under a limit, agents were evicted and read back.
+    if let Some(limit) = limit {
+        let logs = node_logs(cluster.log_dir(), NODES);
+        assert_passivation_happened(&logs, &name, limit, agents, rng.seed);
+    }
     assert!(
         summaries > 0 && summaries >= kills,
         "{summaries} summary calls found pending after {kills} kills: a kill did not land \
@@ -902,6 +914,7 @@ async fn regenerations_survive_kills() {
     let agents = env_usize("TRUSO_CHAOS_AGENTS", AGENTS);
     let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
     let store = store("redb");
+    let limit = limit_for(&store, agents);
     let mut rng = Rng::new("regenerations_survive_kills");
     let (storage, [name, counter, echo]) = setup(
         ["conv-regen", "conv-regen-counter", "conv-regen-echo"],
@@ -1175,6 +1188,11 @@ async fn regenerations_survive_kills() {
         "regenerations held by each killed node and dispatched again by another after the \
          kill: {redispatched:?}"
     );
+    // Under a limit, agents were evicted and read back.
+    if let Some(limit) = limit {
+        let logs = node_logs(cluster.log_dir(), NODES);
+        assert_passivation_happened(&logs, &name, limit, agents, rng.seed);
+    }
     assert!(
         !redispatched.is_empty() && redispatched.iter().all(|n| *n > 0),
         "unproven: no regeneration was dispatched again after a kill ({} kills, re-dispatched \

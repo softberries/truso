@@ -21,6 +21,9 @@
 //! size the first test; `TRUSO_CHAOS_SEED` replays a run's random choices
 //! (the test prints the seed it used). No failure prints a message's number
 //! or text, or a command id: agents, seqs and counts only.
+//! `TRUSO_MAX_RESIDENT` runs it with at most that many agents of a
+//! type in memory per partition, and checks that the nodes evicted callers
+//! and read them back (`common/passivation.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,6 +42,7 @@ use nodes::{
     COMMITTED, Commits, Live, assert_all_running, log_of, logged_at, number, stop_all, wait_settled,
 };
 use pair::{Called, Callee, Caller, CallerCmd, Calls, End, Handled, Heard, say_text};
+use passivation::{assert_passivation_happened, limit_for, node_logs};
 use rng::Rng;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -61,6 +65,8 @@ mod mixed;
 mod nodes;
 #[path = "../src/pair.rs"]
 mod pair;
+#[path = "common/passivation.rs"]
+mod passivation;
 mod rng;
 #[path = "common/settled.rs"]
 mod settled;
@@ -755,6 +761,7 @@ async fn messages_asks_and_command_ids_survive_kills() {
     let backlog = (agents * 3 / 10).max(1);
     let least = (agents / 10).max(1);
     let store = store("redb");
+    let limit = limit_for(&store, agents);
     let mut rng = Rng::new("messages_asks_and_command_ids_survive_kills");
     let seed = rng.seed;
     let (storage, [callers, callees, counter, echo]) = setup(
@@ -782,7 +789,7 @@ async fn messages_asks_and_command_ids_survive_kills() {
             ("TRUSO_SNAPSHOTS", EVERY_RECORD),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", dir.to_str().expect("UTF-8 state dir")),
-            // The lines `Commits` and `sending_node` read.
+            // The lines `Commits`, `sending_node` and `passivation` read.
             ("RUST_LOG", "info,truso_runtime::runner=debug"),
         ]);
         ids.insert(handle.id());
@@ -993,6 +1000,12 @@ async fn messages_asks_and_command_ids_survive_kills() {
         killed.len(),
         started.elapsed().as_secs_f64()
     );
+    // Under a limit, callers were evicted and read back. The callees are
+    // `CALLEES` whatever the run's size, too few per partition to reach one.
+    if let Some(limit) = limit {
+        let logs = node_logs(cluster.log_dir(), NODES);
+        assert_passivation_happened(&logs, &callers, limit, agents, seed);
+    }
     assert!(
         !outlived.is_empty() && outlived.values().all(|n| *n > 0),
         "unproven: not every kill left a message sent and not yet handled ({} kills, messages \

@@ -41,7 +41,10 @@ jobs:
   # assertion runs, and the tool tests (tools.rs), the 5 MiB payload test
   # (blobs.rs), the erase tests (erase.rs) and the snapshot tests
   # (snapshots.rs) run unbatched too, and on
-  # PostgreSQL 17 with the redb store (the cluster test's default).
+  # PostgreSQL 17 with the redb store (the cluster test's default). Two more
+  # entries, on PostgreSQL 17 and Kafka 4.4.0 with the redb store, run the
+  # suites that kill nodes with at most 20 of 1,000 agents in memory per
+  # partition (TRUSO_MAX_RESIDENT).
   chaos:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -54,6 +57,8 @@ jobs:
           - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: rocksdb, features: rocksdb, batch: "", tests: "" }
           - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: memory, features: "", batch: "1:0", tests: "--test kill9 --test zombie --test tools --test blobs --test erase --test snapshots" }
           - { storage: postgres, broker: "", kafka_tag: "", store: redb, features: "", batch: "", tests: "" }
+          - { storage: postgres, broker: "", kafka_tag: "", store: redb, features: "", batch: "", max_resident: "20", agents: "1000", kills: "2", tests: "--test waits --test messages --test cluster --test conversation" }
+          - { storage: kafka, broker: kafka, kafka_tag: "4.4.0", store: redb, features: "", batch: "", max_resident: "20", agents: "1000", kills: "2", tests: "--test waits --test messages --test cluster --test conversation" }
     env:
       TRUSO_TEST_STORAGE: ${{ matrix.storage }}
       TRUSO_TEST_POSTGRES_TAG: "17"
@@ -66,9 +71,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tests/chaos
-      # TRUSO_BATCH, TRUSO_TEST_BROKER and TRUSO_TEST_KAFKA_TAG are set only
-      # when the entry names them: an empty value would not parse or would
-      # name no image.
+      # TRUSO_BATCH, TRUSO_TEST_BROKER, TRUSO_TEST_KAFKA_TAG,
+      # TRUSO_MAX_RESIDENT, TRUSO_CHAOS_AGENTS and TRUSO_CHAOS_KILLS are set
+      # only when the entry names them: an empty value would not parse or
+      # would name no image.
       # TMPDIR places the node logs (truso-testkit's ProcessCluster puts them
       # in std::env::temp_dir()/truso-cluster-*) where the upload below
       # finds them. `runner` is not available in a job-level env.
@@ -78,6 +84,9 @@ jobs:
           if [ -n "${{ matrix.batch }}" ]; then export TRUSO_BATCH="${{ matrix.batch }}"; fi
           if [ -n "${{ matrix.broker }}" ]; then export TRUSO_TEST_BROKER="${{ matrix.broker }}"; fi
           if [ -n "${{ matrix.kafka_tag }}" ]; then export TRUSO_TEST_KAFKA_TAG="${{ matrix.kafka_tag }}"; fi
+          if [ -n "${{ matrix.max_resident }}" ]; then export TRUSO_MAX_RESIDENT="${{ matrix.max_resident }}"; fi
+          if [ -n "${{ matrix.agents }}" ]; then export TRUSO_CHAOS_AGENTS="${{ matrix.agents }}"; fi
+          if [ -n "${{ matrix.kills }}" ]; then export TRUSO_CHAOS_KILLS="${{ matrix.kills }}"; fi
           # The batching-off entry skips the three-node test: its load is sized
           # for batched nodes and it has not been run unbatched.
           cargo test --manifest-path tests/chaos/Cargo.toml --features "${{ matrix.features }}" ${{ matrix.tests }}

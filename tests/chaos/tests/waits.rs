@@ -23,6 +23,9 @@
 //! `TRUSO_CHAOS_AGENTS` (default 1,000) and `TRUSO_CHAOS_KILLS` (default 4)
 //! size the first test; `TRUSO_CHAOS_SEED` replays a run's random choices
 //! (the test prints the seed it used).
+//! `TRUSO_MAX_RESIDENT` runs it with at most that many agents of a
+//! type in memory per partition, and checks that the nodes evicted agents
+//! and read them back (`common/passivation.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -38,6 +41,7 @@ use env_usize::env_usize;
 use history::{assert_clean, journals, snapshots};
 use mixed::{NO_SNAPSHOTS, Subject, previous_node_refuses};
 use nodes::{Commits, Live, assert_all_running, log_of, logged_at, number, stop_all, wait_settled};
+use passivation::{assert_passivation_happened, limit_for, node_logs};
 use rng::Rng;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -58,6 +62,8 @@ mod history;
 mod mixed;
 #[path = "common/nodes.rs"]
 mod nodes;
+#[path = "common/passivation.rs"]
+mod passivation;
 mod rng;
 #[path = "common/settled.rs"]
 mod settled;
@@ -272,6 +278,7 @@ async fn timers_and_waits_survive_kills() {
     let agents = env_usize("TRUSO_CHAOS_AGENTS", AGENTS);
     let kills = env_usize("TRUSO_CHAOS_KILLS", KILLS);
     let store = store("redb");
+    let limit = limit_for(&store, agents);
     let mut rng = Rng::new("timers_and_waits_survive_kills");
     let seed = rng.seed;
     let (storage, [name, counter, echo]) =
@@ -300,7 +307,7 @@ async fn timers_and_waits_survive_kills() {
             ("TRUSO_SNAPSHOTS", EVERY_RECORD),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", dir.to_str().expect("UTF-8 state dir")),
-            // The lines `Commits` and `firings_sent` read.
+            // The lines `Commits`, `firings_sent` and `passivation` read.
             ("RUST_LOG", "info,truso_runtime::runner=debug"),
         ]);
         ids.insert(handle.id());
@@ -523,6 +530,11 @@ async fn timers_and_waits_survive_kills() {
         sends_of.len(),
         started.elapsed().as_secs_f64()
     );
+    // Under a limit, agents were evicted and read back.
+    if let Some(limit) = limit {
+        let logs = node_logs(cluster.log_dir(), NODES);
+        assert_passivation_happened(&logs, &name, limit, agents, seed);
+    }
     assert!(
         !moved.is_empty() && moved.values().all(|n| *n > 0),
         "unproven: not every kill moved a timer to another node ({} kills, timers scheduled by \

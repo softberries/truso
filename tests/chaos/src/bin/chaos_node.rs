@@ -20,7 +20,11 @@
 //! redb with a state directory, memory without. `TRUSO_BATCH=<max_commands>:<max_wait_ms>`
 //! sets the batching of both agent types (default `64:5`; `1:0` turns it off).
 //! `TRUSO_SNAPSHOTS=<every>:<max_lag>` sets the snapshot policy of every
-//! agent type (default the library's, `100:10000`).
+//! agent type (default the library's, `100:10000`). `TRUSO_MAX_RESIDENT=<n>`
+//! and `TRUSO_IDLE_AFTER_MS=<ms>` set the passivation policy of every agent
+//! type: at most `<n>` agents in memory per partition (default no limit), and
+//! an agent not used for `<ms>` leaves memory (default the library's, 5
+//! minutes).
 //!
 //! `TRUSO_LIVENESS_TIMEOUT_MS` sets how long a node that stopped
 //! heartbeating keeps its partitions: on Kafka the consumer group session
@@ -132,7 +136,7 @@ use tracing_subscriber::EnvFilter;
 use truso_blob::ObjectBlobStore;
 use truso_effects::{AnthropicProvider, FakeLlm, McpOptions, McpServer, Semantics};
 use truso_kafka::{KafkaConfig, KafkaStorage};
-use truso_runtime::{AgentOptions, BatchOptions, Node, SnapshotPolicy, StoreKind};
+use truso_runtime::{AgentOptions, BatchOptions, Node, Passivation, SnapshotPolicy, StoreKind};
 use truso_storage::Storage;
 
 #[path = "../pair.rs"]
@@ -191,6 +195,14 @@ struct Args {
     /// default (`100:10000`) if unset.
     #[arg(long, env = "TRUSO_SNAPSHOTS", value_parser = snapshot_policy)]
     snapshots: Option<SnapshotPolicy>,
+    /// Most agents of each type held in memory per partition; no limit if
+    /// unset.
+    #[arg(long, env = "TRUSO_MAX_RESIDENT")]
+    max_resident: Option<usize>,
+    /// Milliseconds without use after which an agent leaves memory; the
+    /// library default (5 minutes) if unset.
+    #[arg(long, env = "TRUSO_IDLE_AFTER_MS")]
+    idle_after_ms: Option<u64>,
     /// Base URL of the HTTP tools; without one, no tool and no tool agent.
     #[arg(long, env = "TRUSO_TOOL_URL")]
     tool_url: Option<String>,
@@ -260,6 +272,15 @@ async fn main() -> anyhow::Result<()> {
     let storage = storage(&args).await?;
     let batch = args.batch.unwrap_or_default();
     let snapshots = Some(args.snapshots.unwrap_or_default());
+    // The library's default if neither argument is given.
+    let passivation = Passivation {
+        idle_after: args
+            .idle_after_ms
+            .map(Duration::from_millis)
+            .or(Passivation::default().idle_after),
+        max_resident: args.max_resident,
+        max_bytes: None,
+    };
     let mut builder = Node::builder().storage(storage);
     builder = match &args.llm_url {
         Some(url) => builder.llm(Arc::new(
@@ -278,13 +299,15 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(args.counter_name)
                 .batch(batch)
-                .snapshots(snapshots),
+                .snapshots(snapshots)
+                .passivation(passivation),
         )
         .register::<EchoLlm>(
             AgentOptions::new(args.partitions)
                 .name(args.echo_llm_name)
                 .batch(batch)
-                .snapshots(snapshots),
+                .snapshots(snapshots)
+                .passivation(passivation),
         );
     let tool_timeout = Duration::from_millis(args.tool_timeout_ms);
     if let Some(url) = &args.tool_url {
@@ -304,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
                 .name(args.tool_agent_name)
                 .batch(batch)
                 .snapshots(snapshots)
+                .passivation(passivation)
                 .tools(allowed),
         );
     }
@@ -322,6 +346,7 @@ async fn main() -> anyhow::Result<()> {
                 .name(name)
                 .batch(batch)
                 .snapshots(snapshots)
+                .passivation(passivation)
                 .tools([DIGEST_TOOL])
                 .encrypted(args.encrypted),
         );
@@ -330,7 +355,8 @@ async fn main() -> anyhow::Result<()> {
         let options = AgentOptions::new(args.partitions)
             .name(name)
             .batch(batch)
-            .snapshots(snapshots);
+            .snapshots(snapshots)
+            .passivation(passivation);
         builder = match args.versioned_schema {
             Some(1) => builder.register::<versioned::VersionedV1>(options),
             Some(2) => builder.register::<versioned::VersionedV2>(options),
@@ -343,6 +369,7 @@ async fn main() -> anyhow::Result<()> {
                 .name(name)
                 .batch(batch)
                 .snapshots(snapshots)
+                .passivation(passivation)
                 .conversation(talker::policy()),
         );
     }
@@ -351,7 +378,8 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)
-                .snapshots(snapshots),
+                .snapshots(snapshots)
+                .passivation(passivation),
         );
     }
     if let Some(name) = args.caller_agent_name {
@@ -359,7 +387,8 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)
-                .snapshots(snapshots),
+                .snapshots(snapshots)
+                .passivation(passivation),
         );
     }
     if let Some(name) = args.callee_agent_name {
@@ -367,7 +396,8 @@ async fn main() -> anyhow::Result<()> {
             AgentOptions::new(args.partitions)
                 .name(name)
                 .batch(batch)
-                .snapshots(snapshots),
+                .snapshots(snapshots)
+                .passivation(passivation),
         );
     }
     if let Some(store) = args.store {
