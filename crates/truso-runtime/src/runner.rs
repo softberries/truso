@@ -325,6 +325,7 @@ impl<A: Agent> Runner<A> {
                     self.unfence(&partitions);
                     self.open(source, &partitions).await?;
                     // Timers that came due while no node held the partitions.
+                    self.refill_wheels().await?;
                     self.fire_due();
                 }
                 Next::Revoked {
@@ -345,6 +346,7 @@ impl<A: Agent> Runner<A> {
                 }
                 Next::Batch(commands) => {
                     self.process(&store, commands).await?;
+                    self.refill_wheels().await?;
                     self.fire_due();
                 }
                 Next::Dead(rec) => {
@@ -659,7 +661,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// Once it commits, the partition's wheel takes the timers and wait
     /// timeouts of every agent the batch stepped as their cells now hold
-    /// them; an erased or quarantined agent holds none. A firing for an
+    /// them, those beyond its horizon left to a refill; an erased or quarantined agent holds none. A firing for an
     /// erased or quarantined agent (sent before it was) is dead-lettered as
     /// any other command for it.
     ///
@@ -1485,8 +1487,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// The fence marks are checked only when [`next`] hands out
     /// [`Next::Wake`], which it does after any rebalance event already
     /// queued in `src`: a revocation that explains a fence is applied first,
-    /// even if the grace ran out while a batch was processed. The due
-    /// firings are then sent ([`Runner::fire_due`]) and every partition is
+    /// even if the grace ran out while a batch was processed. The wheels
+    /// that want it are then refilled ([`Runner::refill_wheels`]), the due
+    /// firings sent ([`Runner::fire_due`]) and every partition is
     /// passivated with no agent kept, so that none is left whose idle
     /// deadline has passed: it would wake the runner again at once.
     async fn poll(
@@ -1505,6 +1508,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let next = next(src, batches, clock.as_ref(), wake, stop).await?;
         if matches!(next, Ok(Next::Wake)) {
             if let Err(e) = self.check_fences() {
+                return Some(Err(e));
+            }
+            if let Err(e) = self.refill_wheels().await {
                 return Some(Err(e));
             }
             self.fire_due();
@@ -1537,6 +1543,28 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .values()
             .filter_map(|part| part.cells.idle_deadline())
             .min()
+    }
+
+    /// Refills the wheel of every owned partition that wants it on the
+    /// node's clock ([`crate::timers::Wheel::refill_wanted`]) from its store
+    /// ([`PartitionState::refill_wheel`]). Called before
+    /// [`Runner::fire_due`], between units of work.
+    async fn refill_wheels(&mut self) -> Result<(), RuntimeError> {
+        let cfg = &self.config;
+        for (p, part) in &mut self.parts {
+            if !part.wheel.refill_wanted(cfg.clock.now()) {
+                continue;
+            }
+            part.refill_wheel(cfg).await?;
+            tracing::debug!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition = p,
+                entries = part.wheel.len(),
+                "timer wheel refilled"
+            );
+        }
+        Ok(())
     }
 
     /// Sends the firings of every owned partition that are due on the
@@ -8700,13 +8728,24 @@ mod tests {
         clock: &TestClock,
         writer: FakeWriter,
     ) -> (Runner<Alarm, FakeWriter>, i32, SentSink) {
-        let config = test_config(
+        let store = Box::new(MemoryStore::default());
+        alarm_runner_on(clock, writer, store, Passivation::off())
+    }
+
+    /// [`alarm_runner`] with `store`, passivating by `policy`.
+    fn alarm_runner_on(
+        clock: &TestClock,
+        writer: FakeWriter,
+        store: Box<dyn StateStore>,
+        policy: Passivation,
+    ) -> (Runner<Alarm, FakeWriter>, i32, SentSink) {
+        let mut config = test_config(
             Arc::new(clock.clone()),
             ToolRegistry::default(),
             AllowList::Only(Default::default()),
         );
-        let (mut runner, p) =
-            runner_with::<Alarm>(config, writer, Box::new(MemoryStore::default()));
+        config.passivation = policy;
+        let (mut runner, p) = runner_with::<Alarm>(config, writer, store);
         let sink = SentSink::default();
         let c = &runner.config;
         let setup = ToolSetup {
@@ -9080,13 +9119,18 @@ mod tests {
             from_snapshots: 0,
             ignored: None,
         };
-        let store = BlockingStore::new(PartitionStore::new(
+        let mut store = PartitionStore::new(
             Box::new(MemoryStore::default()),
             "t",
             p,
             Alarm::SCHEMA_VERSION,
-        ));
-        let (state, pending) = PartitionState::from_recovered(
+        );
+        // The store holds what recovery returns.
+        store
+            .seed(&recovered.cells, &HashMap::new(), &recovered.hollow, None)
+            .unwrap();
+        let store = BlockingStore::new(store);
+        let (mut state, pending) = PartitionState::from_recovered(
             FakeWriter::new([]),
             store,
             Default::default(),
@@ -9095,6 +9139,7 @@ mod tests {
             p,
         )
         .unwrap();
+        state.refill_wheel(&runner.config).await.unwrap();
         runner.parts.remove(&p);
         runner.hold(p, state, pending, clock.monotonic());
         runner.fire_due();
@@ -9188,6 +9233,302 @@ mod tests {
         for line in &all {
             assert!(!line.contains(ID), "{line}");
         }
+    }
+
+    // ---- The windowed wheel ------------------------------------------------
+
+    /// An [`alarm_runner_on`] a disk, returned, that holds `cells`, with its
+    /// wheel filled as an open fills it.
+    async fn opened_alarms(
+        clock: &TestClock,
+        policy: Passivation,
+        cells: HashMap<AgentId, AgentCell<Alarm>>,
+    ) -> (Runner<Alarm, FakeWriter>, i32, SentSink, SharedStore) {
+        let disk = SharedStore::default();
+        let store = Box::new(disk.clone());
+        let (mut runner, p, sink) = alarm_runner_on(clock, FakeWriter::new([]), store, policy);
+        let part = runner.parts.get_mut(&p).unwrap();
+        let seeded = cells.clone();
+        part.store
+            .run(move |store| {
+                store.restore::<Alarm>(0, 0, &HashSet::new())?;
+                store.seed(&seeded, &HashMap::new(), &HashSet::new(), None)?;
+                store.seeded(Some(0))
+            })
+            .await
+            .unwrap();
+        part.cells = resident(cells, &part.store, &runner.config).unwrap();
+        part.refill_wheel(&runner.config).await.unwrap();
+        (runner, p, sink, disk)
+    }
+
+    /// Advances `clock` by `by`, then polls as long as the runner has a
+    /// wake time that has come.
+    async fn tick(runner: &mut Runner<Alarm, FakeWriter>, clock: &TestClock, by: Duration) {
+        clock.advance(by);
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        for _ in 0..5 {
+            let wake = runner
+                .timer_wake()
+                .into_iter()
+                .chain(runner.idle_deadline());
+            if wake.min().is_none_or(|wake| wake > clock.monotonic()) {
+                return;
+            }
+            let next = runner.poll(&mut src, &mut batches, &mut stop).await;
+            assert_eq!(next.unwrap().unwrap(), Next::Wake);
+        }
+        panic!("the runner spins");
+    }
+
+    /// Processes `batch` as [`Runner::serve`] does.
+    async fn serve_batch(runner: &mut Runner<Alarm, FakeWriter>, batch: Vec<CommandRecord>) {
+        run_batch(runner, batch).await;
+        runner.refill_wheels().await.unwrap();
+        runner.fire_due();
+    }
+
+    /// The firing `sent`, delivered at `offset`.
+    fn firing_of(sent: &Sent, offset: i64) -> CommandRecord {
+        let (p, agent, payload, headers) = sent;
+        let mut rec = command(agent, *p, offset, payload);
+        rec.kind = headers[0].1.clone();
+        rec.command_id = None;
+        rec.headers = headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone().into_bytes()))
+            .collect();
+        rec
+    }
+
+    fn timer_rows(disk: &SharedStore) -> usize {
+        disk.scan_prefix(b"t/").unwrap().len()
+    }
+
+    const HALF_MINUTE: Duration = Duration::from_secs(30);
+    const TEN_MINUTES_MS: u64 = 600_000;
+
+    #[tokio::test]
+    async fn timer_beyond_the_horizon_fires_after_refills() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        assert_eq!(timer_rows(&disk), 1);
+        for _ in 0..19 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+            assert!(sent(&sink).await.is_empty(), "at {}", clock.now());
+        }
+        tick(&mut runner, &clock, HALF_MINUTE - Duration::from_millis(1)).await;
+        assert!(sent(&sink).await.is_empty());
+        tick(&mut runner, &clock, Duration::from_millis(1)).await;
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "600000")]);
+        let firing = firing_of(&sink.all()[0], 1);
+        serve_batch(&mut runner, vec![firing]).await;
+        for _ in 0..20 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_timer_outside_the_window_never_fires() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        tick(&mut runner, &clock, HALF_MINUTE).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        let cancel = alarm(p, 1, 30_000, &AlarmCmd::Cancel { id: "t".into() });
+        serve_batch(&mut runner, vec![cancel]).await;
+        assert_eq!(timer_rows(&disk), 0);
+        for _ in 0..25 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert!(sent(&sink).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_moved_into_the_window_fires_once() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, _) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        tick(&mut runner, &clock, HALF_MINUTE).await;
+        serve_batch(&mut runner, vec![set(p, 1, 30_000, "t", 10_000)]).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 1);
+        tick(&mut runner, &clock, Duration::from_secs(10)).await;
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "40000")]);
+        let firing = firing_of(&sink.all()[0], 2);
+        serve_batch(&mut runner, vec![firing]).await;
+        for _ in 0..25 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn evicted_agents_timer_fires_and_activates_it() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, _) = opened_alarms(&clock, at_most(1), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        let other = agents_in(p, 2).pop().unwrap();
+        let mut rec = set(p, 1, 0, "other", 2 * TEN_MINUTES_MS);
+        rec.agent_id = other.clone();
+        serve_batch(&mut runner, vec![rec]).await;
+        assert!(!is_resident(&runner, p, "a"));
+        for _ in 0..20 {
+            assert!(sent(&sink).await.is_empty());
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "600000")]);
+        assert!(!is_resident(&runner, p, "a"), "firing needs no cell");
+        let firing = firing_of(&sink.all()[0], 2);
+        serve_batch(&mut runner, vec![firing]).await;
+        let a = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(a.state, ["fired"]);
+        assert!(a.timers.is_empty());
+        assert!(!is_resident(&runner, p, &other));
+    }
+
+    #[tokio::test]
+    async fn unconsumed_firing_keeps_its_row_and_a_consumed_one_loses_it() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", 10)]).await;
+        tick(&mut runner, &clock, Duration::from_millis(10)).await;
+        assert_eq!(sent(&sink).await.len(), 1);
+        assert_eq!(timer_rows(&disk), 1);
+        // A refill finds the entry it holds and does not send it again; the
+        // wheel of a new owner does.
+        for (new_owner, firings) in [(false, 1), (true, 2)] {
+            let part = runner.parts.get_mut(&p).unwrap();
+            if new_owner {
+                part.wheel = crate::timers::Wheel::default();
+            }
+            part.refill_wheel(&runner.config).await.unwrap();
+            assert_eq!(part.wheel.len(), 1);
+            runner.fire_due();
+            assert_eq!(sent(&sink).await.len(), firings);
+        }
+        let firing = firing_of(&sink.all()[0], 1);
+        serve_batch(&mut runner, vec![firing]).await;
+        assert_eq!(timer_rows(&disk), 0);
+        let part = runner.parts.get_mut(&p).unwrap();
+        part.wheel = crate::timers::Wheel::default();
+        part.refill_wheel(&runner.config).await.unwrap();
+        assert_eq!(part.wheel.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wheel_holds_at_most_the_bound_ahead_and_every_timer_fires_once() {
+        use crate::timers::WHEEL_MAX_AHEAD;
+        const AGENTS: usize = 3_000;
+        const TIMERS: usize = 30_000;
+        // Timer n is due at 2n + 1 ms, the last just before 60 s.
+        let clock = TestClock::default();
+        let mut cells: HashMap<AgentId, AgentCell<Alarm>> = HashMap::new();
+        let agents = agents_in(partition_for("a", PARTS), AGENTS);
+        for n in 0..TIMERS {
+            let cell = cells.entry(agents[n % AGENTS].as_str().into()).or_default();
+            let due = Timestamp::from_millis(2 * n as i64 + 1);
+            cell.timers.insert(format!("t{n}"), due);
+        }
+        let (mut runner, p, sink, disk) = opened_alarms(&clock, Passivation::off(), cells).await;
+        assert_eq!(runner.parts[&p].wheel.len(), WHEEL_MAX_AHEAD);
+
+        let mut consumed = 0;
+        for second in 1..=60 {
+            tick(&mut runner, &clock, Duration::from_secs(1)).await;
+            // Those due by now: 500 a second.
+            let due = 500 * second;
+            for _ in 0..100_000 {
+                if sink.0.lock().unwrap().len() >= due {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let all = sent(&sink).await;
+            assert_eq!(all.len(), due, "second {second}");
+            let batch = (consumed as i64..)
+                .zip(&all[consumed..])
+                .map(|(offset, sent)| firing_of(sent, offset));
+            serve_batch(&mut runner, batch.collect()).await;
+            consumed = due;
+            let held = runner.parts[&p].wheel.len();
+            assert!(held <= WHEEL_MAX_AHEAD, "{held} in second {second}");
+        }
+        let fired: Vec<String> = sink.timer_ids();
+        let expected: Vec<String> = (0..TIMERS).map(|n| format!("t{n}")).collect();
+        assert_eq!(fired, expected, "each once, in due order");
+        assert_eq!(timer_rows(&disk), 0);
+        assert_eq!(runner.timer_wake(), None);
+    }
+
+    /// More timers due at one instant than the bound: none is in the wheel
+    /// before it, all fire at it, and the refills on the way there are few.
+    #[tokio::test]
+    async fn more_timers_than_the_bound_at_one_instant_all_fire_on_time() {
+        let clock = TestClock::default();
+        let mut cell = AgentCell::<Alarm>::default();
+        for n in 0..=crate::timers::WHEEL_MAX_AHEAD {
+            let due = Timestamp::from_millis(50_000);
+            cell.timers.insert(format!("t{n}"), due);
+        }
+        let all = cell.timers.len();
+        let cells = HashMap::from([(AgentId::from("a"), cell)]);
+        let (mut runner, p, sink, _) = opened_alarms(&clock, Passivation::off(), cells).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        let mut wakes = 0;
+        while clock.now().as_millis() < 50_000 {
+            assert!(sent(&sink).await.is_empty());
+            let wake = runner.timer_wake().unwrap();
+            assert!(wake <= Duration::from_secs(50), "past the due time");
+            tick(&mut runner, &clock, wake - clock.monotonic()).await;
+            wakes += 1;
+        }
+        assert!(wakes <= 20, "{wakes} refills");
+        assert_eq!(runner.parts[&p].wheel.len(), all);
+        for _ in 0..100_000 {
+            if sink.0.lock().unwrap().len() >= all {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let ids: HashSet<String> = sink.timer_ids().into_iter().collect();
+        assert_eq!((sink.all().len(), ids.len()), (all, all));
+    }
+
+    #[tokio::test]
+    async fn undecodable_timer_row_stops_the_runner() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, mut disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", 90_000)]).await;
+        disk.write(vec![WriteOp::Put {
+            key: format!("t/{:020}/a/t:{MARKER}", 70_000).into_bytes(),
+            value: MARKER.as_bytes().to_vec(),
+        }])
+        .unwrap();
+        clock.advance(HALF_MINUTE);
+        // The refill is due: the poll below does not wait.
+        assert_eq!(runner.timer_wake(), Some(HALF_MINUTE));
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let next = runner.poll(&mut src, &mut batches, &mut stop).await;
+        let err = next.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::State { partition, .. } if *partition == p),
+            "another error"
+        );
+        assert!(!format!("{err} {err:?}").contains(MARKER));
+        assert!(disk.get(b"m/untrusted").unwrap().is_some());
+        assert!(sent(&sink).await.is_empty());
     }
 
     // ---- Messages between agents -------------------------------------------

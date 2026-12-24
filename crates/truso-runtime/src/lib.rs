@@ -106,7 +106,9 @@ pub enum RuntimeError {
     },
     /// A partition's local state store failed. A failed write after a
     /// commit leaves the store behind the journal; the next takeover of the
-    /// partition replays the difference.
+    /// partition replays the difference. Also a stored timer that does not
+    /// decode: the store is marked untrusted, so the next owner that opens it
+    /// rebuilds it from the journal; the text never holds the timer's id.
     #[error("state store of {agent_type} partition {partition} failed: {source}")]
     State {
         /// Agent type name.

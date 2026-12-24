@@ -31,9 +31,11 @@
 //! has no such rows. A key of a `t/` row holds a timer id: it is never
 //! logged or put in an error.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use truso_core::{
@@ -78,6 +80,8 @@ const TIMER_PREFIX: &str = "t/";
 const PENDING_PREFIX: &str = "p/";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
+/// Most index rows (`t/`) one read of the store returns.
+const INDEX_PAGE: usize = 1_000;
 
 /// Which partition, of which agent type and schema, a store belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,26 +334,75 @@ fn timer_key(due: Timestamp, agent_id: &str, what: &What) -> Vec<u8> {
     format!("{TIMER_PREFIX}{due:020}/{agent}/{kind}:{id}").into_bytes()
 }
 
+/// Where the keys of the `t/` rows due at `due_ms` (0 or later) or after it
+/// start: every row due before it is below, whatever its ids.
+fn timer_bound(due_ms: i64) -> Vec<u8> {
+    format!("{TIMER_PREFIX}{due_ms:020}").into_bytes()
+}
+
 /// The value of a `t/` row: exactly one of `timer` and `wait` is set.
-#[derive(Serialize)]
-struct TimerRow<'a> {
+#[derive(Serialize, Deserialize)]
+struct TimerValue<'a> {
     due: Timestamp,
-    agent: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timer: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wait: Option<&'a str>,
+    agent: Cow<'a, str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timer: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait: Option<Cow<'a, str>>,
+}
+
+/// A stored timer, or open wait with a due time (a `t/` row).
+#[derive(Debug, PartialEq)]
+pub(crate) struct TimerRow {
+    /// Its exact due time.
+    pub due: Timestamp,
+    /// The agent that holds it.
+    pub agent_id: AgentId,
+    /// Which timer or wait.
+    pub what: What,
+}
+
+impl TimerRow {
+    /// Decodes the value of a `t/` row; the error says why it does not
+    /// decode, without content.
+    fn decode(value: &[u8]) -> Result<TimerRow, String> {
+        let row: TimerValue<'_> = serde_json::from_slice(value)
+            .map_err(|e| truso_core::codec::json_decode_fault(&e, value.len()))?;
+        let what = match (row.timer, row.wait) {
+            (Some(id), None) => What::Timer(id.into_owned()),
+            (None, Some(wait)) => What::Wait(WaitId(wait.into_owned())),
+            (Some(_), Some(_)) => return Err("it names a timer and a wait".to_owned()),
+            (None, None) => return Err("it names no timer and no wait".to_owned()),
+        };
+        Ok(TimerRow {
+            due: row.due,
+            agent_id: AgentId::from(row.agent.into_owned()),
+            what,
+        })
+    }
+}
+
+/// The timers and waits that come due soon
+/// ([`PartitionStore::timer_window`]).
+#[derive(Debug)]
+pub(crate) struct Window {
+    /// Every row of the store due before `horizon`, and no other.
+    pub rows: Vec<TimerRow>,
+    /// Up to when the store was read.
+    pub horizon: Timestamp,
+    /// Whether the store holds a row due at or after `horizon`.
+    pub more: bool,
 }
 
 /// The write of the row of `what`, a timer or wait of `agent_id` due at `due`.
 fn timer_row(due: Timestamp, agent_id: &str, what: &What) -> WriteOp {
     let (timer, wait) = match what {
-        What::Timer(id) => (Some(id.as_str()), None),
-        What::Wait(wait) => (None, Some(wait.as_str())),
+        What::Timer(id) => (Some(id.as_str().into()), None),
+        What::Wait(wait) => (None, Some(wait.as_str().into())),
     };
-    let row = TimerRow {
+    let row = TimerValue {
         due,
-        agent: agent_id,
+        agent: agent_id.into(),
         timer,
         wait,
     };
@@ -616,6 +669,107 @@ impl PartitionStore {
             }
         }
         Ok(found)
+    }
+
+    /// The timers and waits (`t/` rows) due soon, of every agent of the
+    /// partition, quarantined ones included: all due at or before `now`,
+    /// however many, then those due after `now` and before `now + window`,
+    /// at most `max_ahead` of them.
+    ///
+    /// The horizon is `now + window`, or, if `max_ahead` cuts the read, the
+    /// due time of the first row left out; rows sharing that due time are
+    /// all left out. It is always after `now`. A `now` before the epoch is
+    /// read as the epoch, whose key holds every due time below 0.
+    ///
+    /// A row that does not decode marks the store untrusted
+    /// (`m/untrusted`), so that its next open wipes it, and fails with
+    /// [`RuntimeError::State`]: skipped, its timer would never fire. If the
+    /// mark cannot be written either, that failure is returned and the row's
+    /// is logged.
+    pub fn timer_window(
+        &mut self,
+        now: Timestamp,
+        window: Duration,
+        max_ahead: usize,
+    ) -> Result<Window, RuntimeError> {
+        let now = now.as_millis().max(0);
+        let ahead = timer_bound(now.saturating_add(1));
+        let window = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+        let horizon = now.saturating_add(window);
+        let end = timer_bound(horizon);
+
+        let mut rows = self.timer_rows(TIMER_PREFIX.as_bytes(), &ahead, usize::MAX)?;
+        let due = rows.len();
+        // One more than wanted tells whether the bound cuts the read.
+        rows.extend(self.timer_rows(&ahead, &end, max_ahead.saturating_add(1))?);
+        if rows.len() - due > max_ahead {
+            let horizon = rows[due + max_ahead].due;
+            // In due order from `due` on.
+            let kept = rows[due..].partition_point(|row| row.due < horizon);
+            rows.truncate(due + kept);
+            return Ok(Window {
+                rows,
+                horizon,
+                more: true,
+            });
+        }
+        // `0` is the byte after `/`: the end of the prefix.
+        let more = self.store.scan_range(&end, b"t0", 1);
+        Ok(Window {
+            rows,
+            horizon: Timestamp::from_millis(horizon),
+            more: !more.map_err(|e| self.failed(e))?.is_empty(),
+        })
+    }
+
+    /// The `t/` rows with `start <= key < end`, in key order, at most
+    /// `limit` of them, read in pages of [`INDEX_PAGE`]; fails as
+    /// [`PartitionStore::timer_window`] says.
+    fn timer_rows(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<TimerRow>, RuntimeError> {
+        let mut rows = Vec::new();
+        let mut start = start.to_vec();
+        while rows.len() < limit {
+            let page = INDEX_PAGE.min(limit - rows.len());
+            let read = self.store.scan_range(&start, end, page);
+            let read = read.map_err(|e| self.failed(e))?;
+            let last = read.len() < page;
+            for (key, value) in read {
+                match TimerRow::decode(&value) {
+                    Ok(row) => rows.push(row),
+                    Err(reason) => return Err(self.bad_timer_row(&reason)),
+                }
+                start = key;
+            }
+            if last {
+                break;
+            }
+            // The first key after the last one read.
+            start.push(0);
+        }
+        Ok(rows)
+    }
+
+    /// Marks the store untrusted for a `t/` row that does not decode, for
+    /// `reason`, which holds no content; returns the error to fail with.
+    fn bad_timer_row(&mut self, reason: &str) -> RuntimeError {
+        let reason = format!("timer row does not decode: {reason}");
+        match self.distrust(&reason) {
+            Ok(()) => self.failed(StateError::Backend(reason)),
+            Err(e) => {
+                tracing::error!(
+                    agent_type = self.identity.agent_type,
+                    partition = self.identity.partition,
+                    %reason,
+                    "the state store cannot be trusted, and could not be marked so"
+                );
+                e
+            }
+        }
     }
 
     /// Whether the store keeps its data in memory
@@ -1176,6 +1330,7 @@ mod tests {
     use super::*;
     use crate::recovery::fold;
     use crate::snapshots::Tracker;
+    use crate::timers::{Firing, Wheel};
 
     /// A handle on a [`MemoryStore`] that outlives the [`PartitionStore`]
     /// using it, standing in for a store on disk across restarts. Counts the
@@ -4124,5 +4279,286 @@ mod tests {
         assert_eq!(sim.disk.get(KEY_UNTRUSTED).unwrap(), None);
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_index_matches_cells::<Counter>(&sim.disk);
+    }
+
+    // ---- The timer window --------------------------------------------------
+
+    fn ms(ms: i64) -> Timestamp {
+        Timestamp::from_millis(ms)
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// The due times of `window`'s rows, in order.
+    fn dues(window: &Window) -> Vec<i64> {
+        window.rows.iter().map(|row| row.due.as_millis()).collect()
+    }
+
+    /// A store of one agent with a timer at each of `dues`.
+    fn with_dues(dues: impl IntoIterator<Item = i64>) -> Shared {
+        let mut cell = AgentCell::<Counter>::default();
+        for (i, due) in dues.into_iter().enumerate() {
+            cell.timers.insert(format!("{i:05}"), ms(due));
+        }
+        seeded_with(&[("a", cell)])
+    }
+
+    #[test]
+    fn timer_window_returns_due_rows_and_the_window() {
+        let disk = with_dues([50, 100_000, 100_001, 159_999, 160_000, 200_000]);
+        let window = disk.open().timer_window(ms(100_000), MINUTE, 100).unwrap();
+        assert_eq!(dues(&window), [50, 100_000, 100_001, 159_999]);
+        assert_eq!(window.horizon, ms(160_000));
+        assert!(window.more);
+        // Every row before the horizon, none after it.
+        let window = disk.open().timer_window(ms(140_001), MINUTE, 100).unwrap();
+        assert_eq!(window.rows.len(), 6);
+        assert_eq!(window.horizon, ms(200_001));
+        assert!(!window.more);
+    }
+
+    #[test]
+    fn timer_window_decodes_ids_and_exact_due_times() {
+        let mut hostile = cell_with_timers(&[("x/%\"", -5), ("y", 0)]);
+        hostile.waits.insert(WaitId("w".into()), Some(ms(7)));
+        let disk = seeded_with(&[("a/b%", hostile)]);
+        // A clock before the epoch loads them too: all share the key due 0.
+        for now in [10, -100, -100_000] {
+            let window = disk.open().timer_window(ms(now), MINUTE, 100).unwrap();
+            let mut rows = window.rows;
+            rows.sort_by_key(|row| row.due);
+            let row = |due, what| TimerRow {
+                due: ms(due),
+                agent_id: AgentId::from("a/b%"),
+                what,
+            };
+            assert_eq!(
+                rows,
+                [
+                    row(-5, What::Timer("x/%\"".into())),
+                    row(0, What::Timer("y".into())),
+                    row(7, What::Wait(WaitId("w".into()))),
+                ],
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
+    fn timer_window_cuts_at_max_ahead() {
+        let disk = with_dues([5, 11, 12, 13, 14, 15]);
+        let window = disk.open().timer_window(ms(10), MINUTE, 3).unwrap();
+        assert_eq!(dues(&window), [5, 11, 12, 13]);
+        assert_eq!(window.horizon, ms(14));
+        assert!(window.more);
+        // Exactly the bound is not a cut.
+        let window = disk.open().timer_window(ms(10), MINUTE, 5).unwrap();
+        assert_eq!(window.rows.len(), 6);
+        assert_eq!(window.horizon, ms(60_010));
+        assert!(!window.more);
+    }
+
+    #[test]
+    fn rows_sharing_the_cut_due_time_are_all_left_out() {
+        let disk = with_dues([11, 12, 12, 12, 13]);
+        let window = disk.open().timer_window(ms(10), MINUTE, 3).unwrap();
+        assert_eq!(dues(&window), [11]);
+        assert_eq!(window.horizon, ms(12));
+        assert!(window.more);
+    }
+
+    #[test]
+    fn due_backlog_does_not_count_against_max_ahead() {
+        let disk = with_dues((0..20_000).chain(30_000..30_012));
+        let window = disk.open().timer_window(ms(20_000), MINUTE, 10).unwrap();
+        assert_eq!(window.rows.len(), 20_010);
+        assert_eq!(window.horizon, ms(30_010));
+        assert!(window.more);
+    }
+
+    #[test]
+    fn timer_window_of_an_empty_store() {
+        let disk = with_dues([]);
+        let window = disk.open().timer_window(ms(5), MINUTE, 10).unwrap();
+        assert!(window.rows.is_empty());
+        assert_eq!(window.horizon, ms(60_005));
+        assert!(!window.more);
+    }
+
+    #[test]
+    fn undecodable_timer_row_marks_the_store_untrusted() {
+        const SECRET: &str = "SECRET-MARKER";
+        for value in [
+            format!(r#"{{"due":"{SECRET}"}}"#),
+            format!(r#"{{"due":1,"agent":"a","timer":"{SECRET}","wait":"{SECRET}"}}"#),
+            format!(r#"{{"due":1,"agent":"{SECRET}"}}"#),
+            String::new(),
+        ] {
+            let disk = with_dues([5]);
+            disk.open().seeded(None).unwrap();
+            let key = format!("t/{:020}/a/t:{SECRET}", 1);
+            disk.put(key.as_bytes(), value.as_bytes());
+            let result = disk.open().timer_window(ms(10), MINUTE, 10);
+            let err = result.expect_err("the row is refused");
+            assert!(
+                matches!(&err, RuntimeError::State { agent_type, partition: 0, source: StateError::Backend(_) }
+                    if agent_type == "t"),
+                "another error"
+            );
+            assert!(
+                !format!("{err} {err:?}").contains(SECRET),
+                "id in the error"
+            );
+            let mark = disk.get(KEY_UNTRUSTED).unwrap().expect("a mark");
+            assert!(!String::from_utf8(mark).unwrap().contains(SECRET));
+            let restored = disk.open().restore::<Counter>(0, 0, &HashSet::new());
+            let reason = restored.unwrap().wiped.expect("the store is wiped");
+            assert!(reason.starts_with("marked untrusted: "), "{reason}");
+        }
+    }
+
+    /// A store that reads as `Shared` does and refuses every write.
+    struct ReadOnly(Shared);
+
+    impl StateStore for ReadOnly {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+            self.0.get(key)
+        }
+        fn write(&mut self, _batch: Vec<WriteOp>) -> Result<(), StateError> {
+            Err(StateError::Backend("disk full".into()))
+        }
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+            self.0.scan_prefix(prefix)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.0.scan_range(start, end, limit)
+        }
+        fn clear(&mut self) -> Result<(), StateError> {
+            self.0.clear()
+        }
+    }
+
+    #[test]
+    fn undecodable_timer_row_is_logged_when_the_mark_cannot_be_written() {
+        const SECRET: &str = "SECRET-MARKER";
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let disk = with_dues([]);
+        disk.put(
+            format!("t/{:020}/a/t:{SECRET}", 1).as_bytes(),
+            SECRET.as_bytes(),
+        );
+        let mut store = PartitionStore::new(Box::new(ReadOnly(disk)), "t", 0, 1);
+        let result = store.timer_window(ms(10), MINUTE, 10);
+        let err = result.expect_err("the row is refused");
+        assert!(err.to_string().contains("disk full"), "{err}");
+        let lines = lines.all();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("ERROR") && line.contains("does not decode")),
+            "{lines:?}"
+        );
+        assert!(!lines.concat().contains(SECRET), "id in a log line");
+    }
+
+    /// Over generated histories (agents gaining and losing timers, sends
+    /// ending or not, the wall clock stepped both ways, takeovers), a wheel
+    /// refilled from the store when it asks for it returns at every moment
+    /// exactly what a wheel holding every timer does: no timer is lost,
+    /// late or returned twice because of the window. It asks to be looked at
+    /// no later than the full one, and never twice at once.
+    #[test]
+    fn windowed_wheel_returns_what_a_full_one_does() {
+        const WINDOW: Duration = Duration::from_secs(20);
+        let mut refills = 0;
+        for seed in 0..300u64 {
+            let mut state = seed;
+            let mut below = |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            let disk = Shared::default();
+            let mut store = disk.open();
+            let quarantined = HashSet::from([AgentId::from("hollow")]);
+            let mut cells: BTreeMap<AgentId, AgentCell<Counter>> = BTreeMap::new();
+            let (mut full, mut windowed) = (Wheel::default(), Wheel::default());
+            let mut unended = Vec::new();
+            let (mut now, mut mono) = (0i64, Duration::ZERO);
+            let mut opened = false;
+            for step in 0..150 {
+                match below(12) {
+                    0..=4 => {
+                        let agent = AgentId::from(["a", "b", "c", "hollow"][below(4) as usize]);
+                        let timers: Vec<(&str, i64)> = ["t1", "t2", "t3"][..below(4) as usize]
+                            .iter()
+                            .map(|t| (*t, below(40) as i64 * 3_000 - 6_000))
+                            .collect();
+                        let after = cell_with_timers(&timers);
+                        let before = cells.insert(agent.clone(), after.clone());
+                        let before = before.as_ref().map(cell_index).unwrap_or_default();
+                        let ops = index_ops(&agent, &before, &cell_index(&after));
+                        store.write(ops).unwrap();
+                        let held = quarantined.contains(&agent);
+                        full.update(&agent, &after, held);
+                        windowed.update(&agent, &after, held);
+                    }
+                    5..=7 => {
+                        let ahead = below(15_000);
+                        now += ahead as i64;
+                        mono += Duration::from_millis(ahead);
+                    }
+                    8 => now = below(130_000) as i64 - 10_000,
+                    9 => mono += Duration::from_secs(below(700)),
+                    10 if below(5) == 0 => {
+                        // Another owner opens the partition.
+                        (full, windowed) = (Wheel::default(), Wheel::default());
+                        for (agent, cell) in &cells {
+                            full.update(agent, cell, quarantined.contains(agent));
+                        }
+                        opened = false;
+                    }
+                    _ => {
+                        if !unended.is_empty() {
+                            let at = below(unended.len() as u64) as usize;
+                            let (a, b): (Firing, Firing) = unended.swap_remove(at);
+                            a.sending.end(mono);
+                            b.sending.end(mono);
+                        }
+                    }
+                }
+                let at = format!("seed {seed}, step {step}");
+                if !opened || windowed.refill_wanted(ms(now)) {
+                    let window = store.timer_window(ms(now), WINDOW, 2).unwrap();
+                    windowed.refill(window, &quarantined, ms(now));
+                    assert!(!windowed.refill_wanted(ms(now)), "{at}: spins");
+                    opened = true;
+                    refills += 1;
+                }
+                if let Some(wake) = full.next_wake(ms(now), mono) {
+                    let windowed = windowed.next_wake(ms(now), mono);
+                    assert!(windowed.is_some_and(|w| w <= wake), "{at}: wakes late");
+                }
+                let expected = full.take_due(ms(now), mono);
+                let taken = windowed.take_due(ms(now), mono);
+                let of = |firings: &[Firing]| -> Vec<(Timestamp, AgentId, What)> {
+                    let of = |f: &Firing| (f.due, f.agent_id.clone(), f.what.clone());
+                    firings.iter().map(of).collect()
+                };
+                assert_eq!(of(&taken), of(&expected), "{at}");
+                if taken.is_empty() {
+                    let wake = windowed.next_wake(ms(now), mono);
+                    assert!(wake.is_none_or(|wake| wake > mono), "{at}: wakes at once");
+                }
+                unended.extend(expected.into_iter().zip(taken));
+            }
+        }
+        assert!(refills > 1_000, "{refills}: the window was not exercised");
     }
 }

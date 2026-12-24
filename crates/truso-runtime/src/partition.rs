@@ -13,7 +13,7 @@ use crate::resident::{Passivation, Reason, Resident};
 use crate::runner::{RunnerConfig, Writer};
 use crate::snapshots::Tracker;
 use crate::store::{BlockingStore, PartitionStore, encode_cell};
-use crate::timers::Wheel;
+use crate::timers::{WHEEL_MAX_AHEAD, WHEEL_WINDOW, Wheel};
 
 /// An owned partition: its writer, the agents it holds and its local state
 /// store. The writer is a [`Writer`] except in unit tests of the runner.
@@ -50,9 +50,10 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// about each straggler whose snapshot the forced pass could not write;
     /// see [`crate::SnapshotPolicy::max_lag`].
     pub blocked_warned: HashMap<AgentId, Duration>,
-    /// When the timers and wait timeouts of every agent come due, evicted
-    /// ones included, as of the last committed transaction; erased and
-    /// quarantined agents hold nothing.
+    /// When the timers and wait timeouts of every agent that come due soon
+    /// do, evicted agents included, as of the last committed transaction;
+    /// erased and quarantined agents hold nothing. The rest are in `store`,
+    /// from which the wheel is refilled ([`PartitionState::refill_wheel`]).
     pub wheel: Wheel,
 }
 
@@ -64,7 +65,7 @@ impl<A: Agent> PartitionState<A> {
     /// the journal's tail, read with `reader`, with the payloads replay
     /// reads fetched from `cfg.blobs` and decrypted with the partition's
     /// keys, loaded from `cfg.storage` once the writer is open. Returns the
-    /// state and the effects found pending
+    /// state, its wheel filled from the store, and the effects found pending
     /// ([`PartitionState::from_recovered`]).
     pub async fn open(
         source: &dyn CommandSource,
@@ -139,7 +140,10 @@ impl<A: Agent> PartitionState<A> {
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );
-        PartitionState::from_recovered(writer, store, keys, recovered, cfg, partition)
+        let (mut state, pending) =
+            PartitionState::from_recovered(writer, store, keys, recovered, cfg, partition)?;
+        state.refill_wheel(cfg).await?;
+        Ok((state, pending))
     }
 }
 
@@ -152,9 +156,9 @@ impl<A: Agent, W> PartitionState<A, W> {
     /// Its quarantined agents are computed from `recovered` and `keys`
     /// ([`quarantine`]); each is reported once, with an error log line that
     /// names it by ids only and the metric `truso_key_missing_total`. Their
-    /// pending effects are not returned, and their timers and waits are not
-    /// in its wheel, which holds those of every other agent not erased, due
-    /// times already passed included.
+    /// pending effects are not returned. Its wheel is empty until
+    /// [`PartitionState::refill_wheel`], which leaves their timers and waits
+    /// out.
     ///
     /// Every recovered agent is resident, used now ([`resident`]); fails if
     /// a cell does not encode.
@@ -197,7 +201,6 @@ impl<A: Agent, W> PartitionState<A, W> {
             .into_iter()
             .filter(|(agent_id, _)| !quarantined.contains(agent_id))
             .collect();
-        let wheel = Wheel::rebuild(&cells, &quarantined);
         let state = PartitionState {
             writer,
             cells: resident(cells, &store, cfg)?,
@@ -209,9 +212,26 @@ impl<A: Agent, W> PartitionState<A, W> {
             quarantined,
             tracker: Tracker::new(dirty, end, watermark),
             blocked_warned: HashMap::new(),
-            wheel,
+            wheel: Wheel::default(),
         };
         Ok((state, pending))
+    }
+
+    /// Refills the wheel from the store, on the node's clock: with every
+    /// timer and wait already due, and those due within [`WHEEL_WINDOW`], at
+    /// most [`WHEEL_MAX_AHEAD`] of them, of every agent not quarantined.
+    /// Called when the store holds the last committed transaction: at the
+    /// open, or between units of work. Fails if the store does, or holds a
+    /// row that does not decode
+    /// ([`PartitionStore::timer_window`]).
+    pub async fn refill_wheel(&mut self, cfg: &RunnerConfig) -> Result<(), RuntimeError> {
+        let now = cfg.clock.now();
+        let window = self
+            .store
+            .run(move |store| store.timer_window(now, WHEEL_WINDOW, WHEEL_MAX_AHEAD))
+            .await?;
+        self.wheel.refill(window, &self.quarantined, now);
+        Ok(())
     }
 }
 
