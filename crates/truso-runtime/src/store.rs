@@ -576,6 +576,9 @@ pub(crate) type ReadCell<A> = Option<(AgentCell<A>, usize)>;
 pub(crate) struct PartitionStore {
     store: Box<dyn StateStore>,
     identity: Identity,
+    /// Why the store was marked untrusted since it was last restored, if it
+    /// was.
+    distrusted: Option<String>,
 }
 
 impl PartitionStore {
@@ -594,7 +597,15 @@ impl PartitionStore {
                 partition,
                 schema_version,
             },
+            distrusted: None,
         }
+    }
+
+    /// Why the store was marked untrusted ([`PartitionStore::distrust`]) since
+    /// it was last restored, without content; `None` if it was not, or the
+    /// mark could not be written.
+    pub fn distrusted(&self) -> Option<&str> {
+        self.distrusted.as_deref()
     }
 
     /// A failure of this store, with its agent type and partition.
@@ -631,6 +642,8 @@ impl PartitionStore {
                 %reason,
                 "the state store cannot be trusted, and could not be marked so"
             );
+        } else {
+            self.distrusted = Some(reason.to_owned());
         }
         marked
     }
@@ -902,6 +915,7 @@ impl PartitionStore {
         end: i64,
         present: &HashSet<String>,
     ) -> Result<Restored, RuntimeError> {
+        self.distrusted = None;
         let reason = match self.verdict(start, end, present)? {
             Verdict::Empty => {
                 self.write_meta()?;

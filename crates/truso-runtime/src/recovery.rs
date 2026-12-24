@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
+use std::sync::Arc;
 use std::{mem, vec};
 
 use truso_blob::{BlobError, BlobStore, MAX_BLOB_BYTES};
@@ -17,10 +18,11 @@ use crate::RuntimeError;
 use crate::blobs;
 use crate::clock::Clock;
 use crate::crypt::decrypt_record;
-use crate::partition::quarantine;
+use crate::partition::{quarantine, refill};
 use crate::resident::{Passivation, Resident};
 use crate::snapshots::{self, Dirty, OLDEST_SNAPSHOT_FORMAT, Opened};
 use crate::store::{BlockingStore, CATCH_UP_BATCH};
+use crate::timers::Wheel;
 
 /// Most snapshots held at once while the store is seeded from them.
 const SEED_PAGE: usize = 256;
@@ -28,6 +30,7 @@ const SEED_PAGE: usize = 256;
 const PENDING_PAGE: usize = 1_000;
 
 /// How the agents recovery makes resident are kept in memory.
+#[derive(Clone, Copy)]
 pub(crate) struct OpenCache<'a> {
     /// When they are evicted.
     pub policy: Passivation,
@@ -62,6 +65,9 @@ pub(crate) struct Recovered<A: Agent> {
     pub key_ids: HashMap<AgentId, String>,
     /// The quarantined agents ([`quarantine`]).
     pub quarantined: HashSet<AgentId>,
+    /// The timers and waits the store holds that come due soon, of the
+    /// agents not quarantined ([`refill`]).
+    pub wheel: Wheel,
     /// The agents the store held as hollow before the replay
     /// ([`Restored::hollow`]): folded without their payloads by an earlier
     /// open, their key missing then and still.
@@ -104,9 +110,13 @@ pub(crate) struct Recovered<A: Agent> {
 /// format older than any this node reads, or one whose state was not migrated),
 /// the whole journal is read.
 ///
+/// Last, the wheel is filled from the store.
+///
 /// A stored cell or index row that does not decode is found only if recovery
-/// reads it: recovery then fails and the store is marked untrusted, so that
-/// the next one wipes it.
+/// reads it: the store is then marked untrusted
+/// ([`PartitionStore::distrust`]), and recovery starts over, once, wiping
+/// the store and rebuilding it. If that fails too, its error is returned. No
+/// other failure is tried again.
 ///
 /// Records to fold whose payload is in the blob store are resolved from `blobs`
 /// first, for the kinds whose payload replay reads. The records are resolved
@@ -129,14 +139,16 @@ pub(crate) struct Recovered<A: Agent> {
 ///
 /// Open the partition's writer first: it aborts any unit of work a previous
 /// owner left open, which could otherwise still commit below the end read.
-/// Drop `reader` when recovery fails: it may keep a chunked read open that
-/// did not reach the journal's end.
+/// Each try reads the journal with a reader of its own from `readers`,
+/// dropped when it ends: a reader may keep a chunked read open that did not
+/// reach the journal's end.
 ///
 /// [`PartitionStore::restore`]: crate::store::PartitionStore::restore
+/// [`PartitionStore::distrust`]: crate::store::PartitionStore::distrust
 // What it reads from, where to, and the cache: named once, at the open.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn recover<A: Agent>(
-    reader: &dyn JournalRead,
+    readers: impl Fn() -> Arc<dyn JournalRead>,
     snapshots: &dyn SnapshotRead,
     blobs: Option<&dyn BlobStore>,
     keys: &AgentKeys,
@@ -145,24 +157,60 @@ pub(crate) async fn recover<A: Agent>(
     store: &BlockingStore,
     cache: OpenCache<'_>,
 ) -> Result<Recovered<A>, RuntimeError> {
-    let part = Part {
+    let mut rebuilding = false;
+    loop {
+        let failed = {
+            let reader = readers();
+            let part = Part {
+                reader: reader.as_ref(),
+                snapshots,
+                blobs,
+                keys,
+                name,
+                partition,
+                store,
+                cache,
+            };
+            match attempt(&part).await {
+                Ok(recovered) => return Ok(recovered),
+                Err(e) => e,
+            }
+        };
+        if rebuilding {
+            return Err(failed);
+        }
+        let found = store.run(|s| Ok(s.distrusted().map(str::to_owned)));
+        let Ok(Some(reason)) = found.await else {
+            return Err(failed);
+        };
+        tracing::warn!(
+            agent_type = name,
+            partition,
+            %reason,
+            "the state store does not decode; rebuilding it in place"
+        );
+        rebuilding = true;
+    }
+}
+
+/// One try of [`recover`], of `part`.
+async fn attempt<A: Agent>(part: &Part<'_>) -> Result<Recovered<A>, RuntimeError> {
+    let &Part {
         reader,
-        snapshots,
-        blobs,
         keys,
         name,
         partition,
         store,
-        cache,
-    };
+        ..
+    } = part;
     let (start, end) = reader.offsets(name, partition).await?;
     let present: HashSet<String> = keys.keys().cloned().collect();
     let restored = store.run(move |s| s.restore(start, end, &present)).await?;
     // Nothing applied and no cells: there is no store to resume.
     if restored.from == 0 && !restored.has_cells {
-        return recover_without_store(&part, start, end, restored.wiped).await;
+        return recover_without_store(part, start, end, restored.wiped).await;
     }
-    let mut tail = Tail::new(&part, restored.read_from());
+    let mut tail = Tail::new(part, restored.read_from());
     let first = tail.peek().await?.cloned();
     let (restored, held) = store
         .run(move |s| {
@@ -173,12 +221,12 @@ pub(crate) async fn recover<A: Agent>(
         .await?;
     let Some(held) = held else {
         // Wiped: the store holds nothing any more.
-        return recover_without_store(&part, start, end, restored.wiped).await;
+        return recover_without_store(part, start, end, restored.wiped).await;
     };
     tail.skip(held);
     let mut fold = Fold::new(&part.cache);
     fold.dirty = restored.dirty;
-    let fold = fold_tail(&part, &mut tail, fold, limits()).await?;
+    let fold = fold_tail(part, &mut tail, fold, limits()).await?;
     let key_ids = if fold.replayed == 0 {
         // Nothing was folded: they are as restored.
         restored.key_ids
@@ -193,6 +241,7 @@ pub(crate) async fn recover<A: Agent>(
         keyless: fold.keyless,
         key_ids,
         quarantined: HashSet::new(),
+        wheel: Wheel::default(),
         hollow: restored.hollow,
         dirty: fold.dirty,
         watermark: restored.watermark,
@@ -200,7 +249,7 @@ pub(crate) async fn recover<A: Agent>(
         from_snapshots: 0,
         ignored: None,
     };
-    complete(&part, recovered).await
+    complete(part, recovered).await
 }
 
 /// The partition [`recover`] recovers, what it reads it from and how it
@@ -226,8 +275,8 @@ impl Part<'_> {
 }
 
 /// Finds what `recovered`, whose store holds the end of the journal, leaves
-/// to its owner: the quarantined agents, then the pending calls of the
-/// others.
+/// to its owner: the quarantined agents, then the pending calls and the wheel
+/// of the others.
 ///
 /// Only the candidates for the quarantine have it read whether they are
 /// erased. The agents with a pending or unknown call are read from the
@@ -283,9 +332,12 @@ async fn complete<A: Agent>(
         recovered.pending.extend(calls);
         part.evict(&mut recovered.cells);
         if last {
-            return Ok(recovered);
+            break;
         }
     }
+    let now = part.cache.clock.now();
+    refill(&mut recovered.wheel, store, &recovered.quarantined, now).await?;
+    Ok(recovered)
 }
 
 /// The chunk limits of recovery: [`CATCH_UP_BATCH`] records,
@@ -409,6 +461,7 @@ async fn recover_without_store<A: Agent>(
         keyless: fold.keyless,
         key_ids: store.run(|s| s.key_ids()).await?,
         quarantined: HashSet::new(),
+        wheel: Wheel::default(),
         hollow: HashSet::new(),
         dirty: fold.dirty,
         watermark,
@@ -952,6 +1005,7 @@ impl<A: Agent> Recovered<A> {
             keyless: HashSet::new(),
             key_ids: HashMap::new(),
             quarantined: HashSet::new(),
+            wheel: Wheel::default(),
             hollow: HashSet::new(),
             dirty: HashMap::new(),
             watermark: None,
@@ -1598,8 +1652,8 @@ mod tests {
     // ---- Recovery from snapshots -------------------------------------------
 
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     use serde::{Deserialize, Serialize};
     use truso_storage::{
@@ -1620,14 +1674,18 @@ mod tests {
     /// Reading below the start fails, as storage does; with
     /// `beyond_end_fails`, so does reading from above the end, as on Kafka.
     /// With `next_at_end`, the chunk that ends the journal does not say so:
-    /// an empty one follows it. It is never read whole.
+    /// an empty one follows it. It is never read whole. Its clones count
+    /// together.
+    #[derive(Clone)]
     struct MemJournal {
         records: Vec<(i64, Envelope)>,
         start: i64,
         end: i64,
         beyond_end_fails: bool,
         next_at_end: bool,
-        asked: Mutex<Vec<Asked>>,
+        asked: Arc<Mutex<Vec<Asked>>>,
+        /// How many readers of it recoveries took: one per attempt.
+        readers: Arc<AtomicUsize>,
     }
 
     impl MemJournal {
@@ -1638,8 +1696,13 @@ mod tests {
                 end,
                 beyond_end_fails: false,
                 next_at_end: false,
-                asked: Mutex::new(Vec::new()),
+                asked: Arc::default(),
+                readers: Arc::default(),
             }
+        }
+
+        fn attempts(&self) -> usize {
+            self.readers.load(Ordering::SeqCst)
         }
 
         /// The offset each chunk was asked from.
@@ -1845,7 +1908,15 @@ mod tests {
             bytes: policy.max_bytes,
             clock: &TestClock::default(),
         };
-        recover::<A>(journal, snapshots, None, keys, "t", 0, store, cache).await
+        let last = Mutex::new(std::sync::Weak::<MemJournal>::new());
+        let readers = || -> Arc<dyn JournalRead> {
+            let reader = Arc::new(journal.clone());
+            journal.readers.fetch_add(1, Ordering::SeqCst);
+            let previous = std::mem::replace(&mut *last.lock().unwrap(), Arc::downgrade(&reader));
+            assert!(previous.upgrade().is_none(), "two readers at once");
+            reader
+        };
+        recover::<A>(readers, snapshots, None, keys, "t", 0, store, cache).await
     }
 
     /// What a recovery gave, and every cell its store holds then: `cells`
@@ -3681,6 +3752,8 @@ mod tests {
         store: truso_state::MemoryStore,
         armed: Arc<AtomicBool>,
         cells_read: Arc<AtomicUsize>,
+        /// Whether every cell read by key does not decode.
+        damaged: bool,
     }
 
     impl CountingStore {
@@ -3694,6 +3767,9 @@ mod tests {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, truso_state::StateError> {
             if self.armed.load(Ordering::SeqCst) && key.starts_with(b"c/") {
                 self.cells_read.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.damaged && key.starts_with(b"c/") {
+                return Ok(Some(b"{".to_vec()));
             }
             self.store.get(key)
         }
@@ -4255,54 +4331,136 @@ mod tests {
         assert_eq!(rebuilt.cells, w.cells);
     }
 
-    #[tokio::test]
-    async fn undecodable_cell_the_tail_needs_fails_the_open_and_the_next_rebuilds() {
-        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
-        w.step("a", add(1));
-        let store = store_of::<Counter>();
-        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
-        recover_from::<Counter>(&w.reader(), &none, &keys, &store)
-            .await
-            .unwrap();
-        let damaged = truso_state::WriteOp::Put {
-            key: b"c/a".to_vec(),
-            value: b"{".to_vec(),
-        };
-        store.run(|s| s.write(vec![damaged])).await.unwrap();
-        w.step("a", add(2));
-        let failed = recover_from::<Counter>(&w.reader(), &none, &keys, &store).await;
-        assert!(matches!(
-            failed.err(),
-            Some(RuntimeError::StoredCell { .. })
-        ));
-        let rebuilt = recover_from::<Counter>(&w.reader(), &none, &keys, &store)
-            .await
-            .unwrap();
-        assert!(rebuilt.wiped.is_some());
-        assert_eq!(rebuilt.cells, w.cells);
-    }
-
-    #[tokio::test]
-    async fn pending_row_without_a_cell_fails_the_open_and_the_next_rebuilds() {
+    /// Damages the store of a partition, whose agent `a` has a call pending
+    /// and a timer, by `damage`, then lets it take one more step. Opens it
+    /// and checks that the open rebuilt the store in place, once.
+    async fn rebuilds_in_place(damage: truso_state::WriteOp, reason: &str) {
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
         let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
         w.step("a", mixed(&MixedCmd::Ask));
+        w.step("a", mixed(&MixedCmd::Tick));
+        w.step("b", mixed(&MixedCmd::Add(2)));
         let store = store_of::<Mixed>();
         let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
         recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
             .await
             .unwrap();
-        let stray = truso_state::WriteOp::Put {
-            key: b"p/ghost".to_vec(),
-            value: Vec::new(),
-        };
-        store.run(|s| s.write(vec![stray])).await.unwrap();
-        let failed = recover_from::<Mixed>(&w.reader(), &none, &keys, &store).await;
-        assert!(failed.is_err(), "the row was passed over");
-        let rebuilt = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+        store.run(|s| s.write(vec![damage])).await.unwrap();
+        w.step("a", mixed(&MixedCmd::Add(1)));
+
+        let journal = w.reader();
+        let opened = recover_from::<Mixed>(&journal, &none, &keys, &store)
             .await
             .unwrap();
-        assert!(rebuilt.wiped.is_some());
-        assert_eq!(rebuilt.cells, w.cells);
-        assert_eq!(rebuilt.pending.len(), 1);
+        assert_eq!(journal.attempts(), 2);
+        let reference = fold::<Mixed>(w.plain.clone()).unwrap();
+        assert_eq!(opened.cells, reference.cells);
+        assert_eq!(opened.pending, reference.pending);
+        assert_eq!(opened.wheel.len(), 1);
+        assert_eq!(opened.replayed, w.journal.len());
+        let wiped = opened.wiped.as_deref().expect("wiped");
+        assert!(wiped.contains(reason), "{wiped}");
+        let lines = lines.all();
+        let warned: Vec<&String> = (lines.iter())
+            .filter(|line| line.contains("rebuilding it in place"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].starts_with("WARN") && warned[0].contains(reason));
+        assert!(!lines.iter().any(|line| line.contains(DAMAGE)), "content");
+        let marked = store.run(|s| Ok(s.distrusted().map(str::to_owned)));
+        assert_eq!(marked.await.unwrap(), None);
+        // Trusted: resumed without a wipe.
+        let journal = w.reader();
+        let again = recover_from::<Mixed>(&journal, &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(again.wiped.is_none(), "{:?}", again.wiped);
+        assert_eq!((again.replayed, journal.attempts()), (0, 1));
+    }
+
+    /// What a damaged row holds.
+    const DAMAGE: &str = "damaged-content";
+
+    fn damaged(key: &[u8]) -> truso_state::WriteOp {
+        truso_state::WriteOp::Put {
+            key: key.to_vec(),
+            value: format!(r#""{DAMAGE}""#).into_bytes(),
+        }
+    }
+
+    #[tokio::test]
+    async fn open_rebuilds_a_store_whose_cell_the_tail_needs_does_not_decode() {
+        rebuilds_in_place(damaged(b"c/a"), "cell of agent a does not decode").await;
+    }
+
+    #[tokio::test]
+    async fn open_rebuilds_a_store_with_an_undecodable_pending_row() {
+        rebuilds_in_place(damaged(b"p/\xff"), "names no agent").await;
+    }
+
+    #[tokio::test]
+    async fn open_rebuilds_a_store_with_a_pending_row_without_a_cell() {
+        rebuilds_in_place(damaged(b"p/ghost"), "a pending call and no cell").await;
+    }
+
+    #[tokio::test]
+    async fn open_rebuilds_a_store_with_an_undecodable_timer_row() {
+        let key = b"t/00000000000000000000/x/t:t";
+        rebuilds_in_place(damaged(key), "timer row does not decode").await;
+    }
+
+    #[tokio::test]
+    async fn open_that_finds_the_store_undecodable_twice_fails() {
+        // Every cell read gives damaged bytes, also after the wipe.
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        let store = CountingStore {
+            damaged: true,
+            ..CountingStore::default()
+        };
+        let store = PartitionStore::new(Box::new(store), "t", 0, Counter::SCHEMA_VERSION);
+        let (store, journal) = (BlockingStore::new(store), w.reader());
+        let (none, keys, off) = (MemSnapshots::none(), AgentKeys::new(), Passivation::off());
+        let opened = recover_under::<Counter>(off, &journal, &none, &keys, &store);
+        let limit = std::time::Duration::from_secs(20);
+        let opened = tokio::time::timeout(limit, opened).await.expect("it ends");
+        assert!(matches!(
+            opened.err(),
+            Some(RuntimeError::StoredCell { .. })
+        ));
+        assert_eq!(journal.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn open_that_fails_for_another_reason_is_not_tried_again() {
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("a", add(2));
+        let (none, keys, off) = (MemSnapshots::none(), AgentKeys::new(), Passivation::off());
+        // A gap in the journal.
+        let mut gap = w.reader();
+        gap.records.remove(1);
+        let store = store_of::<Counter>();
+        let opened = recover_under::<Counter>(off, &gap, &none, &keys, &store).await;
+        assert!(matches!(opened.err(), Some(RuntimeError::Replay { .. })));
+        assert_eq!(gap.attempts(), 1);
+        // A journal that cannot be read.
+        let mut cut = w.reader();
+        (cut.start, cut.end, cut.beyond_end_fails) = (0, -1, true);
+        let store = store_of::<Counter>();
+        let opened = recover_under::<Counter>(off, &cut, &none, &keys, &store).await;
+        assert!(matches!(opened.err(), Some(RuntimeError::Storage(_))));
+        assert_eq!(cut.attempts(), 1);
+        // A snapshot newer than the node.
+        w.snapshot("a");
+        w.snapshots.get_mut("a").unwrap().schema_version = Counter::SCHEMA_VERSION + 1;
+        let (journal, store) = (w.reader(), store_of::<Counter>());
+        let snapshots = w.snapshot_read();
+        let opened = recover_under::<Counter>(off, &journal, &snapshots, &keys, &store).await;
+        assert!(matches!(
+            opened.err(),
+            Some(RuntimeError::SnapshotVersion { .. })
+        ));
+        assert_eq!(journal.attempts(), 1);
     }
 }

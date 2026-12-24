@@ -381,13 +381,9 @@ impl<A: Agent> Runner<A> {
         new.dedup();
         let c = &self.config;
         let holds = self.parts.len() + new.len();
-        // Dropped with this call, and with it any chunked read an open that
-        // failed gave up before the journal's end.
-        let reader = c.storage.reader();
-        let reader = reader.as_ref();
         // Each open's result with the clock reading taken when it finished.
         let opened = join_all(new.iter().map(|&p| async move {
-            let opened = PartitionState::<A>::open(source, reader, c, p, holds).await;
+            let opened = PartitionState::<A>::open(source, c, p, holds).await;
             (opened, c.clock.monotonic())
         }))
         .await;
@@ -7252,6 +7248,7 @@ mod tests {
     }
 
     /// The journal a [`FakeWriter`] committed, as a reader sees it.
+    #[derive(Clone)]
     struct FakeJournal {
         records: Vec<(i64, Envelope)>,
         end: i64,
@@ -7381,7 +7378,7 @@ mod tests {
         let cfg = &runner.config;
         let policy = cache_policy(&old.store, cfg);
         let recovered = crate::recovery::recover::<A>(
-            journal,
+            || Arc::new(journal.clone()),
             &UnreadSnapshots,
             None,
             &old.keys,
@@ -7397,9 +7394,8 @@ mod tests {
         .await
         .unwrap();
         assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
-        let (mut state, pending) =
+        let (state, pending) =
             PartitionState::from_recovered(old.writer, old.store, old.keys, recovered, cfg, p);
-        state.refill_wheel(cfg).await.unwrap();
         let effects = pending.len();
         runner.hold(p, state, pending, runner.config.clock.monotonic());
         effects

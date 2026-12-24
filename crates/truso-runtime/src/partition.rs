@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use truso_core::{Agent, AgentId, EffectRequest};
-use truso_storage::{AgentKeys, CommandSource, JournalRead};
+use truso_core::{Agent, AgentId, EffectRequest, Timestamp};
+use truso_storage::{AgentKeys, CommandSource};
 
 use crate::RuntimeError;
 use crate::recovery::{OpenCache, Recovered, recover};
@@ -62,11 +62,12 @@ impl<A: Agent> PartitionState<A> {
     /// fences any older owner and aborts its open unit of work, then opens
     /// the partition's store with `cfg.store` and rebuilds state from it (or,
     /// without a usable store, from the snapshots in `cfg.storage`) and
-    /// the journal's tail, read with `reader`, with the payloads replay
+    /// the journal's tail, read from `cfg.storage`, with the payloads replay
     /// reads fetched from `cfg.blobs` and decrypted with the partition's
     /// keys, loaded from `cfg.storage` once the writer is open. Returns the
     /// state, its wheel filled from the store, and the effects found pending
-    /// ([`PartitionState::from_recovered`]).
+    /// ([`PartitionState::from_recovered`]). A store found undecodable on the
+    /// way is rebuilt ([`recover`]).
     ///
     /// Not every agent is made resident ([`recover`]), and those that are
     /// leave again by [`cache_policy`]. `held` is the number of partitions
@@ -74,7 +75,6 @@ impl<A: Agent> PartitionState<A> {
     /// [`Passivation::max_bytes`] ([`byte_share`]).
     pub async fn open(
         source: &dyn CommandSource,
-        reader: &dyn JournalRead,
         cfg: &RunnerConfig,
         partition: i32,
         held: usize,
@@ -108,7 +108,7 @@ impl<A: Agent> PartitionState<A> {
             clock,
         };
         let recovered = recover::<A>(
-            reader,
+            || cfg.storage.reader(),
             snapshots.as_ref(),
             cfg.blobs.as_deref(),
             &keys,
@@ -153,24 +153,21 @@ impl<A: Agent> PartitionState<A> {
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );
-        let (mut state, pending) =
-            PartitionState::from_recovered(writer, store, keys, recovered, cfg, partition);
-        state.refill_wheel(cfg).await?;
-        Ok((state, pending))
+        Ok(PartitionState::from_recovered(
+            writer, store, keys, recovered, cfg, partition,
+        ))
     }
 }
 
 impl<A: Agent, W> PartitionState<A, W> {
     /// The state of `partition` with `writer`, `store` and the loaded
     /// `keys`, from what recovery found, and the effects found pending, to
-    /// be dispatched. Its resident agents and quarantined agents are those
-    /// recovery gives, its tracker holds the dirty agents and watermark
+    /// be dispatched. Its resident agents, quarantined agents and wheel are
+    /// those recovery gives, its tracker holds the dirty agents and watermark
     /// recovery found, its head the journal end recovery read to.
     ///
     /// Each quarantined agent is reported once, with an error log line that
-    /// names it by ids only and the metric `truso_key_missing_total`. Its
-    /// wheel is empty until [`PartitionState::refill_wheel`], which leaves
-    /// their timers and waits out.
+    /// names it by ids only and the metric `truso_key_missing_total`.
     pub fn from_recovered(
         writer: W,
         store: BlockingStore,
@@ -184,6 +181,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             pending,
             key_ids,
             quarantined,
+            wheel,
             dirty,
             watermark,
             end,
@@ -215,7 +213,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             quarantined,
             tracker: Tracker::new(dirty, end, watermark),
             blocked_warned: HashMap::new(),
-            wheel: Wheel::default(),
+            wheel,
         };
         (state, pending)
     }
@@ -223,19 +221,28 @@ impl<A: Agent, W> PartitionState<A, W> {
     /// Refills the wheel from the store, on the node's clock: with every
     /// timer and wait already due, and those due within [`WHEEL_WINDOW`], at
     /// most [`WHEEL_MAX_AHEAD`] of them, of every agent not quarantined.
-    /// Called when the store holds the last committed transaction: at the
-    /// open, or between units of work. Fails if the store does, or holds a
-    /// row that does not decode
-    /// ([`PartitionStore::timer_window`]).
+    /// Called when the store holds the last committed transaction, between
+    /// units of work. Fails if the store does, or holds a row that does not
+    /// decode ([`PartitionStore::timer_window`]).
     pub async fn refill_wheel(&mut self, cfg: &RunnerConfig) -> Result<(), RuntimeError> {
         let now = cfg.clock.now();
-        let window = self
-            .store
-            .run(move |store| store.timer_window(now, WHEEL_WINDOW, WHEEL_MAX_AHEAD))
-            .await?;
-        self.wheel.refill(window, &self.quarantined, now);
-        Ok(())
+        refill(&mut self.wheel, &self.store, &self.quarantined, now).await
     }
+}
+
+/// Refills `wheel` from `store` at the wall-clock time `now`, the agents in
+/// `quarantined` left out ([`PartitionState::refill_wheel`]).
+pub(crate) async fn refill(
+    wheel: &mut Wheel,
+    store: &BlockingStore,
+    quarantined: &HashSet<AgentId>,
+    now: Timestamp,
+) -> Result<(), RuntimeError> {
+    let window = store
+        .run(move |store| store.timer_window(now, WHEEL_WINDOW, WHEEL_MAX_AHEAD))
+        .await?;
+    wheel.refill(window, quarantined, now);
+    Ok(())
 }
 
 /// The policy the agents of a partition with `store` are evicted by:
