@@ -495,6 +495,10 @@ enum Verdict {
     Untrusted(String),
 }
 
+/// A stored cell and the length of its stored bytes; `None` if the store
+/// holds none for the agent.
+pub(crate) type ReadCell<A> = Option<(AgentCell<A>, usize)>;
+
 /// The local state store of one owned partition.
 pub(crate) struct PartitionStore {
     store: Box<dyn StateStore>,
@@ -549,10 +553,7 @@ impl PartitionStore {
     /// (`m/untrusted`), so that its next open wipes it, and fails with
     /// [`RuntimeError::StoredCell`]: the agent must not be taken for a new
     /// one.
-    pub fn read_cell<A: Agent>(
-        &mut self,
-        agent_id: &AgentId,
-    ) -> Result<Option<(AgentCell<A>, usize)>, RuntimeError> {
+    pub fn read_cell<A: Agent>(&mut self, agent_id: &AgentId) -> Result<ReadCell<A>, RuntimeError> {
         let Some(bytes) = self.get(&cell_key(agent_id.as_str()))? else {
             return Ok(None);
         };
@@ -571,6 +572,24 @@ impl PartitionStore {
                 })
             }
         }
+    }
+
+    /// The cell stored for each of `agents`, in order, as
+    /// [`PartitionStore::read_cell`] reads it; stops at the first failure.
+    pub fn read_cells<A: Agent>(
+        &mut self,
+        agents: &[AgentId],
+    ) -> Result<Vec<(AgentId, ReadCell<A>)>, RuntimeError> {
+        agents
+            .iter()
+            .map(|agent_id| Ok((agent_id.clone(), self.read_cell(agent_id)?)))
+            .collect()
+    }
+
+    /// Whether the store keeps its data in memory
+    /// ([`StateStore::in_memory`]).
+    pub fn in_memory(&self) -> bool {
+        self.store.in_memory()
     }
 
     /// Checks the store against the journal's `start` and `end` offsets and
@@ -854,7 +873,7 @@ impl PartitionStore {
             let mut batch = Vec::with_capacity(2 * touched.len() + index.len() + 2);
             for (agent_id, before) in &touched {
                 let cell = &cells[agent_id];
-                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?.0);
                 batch.extend(index_ops(agent_id, before, &cell_index(cell)));
                 // Folded just above: the agent is dirty.
                 if let Some(entry) = dirty.get(agent_id) {
@@ -910,7 +929,7 @@ impl PartitionStore {
         for chunk in sorted.chunks(CATCH_UP_BATCH) {
             let mut batch = Vec::with_capacity(3 * chunk.len());
             for (agent_id, cell) in chunk {
-                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?);
+                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?.0);
                 batch.extend(index_ops(
                     agent_id,
                     &CellIndex::default(),
@@ -945,18 +964,20 @@ impl PartitionStore {
     }
 }
 
-/// The write of `agent_id`'s cell, an agent of type `agent_type`.
+/// The write of `agent_id`'s cell, an agent of type `agent_type`, and the
+/// cell's encoded size.
 fn cell_op<A: Agent>(
     agent_type: &str,
     agent_id: &AgentId,
     cell: &AgentCell<A>,
-) -> Result<WriteOp, RuntimeError> {
+) -> Result<(WriteOp, usize), RuntimeError> {
     let value = encode_cell(cell).map_err(|e| RuntimeError::StateEncode {
         agent_type: agent_type.to_owned(),
         agent: agent_id.to_string(),
         reason: e.to_string(),
     })?;
-    Ok(put(cell_key(agent_id.as_str()), value))
+    let size = value.len();
+    Ok((put(cell_key(agent_id.as_str()), value), size))
 }
 
 /// The snapshot bookkeeping a committed transaction writes to its
@@ -974,8 +995,19 @@ pub(crate) struct SnapshotEntries<'a> {
     pub watermark: Option<i64>,
 }
 
+/// What [`commit_ops`] returns.
+pub(crate) struct Written {
+    /// The writes, for one [`PartitionStore::write`].
+    pub ops: Vec<WriteOp>,
+    /// The encoded size of each cell they write. An agent of the
+    /// transaction that is not here has no cell written: the transaction
+    /// holds no journal record, so the agent's cell is unchanged.
+    pub sizes: HashMap<AgentId, usize>,
+}
+
 /// The writes that record a committed transaction of agent type
-/// `agent_type` in its partition's store: the cell of each agent in `cells`
+/// `agent_type` in its partition's store, with the size of each cell they
+/// write ([`Written`]): the cell of each agent in `cells`
 /// (the agent, its cell before the transaction, `None` for a new agent, and
 /// its cell as of the commit) with the changes of its index rows (`t/` and
 /// `p/`) between the two, the index entries of the transaction's `journal`
@@ -990,6 +1022,11 @@ pub(crate) struct SnapshotEntries<'a> {
 ///
 /// `snapshots` holds the transaction's snapshot bookkeeping
 /// ([`SnapshotEntries`]).
+///
+/// The cell before the transaction is trusted to be the one the store
+/// holds: `None` says that the store holds none for the agent. An evicted
+/// agent must therefore be activated before its step; passed as `None`, the
+/// index rows of its stored cell that the new one lacks would stay.
 pub(crate) fn commit_ops<'a, A: Agent>(
     agent_type: &str,
     cells: impl IntoIterator<Item = (&'a AgentId, Option<&'a AgentCell<A>>, &'a AgentCell<A>)>,
@@ -998,7 +1035,7 @@ pub(crate) fn commit_ops<'a, A: Agent>(
     new_keys: &[(&AgentId, &str)],
     erased: &[&AgentId],
     snapshots: SnapshotEntries<'_>,
-) -> Result<Vec<WriteOp>, RuntimeError> {
+) -> Result<Written, RuntimeError> {
     let SnapshotEntries {
         dirty,
         covered,
@@ -1030,11 +1067,17 @@ pub(crate) fn commit_ops<'a, A: Agent>(
         }))
         .chain(watermark.map(|w| put(KEY_WATERMARK, w.to_be_bytes())));
     let (Some(last_env), Some(last_offset)) = (journal.last(), offsets.last()) else {
-        return Ok(entries.collect());
+        return Ok(Written {
+            ops: entries.collect(),
+            sizes: HashMap::new(),
+        });
     };
     let mut batch = Vec::with_capacity(journal.len() + 8);
+    let mut sizes = HashMap::new();
     for (agent_id, before, after) in cells {
-        batch.push(cell_op(agent_type, agent_id, after)?);
+        let (op, size) = cell_op(agent_type, agent_id, after)?;
+        batch.push(op);
+        sizes.insert(agent_id.clone(), size);
         let before = before.map(cell_index).unwrap_or_default();
         batch.extend(index_ops(agent_id, &before, &cell_index(after)));
     }
@@ -1043,19 +1086,31 @@ pub(crate) fn commit_ops<'a, A: Agent>(
         batch.push(put(index_key(&env.agent_id, env.seq), offset.to_be_bytes()));
     }
     batch.extend(applied_ops(&LastApplied::of(*last_offset, last_env)));
-    Ok(batch)
+    Ok(Written { ops: batch, sizes })
 }
 
 /// A partition's store as the async runtime uses it: every call runs on
 /// tokio's blocking thread pool, so a disk store's read or fsync never blocks
 /// an async worker thread. Works on a current-thread runtime too, unlike
 /// `block_in_place`.
-pub(crate) struct BlockingStore(Arc<Mutex<PartitionStore>>);
+pub(crate) struct BlockingStore {
+    store: Arc<Mutex<PartitionStore>>,
+    in_memory: bool,
+}
 
 impl BlockingStore {
     /// Wraps `store`.
     pub fn new(store: PartitionStore) -> Self {
-        BlockingStore(Arc::new(Mutex::new(store)))
+        BlockingStore {
+            in_memory: store.in_memory(),
+            store: Arc::new(Mutex::new(store)),
+        }
+    }
+
+    /// Whether the store keeps its data in memory
+    /// ([`PartitionStore::in_memory`]).
+    pub fn in_memory(&self) -> bool {
+        self.in_memory
     }
 
     /// Runs `f` on the store, on the blocking thread pool, and returns its result.
@@ -1063,7 +1118,7 @@ impl BlockingStore {
         &self,
         f: impl FnOnce(&mut PartitionStore) -> Result<T, RuntimeError> + Send + 'static,
     ) -> Result<T, RuntimeError> {
-        let store = Arc::clone(&self.0);
+        let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
             // A panic in an earlier call already stopped the runner.
             let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1263,7 +1318,7 @@ mod tests {
                         ..SnapshotEntries::default()
                     },
                 );
-                self.store.write(ops.unwrap()).unwrap();
+                self.store.write(ops.unwrap().ops).unwrap();
             }
             self.cells.insert(agent_id, working);
         }
@@ -1420,7 +1475,8 @@ mod tests {
         let touched = [(&a, None, &cells[&a]), (&b, None, &cells[&b])];
         let ops =
             commit_ops::<Counter>("t", touched, &refs, &offsets, &[], &[], Default::default())
-                .unwrap();
+                .unwrap()
+                .ops;
 
         let keys: Vec<&[u8]> = ops.iter().map(|op| op.key()).collect();
         let cell_keys: Vec<&[u8]> = keys
@@ -1455,7 +1511,9 @@ mod tests {
 
     #[test]
     fn commit_without_journal_records_writes_nothing() {
-        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], Default::default()).unwrap();
+        let ops = commit_ops::<Counter>("t", [], &[], &[], &[], &[], Default::default())
+            .unwrap()
+            .ops;
         assert!(ops.is_empty());
     }
 
@@ -1474,6 +1532,7 @@ mod tests {
             &[],
             Default::default(),
         )
+        .map(|written| written.ops)
         .unwrap_err();
         assert!(
             matches!(err, RuntimeError::Storage(StorageError::Fatal(_))),
@@ -1519,7 +1578,8 @@ mod tests {
             &[],
             Default::default(),
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         let cell_at = ops.iter().position(|op| op.key() == b"c/a").unwrap();
         let key_at = ops.iter().position(|op| op.key() == b"k/a").unwrap();
         assert!(key_at > cell_at, "the key id is written with the cell");
@@ -1933,7 +1993,8 @@ mod tests {
                 ..SnapshotEntries::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         sim.store.write(ops).unwrap();
         sim.disk.put(b"q/a", b"x");
         let before = sim.journal.len();
@@ -1959,7 +2020,8 @@ mod tests {
                 ..SnapshotEntries::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         sim.store.write(ops).unwrap();
         let next_seq = sim.cells[&a].next_seq;
         (sim, next_seq)
@@ -2642,7 +2704,8 @@ mod tests {
                 watermark: Some(7),
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         assert!(
             ops.contains(&put(dirty_key("a"), encode_dirty(a_dirty))),
             "{ops:?}"
@@ -2692,7 +2755,8 @@ mod tests {
                 ..SnapshotEntries::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         assert_eq!(
             ops,
             [
@@ -2715,7 +2779,8 @@ mod tests {
                 ..SnapshotEntries::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         assert_eq!(
             ops,
             [WriteOp::Delete {
@@ -2750,7 +2815,8 @@ mod tests {
                 ..SnapshotEntries::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .ops;
         sim.store.write(ops).unwrap();
         let restored = sim
             .store

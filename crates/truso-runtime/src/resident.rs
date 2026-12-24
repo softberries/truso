@@ -73,6 +73,15 @@ impl Reason {
             Reason::Bytes => "bytes",
         }
     }
+
+    /// The field of [`Passivation`] that evicts for this reason.
+    pub(crate) fn limit(self) -> &'static str {
+        match self {
+            Reason::Idle => "idle_after",
+            Reason::Count => "max_resident",
+            Reason::Bytes => "max_bytes",
+        }
+    }
 }
 
 /// The agent is neither resident nor known absent: its cell has to be read
@@ -132,6 +141,7 @@ impl<A: Agent> Resident<A> {
     }
 
     /// Whether the agent is resident.
+    #[cfg(test)]
     pub(crate) fn contains(&self, id: &AgentId) -> bool {
         self.cells.contains_key(id)
     }
@@ -269,6 +279,21 @@ impl<A: Agent> Resident<A> {
         self.cells.get(id).map(|entry| &entry.cell)
     }
 
+    /// Every resident agent with its cell and size.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&AgentId, &AgentCell<A>, u64)> {
+        self.cells
+            .iter()
+            .map(|(id, entry)| (id, &entry.cell, entry.bytes))
+    }
+
+    /// The resident cells.
+    #[cfg(test)]
+    pub(crate) fn into_cells(self) -> HashMap<AgentId, AgentCell<A>> {
+        let cells = self.cells.into_iter();
+        cells.map(|(id, entry)| (id, entry.cell)).collect()
+    }
+
     /// The agent a limit evicts next: the least recently used one not in
     /// `keep`, else the least recently used one.
     fn victim(&self, keep: &HashSet<AgentId>) -> Option<AgentId> {
@@ -284,6 +309,16 @@ impl<A: Agent> Resident<A> {
             self.bytes -= entry.bytes;
             self.order.remove(&(entry.used, id.clone()));
         }
+    }
+}
+
+/// The cell of a resident agent; panics for any other.
+#[cfg(test)]
+impl<A: Agent> std::ops::Index<&AgentId> for Resident<A> {
+    type Output = AgentCell<A>;
+
+    fn index(&self, id: &AgentId) -> &AgentCell<A> {
+        self.get(id).expect("the agent is resident")
     }
 }
 
@@ -366,6 +401,9 @@ mod tests {
         assert_eq!(Reason::Idle.as_str(), "idle");
         assert_eq!(Reason::Count.as_str(), "count");
         assert_eq!(Reason::Bytes.as_str(), "bytes");
+        assert_eq!(Reason::Idle.limit(), "idle_after");
+        assert_eq!(Reason::Count.limit(), "max_resident");
+        assert_eq!(Reason::Bytes.limit(), "max_bytes");
     }
 
     #[test]
@@ -598,5 +636,18 @@ mod tests {
         clock.advance(24 * 60 * MINUTE);
         assert_eq!(pass(&mut cache, &clock, &[], None), []);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn count_limit_is_applied_before_the_byte_limit() {
+        let (mut cache, clock) = resident(policy(None, Some(3), Some(1_000)));
+        for name in ["a", "b", "c", "d"] {
+            clock.advance(MS);
+            cache.loaded(id(name), cell(0), 40, clock.monotonic());
+        }
+        let mut expected = gone(&["a"], Reason::Count);
+        expected.extend(gone(&["b"], Reason::Bytes));
+        assert_eq!(pass(&mut cache, &clock, &[], Some(80)), expected);
+        assert_eq!((cache.len(), cache.bytes()), (2, 80));
     }
 }

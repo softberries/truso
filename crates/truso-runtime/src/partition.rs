@@ -9,9 +9,10 @@ use truso_storage::{AgentKeys, CommandSource, JournalRead};
 
 use crate::RuntimeError;
 use crate::recovery::{Recovered, recover};
+use crate::resident::{Passivation, Reason, Resident};
 use crate::runner::{RunnerConfig, Writer};
 use crate::snapshots::Tracker;
-use crate::store::{BlockingStore, PartitionStore};
+use crate::store::{BlockingStore, PartitionStore, encode_cell};
 use crate::timers::Wheel;
 
 /// An owned partition: its writer, the agents it holds and its local state
@@ -19,10 +20,17 @@ use crate::timers::Wheel;
 pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The partition's writer, opened from the runner's command source.
     pub writer: W,
-    /// Agent state as of the last committed transaction.
-    pub cells: HashMap<AgentId, AgentCell<A>>,
+    /// The state of the agents in memory, as of the last committed
+    /// transaction written to `store`, which holds every agent's.
+    pub cells: Resident<A>,
+    /// When and why each agent was last evicted for a limit, for the
+    /// evictions of the last second; see [`crate::Passivation`].
+    pub evicted: HashMap<AgentId, (Duration, Reason)>,
+    /// The [`crate::clock::Clock::monotonic`] time of the last warning that
+    /// agents are read back right after their eviction.
+    pub thrash_warned: Option<Duration>,
     /// The cells, offset index and applied offset, written after each
-    /// committed transaction; may lag `cells` by a crash.
+    /// committed transaction.
     pub store: BlockingStore,
     /// The key of each agent of the partition, as of the last committed
     /// transaction.
@@ -38,8 +46,9 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// about each straggler whose snapshot the forced pass could not write;
     /// see [`crate::SnapshotPolicy::max_lag`].
     pub blocked_warned: HashMap<AgentId, Duration>,
-    /// When the timers and wait timeouts of `cells` come due, as of the last
-    /// committed transaction; erased and quarantined agents hold nothing.
+    /// When the timers and wait timeouts of every agent come due, evicted
+    /// ones included, as of the last committed transaction; erased and
+    /// quarantined agents hold nothing.
     pub wheel: Wheel,
 }
 
@@ -126,9 +135,7 @@ impl<A: Agent> PartitionState<A> {
             took_ms = clock.now().as_millis() - started.as_millis(),
             "partition recovered"
         );
-        Ok(PartitionState::from_recovered(
-            writer, store, keys, recovered, cfg, partition,
-        ))
+        PartitionState::from_recovered(writer, store, keys, recovered, cfg, partition)
     }
 }
 
@@ -144,6 +151,9 @@ impl<A: Agent, W> PartitionState<A, W> {
     /// pending effects are not returned, and their timers and waits are not
     /// in its wheel, which holds those of every other agent not erased, due
     /// times already passed included.
+    ///
+    /// Every recovered agent is resident, used now ([`resident`]); fails if
+    /// a cell does not encode.
     pub fn from_recovered(
         writer: W,
         store: BlockingStore,
@@ -151,7 +161,7 @@ impl<A: Agent, W> PartitionState<A, W> {
         recovered: Recovered<A>,
         cfg: &RunnerConfig,
         partition: i32,
-    ) -> (Self, Vec<(AgentId, EffectRequest)>) {
+    ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
         let Recovered {
             cells,
             pending,
@@ -186,7 +196,9 @@ impl<A: Agent, W> PartitionState<A, W> {
         let wheel = Wheel::rebuild(&cells, &quarantined);
         let state = PartitionState {
             writer,
-            cells,
+            cells: resident(cells, &store, cfg)?,
+            evicted: HashMap::new(),
+            thrash_warned: None,
             store,
             keys,
             quarantined,
@@ -194,8 +206,33 @@ impl<A: Agent, W> PartitionState<A, W> {
             blocked_warned: HashMap::new(),
             wheel,
         };
-        (state, pending)
+        Ok((state, pending))
     }
+}
+
+/// `cells`, which `store` holds, as the resident agents of its partition,
+/// each used now. They are evicted by `cfg.passivation`, or never if the
+/// store keeps its data in memory: evicting would free nothing.
+pub(crate) fn resident<A: Agent>(
+    cells: HashMap<AgentId, AgentCell<A>>,
+    store: &BlockingStore,
+    cfg: &RunnerConfig,
+) -> Result<Resident<A>, RuntimeError> {
+    let mut resident = Resident::new(if store.in_memory() {
+        Passivation::off()
+    } else {
+        cfg.passivation
+    });
+    let now = cfg.clock.monotonic();
+    for (agent_id, cell) in cells {
+        let bytes = encode_cell(&cell).map_err(|e| RuntimeError::StateEncode {
+            agent_type: cfg.name.clone(),
+            agent: agent_id.to_string(),
+            reason: e.to_string(),
+        })?;
+        resident.loaded(agent_id, cell, bytes.len(), now);
+    }
+    Ok(resident)
 }
 
 /// The agents of a partition that are quarantined: every agent not erased

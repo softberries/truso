@@ -20,6 +20,7 @@ use crate::RuntimeError;
 use crate::batch::BatchOptions;
 use crate::blobs::BlobOptions;
 use crate::clock::{Clock, SystemClock};
+use crate::resident::Passivation;
 use crate::runner::{Runner, RunnerConfig};
 use crate::snapshots::SnapshotPolicy;
 use crate::targets::Targets;
@@ -51,6 +52,7 @@ pub struct AgentOptions {
     tools: AllowList,
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
+    passivation: Passivation,
     conversation: Option<ConversationPolicy>,
     summarisers: Summarisers,
 }
@@ -83,6 +85,7 @@ impl AgentOptions {
             tools: AllowList::Only(BTreeSet::new()),
             encrypted: false,
             snapshots: Some(SnapshotPolicy::default()),
+            passivation: Passivation::default(),
             conversation: None,
             summarisers: Summarisers::default(),
         }
@@ -164,6 +167,18 @@ impl AgentOptions {
         self
     }
 
+    /// Sets when the agent type's agents leave memory; defaults to
+    /// [`Passivation::default`]: after 5 minutes without use. An evicted
+    /// agent is read back from the node's local state store when something
+    /// names it. The policy has no effect with a store that keeps its data
+    /// in memory ([`StoreKind::Memory`]).
+    ///
+    /// [`NodeBuilder::build`] fails if `max_resident` or `max_bytes` is 0.
+    pub fn passivation(mut self, policy: Passivation) -> Self {
+        self.passivation = policy;
+        self
+    }
+
     /// Keeps the agent type's conversation compacted by `policy`. Without it `converse` works and nothing is compacted.
     ///
     /// [`NodeBuilder::build`] fails if the policy's `keep_recent` is 0, or
@@ -196,6 +211,7 @@ struct Registration {
     allowed: AllowList,
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
+    passivation: Passivation,
     conversation: Option<ConversationPolicy>,
     /// Summarisers to add to `conversation`'s others at build.
     summarisers: Vec<Arc<dyn Summariser>>,
@@ -372,6 +388,7 @@ impl NodeBuilder {
             allowed: opts.tools,
             encrypted: opts.encrypted,
             snapshots: opts.snapshots,
+            passivation: opts.passivation,
             conversation: opts.conversation,
             summarisers: opts.summarisers.0,
             start: start_runner::<A>,
@@ -383,7 +400,8 @@ impl NodeBuilder {
     /// registered, two registrations share a name, a tool cannot be
     /// registered (a duplicate name or a schema that does not compile), an
     /// allow-list names a tool that is not registered, a snapshot policy's
-    /// `every` is 0, a conversation policy's `keep_recent` is 0 or its
+    /// `every` is 0, a passivation policy's `max_resident` or `max_bytes` is
+    /// 0, a conversation policy's `keep_recent` is 0 or its
     /// `max_turns` is set and not above `keep_recent`, a summariser is
     /// registered ([`AgentOptions::summariser`]) without a conversation
     /// policy, or two summarisers of an agent type share a name.
@@ -405,6 +423,17 @@ impl NodeBuilder {
             if a.snapshots.is_some_and(|policy| policy.every == 0) {
                 return Err(RuntimeError::Config(format!(
                     "agent type {:?} has a snapshot policy with every = 0; it must be at least 1",
+                    a.name
+                )));
+            }
+            let zero = [
+                ("max_resident", a.passivation.max_resident == Some(0)),
+                ("max_bytes", a.passivation.max_bytes == Some(0)),
+            ];
+            if let Some((limit, _)) = zero.into_iter().find(|(_, is_zero)| *is_zero) {
+                return Err(RuntimeError::Config(format!(
+                    "agent type {:?} has a passivation policy with {limit} = 0; it must be at \
+                     least 1, or None for no limit",
                     a.name
                 )));
             }
@@ -547,6 +576,7 @@ impl Node {
                 blob_options: self.blob_options,
                 encrypted: a.encrypted,
                 snapshots: a.snapshots,
+                passivation: a.passivation,
                 conversation: a.conversation,
                 targets: Arc::clone(&targets),
             };
@@ -1079,5 +1109,60 @@ mod tests {
             !dir.exists(),
             "the in-memory store wrote to the state directory"
         );
+    }
+
+    #[test]
+    fn passivation_defaults_to_five_minutes_idle() {
+        let build = |opts: AgentOptions| {
+            let node = Node::builder()
+                .storage(storage())
+                .register::<Counter>(opts)
+                .build()
+                .unwrap();
+            node.agents[0].passivation
+        };
+        assert_eq!(
+            build(AgentOptions::new(1)),
+            Passivation {
+                idle_after: Some(Duration::from_secs(300)),
+                max_resident: None,
+                max_bytes: None,
+            }
+        );
+        let off = AgentOptions::new(1).passivation(Passivation::off());
+        assert_eq!(build(off), Passivation::off());
+    }
+
+    #[test]
+    fn zero_limits_are_refused() {
+        let build = |policy: Passivation| {
+            Node::builder()
+                .storage(storage())
+                .register::<Counter>(AgentOptions::new(1).name("orders").passivation(policy))
+                .build()
+        };
+        let no_agents = Passivation {
+            max_resident: Some(0),
+            ..Passivation::default()
+        };
+        let no_bytes = Passivation {
+            max_bytes: Some(0),
+            ..Passivation::default()
+        };
+        for (policy, limit) in [(no_agents, "max_resident"), (no_bytes, "max_bytes")] {
+            let built = build(policy);
+            assert!(
+                matches!(&built, Err(RuntimeError::Config(m))
+                    if m.contains("orders") && m.contains(limit)),
+                "{limit}: {:?}",
+                built.err()
+            );
+        }
+        let least = Passivation {
+            max_resident: Some(1),
+            max_bytes: Some(1),
+            ..Passivation::default()
+        };
+        assert!(build(least).is_ok());
     }
 }
