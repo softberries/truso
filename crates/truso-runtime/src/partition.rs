@@ -1,6 +1,6 @@
 //! The state a node holds for one owned partition.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,10 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The [`crate::clock::Clock::monotonic`] time of the last warning that
     /// agents are read back right after their eviction.
     pub thrash_warned: Option<Duration>,
+    /// The dirty agents evicted as idle and not named by a unit of work
+    /// since: the next units snapshot them from their stored cells, without
+    /// making them resident. Not kept across an open.
+    pub snapshot_wanted: BTreeSet<AgentId>,
     /// The cells, offset index and applied offset, written after each
     /// committed transaction.
     pub store: BlockingStore,
@@ -199,6 +203,7 @@ impl<A: Agent, W> PartitionState<A, W> {
             cells: resident(cells, &store, cfg)?,
             evicted: HashMap::new(),
             thrash_warned: None,
+            snapshot_wanted: BTreeSet::new(),
             store,
             keys,
             quarantined,

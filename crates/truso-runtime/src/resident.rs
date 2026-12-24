@@ -141,7 +141,6 @@ impl<A: Agent> Resident<A> {
     }
 
     /// Whether the agent is resident.
-    #[cfg(test)]
     pub(crate) fn contains(&self, id: &AgentId) -> bool {
         self.cells.contains_key(id)
     }

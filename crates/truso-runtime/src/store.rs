@@ -22,7 +22,7 @@
 //! | `q/<agent_id>` | empty; present for an agent whose records were folded without their payloads (its key was missing): its cell is hollow. Removed when the agent is erased |
 //! | `d/<agent_id>` | dirty offset (`i64` big-endian) then count (`u32` big-endian) of the agent's journal records no snapshot covers; present while the agent is dirty |
 //! | `m/watermark` | last watermark written to storage, `i64` big-endian; absent while none is |
-//! | `m/untrusted` | why the store is not trusted, UTF-8, without content; present after a stored cell or index row failed to decode. The next open wipes the store |
+//! | `m/untrusted` | why the store is not trusted, UTF-8, without content; present after a stored cell or index row failed to decode, or a dirty agent was found without a cell. The next open wipes the store |
 //! | `t/<due, 20 digits zero-padded>/<agent_id, escaped>/<what>` | JSON `{ "due", "agent", "timer" }` or `{ "due", "agent", "wait" }`; one row per timer, and per open wait with a due time, of the agent's cell. In the key, a due time below 0 is written as 0, `%` and `/` of the agent id as `%25` and `%2F`, and `<what>` is `t:<timer id>` or `w:<wait id>`, unescaped. Read from the value, which holds the exact due time and ids, never by splitting the key |
 //! | `p/<agent_id>` | empty; present while the agent's cell holds a pending or unknown call |
 //!
@@ -207,6 +207,20 @@ pub(crate) fn decode_cell<A: Agent>(bytes: &[u8]) -> Result<AgentCell<A>, serde_
         asks: cell.asks,
         seen: cell.seen,
     })
+}
+
+/// What a stored cell says besides its state and what its agent waits for.
+#[derive(Deserialize)]
+pub(crate) struct CellHead {
+    /// The cell's next seq.
+    pub next_seq: u64,
+    /// Whether the agent is erased.
+    pub erased: bool,
+}
+
+/// Reads only the head of a cell encoded by [`encode_cell`].
+pub(crate) fn decode_head(bytes: &[u8]) -> Result<CellHead, serde_json::Error> {
+    serde_json::from_slice(bytes)
 }
 
 /// Decodes a cell encoded by [`encode_cell`] under schema version
@@ -546,6 +560,12 @@ impl PartitionStore {
         self.store.write(batch).map_err(|e| self.failed(e))
     }
 
+    /// Marks the store untrusted (`m/untrusted`), so that its next open
+    /// wipes it. `reason` says why, without content.
+    pub fn distrust(&mut self, reason: &str) -> Result<(), RuntimeError> {
+        self.write(vec![put(KEY_UNTRUSTED, reason)])
+    }
+
     /// The cell stored for `agent_id` and the length of its stored bytes;
     /// `None` if the store holds none.
     ///
@@ -563,7 +583,7 @@ impl PartitionStore {
                 // serde's own text would quote the cell's plaintext.
                 let reason = truso_core::codec::json_decode_fault(&e, bytes.len());
                 let mark = format!("cell of agent {agent_id} does not decode: {reason}");
-                self.write(vec![put(KEY_UNTRUSTED, mark)])?;
+                self.distrust(&mark)?;
                 Err(RuntimeError::StoredCell {
                     agent_type: self.identity.agent_type.clone(),
                     partition: self.identity.partition,
@@ -584,6 +604,18 @@ impl PartitionStore {
             .iter()
             .map(|agent_id| Ok((agent_id.clone(), self.read_cell(agent_id)?)))
             .collect()
+    }
+
+    /// The stored bytes of the cell of each of `agents` that has one, in
+    /// order, not decoded.
+    pub fn read_raw(&self, agents: &[AgentId]) -> Result<Vec<(AgentId, Vec<u8>)>, RuntimeError> {
+        let mut found = Vec::with_capacity(agents.len());
+        for agent_id in agents {
+            if let Some(bytes) = self.get(&cell_key(agent_id.as_str()))? {
+                found.push((agent_id.clone(), bytes));
+            }
+        }
+        Ok(found)
     }
 
     /// Whether the store keeps its data in memory

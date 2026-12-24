@@ -14,7 +14,7 @@ use truso_storage::{AgentKeys, SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, Sn
 
 use crate::RuntimeError;
 use crate::blobs::{self, BlobOptions};
-use crate::store::{decode_cell_at, encode_cell};
+use crate::store::{CellHead, decode_cell_at, decode_head, encode_cell};
 
 /// The oldest snapshot format this node reads: format 1 payloads read with
 /// an empty conversation, format 1 and 2 payloads with no pending
@@ -23,8 +23,9 @@ use crate::store::{decode_cell_at, encode_cell};
 /// format makes recovery ignore the partition's snapshots.
 pub(crate) const OLDEST_SNAPSHOT_FORMAT: u32 = 1;
 
-/// The most snapshots one unit of work puts for the forced pass: more
-/// stragglers are committed first in extra units of at most this many.
+/// The most snapshots one unit of work puts for the forced pass and for
+/// agents evicted as idle, together: more stragglers are committed first in
+/// extra units of at most this many, more evicted agents wait for later units.
 pub(crate) const SNAPSHOT_UNIT_MAX: usize = 256;
 
 /// When the runner snapshots the agents of an agent type
@@ -49,6 +50,10 @@ pub struct SnapshotPolicy {
     /// `reason`, one of `key_missing`, `too_large` and `blob_unavailable`)
     /// counts it once per such pass, and a warning names it at most once a
     /// minute.
+    ///
+    /// A dirty agent evicted from memory for idleness
+    /// ([`crate::Passivation::idle_after`]) is snapshotted with one of the
+    /// partition's next batches, without waiting to fall this far behind.
     pub max_lag: u64,
 }
 
@@ -213,17 +218,68 @@ pub(crate) fn build<A: Agent>(
             A::SCHEMA_VERSION,
         ));
     }
-    let failed = |reason: String| RuntimeError::Snapshot {
+    // The serializer's message may quote the state: only its category is kept.
+    let plain = encode_cell(cell).map_err(|e| {
+        let reason = format!("the cell does not encode ({:?})", e.classify());
+        build_failed(agent_type, partition, agent_id, reason)
+    })?;
+    record_of::<A>(agent_type, partition, agent_id, cell.next_seq, plain, key)
+}
+
+/// The snapshot [`build`] gives for the cell `stored` encodes, the bytes the
+/// partition's store holds for the agent, written under the node's schema
+/// version. The state is not decoded: only the cell's next seq and whether
+/// it is erased are read.
+///
+/// Fails with [`RuntimeError::Snapshot`] if those cannot be read or the cell
+/// cannot be sealed; the error holds none of the bytes.
+pub(crate) fn build_stored<A: Agent>(
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    stored: Vec<u8>,
+    key: Option<&AgentKey>,
+) -> Result<SnapshotRecord, RuntimeError> {
+    // serde's own text would quote the cell's plaintext.
+    let CellHead { next_seq, erased } = decode_head(&stored).map_err(|e| {
+        let fault = json_decode_fault(&e, stored.len());
+        let reason = format!("the stored cell does not decode: {fault}");
+        build_failed(agent_type, partition, agent_id, reason)
+    })?;
+    if erased {
+        return Ok(SnapshotRecord::erased_marker(next_seq, A::SCHEMA_VERSION));
+    }
+    record_of::<A>(agent_type, partition, agent_id, next_seq, stored, key)
+}
+
+/// The error of a snapshot that cannot be built, for `reason`, which holds
+/// no state.
+fn build_failed(
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    reason: String,
+) -> RuntimeError {
+    RuntimeError::Snapshot {
         agent_type: agent_type.to_owned(),
         partition,
         agent: agent_id.to_string(),
         reason,
-    };
-    // The serializer's message may quote the state: only its category is kept.
-    let plain = encode_cell(cell)
-        .map_err(|e| failed(format!("the cell does not encode ({:?})", e.classify())))?;
+    }
+}
+
+/// The snapshot of a cell not erased, at `next_seq` and encoded as `plain`;
+/// sealed with `key` if there is one ([`build`]).
+fn record_of<A: Agent>(
+    agent_type: &str,
+    partition: i32,
+    agent_id: &AgentId,
+    next_seq: u64,
+    plain: Vec<u8>,
+    key: Option<&AgentKey>,
+) -> Result<SnapshotRecord, RuntimeError> {
     let mut record = SnapshotRecord {
-        next_seq: cell.next_seq,
+        next_seq,
         schema_version: A::SCHEMA_VERSION,
         format: SNAPSHOT_FORMAT,
         erased: false,
@@ -235,10 +291,12 @@ pub(crate) fn build<A: Agent>(
     if let Some(key) = key {
         let aad = Aad::Snapshot {
             agent_id: agent_id.as_str(),
-            next_seq: cell.next_seq,
+            next_seq,
         };
-        let sealed = truso_crypt::seal(key, &aad, &record.payload)
-            .map_err(|_| failed("the cell could not be sealed".to_owned()))?;
+        let sealed = truso_crypt::seal(key, &aad, &record.payload).map_err(|_| {
+            let reason = "the cell could not be sealed".to_owned();
+            build_failed(agent_type, partition, agent_id, reason)
+        })?;
         record.key_id = Some(key.id().to_owned());
         record.encryption = Some(SnapshotSeal {
             algorithm: truso_crypt::ALGORITHM.to_owned(),
@@ -753,6 +811,63 @@ mod tests {
                 record,
                 SnapshotRecord::erased_marker(9, Counter::SCHEMA_VERSION)
             );
+        }
+    }
+
+    /// [`build_stored`] of agent `a` of partition 2 of type `t`.
+    fn stored(bytes: &[u8], key: Option<&AgentKey>) -> Result<SnapshotRecord, RuntimeError> {
+        build_stored::<Counter>("t", 2, &id("a"), bytes.to_vec(), key)
+    }
+
+    #[test]
+    fn build_stored_equals_build() {
+        let cell = counter_cell();
+        let built = build::<Counter>("t", 2, &id("a"), &cell, None).unwrap();
+        assert_eq!(stored(&encode_cell(&cell).unwrap(), None).unwrap(), built);
+        // The seq and the erased flag are the cell's, not the state's.
+        let bytes = br#"{"state":{"next_seq":99,"erased":true},"next_seq":12,"pending_calls":{},"unknown_calls":[],"erased":false}"#;
+        let record = stored(bytes, None).unwrap();
+        assert_eq!((record.next_seq, record.erased), (12, false));
+        assert_eq!(record.payload, bytes);
+    }
+
+    #[tokio::test]
+    async fn build_stored_sealed_opens_to_the_cell() {
+        let cell = counter_cell();
+        let key = AgentKey::generate().unwrap();
+        let record = stored(&encode_cell(&cell).unwrap(), Some(&key)).unwrap();
+        assert_eq!(record.key_id.as_deref(), Some(key.id()));
+        assert!(record.encryption.is_some());
+        assert!(!holds_marker(&record.payload), "plaintext in the snapshot");
+        let opened = open_cell::<Counter>(&id("a"), &record, Some(&key)).await;
+        assert_eq!(opened, cell);
+    }
+
+    #[test]
+    fn build_stored_of_an_erased_cell_is_the_marker() {
+        let bytes = encode_cell(&erased_cell::<Counter>(9)).unwrap();
+        let key = AgentKey::generate().unwrap();
+        for key in [None, Some(&key)] {
+            assert_eq!(
+                stored(&bytes, key).unwrap(),
+                SnapshotRecord::erased_marker(9, Counter::SCHEMA_VERSION)
+            );
+        }
+    }
+
+    #[test]
+    fn build_stored_error_holds_no_content() {
+        const SECRET: &str = "SECRET-MARKER";
+        for bytes in [
+            format!(r#""{SECRET}""#),
+            SECRET.to_owned(),
+            format!(r#"{{"state":"{SECRET}""#),
+            format!(r#"{{"state":"{SECRET}","next_seq":3}}"#),
+            format!(r#"{{"state":1,"next_seq":"{SECRET}","erased":false}}"#),
+        ] {
+            let err = stored(bytes.as_bytes(), None).unwrap_err();
+            assert!(is_snapshot_error_of(&err, "a"), "another error");
+            assert!(!format!("{err} {err:?}").contains(SECRET), "content");
         }
     }
 

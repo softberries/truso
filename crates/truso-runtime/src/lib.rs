@@ -197,8 +197,8 @@ pub enum RuntimeError {
         /// The record's seq.
         seq: u64,
     },
-    /// An agent's snapshot could not be built (its cell does not encode or
-    /// could not be sealed; nothing of the unit of work was committed) or,
+    /// An agent's snapshot could not be built (its cell does not encode, its
+    /// stored cell does not decode or it could not be sealed; nothing of the unit of work was committed) or,
     /// on recovery, read (its payload does not decode or does not match the
     /// record, its blob cannot be fetched; the partition is not opened). The
     /// reason never holds the agent's state.
