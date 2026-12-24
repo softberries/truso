@@ -33,7 +33,7 @@ use crate::crypt::{self, CommandRefusal, Secrecy};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
-use crate::partition::PartitionState;
+use crate::partition::{PartitionState, byte_share};
 use crate::resident::{NotActivated, Passivation, Reason};
 use crate::snapshots::{self, Dirty, SNAPSHOT_UNIT_MAX, SnapshotPolicy};
 use crate::store::{BlockingStore, SnapshotEntries, Written, commit_ops};
@@ -275,7 +275,7 @@ impl<A: Agent> Runner<A> {
         let source = storage.commands(name).await?;
         let served = self.serve(source.as_ref(), &mut stop).await;
         // The writers first, on every exit: they hold the source's membership too.
-        self.parts.clear();
+        self.drop_partitions();
         if served.is_ok() {
             // A graceful stop: leave now, so that the other nodes take the
             // partitions without waiting for the liveness timeout.
@@ -380,16 +380,44 @@ impl<A: Agent> Runner<A> {
         new.sort_unstable();
         new.dedup();
         let c = &self.config;
+        let holds = self.parts.len() + new.len();
+        // Dropped with this call, and with it any chunked read an open that
+        // failed gave up before the journal's end.
         let reader = c.storage.reader();
         let reader = reader.as_ref();
         // Each open's result with the clock reading taken when it finished.
         let opened = join_all(new.iter().map(|&p| async move {
-            let opened = PartitionState::<A>::open(source, reader, c, p).await;
+            let opened = PartitionState::<A>::open(source, reader, c, p, holds).await;
             (opened, c.clock.monotonic())
         }))
         .await;
-        let mut held = Vec::with_capacity(new.len());
-        for (p, (opened, opened_at)) in new.into_iter().zip(opened) {
+        let held = self.hold_opened(new.into_iter().zip(opened)).await?;
+        self.publish_owners(held);
+        Ok(())
+    }
+}
+
+/// What an open gave ([`PartitionState::open`]) and the
+/// [`Clock::monotonic`] time it finished.
+type OpenResult<A, W> = (
+    Result<(PartitionState<A, W>, Vec<(AgentId, EffectRequest)>), RuntimeError>,
+    Duration,
+);
+
+impl<A: Agent, W: TxnWrite> Runner<A, W> {
+    /// Holds the partitions in `opened`, each with the result of its open,
+    /// and returns them. One whose writer was fenced while opening is marked
+    /// fenced; any other error is returned.
+    ///
+    /// Every partition held is then passivated ([`Runner::passivate`]): each
+    /// has a smaller share of [`Passivation::max_bytes`] than before, and the
+    /// agents an open made resident were not all evicted by it.
+    async fn hold_opened(
+        &mut self,
+        opened: impl IntoIterator<Item = (i32, OpenResult<A, W>)>,
+    ) -> Result<Vec<i32>, RuntimeError> {
+        let mut held = Vec::new();
+        for (p, (opened, opened_at)) in opened {
             match opened {
                 Ok((state, pending)) => {
                     self.hold(p, state, pending, opened_at);
@@ -399,12 +427,16 @@ impl<A: Agent> Runner<A> {
                 Err(e) => return Err(e),
             }
         }
-        self.publish_owners(held);
-        Ok(())
+        self.passivate_all();
+        Ok(held)
     }
-}
 
-impl<A: Agent, W: TxnWrite> Runner<A, W> {
+    /// Drops every partition held, and its writer with it.
+    fn drop_partitions(&mut self) {
+        self.parts.clear();
+        self.observe_resident();
+    }
+
     /// Holds partition `p` with `state`, as opened at the monotonic time
     /// `opened_at`, and hands on the effects its open found `pending`. Logs,
     /// once per runner, that a passivation policy is set and inactive,
@@ -1383,13 +1415,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// Counted in `truso_passivated_total` and logged without agent ids.
     fn passivate(&mut self, p: i32, keep: &HashSet<AgentId>) {
-        let held = self.parts.len() as u64;
+        let held = self.parts.len();
         let Some(part) = self.parts.get_mut(&p) else {
             return;
         };
         let cfg = &self.config;
         let now = cfg.clock.monotonic();
-        let share = part.cells.policy().max_bytes.map(|max| max / held);
+        let share = byte_share(part.cells.policy(), held);
         let evicted = part.cells.evict(now, keep, share);
         part.evicted
             .retain(|_, (at, _)| now.saturating_sub(*at) < THRASH_WINDOW);
@@ -1439,6 +1471,15 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             );
         }
         self.observe_resident();
+    }
+
+    /// Evicts agents of every partition held ([`Runner::passivate`]), none
+    /// kept. Called between units.
+    fn passivate_all(&mut self) {
+        let partitions: Vec<i32> = self.parts.keys().copied().collect();
+        for p in partitions {
+            self.passivate(p, &HashSet::new());
+        }
     }
 
     /// Sets the gauges `truso_resident_agents` and `truso_resident_bytes`
@@ -1514,10 +1555,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 return Some(Err(e));
             }
             self.fire_due();
-            let partitions: Vec<i32> = self.parts.keys().copied().collect();
-            for p in partitions {
-                self.passivate(p, &HashSet::new());
-            }
+            self.passivate_all();
         }
         Some(next.map_err(RuntimeError::from))
     }
@@ -2996,10 +3034,11 @@ mod tests {
     use truso_storage::ConsumerEvent;
 
     use crate::clock::{SystemClock, TestClock};
-    use crate::partition::resident;
+    use crate::partition::cache_policy;
+    use crate::recovery::{OpenCache, Recovered};
     use crate::resident::Resident;
     use crate::snapshots::{Tracker, open_cell};
-    use crate::store::{PartitionStore, Restored};
+    use crate::store::{PartitionStore, Restored, stored_cells};
     use crate::test_support::TypesStorage;
 
     /// Partition count of the runner under test.
@@ -3271,10 +3310,10 @@ mod tests {
         let (runner, p) = fake_runner_with_store(writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         let restored = store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        assert!(restored.wiped.is_none() && !restored.has_cells);
         (runner, p)
     }
 
@@ -3336,7 +3375,7 @@ mod tests {
             p,
             PartitionState {
                 writer,
-                cells: resident(HashMap::new(), &store, &runner.config).unwrap(),
+                cells: Resident::new(cache_policy(&store, &runner.config)),
                 evicted: HashMap::new(),
                 thrash_warned: None,
                 snapshot_wanted: BTreeSet::new(),
@@ -3349,6 +3388,21 @@ mod tests {
             },
         );
         (runner, p)
+    }
+
+    /// `cells`, which `store` holds, all resident in the cache its partition
+    /// has under `cfg`.
+    fn resident<A: Agent>(
+        cells: HashMap<AgentId, AgentCell<A>>,
+        store: &BlockingStore,
+        cfg: &RunnerConfig,
+    ) -> Resident<A> {
+        let mut resident = Resident::new(cache_policy(store, cfg));
+        for (agent_id, cell) in cells {
+            let bytes = crate::store::encode_cell(&cell).unwrap().len();
+            resident.loaded(agent_id, cell, bytes, cfg.clock.monotonic());
+        }
+        resident
     }
 
     /// `Add 1` for agent `a` at `offset` of commands partition `p`.
@@ -3768,7 +3822,7 @@ mod tests {
         let part = &runner.parts[&p];
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, journal_end, &HashSet::new()))
+            .run(move |s| s.restore(0, journal_end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -3778,7 +3832,7 @@ mod tests {
             restored.from, after_last_record,
             "offset after the last record"
         );
-        assert_eq!(restored.cells, cells_of(part));
+        assert_eq!(stored_cells(&part.store).await, cells_of(part));
     }
 
     /// The fake journal's end: the offset after the last commit marker.
@@ -4097,7 +4151,7 @@ mod tests {
         let (runner, p) = runner_with(config, writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -4224,11 +4278,11 @@ mod tests {
         let end = log.lock().unwrap().next_journal_offset;
         let restored = part
             .store
-            .run(move |s| s.restore::<Big>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
-        assert_eq!(restored.cells, cells_of(part));
+        assert_eq!(stored_cells(&part.store).await, cells_of(part));
     }
 
     /// Command `n` for agent `a` at `offset` of commands partition `p`, sent
@@ -4341,7 +4395,7 @@ mod tests {
         let (mut runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
 
@@ -4560,7 +4614,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -4629,7 +4683,7 @@ mod tests {
         // The store holds the tracker's value.
         let restored = part
             .store
-            .run(|s| s.restore::<Counter>(0, i64::MAX, &HashSet::new()))
+            .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -4756,10 +4810,10 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         let restored = runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        assert!(restored.wiped.is_none() && !restored.has_cells);
         (runner, p)
     }
 
@@ -5227,7 +5281,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Brittle>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -5801,10 +5855,10 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.cells[&AgentId::from("a")].erased);
+        assert!(stored_cells::<Counter>(&runner.parts[&p].store).await[&AgentId::from("a")].erased);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
     }
 
@@ -5858,7 +5912,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
@@ -6216,7 +6270,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -6274,7 +6328,7 @@ mod tests {
         runner.config.encrypted = true;
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         runner
@@ -6293,11 +6347,9 @@ mod tests {
         assert_eq!(log.lock().unwrap().committed, [1]);
         // What the partition's store holds is as before the erase.
         let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
-        let restored = reopened
-            .restore::<Counter>(0, end, &HashSet::new())
-            .unwrap();
+        let restored = reopened.restore(0, end, &HashSet::new()).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
-        let cell = &restored.cells[&AgentId::from("a")];
+        let cell = &reopened.cells::<Counter>()[&AgentId::from("a")];
         assert!(!cell.erased);
         assert_eq!(cell.state.value, 5);
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -6487,12 +6539,12 @@ mod tests {
         let present: HashSet<String> = part.keys.keys().cloned().collect();
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &present))
+            .run(move |s| s.restore(0, end, &present))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         part.quarantined = crate::partition::quarantine(
-            &cells_of(part),
+            &HashSet::new(),
             &restored.key_ids,
             &restored.hollow,
             &HashSet::new(),
@@ -6666,7 +6718,7 @@ mod tests {
             let end = log_end(&runner, p);
             let restored = runner.parts[&p]
                 .store
-                .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+                .run(move |s| s.restore(0, end, &HashSet::new()))
                 .await
                 .unwrap();
             assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
@@ -6677,7 +6729,6 @@ mod tests {
     async fn quarantined_agents_pending_calls_are_not_dispatched() {
         // Agents a and b of one partition each with an LLM call pending.
         let writer = FakeWriter::new([]);
-        let log = Arc::clone(&writer.log);
         let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, false).await;
         let b = agents_in(p, 2).pop().unwrap();
         let ask = serde_json::to_vec(&echo_llm::Cmd::Ask { text: "hi".into() }).unwrap();
@@ -6688,31 +6739,19 @@ mod tests {
             )
             .await
             .unwrap();
-        let journal = log.lock().unwrap().journal.clone();
-        let mut recovered = crate::recovery::fold::<echo_llm::EchoLlm>(journal).unwrap();
-        assert_eq!(recovered.pending.len(), 2);
         // Opened again with the key of a missing.
-        recovered.key_ids = HashMap::from([(AgentId::from("a"), "0123456789abcdef".to_owned())]);
+        let key_id = WriteOp::Put {
+            key: b"k/a".to_vec(),
+            value: b"0123456789abcdef".to_vec(),
+        };
+        let store = &runner.parts[&p].store;
+        store.run(|s| s.write(vec![key_id])).await.unwrap();
         let (lines, _guard) = crate::crypt::captured::Lines::capture();
-        let store = BlockingStore::new(PartitionStore::new(
-            Box::new(MemoryStore::default()),
-            "t",
-            p,
-            1,
-        ));
-        let (state, pending) = PartitionState::from_recovered(
-            FakeWriter::new([]),
-            store,
-            AgentKeys::new(),
-            recovered,
-            &runner.config,
-            p,
-        )
-        .unwrap();
+        let journal = committed(&runner, p);
+        assert_eq!(takeover(&mut runner, p, &journal).await, 1);
+        let state = &runner.parts[&p];
         assert_eq!(state.quarantined, HashSet::from([AgentId::from("a")]));
-        assert_eq!(pending.len(), 1);
-        runner.parts.remove(&p);
-        runner.hold(p, state, pending, Duration::ZERO);
+        assert!(!is_resident(&runner, p, "a"));
         let lines = lines.all();
         let dispatched: Vec<&String> = lines
             .iter()
@@ -6770,7 +6809,7 @@ mod tests {
             let end = log_end(&runner, p);
             let restored = runner.parts[&p]
                 .store
-                .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+                .run(move |s| s.restore(0, end, &HashSet::new()))
                 .await
                 .unwrap();
             assert_eq!(restored.key_ids[&AgentId::from("a")], lost);
@@ -6795,11 +6834,11 @@ mod tests {
     }
 
     /// What restoring the store of partition `p` as a takeover would find.
-    async fn stored(runner: &Runner<Counter, FakeWriter>, p: i32) -> Restored<Counter> {
+    async fn stored(runner: &Runner<Counter, FakeWriter>, p: i32) -> Restored {
         let end = log_end(runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -6925,7 +6964,7 @@ mod tests {
         runner.config.snapshots = every(4);
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         runner
@@ -6951,9 +6990,7 @@ mod tests {
         }
         // The store still holds a as dirty and no watermark.
         let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
-        let restored = reopened
-            .restore::<Counter>(0, end, &HashSet::new())
-            .unwrap();
+        let restored = reopened.restore(0, end, &HashSet::new()).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(
             restored.dirty,
@@ -7321,32 +7358,58 @@ mod tests {
         }
     }
 
-    /// Reopens partition `p` of `runner` from its store and the journal
-    /// its writer committed, as a takeover does: the cells and the tracker
-    /// are those recovery finds. The writer is kept.
-    async fn reopen(runner: &mut Runner<Counter, FakeWriter>, p: i32) {
-        let journal = {
-            let log = runner.parts[&p].writer.log.lock().unwrap();
-            FakeJournal {
-                records: log.records.clone(),
-                end: log.next_journal_offset,
-            }
-        };
-        let part = runner.parts.get_mut(&p).unwrap();
-        let recovered = crate::recovery::recover::<Counter>(
-            &journal,
+    /// The journal the writer of partition `p` of `runner` committed.
+    fn committed<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32) -> FakeJournal {
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        FakeJournal {
+            records: log.records.clone(),
+            end: log.next_journal_offset,
+        }
+    }
+
+    /// Opens partition `p` of `runner` again from its store and `journal`,
+    /// as a takeover does, and holds it: its state is what recovery finds.
+    /// The writer and the keys are kept. Returns the number of effects found
+    /// pending.
+    async fn takeover<A: Agent>(
+        runner: &mut Runner<A, FakeWriter>,
+        p: i32,
+        journal: &FakeJournal,
+    ) -> usize {
+        let held = runner.parts.len();
+        let old = runner.parts.remove(&p).unwrap();
+        let cfg = &runner.config;
+        let policy = cache_policy(&old.store, cfg);
+        let recovered = crate::recovery::recover::<A>(
+            journal,
             &UnreadSnapshots,
             None,
-            &part.keys,
+            &old.keys,
             "t",
             p,
-            &part.store,
+            &old.store,
+            OpenCache {
+                policy,
+                bytes: byte_share(policy, held),
+                clock: cfg.clock.as_ref(),
+            },
         )
         .await
         .unwrap();
         assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
-        part.cells = resident(recovered.cells, &part.store, &runner.config).unwrap();
-        part.tracker = Tracker::new(recovered.dirty, recovered.end, recovered.watermark);
+        let (mut state, pending) =
+            PartitionState::from_recovered(old.writer, old.store, old.keys, recovered, cfg, p);
+        state.refill_wheel(cfg).await.unwrap();
+        let effects = pending.len();
+        runner.hold(p, state, pending, runner.config.clock.monotonic());
+        effects
+    }
+
+    /// Opens partition `p` of `runner` again from its store and the journal
+    /// its writer committed ([`takeover`]).
+    async fn reopen(runner: &mut Runner<Counter, FakeWriter>, p: i32) {
+        let journal = committed(runner, p);
+        takeover(runner, p, &journal).await;
     }
 
     #[tokio::test]
@@ -7361,7 +7424,7 @@ mod tests {
         let (mut runner, p) = fake_runner_with_store(writer, Box::new(disk));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         // Every 6 records (two commands); a watermark at each advance of 7
@@ -7457,7 +7520,7 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -8037,7 +8100,7 @@ mod tests {
         let (runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p, log)
@@ -8098,7 +8161,7 @@ mod tests {
         assert_eq!(part.tracker.candidate(&HashSet::new()), dirty.offset);
         let stored = part
             .store
-            .run(|s| s.restore::<Big>(0, i64::MAX, &HashSet::new()))
+            .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(stored.dirty.get(&a), Some(&dirty));
@@ -8218,7 +8281,7 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -9098,27 +9161,15 @@ mod tests {
         };
         let mut erased = cell(&[("gone", 1)]);
         erased.erased = true;
-        let recovered = crate::recovery::Recovered {
-            cells: HashMap::from([
-                (
-                    AgentId::from("a"),
-                    cell(&[("late", 2_000), ("later", 50_000)]),
-                ),
-                (AgentId::from("hollow"), cell(&[("held", 1)])),
-                (AgentId::from("erased"), erased),
-            ]),
-            pending: Vec::new(),
-            replayed: 0,
-            wiped: None,
-            keyless: HashSet::new(),
-            key_ids: HashMap::new(),
-            hollow: HashSet::from([AgentId::from("hollow")]),
-            dirty: HashMap::new(),
-            watermark: None,
-            end: 0,
-            from_snapshots: 0,
-            ignored: None,
-        };
+        let cells = HashMap::from([
+            (
+                AgentId::from("a"),
+                cell(&[("late", 2_000), ("later", 50_000)]),
+            ),
+            (AgentId::from("hollow"), cell(&[("held", 1)])),
+            (AgentId::from("erased"), erased),
+        ]);
+        let hollow = HashSet::from([AgentId::from("hollow")]);
         let mut store = PartitionStore::new(
             Box::new(MemoryStore::default()),
             "t",
@@ -9126,10 +9177,10 @@ mod tests {
             Alarm::SCHEMA_VERSION,
         );
         // The store holds what recovery returns.
-        store
-            .seed(&recovered.cells, &HashMap::new(), &recovered.hollow, None)
-            .unwrap();
+        store.seed(&cells, &hollow, None).unwrap();
         let store = BlockingStore::new(store);
+        let mut recovered = Recovered::nothing(Passivation::off());
+        recovered.quarantined = hollow;
         let (mut state, pending) = PartitionState::from_recovered(
             FakeWriter::new([]),
             store,
@@ -9137,8 +9188,7 @@ mod tests {
             recovered,
             &runner.config,
             p,
-        )
-        .unwrap();
+        );
         state.refill_wheel(&runner.config).await.unwrap();
         runner.parts.remove(&p);
         runner.hold(p, state, pending, clock.monotonic());
@@ -9251,13 +9301,13 @@ mod tests {
         let seeded = cells.clone();
         part.store
             .run(move |store| {
-                store.restore::<Alarm>(0, 0, &HashSet::new())?;
-                store.seed(&seeded, &HashMap::new(), &HashSet::new(), None)?;
+                store.restore(0, 0, &HashSet::new())?;
+                store.seed(&seeded, &HashSet::new(), None)?;
                 store.seeded(Some(0))
             })
             .await
             .unwrap();
-        part.cells = resident(cells, &part.store, &runner.config).unwrap();
+        part.cells = resident(cells, &part.store, &runner.config);
         part.refill_wheel(&runner.config).await.unwrap();
         (runner, p, sink, disk)
     }
@@ -10328,10 +10378,10 @@ mod tests {
         let (runner, p) = runner_with(config, writer, disk);
         let restored = runner.parts[&p]
             .store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        assert!(restored.wiped.is_none() && !restored.has_cells);
         assert_eq!(runner.parts[&p].cells.policy(), policy);
         (runner, p, clock)
     }
@@ -10708,7 +10758,7 @@ mod tests {
         let part = runner.parts.get_mut(&p).unwrap();
         let cells = std::mem::replace(&mut part.cells, Resident::new(at_most(10))).into_cells();
         part.store
-            .run(move |s| s.seed(&cells, &HashMap::new(), &HashSet::new(), None))
+            .run(move |s| s.seed(&cells, &HashSet::new(), None))
             .await
             .unwrap();
         run_batch(&mut runner, vec![add_one(p, 40)]).await;
@@ -10967,16 +11017,10 @@ mod tests {
         store: Box<dyn StateStore>,
     ) -> PartitionState<Counter, FakeWriter> {
         let store = PartitionStore::new(store, "t", p, Counter::SCHEMA_VERSION);
-        let (state, _) = PartitionState::from_recovered(
-            FakeWriter::new([]),
-            BlockingStore::new(store),
-            AgentKeys::new(),
-            crate::recovery::fold::<Counter>(Vec::new()).unwrap(),
-            &runner.config,
-            p,
-        )
-        .unwrap();
-        state
+        let store = BlockingStore::new(store);
+        let recovered = Recovered::nothing(cache_policy(&store, &runner.config));
+        let (writer, keys) = (FakeWriter::new([]), AgentKeys::new());
+        PartitionState::from_recovered(writer, store, keys, recovered, &runner.config, p).0
     }
 
     #[tokio::test]
@@ -11018,18 +11062,110 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovered_cells_are_resident_with_their_stored_sizes() {
+    async fn restart_on_a_trusted_store_makes_only_the_needed_agents_resident() {
+        use metrics_util::debugging::DebugValue;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let (mut runner, p, _) = passivating_runner(at_most(5)).await;
-        let agents = agents_in(p, 3);
-        let batch = (0..).zip(&agents);
-        let batch = batch.map(|(offset, agent)| add_to(agent, p, offset, 1));
-        run_batch(&mut runner, batch.collect()).await;
-        let bytes = runner.parts[&p].cells.bytes();
-        reopen(&mut runner, p).await;
-        assert_eq!(runner.parts[&p].cells.len(), 3);
-        assert_eq!(runner.parts[&p].cells.bytes(), bytes);
-        assert_eq!(runner.parts[&p].cells.policy(), at_most(5));
+        // Ten agents in the store: one with a call pending, and one the
+        // journal has a unit of that the store missed.
+        let agents = agents_in(p, 10);
+        let (asked, stepped) = (AgentId::from(agents[3].as_str()), AgentId::from("a"));
+        let mut cells: HashMap<AgentId, AgentCell<Counter>> = (agents.iter())
+            .map(|agent| (AgentId::from(agent.as_str()), AgentCell::default()))
+            .collect();
+        let request = truso_core::LlmRequest::prompt("m", "p", 8);
+        let call = truso_core::CallId::derive(&asked, 2);
+        let asking = cells.get_mut(&asked).unwrap();
+        asking
+            .pending_calls
+            .insert(call, truso_core::PendingCall::Llm(request));
+        runner.parts[&p]
+            .store
+            .run(move |s| {
+                s.seed(&cells, &HashSet::new(), None)?;
+                s.seeded(Some(0))
+            })
+            .await
+            .unwrap();
+        let mut other = passivating_runner(Passivation::off()).await.0;
+        run_batch(&mut other, vec![add_one(p, 0)]).await;
+        let journal = committed(&other, p);
+
+        assert_eq!(takeover(&mut runner, p, &journal).await, 1);
+        let part = &runner.parts[&p];
+        assert_eq!(part.cells.len(), 2);
+        assert!(part.cells.contains(&asked) && part.cells.contains(&stepped));
+        assert_eq!(part.cells[&stepped].state.value, 1);
+        assert_eq!(part.cells.policy(), at_most(5));
         assert_resident_matches_store(&runner, p).await;
+        let taken = metrics_taken(&snapshotter);
+        for (name, value) in [
+            ("truso_resident_agents{agent_type=t}", 2.0),
+            (
+                "truso_resident_bytes{agent_type=t}",
+                part.cells.bytes() as f64,
+            ),
+        ] {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_partition_takes_its_byte_share_from_those_held() {
+        let (mut probe, p, _) = passivating_runner(Passivation::off()).await;
+        run_batch(&mut probe, vec![add_one(p, 0)]).await;
+        let one = probe.parts[&p].cells.bytes();
+        let max = 8 * one;
+        let policy = Passivation {
+            max_bytes: Some(max),
+            ..Passivation::off()
+        };
+        let full = async || {
+            let (mut runner, p, _) = passivating_runner(policy).await;
+            let batch = (0..).zip(agents_in(p, 10));
+            let batch = batch.map(|(offset, agent)| add_to(&agent, p, offset, 1));
+            run_batch(&mut runner, batch.collect()).await;
+            assert_eq!(runner.parts[&p].cells.bytes(), max, "the only partition");
+            runner
+        };
+        let (mut runner, mut other) = (full().await, full().await);
+        let q = (p + 1) % PARTS;
+        let state = other.parts.remove(&p).unwrap();
+        let fenced = Err(RuntimeError::Storage(StorageError::Fenced));
+        let at = Duration::ZERO;
+        let opened = [
+            (q, (Ok((state, Vec::new())), at)),
+            ((p + 2) % PARTS, (fenced, at)),
+        ];
+        // Without a batch of either: the share is halved at the open.
+        assert_eq!(runner.hold_opened(opened).await.unwrap(), [q]);
+        for partition in [p, q] {
+            let bytes = runner.parts[&partition].cells.bytes();
+            assert_eq!(bytes, max / 2, "partition {partition}");
+            assert_resident_matches_store(&runner, partition).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_runner_counts_no_resident_agent() {
+        use metrics_util::debugging::DebugValue;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (mut runner, p, _) = passivating_runner(Passivation::off()).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        runner.drop_partitions();
+        // Taken once: taking a gauge resets it.
+        let taken = metrics_taken(&snapshotter);
+        for name in [
+            "truso_resident_agents{agent_type=t}",
+            "truso_resident_bytes{agent_type=t}",
+        ] {
+            assert_eq!(taken[name], DebugValue::Gauge(0.0.into()), "{name}");
+        }
     }
 
     #[tokio::test]
@@ -11208,7 +11344,7 @@ mod tests {
         agents.sort();
         part.store
             .run(move |s| {
-                s.seed(&cells, &HashMap::new(), &HashSet::new(), None)?;
+                s.seed(&cells, &HashSet::new(), None)?;
                 s.seeded(None)
             })
             .await
@@ -11563,7 +11699,7 @@ mod tests {
             assert_eq!(log_of(&runner, p).lock().unwrap().begun, 0);
             let restored = runner.parts[&p]
                 .store
-                .run(|s| s.restore::<Counter>(0, i64::MAX, &HashSet::new()))
+                .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
                 .await
                 .unwrap();
             let wiped = restored.wiped.expect("the store is wiped");

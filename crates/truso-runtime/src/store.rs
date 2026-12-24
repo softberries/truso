@@ -32,7 +32,7 @@
 //! logged or put in an error.
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -46,6 +46,7 @@ use truso_state::{StateError, StateStore, WriteOp};
 use truso_storage::StorageError;
 
 use crate::RuntimeError;
+use crate::resident::{NotActivated, Resident};
 use crate::snapshots::{Dirty, add_record};
 use crate::timers::What;
 
@@ -78,6 +79,13 @@ const QUARANTINE_PREFIX: &str = "q/";
 const TIMER_PREFIX: &str = "t/";
 /// Prefix of the row of an agent with a pending or unknown call.
 const PENDING_PREFIX: &str = "p/";
+/// The ends of the ranges of [`CELL_PREFIX`], [`TIMER_PREFIX`] and
+/// [`PENDING_PREFIX`]: `0` is the byte after `/`.
+const CELL_END: &[u8] = b"c0";
+const TIMER_END: &[u8] = b"t0";
+const PENDING_END: &[u8] = b"p0";
+/// Above every key of the store: each starts with an ASCII letter.
+const KEYS_END: &[u8] = b"\x7f";
 /// Most journal records whose effect one catch-up write holds.
 pub(crate) const CATCH_UP_BATCH: usize = 1_000;
 /// Most index rows (`t/`) one read of the store returns.
@@ -492,9 +500,9 @@ fn applied_ops(last: &LastApplied) -> [WriteOp; 2] {
 }
 
 /// What [`PartitionStore::restore`] found.
-pub(crate) struct Restored<A: Agent> {
-    /// The cells the store holds, as of `from`.
-    pub cells: HashMap<AgentId, AgentCell<A>>,
+pub(crate) struct Restored {
+    /// Whether the store holds a cell, as of `from`. None is read.
+    pub has_cells: bool,
     /// The key id the store holds for each agent with encrypted records,
     /// as of `from`.
     pub key_ids: HashMap<AgentId, String>,
@@ -514,29 +522,18 @@ pub(crate) struct Restored<A: Agent> {
     pub wiped: Option<String>,
 }
 
-impl<A: Agent> Restored<A> {
+impl Restored {
     /// The journal offset to read from: the last applied record, so it can
     /// be checked, else [`Restored::from`].
     pub fn read_from(&self) -> i64 {
         self.last.as_ref().map_or(self.from, |l| l.offset)
     }
-}
 
-/// What a store holds besides its metadata.
-struct Loaded<A: Agent> {
-    cells: HashMap<AgentId, AgentCell<A>>,
-    key_ids: HashMap<AgentId, String>,
-    hollow: HashSet<AgentId>,
-    dirty: HashMap<AgentId, Dirty>,
-    watermark: Option<i64>,
-}
-
-impl<A: Agent> Restored<A> {
     /// Nothing restored, the journal to fold from offset 0; `wiped` says why
     /// the store was wiped, if it was.
     fn nothing(wiped: Option<String>) -> Self {
         Restored {
-            cells: HashMap::new(),
+            has_cells: false,
             key_ids: HashMap::new(),
             hollow: HashSet::new(),
             dirty: HashMap::new(),
@@ -546,6 +543,15 @@ impl<A: Agent> Restored<A> {
             wiped,
         }
     }
+}
+
+/// What a store holds besides its metadata and its agents' cells and index
+/// rows.
+struct Loaded {
+    key_ids: HashMap<AgentId, String>,
+    hollow: HashSet<AgentId>,
+    dirty: HashMap<AgentId, Dirty>,
+    watermark: Option<i64>,
 }
 
 /// What the store's metadata says about it.
@@ -614,9 +620,19 @@ impl PartitionStore {
     }
 
     /// Marks the store untrusted (`m/untrusted`), so that its next open
-    /// wipes it. `reason` says why, without content.
+    /// wipes it. `reason` says why, without content; it is logged if the mark
+    /// cannot be written, as the caller then fails with that.
     pub fn distrust(&mut self, reason: &str) -> Result<(), RuntimeError> {
-        self.write(vec![put(KEY_UNTRUSTED, reason)])
+        let marked = self.write(vec![put(KEY_UNTRUSTED, reason)]);
+        if marked.is_err() {
+            tracing::error!(
+                agent_type = self.identity.agent_type,
+                partition = self.identity.partition,
+                %reason,
+                "the state store cannot be trusted, and could not be marked so"
+            );
+        }
+        marked
     }
 
     /// The cell stored for `agent_id` and the length of its stored bytes;
@@ -632,19 +648,113 @@ impl PartitionStore {
         };
         match decode_cell::<A>(&bytes) {
             Ok(cell) => Ok(Some((cell, bytes.len()))),
-            Err(e) => {
-                // serde's own text would quote the cell's plaintext.
-                let reason = truso_core::codec::json_decode_fault(&e, bytes.len());
-                let mark = format!("cell of agent {agent_id} does not decode: {reason}");
-                self.distrust(&mark)?;
-                Err(RuntimeError::StoredCell {
-                    agent_type: self.identity.agent_type.clone(),
-                    partition: self.identity.partition,
-                    agent: agent_id.to_string(),
-                    reason,
-                })
+            Err(e) => Err(self.bad_cell(agent_id, &e, bytes.len())?),
+        }
+    }
+
+    /// Marks the store untrusted for the cell of `agent_id`, of `len` bytes,
+    /// that does not decode for `fault`; returns the error to fail with, or
+    /// fails if the mark cannot be written.
+    fn bad_cell(
+        &mut self,
+        agent_id: &AgentId,
+        fault: &serde_json::Error,
+        len: usize,
+    ) -> Result<RuntimeError, RuntimeError> {
+        // serde's own text would quote the cell's plaintext.
+        let reason = truso_core::codec::json_decode_fault(fault, len);
+        let mark = format!("cell of agent {agent_id} does not decode: {reason}");
+        self.distrust(&mark)?;
+        Ok(RuntimeError::StoredCell {
+            agent_type: self.identity.agent_type.clone(),
+            partition: self.identity.partition,
+            agent: agent_id.to_string(),
+            reason,
+        })
+    }
+
+    /// Makes each of `named` ready to be stepped or folded from `cells`: each
+    /// that is not resident is read from the store
+    /// ([`PartitionStore::read_cell`]), and is then resident, used at `now`,
+    /// or known absent.
+    pub fn activate<A: Agent>(
+        &mut self,
+        cells: &mut Resident<A>,
+        named: impl IntoIterator<Item = AgentId>,
+        now: Duration,
+    ) -> Result<(), RuntimeError> {
+        for agent_id in cells.begin(named, now) {
+            match self.read_cell::<A>(&agent_id)? {
+                Some((cell, bytes)) => cells.loaded(agent_id, cell, bytes, now),
+                None => cells.missing(agent_id),
             }
         }
+        Ok(())
+    }
+
+    /// What the stored cell of each of `agents` that has one says besides
+    /// its state, in order; the rest of the cell is not kept. A cell that
+    /// does not decode fails as in [`PartitionStore::read_cell`].
+    fn heads(&mut self, agents: &[AgentId]) -> Result<Vec<(AgentId, CellHead)>, RuntimeError> {
+        let mut heads = Vec::with_capacity(agents.len());
+        for agent_id in agents {
+            let Some(bytes) = self.get(&cell_key(agent_id.as_str()))? else {
+                continue;
+            };
+            match decode_head(&bytes) {
+                Ok(head) => heads.push((agent_id.clone(), head)),
+                Err(e) => return Err(self.bad_cell(agent_id, &e, bytes.len())?),
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Those of `agents` whose stored cell is erased.
+    pub fn erased_of(&mut self, agents: &[AgentId]) -> Result<HashSet<AgentId>, RuntimeError> {
+        let heads = self.heads(agents)?.into_iter();
+        Ok(heads
+            .filter(|(_, head)| head.erased)
+            .map(|(agent_id, _)| agent_id)
+            .collect())
+    }
+
+    /// The next seq of the stored cell of each of `agents`; 1 for an agent
+    /// without a cell.
+    pub fn next_seqs(&mut self, agents: &[AgentId]) -> Result<Vec<(AgentId, u64)>, RuntimeError> {
+        let heads: HashMap<AgentId, CellHead> = self.heads(agents)?.into_iter().collect();
+        let next = |agent_id: &AgentId| heads.get(agent_id).map_or(1, |head| head.next_seq);
+        Ok(agents
+            .iter()
+            .map(|agent_id| (agent_id.clone(), next(agent_id)))
+            .collect())
+    }
+
+    /// The first `limit` agents with a pending or unknown call (`p/`), in id
+    /// order; those after `after`, if given. A row that does not name an
+    /// agent marks the store untrusted and fails.
+    pub fn pending_agents(
+        &mut self,
+        after: Option<&AgentId>,
+        limit: usize,
+    ) -> Result<Vec<AgentId>, RuntimeError> {
+        let start = match after {
+            Some(agent_id) => {
+                // The first key after the agent's.
+                let mut key = pending_key(agent_id.as_str());
+                key.push(0);
+                key
+            }
+            None => PENDING_PREFIX.as_bytes().to_vec(),
+        };
+        let rows = self.store.scan_range(&start, PENDING_END, limit);
+        let mut agents = Vec::new();
+        for (key, _) in rows.map_err(|e| self.failed(e))? {
+            match std::str::from_utf8(&key[PENDING_PREFIX.len()..]) {
+                Ok(id) => agents.push(AgentId::from(id)),
+                Err(_) => return Err(self.untrusted("pending-call row names no agent".to_owned())),
+            }
+        }
+        Ok(agents)
     }
 
     /// The cell stored for each of `agents`, in order, as
@@ -713,8 +823,7 @@ impl PartitionStore {
                 more: true,
             });
         }
-        // `0` is the byte after `/`: the end of the prefix.
-        let more = self.store.scan_range(&end, b"t0", 1);
+        let more = self.store.scan_range(&end, TIMER_END, 1);
         Ok(Window {
             rows,
             horizon: Timestamp::from_millis(horizon),
@@ -741,7 +850,10 @@ impl PartitionStore {
             for (key, value) in read {
                 match TimerRow::decode(&value) {
                     Ok(row) => rows.push(row),
-                    Err(reason) => return Err(self.bad_timer_row(&reason)),
+                    Err(reason) => {
+                        let reason = format!("timer row does not decode: {reason}");
+                        return Err(self.untrusted(reason));
+                    }
                 }
                 start = key;
             }
@@ -754,21 +866,14 @@ impl PartitionStore {
         Ok(rows)
     }
 
-    /// Marks the store untrusted for a `t/` row that does not decode, for
-    /// `reason`, which holds no content; returns the error to fail with.
-    fn bad_timer_row(&mut self, reason: &str) -> RuntimeError {
-        let reason = format!("timer row does not decode: {reason}");
+    /// Marks the store untrusted for what it holds, which `reason` says
+    /// without content; returns the error to fail with. If the mark cannot
+    /// be written, that is the failure returned
+    /// ([`PartitionStore::distrust`]).
+    pub fn untrusted(&mut self, reason: String) -> RuntimeError {
         match self.distrust(&reason) {
             Ok(()) => self.failed(StateError::Backend(reason)),
-            Err(e) => {
-                tracing::error!(
-                    agent_type = self.identity.agent_type,
-                    partition = self.identity.partition,
-                    %reason,
-                    "the state store cannot be trusted, and could not be marked so"
-                );
-                e
-            }
+            Err(e) => e,
         }
     }
 
@@ -779,9 +884,11 @@ impl PartitionStore {
     }
 
     /// Checks the store against the journal's `start` and `end` offsets and
-    /// loads its cells. A store that cannot be trusted, or whose cells do not
-    /// decode, is wiped and then replays from offset 0. The caller still
-    /// checks [`Restored::last`] against the journal with
+    /// reads its key ids, its hollow and dirty agents and its watermark. No
+    /// cell or index row is read: one that does not decode is found by its
+    /// first reader. A store that cannot be trusted, or of which something
+    /// read here does not decode, is wiped and then replays from offset 0.
+    /// The caller still checks [`Restored::last`] against the journal with
     /// [`PartitionStore::check_tail`].
     ///
     /// `present` holds the agents that have a key in the partition's key
@@ -789,21 +896,21 @@ impl PartitionStore {
     /// present again cannot be trusted: its cell was folded without the
     /// payloads that key now opens, so the store is wiped and the journal
     /// replayed in full.
-    pub fn restore<A: Agent>(
+    pub fn restore(
         &mut self,
         start: i64,
         end: i64,
         present: &HashSet<String>,
-    ) -> Result<Restored<A>, RuntimeError> {
+    ) -> Result<Restored, RuntimeError> {
         let reason = match self.verdict(start, end, present)? {
             Verdict::Empty => {
                 self.write_meta()?;
                 return Ok(Restored::nothing(None));
             }
-            Verdict::Trusted { applied, last } => match self.load_cells::<A>()? {
+            Verdict::Trusted { applied, last } => match self.load()? {
                 Ok(loaded) => {
                     return Ok(Restored {
-                        cells: loaded.cells,
+                        has_cells: self.has_cells()?,
                         key_ids: loaded.key_ids,
                         hollow: loaded.hollow,
                         dirty: loaded.dirty,
@@ -820,15 +927,15 @@ impl PartitionStore {
         self.wipe(reason)
     }
 
-    /// Checks that `tail`, the journal read from [`Restored::read_from`],
-    /// starts with the store's last applied record. Returns how many leading
-    /// records of `tail` the store already holds, or `None` after wiping the
-    /// store (and resetting `restored`) because the journal does not hold
-    /// that record at its offset; the journal must then be read from
-    /// [`Restored::from`] again.
-    pub fn check_tail<A: Agent>(
+    /// Checks that `tail`, the journal read from [`Restored::read_from`] or the
+    /// start of it, its first record at least, starts with the store's last
+    /// applied record. Returns how many leading records of `tail` the store
+    /// already holds, or `None` after wiping the store (and resetting
+    /// `restored`) because the journal does not hold that record at its offset;
+    /// the journal must then be read from [`Restored::from`] again.
+    pub fn check_tail(
         &mut self,
-        restored: &mut Restored<A>,
+        restored: &mut Restored,
         tail: &[(i64, Envelope)],
     ) -> Result<Option<usize>, RuntimeError> {
         let Some(last) = &restored.last else {
@@ -846,7 +953,7 @@ impl PartitionStore {
     }
 
     /// Empties the store and writes its metadata, with nothing applied.
-    fn wipe<A: Agent>(&mut self, reason: String) -> Result<Restored<A>, RuntimeError> {
+    fn wipe(&mut self, reason: String) -> Result<Restored, RuntimeError> {
         self.store.clear().map_err(|e| self.failed(e))?;
         self.write_meta()?;
         Ok(Restored::nothing(Some(reason)))
@@ -861,7 +968,8 @@ impl PartitionStore {
         present: &HashSet<String>,
     ) -> Result<Verdict, RuntimeError> {
         let Some(format) = self.get(KEY_FORMAT)? else {
-            return Ok(if self.scan_prefix(b"")?.is_empty() {
+            let first = self.store.scan_range(b"", KEYS_END, 1);
+            return Ok(if first.map_err(|e| self.failed(e))?.is_empty() {
                 Verdict::Empty
             } else {
                 Verdict::Untrusted("no format".into())
@@ -926,37 +1034,48 @@ impl PartitionStore {
         Ok(Verdict::Trusted { applied, last })
     }
 
-    /// The stored cells, key ids, hollow agents, dirty agents and watermark,
-    /// or why one of them does not decode.
-    fn load_cells<A: Agent>(&self) -> Result<Result<Loaded<A>, String>, RuntimeError> {
-        let mut cells = HashMap::new();
-        for (key, value) in self.scan_prefix(CELL_PREFIX.as_bytes())? {
-            let decoded = std::str::from_utf8(&key[CELL_PREFIX.len()..])
-                .map_err(|e| e.to_string())
-                .and_then(|id| {
-                    // serde's own text would quote the cell's plaintext.
-                    let cell = decode_cell::<A>(&value)
-                        .map_err(|e| truso_core::codec::json_decode_fault(&e, value.len()))?;
-                    Ok((AgentId::from(id), cell))
-                });
-            match decoded {
-                Ok((agent_id, cell)) => cells.insert(agent_id, cell),
-                Err(e) => return Ok(Err(format!("cell {key:?} does not decode: {e}"))),
-            };
-        }
+    /// Whether the store holds a cell.
+    fn has_cells(&self) -> Result<bool, RuntimeError> {
+        let first = self
+            .store
+            .scan_range(CELL_PREFIX.as_bytes(), CELL_END, 1)
+            .map_err(|e| self.failed(e))?;
+        Ok(!first.is_empty())
+    }
+
+    /// The stored key id of each agent with one (`k/`), or why one does not
+    /// decode.
+    fn load_key_ids(&self) -> Result<Result<HashMap<AgentId, String>, String>, RuntimeError> {
         let mut key_ids = HashMap::new();
         for (key, value) in self.scan_prefix(KEY_ID_PREFIX.as_bytes())? {
             let id = std::str::from_utf8(&key[KEY_ID_PREFIX.len()..]);
             match (id, String::from_utf8(value)) {
                 (Ok(id), Ok(key_id)) => key_ids.insert(AgentId::from(id), key_id),
-                _ => return Ok(Err(format!("key id {key:?} does not decode"))),
+                _ => return Ok(Err("a key id does not decode".to_owned())),
             };
         }
+        Ok(Ok(key_ids))
+    }
+
+    /// The stored key id of each agent with one (`k/`). One that does not
+    /// decode marks the store untrusted and fails.
+    pub fn key_ids(&mut self) -> Result<HashMap<AgentId, String>, RuntimeError> {
+        self.load_key_ids()?
+            .map_err(|reason| self.untrusted(reason))
+    }
+
+    /// The stored key ids, hollow agents, dirty agents and watermark, or why
+    /// one of them does not decode.
+    fn load(&self) -> Result<Result<Loaded, String>, RuntimeError> {
+        let key_ids = match self.load_key_ids()? {
+            Ok(key_ids) => key_ids,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let mut hollow = HashSet::new();
         for (key, _) in self.scan_prefix(QUARANTINE_PREFIX.as_bytes())? {
             match std::str::from_utf8(&key[QUARANTINE_PREFIX.len()..]) {
                 Ok(id) => hollow.insert(AgentId::from(id)),
-                Err(_) => return Ok(Err(format!("quarantine entry {key:?} does not decode"))),
+                Err(_) => return Ok(Err("a quarantine entry does not decode".to_owned())),
             };
         }
         let mut dirty = HashMap::new();
@@ -964,7 +1083,7 @@ impl PartitionStore {
             let id = std::str::from_utf8(&key[DIRTY_PREFIX.len()..]);
             match (id, decode_dirty(&value)) {
                 (Ok(id), Some(entry)) => dirty.insert(AgentId::from(id), entry),
-                _ => return Ok(Err(format!("dirty entry {key:?} does not decode"))),
+                _ => return Ok(Err("a dirty entry does not decode".to_owned())),
             };
         }
         let watermark = match self.get(KEY_WATERMARK)? {
@@ -975,7 +1094,6 @@ impl PartitionStore {
             },
         };
         Ok(Ok(Loaded {
-            cells,
             key_ids,
             hollow,
             dirty,
@@ -994,13 +1112,14 @@ impl PartitionStore {
         ])
     }
 
-    /// Folds `records`, the journal from [`Restored::from`] to its end, into
-    /// `cells`, and writes the result back in batches of at most
-    /// [`CATCH_UP_BATCH`] records. An agent that is not in `cells` is read
-    /// from the store first ([`PartitionStore::read_cell`]); only one without
-    /// a stored cell is folded from the default cell. The index rows (`t/`
-    /// and `p/`) of each agent a batch folds are written with its cell, as
-    /// the difference the batch made.
+    /// Folds `records`, the next of the journal from [`Restored::from`], into
+    /// the agents' cells, and writes the result back in batches of at most
+    /// [`CATCH_UP_BATCH`] records. `cells` caches the store: each agent a
+    /// batch folds is made resident first ([`PartitionStore::activate`]), and
+    /// only one without a stored cell is folded from the default cell; the
+    /// folded cells replace the resident ones, used at `now`, once they are
+    /// written. The index rows (`t/` and `p/`) of each agent a batch folds
+    /// are written with its cell, as the difference the batch made.
     ///
     /// The records of the agents in `opaque` are folded without their
     /// payloads ([`skip_journal`]): their key is missing. Each such agent a
@@ -1014,9 +1133,12 @@ impl PartitionStore {
     /// still applied: if it is a batch's last record, it is the last applied
     /// one. Each folded record is counted in `dirty` ([`add_record`]); the
     /// dirty entry (`d/`) of each agent a batch folds is written with it.
+    // The fold's inputs and what it updates; its callers hold them apart.
+    #[expect(clippy::too_many_arguments)]
     pub fn catch_up<A: Agent>(
         &mut self,
-        cells: &mut HashMap<AgentId, AgentCell<A>>,
+        cells: &mut Resident<A>,
+        now: Duration,
         records: &[(i64, Envelope)],
         opaque: &HashSet<AgentId>,
         key_ids: &HashMap<AgentId, String>,
@@ -1024,24 +1146,34 @@ impl PartitionStore {
         dirty: &mut HashMap<AgentId, Dirty>,
     ) -> Result<(), RuntimeError> {
         for chunk in records.chunks(CATCH_UP_BATCH) {
-            // The agents folded, with their index before the chunk.
-            let mut touched: BTreeMap<AgentId, CellIndex> = BTreeMap::new();
+            let folds = |agent_id: &AgentId, env: &Envelope| {
+                covered.get(agent_id).is_none_or(|next| env.seq >= *next)
+            };
+            let named = chunk
+                .iter()
+                .map(|(_, env)| (AgentId::from(env.agent_id.as_str()), env))
+                .filter(|(agent_id, env)| folds(agent_id, env))
+                .map(|(agent_id, _)| agent_id);
+            self.activate(cells, named, now)?;
+            // The agents folded, with their index before the chunk and their
+            // cell so far.
+            let mut touched: BTreeMap<AgentId, (CellIndex, AgentCell<A>)> = BTreeMap::new();
             let mut index = Vec::with_capacity(chunk.len() + 2);
             for (offset, env) in chunk {
                 let agent_id = AgentId::from(env.agent_id.as_str());
-                if covered.get(&agent_id).is_some_and(|next| env.seq < *next) {
+                if !folds(&agent_id, env) {
                     continue;
                 }
-                let cell = match cells.entry(agent_id.clone()) {
+                let (_, cell) = match touched.entry(agent_id.clone()) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let stored = self.read_cell::<A>(&agent_id)?;
-                        entry.insert(stored.map(|(cell, _)| cell).unwrap_or_default())
+                        let current = cells.current(&agent_id).map_err(|NotActivated| {
+                            RuntimeError::Runner(format!("agent {agent_id} was not activated"))
+                        })?;
+                        let cell = current.cloned().unwrap_or_default();
+                        entry.insert((cell_index(&cell), cell))
                     }
                 };
-                touched
-                    .entry(agent_id.clone())
-                    .or_insert_with(|| cell_index(cell));
                 let folded = if opaque.contains(&agent_id) {
                     skip_journal(cell, env)
                 } else {
@@ -1057,9 +1189,11 @@ impl PartitionStore {
                 add_record(dirty, &agent_id, *offset);
             }
             let mut batch = Vec::with_capacity(2 * touched.len() + index.len() + 2);
-            for (agent_id, before) in &touched {
-                let cell = &cells[agent_id];
-                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?.0);
+            let mut written = Vec::with_capacity(touched.len());
+            for (agent_id, (before, cell)) in &touched {
+                let (op, size) = cell_op(&self.identity.agent_type, agent_id, cell)?;
+                batch.push(op);
+                written.push(size);
                 batch.extend(index_ops(agent_id, before, &cell_index(cell)));
                 // Folded just above: the agent is dirty.
                 if let Some(entry) = dirty.get(agent_id) {
@@ -1081,6 +1215,8 @@ impl PartitionStore {
                 batch.extend(applied_ops(&LastApplied::of(*offset, env)));
             }
             self.write(batch)?;
+            let written = touched.into_iter().zip(written);
+            cells.written(written.map(|((id, (_, cell)), size)| (id, cell, size)), now);
         }
         Ok(())
     }
@@ -1088,66 +1224,154 @@ impl PartitionStore {
     /// Starts a recovery from snapshots in a store with nothing applied:
     /// marks the store untrusted until [`PartitionStore::seeded`] (its
     /// format entry is removed, so a store left by a crash in between is
-    /// wiped), writes `watermark`, then writes `cells`, the cells built
-    /// from the snapshots, in batches of at most [`CATCH_UP_BATCH`] cells,
-    /// each with its index rows (`t/` and `p/`), the key id in `key_ids`
-    /// and, if it is in `hollow`, a quarantine entry; an erased cell with
-    /// none of them. The store holds no cell yet, so no row is deleted.
+    /// wiped) and writes `watermark`. The cells follow, page by page
+    /// ([`PartitionStore::seed_cells`]).
     ///
     /// The mark matters because a record the snapshots cover is skipped
     /// only by that recovery: a store that took the cells and part of the
     /// tail must not be resumed by a later open, which would fold the
     /// covered records again.
-    pub fn seed<A: Agent>(
-        &mut self,
-        cells: &HashMap<AgentId, AgentCell<A>>,
-        key_ids: &HashMap<AgentId, String>,
-        hollow: &HashSet<AgentId>,
-        watermark: Option<i64>,
-    ) -> Result<(), RuntimeError> {
-        let mut first = vec![WriteOp::Delete {
+    pub fn seed_begin(&mut self, watermark: Option<i64>) -> Result<(), RuntimeError> {
+        let mut batch = vec![WriteOp::Delete {
             key: KEY_FORMAT.to_vec(),
         }];
-        first.extend(watermark.map(|w| put(KEY_WATERMARK, w.to_be_bytes())));
-        self.write(first)?;
-        let mut sorted: Vec<(&AgentId, &AgentCell<A>)> = cells.iter().collect();
-        sorted.sort_unstable_by_key(|(agent_id, _)| *agent_id);
-        for chunk in sorted.chunks(CATCH_UP_BATCH) {
-            let mut batch = Vec::with_capacity(3 * chunk.len());
-            for (agent_id, cell) in chunk {
-                batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?.0);
-                batch.extend(index_ops(
-                    agent_id,
-                    &CellIndex::default(),
-                    &cell_index(cell),
-                ));
-                if cell.erased {
-                    continue;
-                }
-                if hollow.contains(*agent_id) {
-                    batch.push(put(quarantine_key(agent_id.as_str()), Vec::new()));
-                }
-                if let Some(key_id) = key_ids.get(*agent_id) {
-                    batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
-                }
-            }
-            self.write(batch)?;
-        }
-        Ok(())
+        batch.extend(watermark.map(|w| put(KEY_WATERMARK, w.to_be_bytes())));
+        self.write(batch)
     }
 
-    /// Ends a recovery from snapshots ([`PartitionStore::seed`]) once the
-    /// journal tail is folded: the store is trusted again. `applied` is
-    /// the offset the tail was read from if the tail was empty: written as
-    /// the applied offset, with no last applied record, so a later open
-    /// does not read the journal below it; such a store is trusted only
-    /// once a commit writes a last applied record, until then a later open
-    /// wipes it.
+    /// Writes `cells`, a page of the cells built from the snapshots, after
+    /// [`PartitionStore::seed_begin`], in one batch: each with its index rows
+    /// (`t/` and `p/`), the key id in `key_ids` and, if it is in `hollow`, a
+    /// quarantine entry; an erased cell with none of them. The store holds
+    /// no cell of these agents yet, so no row is deleted.
+    pub fn seed_cells<A: Agent>(
+        &mut self,
+        cells: &[(AgentId, AgentCell<A>)],
+        key_ids: &HashMap<AgentId, String>,
+        hollow: &HashSet<AgentId>,
+    ) -> Result<(), RuntimeError> {
+        let mut batch = Vec::with_capacity(3 * cells.len());
+        for (agent_id, cell) in cells {
+            batch.push(cell_op(&self.identity.agent_type, agent_id, cell)?.0);
+            batch.extend(index_ops(
+                agent_id,
+                &CellIndex::default(),
+                &cell_index(cell),
+            ));
+            if cell.erased {
+                continue;
+            }
+            if hollow.contains(agent_id) {
+                batch.push(put(quarantine_key(agent_id.as_str()), Vec::new()));
+            }
+            if let Some(key_id) = key_ids.get(agent_id) {
+                batch.push(put(key_id_key(agent_id.as_str()), key_id.as_bytes()));
+            }
+        }
+        self.write(batch)
+    }
+
+    /// Ends a recovery from snapshots ([`PartitionStore::seed_begin`]) once the
+    /// journal tail is folded: the store is trusted again. `applied` is the
+    /// offset the tail was read from if the tail was empty: written as the
+    /// applied offset, with no last applied record, so a later open does not
+    /// read the journal below it; such a store is trusted only once a commit
+    /// writes a last applied record, until then a later open wipes it.
     pub fn seeded(&mut self, applied: Option<i64>) -> Result<(), RuntimeError> {
         let mut batch = vec![put(KEY_FORMAT, FORMAT.to_be_bytes())];
         batch.extend(applied.map(|a| put(KEY_APPLIED, a.to_be_bytes())));
         self.write(batch)
     }
+}
+
+#[cfg(test)]
+impl PartitionStore {
+    /// Every stored cell; panics if one does not decode.
+    pub fn cells<A: Agent>(&self) -> HashMap<AgentId, AgentCell<A>> {
+        let rows = self.scan_prefix(CELL_PREFIX.as_bytes()).unwrap();
+        rows.into_iter()
+            .map(|(key, value)| {
+                let id = std::str::from_utf8(&key[CELL_PREFIX.len()..]).unwrap();
+                (AgentId::from(id), decode_cell::<A>(&value).unwrap())
+            })
+            .collect()
+    }
+
+    /// Checks that the index rows are exactly those the stored cells imply.
+    pub fn assert_index_matches_cells<A: Agent>(&self) {
+        let mut rows = self.scan_prefix(b"t/").unwrap();
+        rows.extend(self.scan_prefix(b"p/").unwrap());
+        let cells = self.scan_prefix(CELL_PREFIX.as_bytes()).unwrap();
+        let rows: BTreeMap<Vec<u8>, Vec<u8>> = rows.into_iter().collect();
+        assert_eq!(rows, implied_index::<A>(cells));
+    }
+
+    /// Seeds the store with `cells`, as a recovery from snapshots does in
+    /// pages.
+    pub fn seed<A: Agent>(
+        &mut self,
+        cells: &HashMap<AgentId, AgentCell<A>>,
+        hollow: &HashSet<AgentId>,
+        watermark: Option<i64>,
+    ) -> Result<(), RuntimeError> {
+        self.seed_begin(watermark)?;
+        let mut cells: Vec<(AgentId, AgentCell<A>)> = cells
+            .iter()
+            .map(|(id, cell)| (id.clone(), cell.clone()))
+            .collect();
+        cells.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.seed_cells(&cells, &HashMap::new(), hollow)
+    }
+}
+
+/// Every cell `store` holds; panics if one does not decode.
+#[cfg(test)]
+pub(crate) async fn stored_cells<A: Agent>(
+    store: &BlockingStore,
+) -> HashMap<AgentId, AgentCell<A>> {
+    store.run(|s| Ok(s.cells())).await.unwrap()
+}
+
+/// The `t/` and `p/` rows the `c/` entries `cells` imply, keys and values,
+/// built without the code that writes them.
+#[cfg(test)]
+fn implied_index<A: Agent>(cells: Vec<truso_state::Entry>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut expected = BTreeMap::new();
+    for (key, value) in cells {
+        let agent = std::str::from_utf8(&key[2..]).unwrap();
+        let cell = decode_cell::<A>(&value).unwrap();
+        if cell.erased {
+            continue;
+        }
+        let escaped: String = agent
+            .chars()
+            .map(|c| match c {
+                '%' => "%25".to_owned(),
+                '/' => "%2F".to_owned(),
+                c => c.to_string(),
+            })
+            .collect();
+        let timers = cell.timers.iter().map(|(id, due)| (*due, 't', "timer", id));
+        let waits = cell
+            .waits
+            .iter()
+            .filter_map(|(wait, due)| due.map(|due| (due, 'w', "wait", &wait.0)));
+        for (due, kind, field, id) in timers.chain(waits) {
+            let due = due.as_millis();
+            let key = format!("t/{:020}/{escaped}/{kind}:{id}", due.max(0));
+            let value = format!(
+                r#"{{"due":{due},"agent":{},"{field}":{}}}"#,
+                serde_json::to_string(agent).unwrap(),
+                serde_json::to_string(id).unwrap(),
+            );
+            let old = expected.insert(key.into_bytes(), value.into_bytes());
+            assert!(old.is_none(), "two timers share a row");
+        }
+        if !cell.pending_calls.is_empty() || !cell.unknown_calls.is_empty() {
+            expected.insert(format!("p/{agent}").into_bytes(), Vec::new());
+        }
+    }
+    expected
 }
 
 /// The write of `agent_id`'s cell, an agent of type `agent_type`, and the
@@ -1329,6 +1553,7 @@ mod tests {
 
     use super::*;
     use crate::recovery::fold;
+    use crate::resident::Passivation;
     use crate::snapshots::Tracker;
     use crate::timers::{Firing, Wheel};
 
@@ -1363,6 +1588,11 @@ mod tests {
         fn clear(&mut self) -> Result<(), StateError> {
             self.store.lock().unwrap().clear()
         }
+    }
+
+    /// A cache with nothing in it that evicts nothing.
+    fn cache<A: Agent>() -> Resident<A> {
+        Resident::new(Passivation::off())
     }
 
     impl Shared {
@@ -1519,7 +1749,7 @@ mod tests {
             self.store = self.disk.open();
             let mut restored = self
                 .store
-                .restore::<A>(0, self.next_offset, &HashSet::new())
+                .restore(0, self.next_offset, &HashSet::new())
                 .unwrap();
             let read = |from: i64| -> Vec<(i64, Envelope)> {
                 let records = self.journal.iter().filter(|(o, _)| *o >= from);
@@ -1533,12 +1763,12 @@ mod tests {
                     0
                 }
             };
-            let mut cells = restored.cells;
             let mut dirty = restored.dirty;
             let none = (HashSet::new(), HashMap::new());
             self.store
                 .catch_up(
-                    &mut cells,
+                    &mut cache::<A>(),
+                    Duration::ZERO,
                     &records[held..],
                     &none.0,
                     &none.1,
@@ -1547,7 +1777,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(dirty, self.expected_dirty(), "dirty agents after a restart");
-            self.cells = cells;
+            self.cells = self.store.cells();
             self.tracker = Tracker::new(dirty, self.next_offset, restored.watermark);
             (records.len() - held, restored.wiped.is_some())
         }
@@ -1732,7 +1962,7 @@ mod tests {
         let disk = Shared::default();
         let store = BlockingStore::new(disk.open());
         let restored = store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none());
@@ -1774,7 +2004,7 @@ mod tests {
 
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(
@@ -1785,9 +2015,8 @@ mod tests {
         // Catch-up records the key ids it is given with the cells it writes.
         sim.step("b", add(2), false);
         let (offset, env) = sim.journal.last().unwrap().clone();
-        let mut restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+        sim.store
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let b = AgentId::from("b");
         let key_ids = HashMap::from([(b.clone(), "fedcba9876543210".to_owned())]);
@@ -1800,7 +2029,8 @@ mod tests {
         assert_eq!(records.last().unwrap(), &(offset, env));
         sim.store
             .catch_up(
-                &mut restored.cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &records,
                 &HashSet::new(),
                 &key_ids,
@@ -1810,7 +2040,7 @@ mod tests {
             .unwrap();
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert_eq!(restored.key_ids.len(), 2);
         assert_eq!(restored.key_ids[&b], "fedcba9876543210");
@@ -1819,7 +2049,7 @@ mod tests {
         sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_some());
         assert!(restored.key_ids.is_empty());
@@ -1844,12 +2074,12 @@ mod tests {
             })
             .collect();
         let (a, b) = (AgentId::from("a"), AgentId::from("b"));
-        let mut cells: HashMap<AgentId, AgentCell<Counter>> = HashMap::new();
         // Folded as readable, a's records fail.
         let err = sim
             .store
             .catch_up(
-                &mut cells.clone(),
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &records,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1863,7 +2093,8 @@ mod tests {
         let key_ids = HashMap::from([(a.clone(), "0123456789abcdef".to_owned())]);
         sim.store
             .catch_up(
-                &mut cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &records,
                 &opaque,
                 &key_ids,
@@ -1871,6 +2102,7 @@ mod tests {
                 &mut HashMap::new(),
             )
             .unwrap();
+        let cells = sim.store.cells::<Counter>();
         let a_records = records.iter().filter(|(_, e)| e.agent_id == "a").count();
         assert_eq!(cells[&a].next_seq, a_records as u64 + 1);
         assert_eq!(cells[&a].state.value, 0, "a's events were not applied");
@@ -1879,9 +2111,9 @@ mod tests {
         assert_eq!(sim.index(), sim.expected_index());
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
-        assert_eq!(restored.cells, cells);
+        assert!(restored.has_cells);
         assert_eq!(restored.key_ids, key_ids);
     }
 
@@ -1906,7 +2138,8 @@ mod tests {
         let err = sim
             .store
             .catch_up(
-                &mut HashMap::<AgentId, AgentCell<Counter>>::new(),
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &records,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -1920,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn wipe_reason_of_a_cell_that_does_not_decode_holds_no_content() {
+    fn cell_that_does_not_decode_is_not_noticed_by_a_restore() {
         let mut sim = Sim::<Counter>::new();
         sim.step("a", add(1), true);
         sim.disk
@@ -1928,11 +2161,26 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
-        let reason = restored.wiped.expect("the store wiped");
-        assert!(reason.contains("does not decode"), "{reason}");
-        assert!(!reason.contains(MARKER), "cell content in the wipe reason");
+        assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
+        assert!(restored.has_cells);
+        // Its first reader finds it, whatever it reads of it.
+        let a = [AgentId::from("a")];
+        for reads_seq in [false, true] {
+            let mut store = sim.disk.open();
+            let read = if reads_seq {
+                store.next_seqs(&a).map(drop)
+            } else {
+                store.erased_of(&a).map(drop)
+            };
+            let err = read.expect_err("the cell is refused");
+            assert!(matches!(err, RuntimeError::StoredCell { .. }), "{err:?}");
+            assert!(!format!("{err} {err:?}").contains(MARKER), "content");
+            let mark = sim.disk.get(KEY_UNTRUSTED).unwrap().expect("a mark");
+            assert!(!String::from_utf8(mark).unwrap().contains(MARKER));
+            sim.disk.delete(KEY_UNTRUSTED);
+        }
     }
 
     #[test]
@@ -1978,7 +2226,7 @@ mod tests {
         })
         .unwrap();
         type Tamper = fn(&Shared, &[u8], &[u8]);
-        let cases: [(&str, Tamper); 14] = [
+        let cases: [(&str, Tamper); 13] = [
             ("format", |d, _, _| {
                 d.put(KEY_FORMAT, &(FORMAT + 1).to_be_bytes())
             }),
@@ -1987,7 +2235,6 @@ mod tests {
             ("ahead", |d, _, _| {
                 d.put(KEY_APPLIED, &1_000_i64.to_be_bytes())
             }),
-            ("cell", |d, _, _| d.put(&cell_key("a"), b"{")),
             ("dirty undecodable", |d, _, _| d.put(&dirty_key("a"), b"{")),
             ("watermark undecodable", |d, _, _| {
                 d.put(KEY_WATERMARK, b"{")
@@ -2057,11 +2304,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-1 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(restored.from, 0);
         // Rebuilt from the journal, in the current format.
         assert_eq!(sim.restart(), (sim.journal.len(), false));
@@ -2099,11 +2346,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-2 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(restored.from, 0);
         // Rebuilt from the journal, in the current format, with the pending
         // request in its new shape.
@@ -2142,11 +2389,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<EchoLlm>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-3 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(restored.from, 0);
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_eq!(sim.cells, live);
@@ -2222,15 +2469,13 @@ mod tests {
             sim.journal.len() as u64 + 1,
             "every record, the erase last"
         );
-        let restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new());
+        let restored = sim.store.restore(0, sim.next_offset, &HashSet::new());
         let restored = restored.unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
         assert_eq!(sim.disk.get(b"k/a").unwrap(), None);
         assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
-        let cell = &restored.cells[&AgentId::from("a")];
+        let cell = &sim.store.cells::<Counter>()[&AgentId::from("a")];
         assert!(cell.erased);
         assert_eq!(cell.next_seq, next_seq);
         assert_eq!(cell.state.value, 0);
@@ -2252,9 +2497,9 @@ mod tests {
         // id of the agent's earlier records known: the agent is erased, and
         // its key id and quarantine entry are not kept.
         sim.disk.put(KEY_FORMAT, &3_u32.to_be_bytes());
-        let mut restored = sim
+        let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_some());
         sim.disk.put(b"q/a", b"x");
@@ -2263,7 +2508,8 @@ mod tests {
         let opaque = HashSet::from([a.clone()]);
         sim.store
             .catch_up(
-                &mut restored.cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &sim.journal,
                 &opaque,
                 &key_ids,
@@ -2271,14 +2517,13 @@ mod tests {
                 &mut HashMap::new(),
             )
             .unwrap();
-        let cell = &restored.cells[&a];
+        let cell = &sim.store.cells::<Counter>()[&a];
         assert!(cell.erased);
         assert_eq!(cell.next_seq, next_seq);
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
-        assert!(restored.cells[&a].erased);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
         assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
     }
@@ -2317,7 +2562,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("store is wiped");
         assert!(reason.contains("not the record just before"), "{reason}");
@@ -2328,10 +2573,10 @@ mod tests {
         let mut sim = Sim::<Counter>::new();
         sim.step("a", add(1), true);
         let mut store = sim.disk.open();
-        let restored = store.restore::<Counter>(5, 10, &HashSet::new()).unwrap();
+        let restored = store.restore(5, 10, &HashSet::new()).unwrap();
         assert!(restored.wiped.unwrap().contains("below journal start"));
         assert_eq!(restored.from, 0);
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
     }
 
     /// An agent whose state is floats, for the cell codec.
@@ -2832,11 +3077,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format-4 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert!(restored.dirty.is_empty());
         assert_eq!(restored.from, 0);
         // Rebuilt from the journal, in the current format, its dirty agents
@@ -2910,7 +3155,7 @@ mod tests {
         // Written, the store holds a's entry and none for b.
         let disk = Shared::default();
         let mut store = disk.open();
-        store.restore::<Counter>(0, 0, &HashSet::new()).unwrap();
+        store.restore(0, 0, &HashSet::new()).unwrap();
         disk.put(
             &dirty_key("b"),
             &encode_dirty(Dirty {
@@ -2984,7 +3229,7 @@ mod tests {
         sim.step("a", add(3), true);
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(restored.dirty, sim.expected_dirty());
@@ -3007,7 +3252,7 @@ mod tests {
         sim.store.write(ops).unwrap();
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(restored.dirty, sim.expected_dirty());
@@ -3028,11 +3273,11 @@ mod tests {
             let restored = sim
                 .disk
                 .open()
-                .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+                .restore(0, sim.next_offset, &HashSet::new())
                 .unwrap();
             let reason = restored.wiped.expect("the store is wiped");
             assert!(reason.contains("does not decode"), "{reason}");
-            assert!(restored.cells.is_empty() && restored.dirty.is_empty());
+            assert!(!restored.has_cells && restored.dirty.is_empty());
             assert_eq!(restored.watermark, None);
             assert_eq!(sim.disk.get(&key).unwrap(), None);
             // Rebuilt from the journal.
@@ -3047,9 +3292,8 @@ mod tests {
         sim.step("a", add(1), false);
         sim.step("b", add(2), false);
         sim.step("a", add(3), false);
-        let mut restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+        sim.store
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         // Agent c was dirty before the tail; its entry is not rewritten.
         let c = AgentId::from("c");
@@ -3063,7 +3307,8 @@ mod tests {
         sim.disk.batches.lock().unwrap().clear();
         sim.store
             .catch_up(
-                &mut restored.cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &sim.journal,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -3119,7 +3364,7 @@ mod tests {
         drop(batches);
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         expected.remove(&c);
         assert_eq!(restored.dirty, expected);
@@ -3146,12 +3391,14 @@ mod tests {
 
         let disk = Shared::default();
         let mut store = disk.open();
-        store.restore::<Counter>(0, 13, &HashSet::new()).unwrap();
-        let mut cells = HashMap::from([(a.clone(), snapshot.clone())]);
+        store.restore(0, 13, &HashSet::new()).unwrap();
+        let mut cells = cache();
+        cells.loaded(a.clone(), snapshot.clone(), 1, Duration::ZERO);
         let mut dirty = HashMap::new();
         store
             .catch_up(
                 &mut cells,
+                Duration::ZERO,
                 &tail,
                 &HashSet::new(),
                 &HashMap::new(),
@@ -3181,13 +3428,15 @@ mod tests {
         // store has applied them.
         let disk = Shared::default();
         let mut store = disk.open();
-        store.restore::<Counter>(0, 13, &HashSet::new()).unwrap();
-        let mut cells = HashMap::from([(a.clone(), snapshot.clone())]);
+        store.restore(0, 13, &HashSet::new()).unwrap();
+        let mut cells = cache();
+        cells.loaded(a.clone(), snapshot.clone(), 1, Duration::ZERO);
         let mut dirty = HashMap::new();
         disk.batches.lock().unwrap().clear();
         store
             .catch_up(
                 &mut cells,
+                Duration::ZERO,
                 &tail[..2],
                 &HashSet::new(),
                 &HashMap::new(),
@@ -3262,16 +3511,16 @@ mod tests {
         let mut sim = Sim::<Counter>::new();
         sim.step("a", add(1), false);
         sim.step("b", add(2), false);
-        let mut restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+        sim.store
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let a = AgentId::from("a");
         let opaque = HashSet::from([a.clone()]);
         let key_ids = HashMap::from([(a, KEY_ID.to_owned())]);
         sim.store
             .catch_up(
-                &mut restored.cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &sim.journal,
                 &opaque,
                 &key_ids,
@@ -3290,7 +3539,7 @@ mod tests {
         // Still without the key: the store is trusted, `a` reported hollow.
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(restored.hollow, HashSet::from([AgentId::from("a")]));
@@ -3303,22 +3552,16 @@ mod tests {
         let mut sim = opaque_a();
         // Another agent's key changes nothing.
         let present = HashSet::from(["b".to_owned()]);
-        let restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &present)
-            .unwrap();
+        let restored = sim.store.restore(0, sim.next_offset, &present).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         // The hollow agent's key is back: wiped, to replay in full.
         let present = HashSet::from(["a".to_owned(), "b".to_owned()]);
-        let restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &present)
-            .unwrap();
+        let restored = sim.store.restore(0, sim.next_offset, &present).unwrap();
         assert_eq!(
             restored.wiped.as_deref(),
             Some("key of quarantined agent a is present again")
         );
-        assert!(restored.cells.is_empty() && restored.hollow.is_empty());
+        assert!(!restored.has_cells && restored.hollow.is_empty());
         assert_eq!(restored.from, 0);
         assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
     }
@@ -3334,9 +3577,9 @@ mod tests {
             incoming(IncomingKind::Erase { allowed: true }, b"", None),
             false,
         );
-        let mut restored = sim
+        let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         let a = AgentId::from("a");
@@ -3344,7 +3587,8 @@ mod tests {
         let key_ids = HashMap::from([(a.clone(), KEY_ID.to_owned())]);
         sim.store
             .catch_up(
-                &mut restored.cells,
+                &mut cache::<Counter>(),
+                Duration::ZERO,
                 &sim.journal[before..],
                 &opaque,
                 &key_ids,
@@ -3352,20 +3596,17 @@ mod tests {
                 &mut HashMap::new(),
             )
             .unwrap();
-        assert!(restored.cells[&a].erased);
+        assert!(sim.store.cells::<Counter>()[&a].erased);
         let restored = sim
             .store
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         assert!(restored.hollow.is_empty(), "{:?}", restored.hollow);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
         assert_eq!(sim.disk.get(b"q/a").unwrap(), None);
         // And its key being present (it is not) would not wipe the store.
         let present = HashSet::from(["a".to_owned()]);
-        let restored = sim
-            .store
-            .restore::<Counter>(0, sim.next_offset, &present)
-            .unwrap();
+        let restored = sim.store.restore(0, sim.next_offset, &present).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
     }
 
@@ -3381,11 +3622,11 @@ mod tests {
             let restored = sim
                 .disk
                 .open()
-                .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+                .restore(0, sim.next_offset, &HashSet::new())
                 .unwrap();
             let reason = restored.wiped.expect("an older store is wiped");
             assert!(reason.starts_with("format"), "{reason}");
-            assert!(restored.cells.is_empty());
+            assert!(!restored.has_cells);
             assert!(restored.dirty.is_empty());
             assert_eq!(restored.from, 0);
             assert_eq!(sim.restart(), (sim.journal.len(), false));
@@ -3533,11 +3774,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format 7 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_eq!(sim.cells, live);
         assert_eq!(
@@ -3555,11 +3796,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format 8 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(sim.restart(), (sim.journal.len(), false));
         assert_eq!(sim.cells, live);
         assert_eq!(
@@ -3610,11 +3851,11 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Mixer>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("a format 9 store is wiped");
         assert!(reason.starts_with("format"), "{reason}");
-        assert!(restored.cells.is_empty());
+        assert!(!restored.has_cells);
         assert_eq!(restored.from, 0);
         // Rebuilt from the journal, with its index rows.
         assert_eq!(sim.restart(), (sim.journal.len(), false));
@@ -3804,44 +4045,10 @@ mod tests {
     }
 
     /// Checks that the `t/` and `p/` rows of `disk` are exactly those its
-    /// cells imply, keys and values, built here without the code under test.
+    /// cells imply, keys and values.
     fn assert_index_matches_cells<A: Agent>(disk: &Shared) {
-        let mut expected = BTreeMap::new();
-        for (key, value) in disk.scan_prefix(b"c/").unwrap() {
-            let agent = std::str::from_utf8(&key[2..]).unwrap();
-            let cell = decode_cell::<A>(&value).unwrap();
-            if cell.erased {
-                continue;
-            }
-            let escaped: String = agent
-                .chars()
-                .map(|c| match c {
-                    '%' => "%25".to_owned(),
-                    '/' => "%2F".to_owned(),
-                    c => c.to_string(),
-                })
-                .collect();
-            let timers = cell.timers.iter().map(|(id, due)| (*due, 't', "timer", id));
-            let waits = cell
-                .waits
-                .iter()
-                .filter_map(|(wait, due)| due.map(|due| (due, 'w', "wait", &wait.0)));
-            for (due, kind, field, id) in timers.chain(waits) {
-                let due = due.as_millis();
-                let key = format!("t/{:020}/{escaped}/{kind}:{id}", due.max(0));
-                let value = format!(
-                    r#"{{"due":{due},"agent":{},"{field}":{}}}"#,
-                    serde_json::to_string(agent).unwrap(),
-                    serde_json::to_string(id).unwrap(),
-                );
-                let old = expected.insert(key.into_bytes(), value.into_bytes());
-                assert!(old.is_none(), "two timers share a row");
-            }
-            if !cell.pending_calls.is_empty() || !cell.unknown_calls.is_empty() {
-                expected.insert(format!("p/{agent}").into_bytes(), Vec::new());
-            }
-        }
-        assert_eq!(index_rows(disk), expected);
+        let cells = disk.scan_prefix(b"c/").unwrap();
+        assert_eq!(index_rows(disk), implied_index::<A>(cells));
     }
 
     /// The operations on `t/` and `p/` rows of the last batch written.
@@ -3875,14 +4082,12 @@ mod tests {
     fn seeded_with(cells: &[(&str, AgentCell<Counter>)]) -> Shared {
         let disk = Shared::default();
         let mut store = disk.open();
-        store.restore::<Counter>(0, 0, &HashSet::new()).unwrap();
+        store.restore(0, 0, &HashSet::new()).unwrap();
         let cells = cells
             .iter()
             .map(|(agent, cell)| (AgentId::from(*agent), cell.clone()))
             .collect();
-        store
-            .seed(&cells, &HashMap::new(), &HashSet::new(), None)
-            .unwrap();
+        store.seed(&cells, &HashSet::new(), None).unwrap();
         disk
     }
 
@@ -4127,10 +4332,11 @@ mod tests {
             n += 1;
         }
         sim.disk.batches.lock().unwrap().clear();
-        let mut cells = HashMap::new();
+        let mut cells = cache();
         sim.store
             .catch_up::<Mixer>(
                 &mut cells,
+                Duration::ZERO,
                 &sim.journal[..RECORDS],
                 &HashSet::new(),
                 &HashMap::new(),
@@ -4161,11 +4367,12 @@ mod tests {
     fn catch_up_reads_an_absent_cell_from_the_store() {
         let a = AgentId::from("a");
         let fold_one = |sim: &mut Sim<Counter>| {
-            let mut cells: HashMap<AgentId, AgentCell<Counter>> = HashMap::new();
+            let mut cells = cache::<Counter>();
             let record = sim.journal[3].clone();
             assert_eq!(record.1.seq, 4);
             let done = sim.store.catch_up(
                 &mut cells,
+                Duration::ZERO,
                 &[record],
                 &HashSet::new(),
                 &HashMap::new(),
@@ -4189,7 +4396,7 @@ mod tests {
         // Without a stored cell the same record leaves a gap.
         sim.disk.delete(b"c/a");
         assert!(sim.store.read_cell::<Counter>(&a).unwrap().is_none());
-        let err = fold_one(&mut sim).unwrap_err();
+        let err = fold_one(&mut sim).err().expect("a gap");
         assert!(matches!(err, RuntimeError::Replay { .. }), "{err:?}");
         assert_index_matches_cells::<Counter>(&sim.disk);
     }
@@ -4202,7 +4409,8 @@ mod tests {
         sim.step("a", mix(&MixCmd::Cancel("x".into())), false);
         sim.store
             .catch_up::<Mixer>(
-                &mut HashMap::new(),
+                &mut cache(),
+                Duration::ZERO,
                 &sim.journal[held..],
                 &HashSet::new(),
                 &HashMap::new(),
@@ -4225,9 +4433,7 @@ mod tests {
         sim.step("c", mix(&MixCmd::All), false);
         let erase = incoming(IncomingKind::Erase { allowed: true }, b"", None);
         sim.step("c", erase, false);
-        sim.store
-            .seed(&sim.cells, &HashMap::new(), &HashSet::new(), None)
-            .unwrap();
+        sim.store.seed(&sim.cells, &HashSet::new(), None).unwrap();
         let rows = index_rows(&sim.disk);
         let keys: Vec<&[u8]> = rows.keys().map(Vec::as_slice).collect();
         assert_eq!(
@@ -4271,7 +4477,7 @@ mod tests {
         let restored = sim
             .disk
             .open()
-            .restore::<Counter>(0, sim.next_offset, &HashSet::new())
+            .restore(0, sim.next_offset, &HashSet::new())
             .unwrap();
         let reason = restored.wiped.expect("the store is wiped");
         assert!(reason.starts_with("marked untrusted: "), "{reason}");
@@ -4411,7 +4617,7 @@ mod tests {
             );
             let mark = disk.get(KEY_UNTRUSTED).unwrap().expect("a mark");
             assert!(!String::from_utf8(mark).unwrap().contains(SECRET));
-            let restored = disk.open().restore::<Counter>(0, 0, &HashSet::new());
+            let restored = disk.open().restore(0, 0, &HashSet::new());
             let reason = restored.unwrap().wiped.expect("the store is wiped");
             assert!(reason.starts_with("marked untrusted: "), "{reason}");
         }

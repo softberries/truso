@@ -3,27 +3,48 @@
 
 use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
-use std::mem;
-use std::sync::Arc;
+use std::{mem, vec};
 
 use truso_blob::{BlobError, BlobStore, MAX_BLOB_BYTES};
 use truso_core::{
     Agent, AgentCell, AgentId, EffectRequest, Envelope, PendingCall, replay_reads_payload,
 };
-use truso_storage::{AgentKeys, JournalRead, SNAPSHOT_FORMAT, SnapshotRead, SnapshotRecord};
+use truso_storage::{
+    AgentKeys, JournalRead, SNAPSHOT_FORMAT, SnapshotRead, SnapshotRecord, SnapshotScan,
+};
 
 use crate::RuntimeError;
 use crate::blobs;
+use crate::clock::Clock;
 use crate::crypt::decrypt_record;
+use crate::partition::quarantine;
+use crate::resident::{Passivation, Resident};
 use crate::snapshots::{self, Dirty, OLDEST_SNAPSHOT_FORMAT, Opened};
-use crate::store::{BlockingStore, CATCH_UP_BATCH, Restored};
+use crate::store::{BlockingStore, CATCH_UP_BATCH};
+
+/// Most snapshots held at once while the store is seeded from them.
+const SEED_PAGE: usize = 256;
+/// Most agents with pending calls made resident at once.
+const PENDING_PAGE: usize = 1_000;
+
+/// How the agents recovery makes resident are kept in memory.
+pub(crate) struct OpenCache<'a> {
+    /// When they are evicted.
+    pub policy: Passivation,
+    /// The partition's share of [`Passivation::max_bytes`].
+    pub bytes: Option<u64>,
+    /// The clock their use is timed with.
+    pub clock: &'a dyn Clock,
+}
 
 /// The state of one partition, as of the end of its journal.
 pub(crate) struct Recovered<A: Agent> {
-    /// Every agent with at least one journal record.
-    pub cells: HashMap<AgentId, AgentCell<A>>,
-    /// LLM and tool calls with a recorded intent and no recorded answer,
-    /// taken from the cells.
+    /// The agents recovery folded a record of or found with a pending or
+    /// unknown call, less those the policy evicted since. The store holds
+    /// every agent with at least one journal record, these included.
+    pub cells: Resident<A>,
+    /// LLM and tool calls with a recorded intent and no recorded answer, of
+    /// the agents not quarantined, taken from their cells.
     pub pending: Vec<(AgentId, EffectRequest)>,
     /// Journal records read and folded: those the store did not hold yet
     /// and no snapshot covers.
@@ -37,8 +58,10 @@ pub(crate) struct Recovered<A: Agent> {
     /// only.
     pub keyless: HashSet<AgentId>,
     /// The id of the key each agent's encrypted records or snapshot name,
-    /// as the store holds them after the replay.
+    /// as the store holds them after the replay (`k/`).
     pub key_ids: HashMap<AgentId, String>,
+    /// The quarantined agents ([`quarantine`]).
+    pub quarantined: HashSet<AgentId>,
     /// The agents the store held as hollow before the replay
     /// ([`Restored::hollow`]): folded without their payloads by an earlier
     /// open, their key missing then and still.
@@ -60,27 +83,39 @@ pub(crate) struct Recovered<A: Agent> {
     pub ignored: Option<String>,
 }
 
-/// Loads partition `partition`'s cells from `store`, then reads the journal
-/// from the store's last applied record to its end, checks that record, folds
-/// the records after it in and writes the result back to the store.
+/// Brings partition `partition`'s `store` up to the end of its journal: reads
+/// the journal from the store's last applied record to its end, checks that
+/// record, folds the records after it in and writes the result back.
+///
+/// Holds neither every agent nor the whole tail in memory: the journal is
+/// read in chunks of [`CATCH_UP_BATCH`] records, to its end, and an agent is
+/// read from the store when a record names it. After the fold, the agents
+/// quarantined are found ([`quarantine`]) and those with a pending or unknown
+/// call read, for their calls to be dispatched ([`complete`]); the calls are
+/// thus those of the end of the journal. The agents read stay in
+/// [`Recovered::cells`], from which `cache` evicts whenever the store holds
+/// them all as they are.
 ///
 /// A store that does not match the journal is wiped first. Without a usable
-/// store (wiped, or empty) the partition's snapshots are loaded from
-/// `snapshots` ([`recover_without_store`]): the cells are built from them,
-/// those of an older schema version migrated, and the journal is read from
-/// the watermark; without snapshots or watermark, or when the snapshots are
-/// ignored (one of a format older than any this node reads, or one whose
-/// state was not migrated),
+/// store (wiped, or empty) the partition's snapshots are read from `snapshots`
+/// ([`recover_without_store`]): the cells are built from them, those of an
+/// older schema version migrated, and the journal is read from the watermark;
+/// without snapshots or watermark, or when the snapshots are ignored (one of a
+/// format older than any this node reads, or one whose state was not migrated),
 /// the whole journal is read.
 ///
-/// Records to fold whose payload is in the blob store are resolved from
-/// `blobs` first, for the kinds whose payload replay reads. The records are
-/// resolved and folded in chunks of at most [`CATCH_UP_BATCH`] records and
-/// at most [`MAX_BLOB_BYTES`] of payloads fetched from the blob store,
-/// whichever limit comes first (see [`next_chunk`]), so the fetched
-/// payloads of one chunk at most are held at once. A record with a reference fails
-/// recovery with [`RuntimeError::Blob`] if its blob cannot be fetched, or if
-/// there is no blob store.
+/// A stored cell or index row that does not decode is found only if recovery
+/// reads it: recovery then fails and the store is marked untrusted, so that
+/// the next one wipes it.
+///
+/// Records to fold whose payload is in the blob store are resolved from `blobs`
+/// first, for the kinds whose payload replay reads. The records are resolved
+/// and folded in chunks of at most [`CATCH_UP_BATCH`] records and at most
+/// [`MAX_BLOB_BYTES`] of payloads fetched from the blob store, whichever limit
+/// comes first (see [`next_chunk`]), so the fetched payloads of one chunk at
+/// most are held at once. A record with a reference fails recovery with
+/// [`RuntimeError::Blob`] if its blob cannot be fetched, or if there is no blob
+/// store.
 ///
 /// An encrypted record whose payload replay reads is decrypted with its
 /// agent's key in `keys` after its blob is resolved. If the agent does not
@@ -94,8 +129,12 @@ pub(crate) struct Recovered<A: Agent> {
 ///
 /// Open the partition's writer first: it aborts any unit of work a previous
 /// owner left open, which could otherwise still commit below the end read.
+/// Drop `reader` when recovery fails: it may keep a chunked read open that
+/// did not reach the journal's end.
 ///
 /// [`PartitionStore::restore`]: crate::store::PartitionStore::restore
+// What it reads from, where to, and the cache: named once, at the open.
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn recover<A: Agent>(
     reader: &dyn JournalRead,
     snapshots: &dyn SnapshotRead,
@@ -104,87 +143,68 @@ pub(crate) async fn recover<A: Agent>(
     name: &str,
     partition: i32,
     store: &BlockingStore,
+    cache: OpenCache<'_>,
 ) -> Result<Recovered<A>, RuntimeError> {
+    let part = Part {
+        reader,
+        snapshots,
+        blobs,
+        keys,
+        name,
+        partition,
+        store,
+        cache,
+    };
     let (start, end) = reader.offsets(name, partition).await?;
     let present: HashSet<String> = keys.keys().cloned().collect();
-    let restored = store
-        .run(move |s| s.restore::<A>(start, end, &present))
-        .await?;
+    let restored = store.run(move |s| s.restore(start, end, &present)).await?;
     // Nothing applied and no cells: there is no store to resume.
-    let applied = restored.from > 0 || !restored.cells.is_empty();
-    if !applied {
-        let wiped = restored.wiped;
-        let part = Part {
-            reader,
-            snapshots,
-            blobs,
-            keys,
-            name,
-            partition,
-            store,
-        };
-        return recover_without_store(part, start, end, wiped).await;
+    if restored.from == 0 && !restored.has_cells {
+        return recover_without_store(&part, start, end, restored.wiped).await;
     }
-    let records = reader
-        .read_partition(name, partition, restored.read_from())
-        .await?;
-    let (restored, records, held) = store
+    let mut tail = Tail::new(&part, restored.read_from());
+    let first = tail.peek().await?.cloned();
+    let (restored, held) = store
         .run(move |s| {
             let mut restored = restored;
-            let held = s.check_tail(&mut restored, &records)?;
-            Ok((restored, records, held))
+            let held = s.check_tail(&mut restored, first.as_slice())?;
+            Ok((restored, held))
         })
         .await?;
     let Some(held) = held else {
         // Wiped: the store holds nothing any more.
-        let part = Part {
-            reader,
-            snapshots,
-            blobs,
-            keys,
-            name,
-            partition,
-            store,
-        };
-        return recover_without_store(part, start, end, restored.wiped).await;
+        return recover_without_store(&part, start, end, restored.wiped).await;
     };
-    let Restored {
-        cells,
+    tail.skip(held);
+    let mut fold = Fold::new(&part.cache);
+    fold.dirty = restored.dirty;
+    let fold = fold_tail(&part, &mut tail, fold, limits()).await?;
+    let key_ids = if fold.replayed == 0 {
+        // Nothing was folded: they are as restored.
+        restored.key_ids
+    } else {
+        store.run(|s| s.key_ids()).await?
+    };
+    let recovered = Recovered {
+        cells: fold.cells,
+        pending: Vec::new(),
+        replayed: fold.replayed,
+        wiped: restored.wiped,
+        keyless: fold.keyless,
         key_ids,
-        hollow,
-        dirty,
-        watermark,
-        wiped,
-        ..
-    } = restored;
-    let replayed = records.len() - held;
-    let tail = records.into_iter().skip(held);
-    let seed = Seed {
-        cells,
-        dirty,
-        ..Seed::default()
-    };
-    let folded = fold_tail(blobs, keys, tail, store, seed, limits()).await?;
-    let pending = pending_calls(&folded.cells);
-    let mut all_key_ids = key_ids;
-    all_key_ids.extend(folded.key_ids);
-    Ok(Recovered {
-        cells: folded.cells,
-        pending,
-        replayed,
-        wiped,
-        keyless: folded.keyless,
-        key_ids: all_key_ids,
-        hollow,
-        dirty: folded.dirty,
-        watermark,
+        quarantined: HashSet::new(),
+        hollow: restored.hollow,
+        dirty: fold.dirty,
+        watermark: restored.watermark,
         end,
         from_snapshots: 0,
         ignored: None,
-    })
+    };
+    complete(&part, recovered).await
 }
 
-/// The partition [`recover`] recovers and what it reads it from.
+/// The partition [`recover`] recovers, what it reads it from and how it
+/// keeps its agents in memory.
 struct Part<'a> {
     reader: &'a dyn JournalRead,
     snapshots: &'a dyn SnapshotRead,
@@ -193,6 +213,79 @@ struct Part<'a> {
     name: &'a str,
     partition: i32,
     store: &'a BlockingStore,
+    cache: OpenCache<'a>,
+}
+
+impl Part<'_> {
+    /// Evicts from `cells` what the cache's policy asks for. Called only when
+    /// the store holds every resident cell as it is.
+    fn evict<A: Agent>(&self, cells: &mut Resident<A>) {
+        let now = self.cache.clock.monotonic();
+        cells.evict(now, &HashSet::new(), self.cache.bytes);
+    }
+}
+
+/// Finds what `recovered`, whose store holds the end of the journal, leaves
+/// to its owner: the quarantined agents, then the pending calls of the
+/// others.
+///
+/// Only the candidates for the quarantine have it read whether they are
+/// erased. The agents with a pending or unknown call are read from the
+/// store's `p/` rows, [`PENDING_PAGE`] at a time, and made resident; the
+/// cache evicts after each page.
+async fn complete<A: Agent>(
+    part: &Part<'_>,
+    mut recovered: Recovered<A>,
+) -> Result<Recovered<A>, RuntimeError> {
+    let store = part.store;
+    let quarantined = |recovered: &Recovered<A>, erased: &HashSet<AgentId>| {
+        quarantine(
+            erased,
+            &recovered.key_ids,
+            &recovered.hollow,
+            &recovered.keyless,
+            part.keys,
+        )
+    };
+    let candidates = quarantined(&recovered, &HashSet::new());
+    if !candidates.is_empty() {
+        let candidates: Vec<AgentId> = candidates.into_iter().collect();
+        let erased = store.run(move |s| s.erased_of(&candidates)).await?;
+        recovered.quarantined = quarantined(&recovered, &erased);
+    }
+    let mut after: Option<AgentId> = None;
+    loop {
+        let page = store
+            .run(move |s| s.pending_agents(after.as_ref(), PENDING_PAGE))
+            .await?;
+        let last = page.len() < PENDING_PAGE;
+        after = page.last().cloned();
+        let named: Vec<AgentId> = page
+            .into_iter()
+            .filter(|agent_id| !recovered.quarantined.contains(agent_id))
+            .collect();
+        let (mut cells, now) = (recovered.cells, part.cache.clock.monotonic());
+        let (cells, calls) = store
+            .run(move |s| {
+                s.activate(&mut cells, named.iter().cloned(), now)?;
+                let mut calls = Vec::new();
+                for agent_id in &named {
+                    let Ok(Some(cell)) = cells.current(agent_id) else {
+                        let reason = format!("agent {agent_id} has a pending call and no cell");
+                        return Err(s.untrusted(reason));
+                    };
+                    calls.extend(pending_calls(agent_id, cell));
+                }
+                Ok((cells, calls))
+            })
+            .await?;
+        recovered.cells = cells;
+        recovered.pending.extend(calls);
+        part.evict(&mut recovered.cells);
+        if last {
+            return Ok(recovered);
+        }
+    }
 }
 
 /// The chunk limits of recovery: [`CATCH_UP_BATCH`] records,
@@ -205,107 +298,77 @@ fn limits() -> ChunkLimits {
 }
 
 /// Recovers a partition whose store holds nothing (it was empty or wiped,
-/// `wiped` saying why) from its snapshots and the journal, `start` and
-/// `end` being the journal's offsets:
+/// `wiped` saying why) from its snapshots and the journal, `start` and `end`
+/// being the journal's offsets. The snapshots are read one page of
+/// [`SEED_PAGE`] at a time, in the order the scan gives them, up to three times
+/// over; no page is kept:
 ///
-/// 1. Loads the snapshots and the watermark. Without either, the whole
+/// 1. Reads the watermark. Without it and without snapshots, the whole
 ///    journal is replayed.
-/// 2. Checks the versions of every snapshot that is neither an erased
-///    marker nor names a key its agent does not hold ([`check_versions`]):
-///    one newer than the node's ([`Agent::SCHEMA_VERSION`],
-///    [`SNAPSHOT_FORMAT`]) fails with [`RuntimeError::SnapshotVersion`];
-///    else one of a format older than any the node reads (below
+/// 2. Checks the versions of every snapshot that is neither an erased marker
+///    nor names a key its agent does not hold ([`check_versions`], the first
+///    scan): one newer than the node's ([`Agent::SCHEMA_VERSION`],
+///    [`SNAPSHOT_FORMAT`]) fails with [`RuntimeError::SnapshotVersion`]; else
+///    one of a format older than any the node reads (below
 ///    [`OLDEST_SNAPSHOT_FORMAT`]) makes recovery ignore every snapshot and
-///    replay the whole journal ([`Recovered::ignored`]), the watermark
-///    still reported. Formats 1 to 5 are all used: a payload
-///    opens with nothing for what its format does not hold.
-/// 3. Unless they are ignored, opens those of the checked snapshots that
-///    are of an older schema version than the node's, in agent id order,
-///    migrating their state ([`snapshots::open`]). Migration is all or
-///    nothing for the partition: the first snapshot whose state is not
+///    replay the whole journal ([`Recovered::ignored`]), the watermark still
+///    reported. Formats 1 to 5 are all used: a payload opens with nothing for
+///    what its format does not hold.
+/// 3. Unless they are ignored, and if there are any, opens those of the checked
+///    snapshots that are of an older schema version than the node's, to try
+///    their migration ([`check_migrations`], the second scan). Migration is all
+///    or nothing for the partition: the first snapshot whose state is not
 ///    migrated ([`Opened::Unmigrated`]) stops this pass and makes recovery
 ///    ignore every snapshot and replay the whole journal, as in step 2. A
-///    snapshot that fails to open fails recovery. When two older snapshots
-///    are both bad in different ways, the outcome depends on agent id
-///    order: one that fails to open before a later unmigrated one fails
-///    recovery; in the other order recovery falls back to a full replay.
-///    Both outcomes are safe.
+///    snapshot that fails to open fails recovery. When two older snapshots are
+///    both bad in different ways, the outcome depends on the scan's order: one
+///    that fails to open before a later unmigrated one fails recovery; in the
+///    other order recovery falls back to a full replay. Both outcomes are safe.
 /// 4. Fails with [`RuntimeError::Truncated`] if the journal starts above
 ///    the offset to read it from: the watermark, or 0 without one or when
 ///    the whole journal is replayed (when a state was not migrated, why is
 ///    logged first). When the snapshots are used, fails with
 ///    [`RuntimeError::SnapshotsAhead`] if the journal ends below the
 ///    watermark or below the number of records the snapshots cover
-///    ([`check_end`]), before the journal is read.
-/// 5. Opens the snapshots step 3 did not open ([`snapshots::open`]) and
-///    writes the cells, migrated ones included, to the store
-///    ([`PartitionStore::seed`]). An agent whose snapshot names a key it
-///    does not hold gets a hollow cell at the snapshot's `next_seq` and is
-///    keyless. A migrated cell is not marked dirty and its snapshot is not
-///    rewritten.
+///    ([`check_end`]), before the journal is read. Nothing is written to the
+///    store before this point.
+/// 5. Opens every snapshot ([`snapshots::open`]), migrating the older ones
+///    again, and writes the cells to the store page by page
+///    ([`seed_snapshots`], the last scan). An agent whose snapshot names a
+///    key it does not hold gets a hollow cell at the snapshot's `next_seq`
+///    and is keyless. A migrated cell is not marked dirty and its snapshot
+///    is not rewritten.
 /// 6. Reads the journal from that offset and folds it in: a record of an
 ///    agent below its snapshot's `next_seq` is skipped, neither resolved,
 ///    decrypted nor counted in [`Recovered::replayed`]; it still advances
 ///    the store's applied offset. An agent's first folded record must be
 ///    at its cell's `next_seq` (0 without a snapshot), or recovery fails
 ///    with [`RuntimeError::Replay`].
-///
-/// [`PartitionStore::seed`]: crate::store::PartitionStore::seed
 async fn recover_without_store<A: Agent>(
-    part: Part<'_>,
+    part: &Part<'_>,
     start: i64,
     end: i64,
     wiped: Option<String>,
 ) -> Result<Recovered<A>, RuntimeError> {
-    let Part {
-        reader,
-        snapshots,
-        blobs,
-        keys,
+    let &Part {
         name,
         partition,
         store,
+        ..
     } = part;
-    let loaded = snapshots.load(name, partition).await?;
-    let watermark = loaded.watermark;
-    let mut records = loaded.snapshots;
-    records.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    let mut ignored = check_versions::<A>(keys, name, partition, &records)?;
-    // Step 3: the older snapshots are migrated, all of them or none.
-    let mut opened: HashMap<String, Opened<A>> = HashMap::new();
+    let Checked {
+        watermark,
+        snapshots,
+        covered,
+        older,
+        mut ignored,
+    } = check_versions::<A>(part).await?;
     let mut unmigrated = false;
-    if ignored.is_none() {
-        for (agent, record) in records.iter_mut() {
-            if !checked(keys, agent, record) || record.schema_version >= A::SCHEMA_VERSION {
-                continue;
-            }
-            // The payload moves to `open`; the record keeps its `next_seq`
-            // for `check_end`, and its cell is taken from `opened`.
-            let taken = SnapshotRecord {
-                payload: mem::take(&mut record.payload),
-                ..record.clone()
-            };
-            let agent_id = AgentId::from(agent.as_str());
-            match snapshots::open::<A>(blobs, keys, name, partition, &agent_id, taken).await? {
-                Opened::Unmigrated(why) => {
-                    ignored = Some(format!(
-                        "snapshot of agent {agent} has schema version {}, older than this \
-                         node's {}, and was not migrated ({}); all snapshots are ignored",
-                        record.schema_version,
-                        A::SCHEMA_VERSION,
-                        why.as_str()
-                    ));
-                    unmigrated = true;
-                    opened.clear();
-                    break;
-                }
-                cell => {
-                    opened.insert(agent.clone(), cell);
-                }
-            }
-        }
+    if ignored.is_none() && older {
+        ignored = check_migrations::<A>(part).await?;
+        unmigrated = ignored.is_some();
     }
-    let used = ignored.is_none() && !(records.is_empty() && watermark.is_none());
+    let used = ignored.is_none() && !(snapshots == 0 && watermark.is_none());
     let needed = if used { watermark.unwrap_or(0) } else { 0 };
     if start > needed {
         if let (true, Some(reason)) = (unmigrated, &ignored) {
@@ -323,111 +386,60 @@ async fn recover_without_store<A: Agent>(
             start,
         });
     }
+    let mut fold = Fold::new(&part.cache);
     if used {
-        check_end(name, partition, needed, &records, end)?;
+        check_end(name, partition, needed, covered, end)?;
+        store.run(move |s| s.seed_begin(watermark)).await?;
+        fold.keyless = seed_snapshots::<A>(part).await?;
+        fold.bounded = true;
     }
-    if !used {
-        // A full replay, as without snapshots.
-        let tail = reader.read_partition(name, partition, 0).await?;
-        let replayed = tail.len();
-        let folded = fold_tail(
-            blobs,
-            keys,
-            tail.into_iter(),
-            store,
-            Seed::default(),
-            limits(),
-        )
-        .await?;
-        let pending = pending_calls(&folded.cells);
-        return Ok(Recovered {
-            cells: folded.cells,
-            pending,
-            replayed,
-            wiped,
-            keyless: folded.keyless,
-            key_ids: folded.key_ids,
-            hollow: HashSet::new(),
-            dirty: folded.dirty,
-            watermark,
-            end,
-            from_snapshots: 0,
-            ignored,
-        });
+    let mut tail = Tail::new(part, needed);
+    let fold = fold_tail(part, &mut tail, fold, limits()).await?;
+    if used {
+        let empty = fold.read == 0;
+        store
+            .run(move |s| s.seeded(empty.then_some(needed)))
+            .await?;
     }
-    let from_snapshots = records.len();
-    let mut seed = Seed::default();
-    for (agent, record) in records {
-        let agent_id = AgentId::from(agent.as_str());
-        let key_id = record.key_id.clone();
-        seed.covered.insert(agent_id.clone(), record.next_seq);
-        let next = match opened.remove(&agent) {
-            Some(early) => early,
-            None => snapshots::open::<A>(blobs, keys, name, partition, &agent_id, record).await?,
-        };
-        let cell = match next {
-            Opened::Cell(cell) => {
-                if let Some(key_id) = key_id {
-                    seed.key_ids.insert(agent_id.clone(), key_id);
-                }
-                cell
-            }
-            Opened::Erased(cell) => cell,
-            Opened::KeyMissing { next_seq, key_id } => {
-                seed.keyless.insert(agent_id.clone());
-                seed.key_ids.insert(agent_id.clone(), key_id);
-                AgentCell {
-                    next_seq,
-                    ..AgentCell::default()
-                }
-            }
-            // Unreachable: step 3 already opened every checked snapshot of
-            // an older schema version (its cell is taken from `opened`
-            // above); an unchecked one (an erased marker, or one naming a
-            // key its agent lacks) opens before any migration, and one at
-            // the node's version is never migrated, so neither comes back
-            // unmigrated. Kept as an error rather than a panic.
-            Opened::Unmigrated(why) => {
-                return Err(RuntimeError::Snapshot {
-                    agent_type: name.to_owned(),
-                    partition,
-                    agent,
-                    reason: format!("its state was not migrated ({})", why.as_str()),
-                });
-            }
-        };
-        seed.cells.insert(agent_id, cell);
-    }
-    let (cells, key_ids, hollow) = (
-        seed.cells.clone(),
-        seed.key_ids.clone(),
-        seed.keyless.clone(),
-    );
-    store
-        .run(move |s| s.seed(&cells, &key_ids, &hollow, watermark))
-        .await?;
-    let tail = reader.read_partition(name, partition, needed).await?;
-    let replayed = tail.iter().filter(|(_, env)| !seed.covers(env)).count();
-    let empty = tail.is_empty();
-    let folded = fold_tail(blobs, keys, tail.into_iter(), store, seed, limits()).await?;
-    store
-        .run(move |s| s.seeded(empty.then_some(needed)))
-        .await?;
-    let pending = pending_calls(&folded.cells);
-    Ok(Recovered {
-        cells: folded.cells,
-        pending,
-        replayed,
+    let recovered = Recovered {
+        cells: fold.cells,
+        pending: Vec::new(),
+        replayed: fold.replayed,
         wiped,
-        keyless: folded.keyless,
-        key_ids: folded.key_ids,
+        keyless: fold.keyless,
+        key_ids: store.run(|s| s.key_ids()).await?,
+        quarantined: HashSet::new(),
         hollow: HashSet::new(),
-        dirty: folded.dirty,
+        dirty: fold.dirty,
         watermark,
         end,
-        from_snapshots,
-        ignored: None,
-    })
+        from_snapshots: if used { snapshots } else { 0 },
+        ignored,
+    };
+    complete(part, recovered).await
+}
+
+/// One scan of a partition's snapshots, [`SEED_PAGE`] at a time.
+struct Pages {
+    scan: Box<dyn SnapshotScan>,
+    ended: bool,
+}
+
+impl Pages {
+    async fn start(part: &Part<'_>) -> Result<Self, RuntimeError> {
+        let scan = part.snapshots.scan(part.name, part.partition).await?;
+        Ok(Pages { scan, ended: false })
+    }
+
+    /// The next page; `None` after the last.
+    async fn next(&mut self) -> Result<Option<Vec<(String, SnapshotRecord)>>, RuntimeError> {
+        if self.ended {
+            return Ok(None);
+        }
+        let page = self.scan.next_page(SEED_PAGE).await?;
+        self.ended = page.len() < SEED_PAGE;
+        Ok(Some(page))
+    }
 }
 
 /// Checks that the journal of partition `partition` of agent type `name`,
@@ -437,11 +449,11 @@ async fn recover_without_store<A: Agent>(
 ///
 /// - `watermark`, the offset recovery reads from: it is never above the
 ///   journal end the unit that wrote it saw;
-/// - the number of journal records `records` cover: an agent's records
-///   have seqs from 1 up, one per record, so its snapshot at `next_seq`
+/// - `covered`, the number of journal records the snapshots cover: an agent's
+///   records have seqs from 1 up, one per record, so its snapshot at `next_seq`
 ///   covers `next_seq - 1` records, each at its own offset below the end.
-///   Offsets are never reused, so a journal cut at its tail or recreated
-///   while the snapshots were kept ends lower.
+///   Offsets are never reused, so a journal cut at its tail or recreated while
+///   the snapshots were kept ends lower.
 ///
 /// Snapshots carry no offset, so a journal cut above both bounds, or
 /// recreated and grown past them, is not detected here.
@@ -449,13 +461,9 @@ fn check_end(
     name: &str,
     partition: i32,
     watermark: i64,
-    records: &[(String, SnapshotRecord)],
+    covered: u64,
     end: i64,
 ) -> Result<(), RuntimeError> {
-    let covered = records
-        .iter()
-        .map(|(_, record)| record.next_seq.saturating_sub(1))
-        .fold(0_u64, u64::saturating_add);
     let needed = watermark.max(i64::try_from(covered).unwrap_or(i64::MAX));
     if needed > end {
         return Err(RuntimeError::SnapshotsAhead {
@@ -468,50 +476,68 @@ fn check_end(
     Ok(())
 }
 
-/// Checks the versions of `records`, the snapshots of partition
-/// `partition` of agent type `name` in agent id order, against the node's
-/// ([`recover_without_store`], step 2). Erased markers and snapshots that
-/// name a key their agent does not hold in `keys` are not checked
-/// ([`checked`]). Fails if one is of a newer schema version or format
-/// (above [`SNAPSHOT_FORMAT`]). Returns why the snapshots are ignored, if
-/// one is of a format below [`OLDEST_SNAPSHOT_FORMAT`] (0, never written).
-/// A format from [`OLDEST_SNAPSHOT_FORMAT`] to [`SNAPSHOT_FORMAT`] is read,
-/// and an older schema version is not a reason to ignore them either: such
-/// a snapshot is migrated (step 3).
-fn check_versions<A: Agent>(
-    keys: &AgentKeys,
-    name: &str,
-    partition: i32,
-    records: &[(String, SnapshotRecord)],
-) -> Result<Option<String>, RuntimeError> {
+/// What the first scan of the snapshots gives ([`check_versions`]).
+struct Checked {
+    /// The partition's watermark.
+    watermark: Option<i64>,
+    /// How many snapshots there are.
+    snapshots: usize,
+    /// How many journal records they cover ([`check_end`]).
+    covered: u64,
+    /// Whether a checked one is of an older schema version than the node's.
+    older: bool,
+    /// Why they are all ignored, if they are.
+    ignored: Option<String>,
+}
+
+/// Checks the versions of the partition's snapshots against the node's
+/// ([`recover_without_store`], step 2). Erased markers and snapshots that name
+/// a key their agent does not hold are not checked ([`checked`]). Fails if one
+/// is of a newer schema version or format (above [`SNAPSHOT_FORMAT`]). The
+/// snapshots are ignored if one is of a format below [`OLDEST_SNAPSHOT_FORMAT`]
+/// (0, never written). A format from [`OLDEST_SNAPSHOT_FORMAT`] to
+/// [`SNAPSHOT_FORMAT`] is read, and an older schema version is not a reason to
+/// ignore them either: such a snapshot is migrated (step 3).
+async fn check_versions<A: Agent>(part: &Part<'_>) -> Result<Checked, RuntimeError> {
     let (node_schema, node_format) = (A::SCHEMA_VERSION, SNAPSHOT_FORMAT);
-    let candidates = || {
-        records
-            .iter()
-            .filter(|(agent, record)| checked(keys, agent, record))
+    let mut pages = Pages::start(part).await?;
+    let mut found = Checked {
+        watermark: pages.scan.watermark(),
+        snapshots: 0,
+        covered: 0,
+        older: false,
+        ignored: None,
     };
-    if let Some((agent, record)) = candidates()
-        .find(|(_, record)| record.schema_version > node_schema || record.format > node_format)
-    {
-        return Err(RuntimeError::SnapshotVersion {
-            agent_type: name.to_owned(),
-            partition,
-            agent: agent.clone(),
-            found_schema: record.schema_version,
-            found_format: record.format,
-            node_schema,
-            node_format,
-        });
+    while let Some(page) = pages.next().await? {
+        for (agent, record) in page {
+            found.snapshots += 1;
+            let covered = record.next_seq.saturating_sub(1);
+            found.covered = found.covered.saturating_add(covered);
+            if !checked(part.keys, &agent, &record) {
+                continue;
+            }
+            if record.schema_version > node_schema || record.format > node_format {
+                return Err(RuntimeError::SnapshotVersion {
+                    agent_type: part.name.to_owned(),
+                    partition: part.partition,
+                    agent,
+                    found_schema: record.schema_version,
+                    found_format: record.format,
+                    node_schema,
+                    node_format,
+                });
+            }
+            found.older |= record.schema_version < node_schema;
+            if record.format < OLDEST_SNAPSHOT_FORMAT && found.ignored.is_none() {
+                found.ignored = Some(format!(
+                    "snapshot of agent {agent} has format {}, older than format \
+                     {OLDEST_SNAPSHOT_FORMAT}, the oldest this node reads",
+                    record.format
+                ));
+            }
+        }
     }
-    Ok(candidates()
-        .find(|(_, record)| record.format < OLDEST_SNAPSHOT_FORMAT)
-        .map(|(agent, record)| {
-            format!(
-                "snapshot of agent {agent} has format {}, older than format \
-                 {OLDEST_SNAPSHOT_FORMAT}, the oldest this node reads",
-                record.format
-            )
-        }))
+    Ok(found)
 }
 
 /// Whether `record`, the snapshot of `agent`, has its versions checked and
@@ -519,6 +545,101 @@ fn check_versions<A: Agent>(
 /// agent does not hold in `keys`.
 fn checked(keys: &AgentKeys, agent: &str, record: &SnapshotRecord) -> bool {
     !record.erased && !snapshots::key_missing(keys, agent, record)
+}
+
+/// Opens each checked snapshot of an older schema version than the node's
+/// and returns why the snapshots are ignored, if the state of one is not
+/// migrated ([`recover_without_store`], step 3). Keeps no cell.
+async fn check_migrations<A: Agent>(part: &Part<'_>) -> Result<Option<String>, RuntimeError> {
+    let mut pages = Pages::start(part).await?;
+    while let Some(page) = pages.next().await? {
+        for (agent, record) in page {
+            let written = record.schema_version;
+            if !checked(part.keys, &agent, &record) || written >= A::SCHEMA_VERSION {
+                continue;
+            }
+            if let Opened::Unmigrated(why) = open_snapshot::<A>(part, &agent, record).await? {
+                return Ok(Some(format!(
+                    "snapshot of agent {agent} has schema version {written}, older than this \
+                     node's {}, and was not migrated ({}); all snapshots are ignored",
+                    A::SCHEMA_VERSION,
+                    why.as_str()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Opens `record`, the snapshot of `agent` ([`snapshots::open`]).
+async fn open_snapshot<A: Agent>(
+    part: &Part<'_>,
+    agent: &str,
+    record: SnapshotRecord,
+) -> Result<Opened<A>, RuntimeError> {
+    let agent_id = AgentId::from(agent);
+    snapshots::open::<A>(
+        part.blobs,
+        part.keys,
+        part.name,
+        part.partition,
+        &agent_id,
+        record,
+    )
+    .await
+}
+
+/// Opens every snapshot of the partition and writes the cells to its store, a
+/// page at a time ([`recover_without_store`], step 5). Returns the keyless
+/// agents.
+async fn seed_snapshots<A: Agent>(part: &Part<'_>) -> Result<HashSet<AgentId>, RuntimeError> {
+    let mut keyless = HashSet::new();
+    let mut pages = Pages::start(part).await?;
+    while let Some(page) = pages.next().await? {
+        let mut cells = Vec::with_capacity(page.len());
+        let (mut key_ids, mut hollow) = (HashMap::new(), HashSet::new());
+        for (agent, record) in page {
+            let agent_id = AgentId::from(agent.as_str());
+            let named = record.key_id.clone();
+            let cell = match open_snapshot::<A>(part, &agent, record).await? {
+                Opened::Cell(cell) => {
+                    if let Some(key_id) = named {
+                        key_ids.insert(agent_id.clone(), key_id);
+                    }
+                    cell
+                }
+                Opened::Erased(cell) => cell,
+                Opened::KeyMissing { next_seq, key_id } => {
+                    hollow.insert(agent_id.clone());
+                    key_ids.insert(agent_id.clone(), key_id);
+                    AgentCell {
+                        next_seq,
+                        ..AgentCell::default()
+                    }
+                }
+                // Only of a migration that is not deterministic: step 3 had
+                // it migrate this snapshot. An unchecked one (an erased
+                // marker, or one naming a key its agent lacks) opens before
+                // any migration, and one at the node's version is never
+                // migrated. The store, not seeded to its end, is wiped at
+                // its next open.
+                Opened::Unmigrated(why) => {
+                    return Err(RuntimeError::Snapshot {
+                        agent_type: part.name.to_owned(),
+                        partition: part.partition,
+                        agent,
+                        reason: format!("its state was not migrated ({})", why.as_str()),
+                    });
+                }
+            };
+            cells.push((agent_id, cell));
+        }
+        keyless.extend(hollow.iter().cloned());
+        part.store
+            .run(move |s| s.seed_cells(&cells, &key_ids, &hollow))
+            .await?;
+    }
+    Ok(keyless)
 }
 
 /// How much of the journal tail recovery resolves and folds at once.
@@ -531,129 +652,166 @@ struct ChunkLimits {
     bytes: u64,
 }
 
-/// What [`fold_tail`] starts from.
-struct Seed<A: Agent> {
-    /// The cells the tail is folded into.
-    cells: HashMap<AgentId, AgentCell<A>>,
-    /// The dirty agents the tail's records are counted in.
-    dirty: HashMap<AgentId, Dirty>,
-    /// The agents already keyless: their records are folded opaque.
-    keyless: HashSet<AgentId>,
-    /// The key ids already known, by agent.
-    key_ids: HashMap<AgentId, String>,
-    /// The `next_seq` of each agent's snapshot: its records below it are
-    /// skipped.
-    covered: HashMap<AgentId, u64>,
+/// The journal of a partition from some offset to its end, read a chunk of
+/// [`CATCH_UP_BATCH`] records at a time ([`JournalRead::read_chunk`]), the
+/// next one when every record of the last is taken.
+struct Tail<'a> {
+    reader: &'a dyn JournalRead,
+    name: &'a str,
+    partition: i32,
+    /// The records read and not taken.
+    records: Peekable<vec::IntoIter<(i64, Envelope)>>,
+    /// Where to read on from; `None` once the end is reached.
+    next: Option<i64>,
 }
 
-impl<A: Agent> Default for Seed<A> {
-    fn default() -> Self {
-        Seed {
-            cells: HashMap::new(),
+impl<'a> Tail<'a> {
+    /// The journal of `part` from offset `from`; nothing is read yet.
+    fn new(part: &Part<'a>, from: i64) -> Self {
+        Tail {
+            reader: part.reader,
+            name: part.name,
+            partition: part.partition,
+            records: Vec::new().into_iter().peekable(),
+            next: Some(from),
+        }
+    }
+
+    /// The next record, not taken; `None` at the end.
+    async fn peek(&mut self) -> Result<Option<&(i64, Envelope)>, RuntimeError> {
+        while self.records.peek().is_none()
+            && let Some(from) = self.next
+        {
+            let chunk = self
+                .reader
+                .read_chunk(self.name, self.partition, from, CATCH_UP_BATCH)
+                .await?;
+            self.next = chunk.next;
+            self.records = chunk.records.into_iter().peekable();
+        }
+        Ok(self.records.peek())
+    }
+
+    /// Drops the next `n` records of those read.
+    fn skip(&mut self, n: usize) {
+        self.records.by_ref().take(n).for_each(drop);
+    }
+
+    /// Takes the next records within `limits` ([`next_chunk`]); none only at
+    /// the end.
+    async fn chunk(&mut self, limits: ChunkLimits) -> Result<Vec<(i64, Envelope)>, RuntimeError> {
+        self.peek().await?;
+        Ok(next_chunk(&mut self.records, limits))
+    }
+}
+
+/// A fold of the journal's tail into a store ([`fold_tail`]), so far.
+struct Fold<A: Agent> {
+    /// The resident agents; the store holds each as it is.
+    cells: Resident<A>,
+    /// The dirty agents: the store's, with the folded records counted.
+    dirty: HashMap<AgentId, Dirty>,
+    /// The agents keyless at the start and those found keyless in the tail
+    /// ([`Recovered::keyless`]).
+    keyless: HashSet<AgentId>,
+    /// The key id of each agent with an encrypted record folded.
+    key_ids: HashMap<AgentId, String>,
+    /// Whether the store's cells come from snapshots, so that the tail may
+    /// hold records they cover.
+    bounded: bool,
+    /// If so, the `next_seq` each agent the tail named had in the store when
+    /// it was named first, its snapshot's: its records below it are skipped.
+    covered: HashMap<AgentId, u64>,
+    /// The records taken from the tail.
+    read: usize,
+    /// Those of them folded, not skipped.
+    replayed: usize,
+}
+
+impl<A: Agent> Fold<A> {
+    /// Nothing folded, with no agent resident in a cache as `cache` says.
+    fn new(cache: &OpenCache<'_>) -> Self {
+        Fold {
+            cells: Resident::new(cache.policy),
             dirty: HashMap::new(),
             keyless: HashSet::new(),
             key_ids: HashMap::new(),
+            bounded: false,
             covered: HashMap::new(),
+            read: 0,
+            replayed: 0,
         }
     }
 }
 
-impl<A: Agent> Seed<A> {
-    /// Whether `env` is below its agent's snapshot's `next_seq`.
-    fn covers(&self, env: &Envelope) -> bool {
-        covers(&self.covered, env)
-    }
-}
-
-/// Whether `env` is below the `next_seq` of its agent in `covered`.
-fn covers(covered: &HashMap<AgentId, u64>, env: &Envelope) -> bool {
-    covered
-        .get(&AgentId::from(env.agent_id.as_str()))
-        .is_some_and(|next| env.seq < *next)
-}
-
-/// What [`fold_tail`] gives.
-struct Folded<A: Agent> {
-    /// The cells, with the whole tail folded in.
-    cells: HashMap<AgentId, AgentCell<A>>,
-    /// The agents keyless at the start and those found keyless in the tail
-    /// ([`Recovered::keyless`]).
-    keyless: HashSet<AgentId>,
-    /// The key ids known at the start, and that of each agent with an
-    /// encrypted record folded from the tail.
-    key_ids: HashMap<AgentId, String>,
-    /// The dirty agents, with the tail's folded records counted.
-    dirty: HashMap<AgentId, Dirty>,
-    /// The records skipped ([`Seed::covered`]), shared with each chunk's
-    /// catch-up.
-    covered: Arc<HashMap<AgentId, u64>>,
-}
-
-/// Resolves, decrypts and folds `tail`, in offset order, into
-/// `seed.cells` (counting each folded record in `seed.dirty`) chunk by
-/// chunk ([`next_chunk`]), writing each chunk's result to `store` before
-/// the next chunk's payloads are fetched. Folding is the same as for one
-/// chunk of every record: only where the store writes are cut depends on
-/// `limits`.
+/// Resolves, decrypts and folds `tail`, in offset order, into the cells of
+/// `part`'s store chunk by chunk ([`next_chunk`]), writing each chunk's result
+/// to the store before the next chunk's payloads are fetched, and then evicting
+/// by the cache's policy. Folding is the same as for one chunk of every record:
+/// only where the store writes are cut depends on `limits`.
 ///
-/// A record below its agent's `next_seq` in `seed.covered` is skipped: not
-/// resolved, decrypted or folded, but still applied in the store
-/// ([`PartitionStore::catch_up`]).
+/// If the fold is bounded, a record below the `next_seq` of its agent's
+/// snapshot is skipped: not resolved, decrypted or folded, but still applied in
+/// the store ([`PartitionStore::catch_up`]). The bound of an agent is read from
+/// the store before the first chunk that names it is folded and stays as it is:
+/// a record at or above it that comes twice is an error, not covered.
 ///
-/// A record replay reads whose key `keys` lacks makes its agent keyless:
-/// the records before it are folded first, then the agent's records from it
-/// on are folded opaque ([`PartitionStore::catch_up`]), unresolved and
-/// undecrypted. The agents in `seed.keyless` are keyless from the start.
+/// A record replay reads whose key the partition lacks makes its agent keyless:
+/// the records before it are folded first, then the agent's records from it on
+/// are folded opaque ([`PartitionStore::catch_up`]), unresolved and
+/// undecrypted. The agents in `fold.keyless` are keyless from the start.
 ///
 /// [`PartitionStore::catch_up`]: crate::store::PartitionStore::catch_up
 async fn fold_tail<A: Agent>(
-    blobs: Option<&dyn BlobStore>,
-    keys: &AgentKeys,
-    tail: impl Iterator<Item = (i64, Envelope)>,
-    store: &BlockingStore,
-    seed: Seed<A>,
+    part: &Part<'_>,
+    tail: &mut Tail<'_>,
+    mut fold: Fold<A>,
     limits: ChunkLimits,
-) -> Result<Folded<A>, RuntimeError> {
-    let mut tail = tail.peekable();
-    let mut folded = Folded {
-        cells: seed.cells,
-        keyless: seed.keyless,
-        key_ids: seed.key_ids,
-        dirty: seed.dirty,
-        covered: Arc::new(seed.covered),
-    };
+) -> Result<Fold<A>, RuntimeError> {
     loop {
-        let chunk = next_chunk(&mut tail, limits);
+        let chunk = tail.chunk(limits).await?;
         if chunk.is_empty() {
-            return Ok(folded);
+            return Ok(fold);
+        }
+        fold.read += chunk.len();
+        if fold.bounded {
+            let named: HashSet<AgentId> = chunk
+                .iter()
+                .map(|(_, env)| AgentId::from(env.agent_id.as_str()))
+                .filter(|agent_id| !fold.covered.contains_key(agent_id))
+                .collect();
+            let named: Vec<AgentId> = named.into_iter().collect();
+            let bounds = part.store.run(move |s| s.next_seqs(&named)).await?;
+            fold.covered.extend(bounds);
         }
         // The records resolved and decrypted, not folded yet.
         let mut ready = Vec::with_capacity(chunk.len());
         for (offset, mut env) in chunk {
-            if covers(&folded.covered, &env) {
+            let agent_id = AgentId::from(env.agent_id.as_str());
+            if (fold.covered.get(&agent_id)).is_some_and(|next| env.seq < *next) {
                 ready.push((offset, env));
                 continue;
             }
-            let agent_id = AgentId::from(env.agent_id.as_str());
+            fold.replayed += 1;
             if let Some(enc) = &env.encryption {
-                folded.key_ids.insert(agent_id.clone(), enc.key_id.clone());
+                fold.key_ids.insert(agent_id.clone(), enc.key_id.clone());
             }
             let reads = replay_reads_payload(env.kind());
-            if reads && !folded.keyless.contains(&agent_id) && key_missing(keys, &env) {
+            if reads && !fold.keyless.contains(&agent_id) && key_missing(part.keys, &env) {
                 // The records before this one fold as the agent was until now.
-                fold_chunk(store, &mut folded, mem::take(&mut ready)).await?;
-                folded.keyless.insert(agent_id.clone());
+                fold = fold_chunk(part, fold, mem::take(&mut ready)).await?;
+                fold.keyless.insert(agent_id.clone());
             }
-            if !folded.keyless.contains(&agent_id) {
-                resolve_blob(blobs, &mut env).await?;
+            if !fold.keyless.contains(&agent_id) {
+                resolve_blob(part.blobs, &mut env).await?;
                 if reads {
                     // Not `KeyMissing`: checked above.
-                    decrypt_record(keys, &mut env)?;
+                    decrypt_record(part.keys, &mut env)?;
                 }
             }
             ready.push((offset, env));
         }
-        fold_chunk(store, &mut folded, ready).await?;
+        fold = fold_chunk(part, fold, ready).await?;
     }
 }
 
@@ -665,30 +823,36 @@ fn key_missing(keys: &AgentKeys, env: &Envelope) -> bool {
     })
 }
 
-/// Folds `records` into `folded.cells` through the store's catch-up, the
-/// keyless agents opaque and the covered records skipped, counting the
-/// folded ones in `folded.dirty`. Does nothing for no records.
+/// Folds `records` into the store through its catch-up, the keyless agents
+/// opaque and the covered records skipped, then evicts by the cache's policy.
+/// Does nothing for no records.
 async fn fold_chunk<A: Agent>(
-    store: &BlockingStore,
-    folded: &mut Folded<A>,
+    part: &Part<'_>,
+    fold: Fold<A>,
     records: Vec<(i64, Envelope)>,
-) -> Result<(), RuntimeError> {
+) -> Result<Fold<A>, RuntimeError> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(fold);
     }
-    let (cells, dirty) = (mem::take(&mut folded.cells), mem::take(&mut folded.dirty));
-    let (opaque, key_ids) = (folded.keyless.clone(), folded.key_ids.clone());
-    let covered = Arc::clone(&folded.covered);
-    (folded.cells, folded.dirty) = store
+    let now = part.cache.clock.monotonic();
+    let mut fold = part
+        .store
         .run(move |s| {
-            let (mut cells, mut dirty) = (cells, dirty);
+            let mut fold = fold;
             s.catch_up(
-                &mut cells, &records, &opaque, &key_ids, &covered, &mut dirty,
+                &mut fold.cells,
+                now,
+                &records,
+                &fold.keyless,
+                &fold.key_ids,
+                &fold.covered,
+                &mut fold.dirty,
             )?;
-            Ok((cells, dirty))
+            Ok(fold)
         })
         .await?;
-    Ok(())
+    part.evict(&mut fold.cells);
+    Ok(fold)
 }
 
 /// The payload bytes replay fetches from the blob store for `env`: the size
@@ -749,35 +913,62 @@ async fn resolve_blob(
     })
 }
 
-/// The LLM calls, tool calls and regenerations `cells` hold as pending, as
-/// effects to dispatch.
+/// The LLM calls, tool calls and regenerations `cell`, the cell of
+/// `agent_id`, holds as pending, as effects to dispatch.
 fn pending_calls<A: Agent>(
-    cells: &HashMap<AgentId, AgentCell<A>>,
-) -> Vec<(AgentId, EffectRequest)> {
-    cells
-        .iter()
-        .flat_map(|(agent_id, cell)| {
-            cell.pending_calls.iter().map(|(call_id, pending)| {
-                let call_id = call_id.clone();
-                let effect = match pending {
-                    PendingCall::Llm(request) => EffectRequest::Llm {
-                        call_id,
-                        request: request.clone(),
-                    },
-                    PendingCall::Tool { request, retries } => EffectRequest::Tool {
-                        call_id,
-                        request: request.clone(),
-                        retries: *retries,
-                    },
-                    PendingCall::Regenerate(regeneration) => EffectRequest::Regenerate {
-                        call_id,
-                        regeneration: regeneration.clone(),
-                    },
-                };
-                (agent_id.clone(), effect)
-            })
-        })
-        .collect()
+    agent_id: &AgentId,
+    cell: &AgentCell<A>,
+) -> impl Iterator<Item = (AgentId, EffectRequest)> {
+    cell.pending_calls.iter().map(|(call_id, pending)| {
+        let call_id = call_id.clone();
+        let effect = match pending {
+            PendingCall::Llm(request) => EffectRequest::Llm {
+                call_id,
+                request: request.clone(),
+            },
+            PendingCall::Tool { request, retries } => EffectRequest::Tool {
+                call_id,
+                request: request.clone(),
+                retries: *retries,
+            },
+            PendingCall::Regenerate(regeneration) => EffectRequest::Regenerate {
+                call_id,
+                regeneration: regeneration.clone(),
+            },
+        };
+        (agent_id.clone(), effect)
+    })
+}
+
+#[cfg(test)]
+impl<A: Agent> Recovered<A> {
+    /// What recovery gives for an empty partition, with a cache of `policy`.
+    pub(crate) fn nothing(policy: Passivation) -> Self {
+        Recovered {
+            cells: Resident::new(policy),
+            pending: Vec::new(),
+            replayed: 0,
+            wiped: None,
+            keyless: HashSet::new(),
+            key_ids: HashMap::new(),
+            quarantined: HashSet::new(),
+            hollow: HashSet::new(),
+            dirty: HashMap::new(),
+            watermark: None,
+            end: 0,
+            from_snapshots: 0,
+            ignored: None,
+        }
+    }
+}
+
+/// What [`fold`] gives.
+#[cfg(test)]
+pub(crate) struct Replayed<A: Agent> {
+    /// Every agent with at least one journal record.
+    pub cells: HashMap<AgentId, AgentCell<A>>,
+    /// The calls the cells hold as pending, by agent id.
+    pub pending: Vec<(AgentId, EffectRequest)>,
 }
 
 /// Folds journal records, in offset order, into per-agent cells and collects
@@ -786,34 +977,26 @@ fn pending_calls<A: Agent>(
 #[cfg(test)]
 pub(crate) fn fold<A: Agent>(
     records: impl IntoIterator<Item = truso_core::Envelope>,
-) -> Result<Recovered<A>, truso_core::ReplayError> {
+) -> Result<Replayed<A>, truso_core::ReplayError> {
     let mut cells: HashMap<AgentId, AgentCell<A>> = HashMap::new();
-    let mut replayed = 0;
     for env in records {
         let agent_id = AgentId::from(env.agent_id.as_str());
         truso_core::apply_journal(cells.entry(agent_id).or_default(), &env)?;
-        replayed += 1;
     }
-    let pending = pending_calls(&cells);
-    Ok(Recovered {
-        cells,
-        pending,
-        replayed,
-        wiped: None,
-        keyless: HashSet::new(),
-        key_ids: HashMap::new(),
-        hollow: HashSet::new(),
-        dirty: HashMap::new(),
-        watermark: None,
-        end: 0,
-        from_snapshots: 0,
-        ignored: None,
-    })
+    let mut sorted: Vec<_> = cells.iter().collect();
+    sorted.sort_unstable_by_key(|(agent_id, _)| *agent_id);
+    let pending = sorted
+        .into_iter()
+        .flat_map(|(agent_id, cell)| pending_calls(agent_id, cell))
+        .collect();
+    Ok(Replayed { cells, pending })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::TestClock;
+    use crate::store::{PartitionStore, stored_cells};
     use counter::Counter;
     use echo_llm::EchoLlm;
     use truso_core::{
@@ -1125,17 +1308,17 @@ mod tests {
             0,
             <Counter as Agent>::SCHEMA_VERSION,
         ));
-        let cells = fold_tail::<Counter>(
+        let cells = fold_records(
             Some(&blobs),
             &truso_storage::AgentKeys::new(),
-            records.into_iter(),
+            records,
             &store,
-            Seed::default(),
             limits,
         )
         .await
         .unwrap()
-        .cells;
+        .cells
+        .into_cells();
         assert_eq!(cells, live);
         assert_eq!(cells, fold::<Counter>(journal).unwrap().cells);
     }
@@ -1148,6 +1331,47 @@ mod tests {
             0,
             <Counter as Agent>::SCHEMA_VERSION,
         ))
+    }
+
+    /// [`fold_under`] without passivation.
+    async fn fold_records(
+        blobs: Option<&dyn BlobStore>,
+        keys: &AgentKeys,
+        records: Vec<(i64, Envelope)>,
+        store: &BlockingStore,
+        limits: ChunkLimits,
+    ) -> Result<Fold<Counter>, RuntimeError> {
+        fold_under(Passivation::off(), blobs, keys, records, store, limits).await
+    }
+
+    /// Folds `records`, a whole journal, into `store`, the agents kept as
+    /// `policy` says.
+    async fn fold_under(
+        policy: Passivation,
+        blobs: Option<&dyn BlobStore>,
+        keys: &AgentKeys,
+        records: Vec<(i64, Envelope)>,
+        store: &BlockingStore,
+        limits: ChunkLimits,
+    ) -> Result<Fold<Counter>, RuntimeError> {
+        let end = records.last().map_or(0, |(offset, _)| offset + 1);
+        let (journal, snapshots) = (MemJournal::new(records, end), MemSnapshots::none());
+        let part = Part {
+            reader: &journal,
+            snapshots: &snapshots,
+            blobs,
+            keys,
+            name: "t",
+            partition: 0,
+            store,
+            cache: OpenCache {
+                policy,
+                bytes: None,
+                clock: &TestClock::default(),
+            },
+        };
+        let fold = Fold::new(&part.cache);
+        fold_tail(&part, &mut Tail::new(&part, 0), fold, limits).await
     }
 
     fn add(n: i64) -> Incoming {
@@ -1195,20 +1419,13 @@ mod tests {
         let store = memory_store();
         // An empty store, as a first takeover finds it.
         store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        let folded = fold_tail::<Counter>(
-            None,
-            &keys,
-            journal.into_iter(),
-            &store,
-            Seed::default(),
-            limits(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(folded.cells, live);
+        let folded = fold_records(None, &keys, journal, &store, limits())
+            .await
+            .unwrap();
+        assert_eq!(folded.cells.into_cells(), live);
         assert!(folded.keyless.is_empty());
         let ids: HashMap<AgentId, String> = keys
             .iter()
@@ -1217,11 +1434,11 @@ mod tests {
         assert_eq!(folded.key_ids, ids);
         // The store holds the decrypted state and the key ids.
         let restored = store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
-        assert_eq!(restored.cells, live);
+        assert_eq!(stored_cells(&store).await, live);
         assert_eq!(restored.key_ids, ids);
     }
 
@@ -1236,15 +1453,7 @@ mod tests {
             .expect("an event of a");
         event.payload[0] ^= 1;
         let store = memory_store();
-        let result = fold_tail::<Counter>(
-            None,
-            &keys,
-            journal.into_iter(),
-            &store,
-            Seed::default(),
-            limits(),
-        )
-        .await;
+        let result = fold_records(None, &keys, journal, &store, limits()).await;
         assert!(
             matches!(result, Err(RuntimeError::Decrypt { .. })),
             "{:?}",
@@ -1259,16 +1468,9 @@ mod tests {
         let mut held = keys.clone();
         held.remove("a");
         let store = memory_store();
-        let folded = fold_tail::<Counter>(
-            None,
-            &held,
-            journal.into_iter(),
-            &store,
-            Seed::default(),
-            limits(),
-        )
-        .await
-        .unwrap();
+        let folded = fold_records(None, &held, journal, &store, limits())
+            .await
+            .unwrap();
         let (a, b) = (AgentId::from("a"), AgentId::from("b"));
         assert_eq!(folded.keyless, HashSet::from([a.clone()]));
         assert_eq!(folded.cells[&b], live[&b]);
@@ -1294,12 +1496,11 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(offset, env)| (offset as i64, env));
-        let folded = fold_tail::<Counter>(
+        let folded = fold_records(
             None,
             &truso_storage::AgentKeys::new(),
-            tail,
+            tail.collect(),
             &memory_store(),
-            Seed::default(),
             limits(),
         )
         .await
@@ -1329,12 +1530,11 @@ mod tests {
             .enumerate()
             .map(|(offset, env)| (offset as i64, env));
         let failing = blobs::FailingStore::new(|| BlobError::Unavailable("down".into()));
-        let folded = fold_tail::<Counter>(
+        let folded = fold_records(
             Some(&failing),
             &truso_storage::AgentKeys::new(),
-            tail,
+            tail.collect(),
             &memory_store(),
-            Seed::default(),
             limits(),
         )
         .await
@@ -1365,17 +1565,16 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(offset, env)| (offset as i64, env));
-        let folded = fold_tail::<Counter>(
+        let folded = fold_records(
             Some(&memory),
             &keys,
-            tail,
+            tail.collect(),
             &memory_store(),
-            Seed::default(),
             limits(),
         )
         .await
         .unwrap();
-        assert_eq!(folded.cells, live);
+        assert_eq!(folded.cells.into_cells(), live);
         assert!(folded.keyless.is_empty());
     }
 
@@ -1399,8 +1598,8 @@ mod tests {
     // ---- Recovery from snapshots -------------------------------------------
 
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use serde::{Deserialize, Serialize};
     use truso_storage::{
@@ -1417,15 +1616,18 @@ mod tests {
     use truso_core::{ConversationPolicy, step_with};
 
     /// A journal partition in memory: its records, its start offset (the
-    /// first one still stored) and its end; records every `from_offset`
-    /// asked. Reading below the start fails, as storage does; with
+    /// first one still stored) and its end; records every chunk asked.
+    /// Reading below the start fails, as storage does; with
     /// `beyond_end_fails`, so does reading from above the end, as on Kafka.
+    /// With `next_at_end`, the chunk that ends the journal does not say so:
+    /// an empty one follows it. It is never read whole.
     struct MemJournal {
         records: Vec<(i64, Envelope)>,
         start: i64,
         end: i64,
         beyond_end_fails: bool,
-        asked: Mutex<Vec<i64>>,
+        next_at_end: bool,
+        asked: Mutex<Vec<Asked>>,
     }
 
     impl MemJournal {
@@ -1435,13 +1637,28 @@ mod tests {
                 start: 0,
                 end,
                 beyond_end_fails: false,
+                next_at_end: false,
                 asked: Mutex::new(Vec::new()),
             }
         }
 
+        /// The offset each chunk was asked from.
         fn asked(&self) -> Vec<i64> {
+            self.chunks().iter().map(|asked| asked.from).collect()
+        }
+
+        /// Every chunk asked for and returned.
+        fn chunks(&self) -> Vec<Asked> {
             self.asked.lock().unwrap().clone()
         }
+    }
+
+    /// A chunk a [`MemJournal`] was asked for, and the `next` it returned.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Asked {
+        from: i64,
+        max: usize,
+        next: Option<i64>,
     }
 
     impl JournalRead for MemJournal {
@@ -1449,40 +1666,38 @@ mod tests {
             &'a self,
             _agent_type: &'a str,
             _partition: i32,
-            from_offset: i64,
+            _from_offset: i64,
         ) -> BoxFuture<'a, Result<Vec<(i64, Envelope)>, StorageError>> {
-            self.asked.lock().unwrap().push(from_offset);
-            let read = if from_offset < self.start {
-                Err(StorageError::Fatal(format!(
-                    "offset {from_offset} below the start {}",
-                    self.start
-                )))
-            } else if self.beyond_end_fails && from_offset > self.end {
-                Err(StorageError::Fatal("consumer error".to_owned()))
-            } else {
-                Ok(self
-                    .records
-                    .iter()
-                    .filter(|(offset, _)| *offset >= from_offset)
-                    .cloned()
-                    .collect())
-            };
-            Box::pin(async move { read })
+            panic!("recovery read the journal without a bound")
         }
 
         fn read_chunk<'a>(
             &'a self,
-            agent_type: &'a str,
-            partition: i32,
-            from_offset: i64,
+            _agent_type: &'a str,
+            _partition: i32,
+            from: i64,
             max: usize,
         ) -> BoxFuture<'a, Result<truso_storage::JournalChunk, StorageError>> {
-            Box::pin(async move {
-                let records = self
-                    .read_partition(agent_type, partition, from_offset)
-                    .await?;
-                crate::test_support::chunk_of(records, max)
-            })
+            let read = if from < self.start {
+                let start = self.start;
+                Err(StorageError::Fatal(format!(
+                    "offset {from} below the start {start}"
+                )))
+            } else if self.beyond_end_fails && from > self.end {
+                Err(StorageError::Fatal("consumer error".to_owned()))
+            } else {
+                let records = self.records.iter().filter(|(offset, _)| *offset >= from);
+                crate::test_support::chunk_of(records.cloned().collect(), max)
+            };
+            let read = read.map(|mut chunk| {
+                if self.next_at_end && chunk.next.is_none() {
+                    chunk.next = chunk.records.last().map(|(offset, _)| offset + 1);
+                }
+                chunk
+            });
+            let next = read.as_ref().ok().and_then(|chunk| chunk.next);
+            self.asked.lock().unwrap().push(Asked { from, max, next });
+            Box::pin(async move { read })
         }
 
         fn offsets<'a>(
@@ -1526,11 +1741,13 @@ mod tests {
         }
     }
 
-    /// The snapshots and watermark of a partition in memory; counts its loads
-    /// and scans together.
+    /// The snapshots and watermark of a partition in memory; counts its
+    /// scans and records the size of every page asked. It is never loaded
+    /// whole.
     struct MemSnapshots {
         loaded: PartitionSnapshots,
-        loads: AtomicUsize,
+        scans: AtomicUsize,
+        pages: Arc<Mutex<Vec<usize>>>,
     }
 
     impl MemSnapshots {
@@ -1540,7 +1757,8 @@ mod tests {
                     watermark,
                     snapshots,
                 },
-                loads: AtomicUsize::new(0),
+                scans: AtomicUsize::new(0),
+                pages: Arc::default(),
             }
         }
 
@@ -1548,8 +1766,12 @@ mod tests {
             MemSnapshots::new(Vec::new(), None)
         }
 
-        fn loads(&self) -> usize {
-            self.loads.load(Ordering::SeqCst)
+        fn scans(&self) -> usize {
+            self.scans.load(Ordering::SeqCst)
+        }
+
+        fn pages(&self) -> Vec<usize> {
+            self.pages.lock().unwrap().clone()
         }
     }
 
@@ -1559,9 +1781,7 @@ mod tests {
             _agent_type: &'a str,
             _partition: i32,
         ) -> BoxFuture<'a, Result<PartitionSnapshots, StorageError>> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
-            let loaded = self.loaded.clone();
-            Box::pin(async move { Ok(loaded) })
+            panic!("recovery loaded every snapshot at once")
         }
 
         fn scan<'a>(
@@ -1569,15 +1789,16 @@ mod tests {
             _agent_type: &'a str,
             _partition: i32,
         ) -> BoxFuture<'a, Result<Box<dyn SnapshotScan>, StorageError>> {
-            self.loads.fetch_add(1, Ordering::SeqCst);
-            let scan: Box<dyn SnapshotScan> = Box::new(MemScan(self.loaded.clone()));
+            self.scans.fetch_add(1, Ordering::SeqCst);
+            let scan = MemScan(self.loaded.clone(), Arc::clone(&self.pages));
+            let scan: Box<dyn SnapshotScan> = Box::new(scan);
             Box::pin(async move { Ok(scan) })
         }
     }
 
     /// A scan of [`MemSnapshots`]: the watermark, and the snapshots not yet
-    /// returned.
-    struct MemScan(PartitionSnapshots);
+    /// returned; and where the size of each page asked goes.
+    struct MemScan(PartitionSnapshots, Arc<Mutex<Vec<usize>>>);
 
     impl SnapshotScan for MemScan {
         fn watermark(&self) -> Option<i64> {
@@ -1588,6 +1809,7 @@ mod tests {
             &mut self,
             max: usize,
         ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>> {
+            self.1.lock().unwrap().push(max);
             let page = if max == 0 {
                 Err(StorageError::Config("a page of 0 entries".into()))
             } else {
@@ -1609,14 +1831,74 @@ mod tests {
     }
 
     /// Recovers partition 0 of type `t` from `journal` and `snapshots`
-    /// into `store`, with `keys`, without a blob store.
-    async fn recover_from<A: Agent>(
+    /// into `store`, with `keys`, without a blob store, its agents kept as
+    /// `policy` says.
+    async fn recover_under<A: Agent>(
+        policy: Passivation,
         journal: &MemJournal,
         snapshots: &MemSnapshots,
         keys: &AgentKeys,
         store: &BlockingStore,
     ) -> Result<Recovered<A>, RuntimeError> {
-        recover::<A>(journal, snapshots, None, keys, "t", 0, store).await
+        let cache = OpenCache {
+            policy,
+            bytes: policy.max_bytes,
+            clock: &TestClock::default(),
+        };
+        recover::<A>(journal, snapshots, None, keys, "t", 0, store, cache).await
+    }
+
+    /// What a recovery gave, and every cell its store holds then: `cells`
+    /// is the latter, not the resident agents.
+    struct Found<A: Agent> {
+        cells: HashMap<AgentId, AgentCell<A>>,
+        recovered: Recovered<A>,
+    }
+
+    impl<A: Agent> std::ops::Deref for Found<A> {
+        type Target = Recovered<A>;
+
+        fn deref(&self) -> &Recovered<A> {
+            &self.recovered
+        }
+    }
+
+    /// [`recover_under`] without passivation. Checks that the agents resident
+    /// are as stored, that the store's index rows match its cells, and that
+    /// the journal was read to its end.
+    async fn recover_from<A: Agent>(
+        journal: &MemJournal,
+        snapshots: &MemSnapshots,
+        keys: &AgentKeys,
+        store: &BlockingStore,
+    ) -> Result<Found<A>, RuntimeError> {
+        let off = Passivation::off();
+        let recovered = recover_under::<A>(off, journal, snapshots, keys, store).await?;
+        let cells = checked_cells(&recovered, store).await;
+        let last = journal.chunks().last().copied().expect("a chunk read");
+        assert_eq!(last.next, None, "the journal was not read to its end");
+        Ok(Found { cells, recovered })
+    }
+
+    /// Every cell `store` holds, after checking that its index rows match
+    /// them and that the agents `recovered` has resident are as stored.
+    async fn checked_cells<A: Agent>(
+        recovered: &Recovered<A>,
+        store: &BlockingStore,
+    ) -> HashMap<AgentId, AgentCell<A>> {
+        let cells = stored_cells::<A>(store).await;
+        let value = |cell: &AgentCell<A>| -> serde_json::Value {
+            serde_json::from_slice(&crate::store::encode_cell(cell).unwrap()).unwrap()
+        };
+        for (agent_id, cell, _) in recovered.cells.entries() {
+            assert_eq!(value(cell), value(&cells[agent_id]), "{agent_id}");
+        }
+        let check = store.run(|s| {
+            s.assert_index_matches_cells::<A>();
+            Ok(())
+        });
+        check.await.unwrap();
+        cells
     }
 
     /// A partition written as the runner writes it: one unit of work per
@@ -1876,6 +2158,8 @@ mod tests {
         Add(i64),
         Ask,
         Use,
+        /// Schedules the timer `t`.
+        Tick,
     }
 
     impl Agent for Mixed {
@@ -1898,6 +2182,10 @@ mod tests {
                 }
                 Input::Command(MixedCmd::Use) => {
                     ctx.call_tool("t", &serde_json::json!({}));
+                    Decision::Accept(Vec::new())
+                }
+                Input::Command(MixedCmd::Tick) => {
+                    ctx.schedule("t", std::time::Duration::from_secs(1));
                     Decision::Accept(Vec::new())
                 }
                 _ => Decision::Accept(vec![100]),
@@ -2069,6 +2357,7 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(hollow, full_hollow, "seed {seed}: keyless and hollow");
+        assert_eq!(rec.quarantined, hollow, "seed {seed}: quarantined");
         reached.hollow = !hollow.is_empty();
         let live = |ids: &HashMap<AgentId, String>| -> BTreeMap<AgentId, String> {
             ids.iter()
@@ -2203,25 +2492,16 @@ mod tests {
         assert!(hollow.pending_calls.is_empty() && !hollow.erased);
         assert_eq!(rec.key_ids[&a], w.keys["a"].id());
         assert_eq!(rec.key_ids[&b], w.keys["b"].id());
-        assert_eq!(
-            crate::partition::quarantine(
-                &rec.cells,
-                &rec.key_ids,
-                &rec.hollow,
-                &rec.keyless,
-                &held
-            ),
-            HashSet::from([a.clone()])
-        );
+        assert_eq!(rec.quarantined, HashSet::from([a.clone()]));
         // The store holds a as hollow, with its key id.
         let restored = store
-            .run(|s| s.restore::<Counter>(0, 16, &HashSet::from(["b".to_owned()])))
+            .run(|s| s.restore(0, 16, &HashSet::from(["b".to_owned()])))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(restored.hollow, HashSet::from([a.clone()]));
         assert_eq!(restored.key_ids[&a], w.keys["a"].id());
-        assert_eq!(restored.cells, rec.cells);
+        assert_eq!(stored_cells(&store).await, rec.cells);
     }
 
     #[tokio::test]
@@ -2240,7 +2520,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.wiped.is_some());
-        assert_eq!(snaps.loads(), 2);
+        assert_eq!(snaps.scans(), 4);
         assert!(rec.keyless.is_empty());
         assert_eq!(rec.cells, w.cells);
         assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
@@ -2268,22 +2548,13 @@ mod tests {
         assert_eq!(rec.cells[&a], full.cells[&a]);
         assert!(rec.cells[&a].erased);
         assert!(!rec.keyless.contains(&a) && !rec.key_ids.contains_key(&a));
-        assert!(
-            crate::partition::quarantine(
-                &rec.cells,
-                &rec.key_ids,
-                &rec.hollow,
-                &rec.keyless,
-                &AgentKeys::new()
-            )
-            .is_empty()
-        );
+        assert!(rec.quarantined.is_empty());
         // The store holds a erased, without a key id or quarantine entry.
         let restored = store
-            .run(move |s| s.restore::<Counter>(0, 100, &HashSet::new()))
+            .run(move |s| s.restore(0, 100, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.cells[&a].erased);
+        assert!(stored_cells::<Counter>(&store).await[&a].erased);
         assert!(!restored.key_ids.contains_key(&a) && !restored.hollow.contains(&a));
     }
 
@@ -2642,7 +2913,7 @@ mod tests {
 
     /// Recovers `w`'s partition as `A`, with `w`'s keys, into an empty store;
     /// returns the journal read, to see what was asked of it.
-    async fn recover_as<A: Agent>(w: &Written<V1>) -> (MemJournal, Recovered<A>) {
+    async fn recover_as<A: Agent>(w: &Written<V1>) -> (MemJournal, Found<A>) {
         let journal = w.reader();
         let rec = recover_from::<A>(&journal, &w.snapshot_read(), &w.keys, &store_of::<A>())
             .await
@@ -2823,7 +3094,7 @@ mod tests {
         let rec = recover_from::<V2Counted>(&journal, &snaps, &held, &store_of::<V2Counted>())
             .await
             .unwrap();
-        assert_eq!(V2_COUNTED_CALLS.load(Ordering::SeqCst), 1, "b only");
+        assert_eq!(V2_COUNTED_CALLS.load(Ordering::SeqCst), 2, "b only, twice");
         assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
         assert_eq!(rec.from_snapshots, 3);
         assert_eq!(rec.keyless, HashSet::from([AgentId::from("a")]));
@@ -2875,8 +3146,9 @@ mod tests {
             .await
             .unwrap();
         assert!(first.wiped.is_none(), "{:?}", first.wiped);
-        let restore = |end: i64| store.run(move |s| s.restore::<V1>(0, end, &HashSet::new()));
+        let restore = |end: i64| store.run(move |s| s.restore(0, end, &HashSet::new()));
         let before = restore(w.next_offset).await.unwrap();
+        let cells = stored_cells::<V1>(&store).await;
         assert!(before.from > 0, "the store holds the journal so far");
         // A V1 unit for b, then a unit written by a V2 node for a.
         w.step("b", add(3));
@@ -2908,11 +3180,11 @@ mod tests {
         );
         // The store path: no snapshot was loaded, and the store holds what it
         // held, the V1 record for b before the V2 ones not written either.
-        assert_eq!(snapshots.loads(), 0);
+        assert_eq!(snapshots.scans(), 0);
         let after = restore(w.next_offset).await.unwrap();
         assert!(after.wiped.is_none(), "{:?}", after.wiped);
         assert_eq!(after.from, before.from);
-        assert_eq!(after.cells, before.cells);
+        assert_eq!(stored_cells::<V1>(&store).await, cells);
         assert_eq!(after.dirty, before.dirty);
     }
 
@@ -2923,7 +3195,7 @@ mod tests {
         w.snapshot("a");
         w.watermark = Some(w.next_offset);
         let (journal, rec) = recover_as::<V3>(&w).await;
-        assert_eq!(*V3_MIGRATED_FROM.lock().unwrap(), [1]);
+        assert_eq!(*V3_MIGRATED_FROM.lock().unwrap(), [1, 1]);
         assert!(rec.ignored.is_none(), "{:?}", rec.ignored);
         assert_eq!(journal.asked(), [w.watermark.unwrap()]);
         assert_eq!(rec.from_snapshots, 1);
@@ -3261,7 +3533,7 @@ mod tests {
         // b, all covered, is clean; c's covered record at 8 is not counted.
         assert_eq!(rec.cells, w.cells);
         // The tracker built from it.
-        let tracker = Tracker::new(rec.dirty, rec.end, rec.watermark);
+        let tracker = Tracker::new(rec.dirty.clone(), rec.end, rec.watermark);
         assert_eq!(tracker.candidate(&HashSet::new()), 12);
     }
 
@@ -3284,7 +3556,7 @@ mod tests {
         let again = recover_from::<Counter>(&journal, &snaps, &AgentKeys::new(), &store)
             .await
             .unwrap();
-        assert_eq!(snaps.loads(), 1, "the snapshots were read again");
+        assert_eq!(snaps.scans(), 2, "the snapshots were read again");
         assert!(again.wiped.is_none(), "{:?}", again.wiped);
         assert_eq!((again.replayed, again.from_snapshots), (0, 0));
         assert_eq!(again.cells, w.cells);
@@ -3295,7 +3567,7 @@ mod tests {
         let third = recover_from::<Counter>(&w.reader(), &snaps, &AgentKeys::new(), &store)
             .await
             .unwrap();
-        assert_eq!(snaps.loads(), 1);
+        assert_eq!(snaps.scans(), 2);
         assert_eq!(third.replayed, 6);
         assert_eq!(third.cells, w.cells);
     }
@@ -3321,7 +3593,7 @@ mod tests {
             .await
             .unwrap();
         assert!(again.wiped.is_some());
-        assert_eq!(snaps.loads(), 2);
+        assert_eq!(snaps.scans(), 4);
         assert_eq!(again.cells, w.cells);
     }
 
@@ -3341,11 +3613,11 @@ mod tests {
         let covered = HashMap::from([(AgentId::from("a"), 6_u64)]);
         store
             .run(move |s| {
-                s.restore::<Counter>(0, 12, &HashSet::new())?;
-                s.seed(&cells, &HashMap::new(), &HashSet::new(), Some(0))?;
-                let mut cells = cells;
+                s.restore(0, 12, &HashSet::new())?;
+                s.seed(&cells, &HashSet::new(), Some(0))?;
                 s.catch_up(
-                    &mut cells,
+                    &mut Resident::<Counter>::new(Passivation::off()),
+                    std::time::Duration::ZERO,
                     &records[..4],
                     &HashSet::new(),
                     &HashMap::new(),
@@ -3360,7 +3632,677 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.wiped.is_some());
-        assert_eq!(snaps.loads(), 1);
+        assert_eq!(snaps.scans(), 2);
         assert_eq!(rec.cells, w.cells);
+    }
+
+    // ---- Agents resident, chunks and pages ----------------------------------
+
+    fn mixed(cmd: &MixedCmd) -> Incoming {
+        let payload = serde_json::to_vec(cmd).unwrap();
+        incoming(IncomingKind::Command, &payload, None)
+    }
+
+    /// The result of the only call `agent` of `w` has pending.
+    fn result_for(w: &Written<Mixed>, agent: &AgentId) -> Incoming {
+        let call = w.cells[agent].pending_calls.keys().next().expect("a call");
+        incoming(IncomingKind::LlmResult, &answer("1"), Some(call))
+    }
+
+    /// The `n`th agent of a large partition; they sort by `n`.
+    fn nth(n: usize) -> AgentId {
+        AgentId::from(format!("s{n:04}").as_str())
+    }
+
+    fn at_most(max_resident: usize) -> Passivation {
+        Passivation {
+            max_resident: Some(max_resident),
+            ..Passivation::off()
+        }
+    }
+
+    /// The agents resident after a recovery.
+    fn resident<A: Agent>(recovered: &Recovered<A>) -> HashSet<AgentId> {
+        let entries = recovered.cells.entries();
+        entries.map(|(agent_id, ..)| agent_id.clone()).collect()
+    }
+
+    /// `calls` in an order that does not depend on where they came from.
+    fn sorted(calls: &[(AgentId, EffectRequest)]) -> Vec<String> {
+        let mut calls: Vec<String> = calls.iter().map(|call| format!("{call:?}")).collect();
+        calls.sort();
+        calls
+    }
+
+    /// A store that, once `armed`, counts the cells read by key and refuses
+    /// to scan more than one.
+    #[derive(Default)]
+    struct CountingStore {
+        store: truso_state::MemoryStore,
+        armed: Arc<AtomicBool>,
+        cells_read: Arc<AtomicUsize>,
+    }
+
+    impl CountingStore {
+        fn on_scan(&self, scans_cells: bool) {
+            let armed = self.armed.load(Ordering::SeqCst);
+            assert!(!(armed && scans_cells), "the cells were scanned");
+        }
+    }
+
+    impl truso_state::StateStore for CountingStore {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, truso_state::StateError> {
+            if self.armed.load(Ordering::SeqCst) && key.starts_with(b"c/") {
+                self.cells_read.fetch_add(1, Ordering::SeqCst);
+            }
+            self.store.get(key)
+        }
+
+        fn write(
+            &mut self,
+            batch: Vec<truso_state::WriteOp>,
+        ) -> Result<(), truso_state::StateError> {
+            self.store.write(batch)
+        }
+
+        fn scan_prefix(
+            &self,
+            prefix: &[u8],
+        ) -> Result<Vec<truso_state::Entry>, truso_state::StateError> {
+            self.on_scan(b"c/".starts_with(prefix) || prefix.starts_with(b"c/"));
+            self.store.scan_prefix(prefix)
+        }
+
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<truso_state::Entry>, truso_state::StateError> {
+            let (first, past): (&[u8], &[u8]) = (b"c/", b"c0");
+            self.on_scan(limit > 1 && start < past && end > first);
+            self.store.scan_range(start, end, limit)
+        }
+
+        fn clear(&mut self) -> Result<(), truso_state::StateError> {
+            self.store.clear()
+        }
+    }
+
+    /// An empty [`CountingStore`] for `A`, not armed; what arms it, and its
+    /// count.
+    fn counting_store<A: Agent>() -> (BlockingStore, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let store = CountingStore::default();
+        let (armed, cells_read) = (Arc::clone(&store.armed), Arc::clone(&store.cells_read));
+        let store = PartitionStore::new(Box::new(store), "t", 0, A::SCHEMA_VERSION);
+        (BlockingStore::new(store), armed, cells_read)
+    }
+
+    #[tokio::test]
+    async fn trusted_open_reads_only_the_cells_it_needs() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        for n in 0..1_000 {
+            let cmd = match n {
+                10 | 500 | 999 => MixedCmd::Ask,
+                // A timer alone is no reason to read an agent.
+                20 => MixedCmd::Tick,
+                n => MixedCmd::Add(n as i64),
+            };
+            w.step(nth(n).as_str(), mixed(&cmd));
+        }
+        let (store, armed, cells_read) = counting_store::<Mixed>();
+        let none = (MemSnapshots::none(), AgentKeys::new());
+        recover_from::<Mixed>(&w.reader(), &none.0, &none.1, &store)
+            .await
+            .unwrap();
+        let before = w.journal.len();
+        for n in [3, 4, 4] {
+            w.step(nth(n).as_str(), mixed(&MixedCmd::Add(1)));
+        }
+        // Five records of two agents.
+        w.journal.truncate(before + 5);
+        w.plain.truncate(before + 5);
+
+        armed.store(true, Ordering::SeqCst);
+        let off = Passivation::off();
+        let recovered = recover_under::<Mixed>(off, &w.reader(), &none.0, &none.1, &store)
+            .await
+            .unwrap();
+        armed.store(false, Ordering::SeqCst);
+        assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
+        assert_eq!(recovered.replayed, 5);
+        assert_eq!(
+            resident(&recovered),
+            [3, 4, 10, 500, 999].map(nth).into_iter().collect()
+        );
+        assert_eq!(cells_read.load(Ordering::SeqCst), 5);
+        let reference = fold::<Mixed>(w.plain.clone()).unwrap();
+        assert_eq!(reference.pending.len(), 3);
+        assert_eq!(recovered.pending, reference.pending);
+        assert_eq!(checked_cells(&recovered, &store).await, reference.cells);
+    }
+
+    #[tokio::test]
+    async fn call_answered_in_the_tail_is_not_dispatched_again() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        let (store, a) = (store_of::<Mixed>(), AgentId::from("a"));
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        w.step("a", mixed(&MixedCmd::Ask));
+        let first = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert_eq!(first.pending.len(), 1);
+        let rows = || store.run(|s| s.pending_agents(None, 10));
+        assert_eq!(rows().await.unwrap(), std::slice::from_ref(&a));
+        w.step("a", result_for(&w, &a));
+        let again = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(again.wiped.is_none() && again.replayed > 0);
+        assert!(again.pending.is_empty(), "dispatched again");
+        assert!(rows().await.unwrap().is_empty());
+        assert_eq!(again.cells, w.cells);
+    }
+
+    #[tokio::test]
+    async fn call_started_in_the_tail_is_dispatched_once() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        let store = store_of::<Mixed>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        w.step("a", mixed(&MixedCmd::Add(1)));
+        let first = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(first.pending.is_empty());
+        w.step("a", mixed(&MixedCmd::Ask));
+        let again = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(again.wiped.is_none(), "{:?}", again.wiped);
+        assert_eq!(again.pending.len(), 1);
+        assert_eq!(again.pending, fold::<Mixed>(w.plain).unwrap().pending);
+    }
+
+    #[tokio::test]
+    async fn timer_consumed_in_the_tail_is_not_in_the_wheel() {
+        use crate::timers::{WHEEL_MAX_AHEAD, WHEEL_WINDOW, Wheel};
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        let store = store_of::<Mixed>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        let filled = async || {
+            let now = Timestamp::from_millis(0);
+            let window = store.run(move |s| s.timer_window(now, WHEEL_WINDOW, WHEEL_MAX_AHEAD));
+            let window = window.await.unwrap();
+            let rows = window.rows.len();
+            let mut wheel = Wheel::default();
+            wheel.refill(window, &HashSet::new(), now);
+            (rows, wheel.len())
+        };
+        w.step("a", mixed(&MixedCmd::Tick));
+        recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert_eq!(filled().await, (1, 1));
+        let due = w.cells[&AgentId::from("a")].timers["t"];
+        let id = "t".to_owned();
+        w.step(
+            "a",
+            incoming(IncomingKind::TimerFired { id, due }, b"", None),
+        );
+        let again = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(again.wiped.is_none() && again.replayed > 0);
+        assert!(again.cells[&AgentId::from("a")].timers.is_empty());
+        assert_eq!(filled().await, (0, 0));
+    }
+
+    /// A partition of 2 500 records of 5 agents.
+    fn long_journal() -> Written<Mixed> {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        for n in 0..1_250 {
+            w.step(nth(n % 5).as_str(), mixed(&MixedCmd::Add(n as i64)));
+        }
+        assert_eq!(w.journal.len(), 2_500);
+        w
+    }
+
+    #[tokio::test]
+    async fn journal_is_read_in_chunks_of_at_most_1000() {
+        let w = long_journal();
+        for next_at_end in [false, true] {
+            let mut journal = w.reader();
+            journal.next_at_end = next_at_end;
+            let rec = recover_from::<Mixed>(
+                &journal,
+                &MemSnapshots::none(),
+                &AgentKeys::new(),
+                &store_of::<Mixed>(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rec.replayed, 2_500);
+            assert_eq!(rec.cells, w.cells);
+            let chunks = journal.chunks();
+            assert_eq!(chunks.len(), if next_at_end { 4 } else { 3 });
+            assert_eq!(chunks[0].from, 0);
+            assert!(chunks.iter().all(|asked| asked.max == 1_000));
+            for pair in chunks.windows(2) {
+                assert_eq!(Some(pair[1].from), pair[0].next);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_never_calls_the_unbounded_reads() {
+        // The fakes panic if it does.
+        let mut w = long_journal();
+        for n in 0..5 {
+            w.snapshot(nth(n).as_str());
+        }
+        w.watermark = Some(10);
+        let (store, keys) = (store_of::<Mixed>(), AgentKeys::new());
+        let from_snapshots = recover_from::<Mixed>(&w.reader(), &w.snapshot_read(), &keys, &store)
+            .await
+            .unwrap();
+        assert_eq!(from_snapshots.from_snapshots, 5);
+        let trusted = recover_from::<Mixed>(&w.reader(), &w.snapshot_read(), &keys, &store)
+            .await
+            .unwrap();
+        assert!(trusted.wiped.is_none() && trusted.from_snapshots == 0);
+        let (none, store) = (MemSnapshots::none(), store_of::<Mixed>());
+        let full = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert_eq!(full.replayed, 2_500);
+        for rec in [from_snapshots, trusted, full] {
+            assert_eq!(rec.cells, w.cells);
+        }
+    }
+
+    /// A partition of 5 000 agents with one command each, `cmd(n)`.
+    fn many_agents(cmd: impl Fn(usize) -> MixedCmd) -> Written<Mixed> {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        for n in 0..5_000 {
+            w.step(nth(n).as_str(), mixed(&cmd(n)));
+        }
+        w
+    }
+
+    #[tokio::test]
+    async fn full_replay_under_a_limit_ends_within_it_and_equals_the_reference() {
+        let mut w = many_agents(|n| MixedCmd::Add(n as i64));
+        // Agents evicted long ago are read back and folded on.
+        for n in 0..50 {
+            w.step(nth(n).as_str(), mixed(&MixedCmd::Add(1)));
+        }
+        let store = store_of::<Mixed>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        let recovered = recover_under::<Mixed>(at_most(100), &w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(recovered.cells.len() <= 100, "{}", recovered.cells.len());
+        let cells = checked_cells(&recovered, &store).await;
+        assert_eq!(cells.len(), 5_000);
+        assert_eq!(cells, fold::<Mixed>(w.plain).unwrap().cells);
+    }
+
+    #[tokio::test]
+    async fn fold_evicts_after_every_write() {
+        // Two chunks of agents, each seen once.
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        for n in 0..500 {
+            w.step(nth(n).as_str(), add(1));
+        }
+        assert!(w.journal.len() > CATCH_UP_BATCH);
+        let (store, keys) = (store_of::<Counter>(), AgentKeys::new());
+        let fold = fold_under(at_most(10), None, &keys, w.journal, &store, limits())
+            .await
+            .unwrap();
+        // Before the agents with pending calls are read.
+        assert!(fold.cells.len() <= 10, "{}", fold.cells.len());
+        assert_eq!(stored_cells(&store).await, w.cells);
+    }
+
+    #[tokio::test]
+    async fn full_replay_without_limits_holds_every_agent() {
+        let w = many_agents(|n| MixedCmd::Add(n as i64));
+        let rec = recover_from::<Mixed>(
+            &w.reader(),
+            &MemSnapshots::none(),
+            &AgentKeys::new(),
+            &store_of::<Mixed>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.recovered.cells.len(), 5_000);
+        assert_eq!(rec.cells, w.cells);
+    }
+
+    #[tokio::test]
+    async fn snapshot_recovery_seeds_in_pages_of_at_most_256() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        for n in 0..1_000 {
+            let cmd = match n {
+                7 | 700 => MixedCmd::Ask,
+                8 => MixedCmd::Tick,
+                n => MixedCmd::Add(n as i64),
+            };
+            w.step(nth(n).as_str(), mixed(&cmd));
+            w.snapshot(nth(n).as_str());
+        }
+        w.watermark = Some(w.next_offset);
+        w.step(nth(300).as_str(), mixed(&MixedCmd::Add(5)));
+        let (snaps, store) = (w.snapshot_read(), store_of::<Mixed>());
+        let rec = recover_from::<Mixed>(&w.reader(), &snaps, &AgentKeys::new(), &store)
+            .await
+            .unwrap();
+        assert_eq!(rec.from_snapshots, 1_000);
+        assert_eq!(rec.cells, fold::<Mixed>(w.plain.clone()).unwrap().cells);
+        assert_eq!(
+            resident(&rec.recovered),
+            [7, 300, 700].map(nth).into_iter().collect()
+        );
+        assert_eq!(rec.pending.len(), 2);
+        assert_eq!(snaps.scans(), 2, "one to check, one to seed");
+        assert_eq!(snaps.pages(), [256; 8]);
+    }
+
+    #[tokio::test]
+    async fn agent_evicted_mid_fold_keeps_its_snapshot_bound() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        for _ in 0..4 {
+            w.step("a", incoming(IncomingKind::Command, b"{", None));
+        }
+        w.snapshot("a");
+        assert_eq!(w.snapshots["a"].next_seq, 5);
+        w.step("a", mixed(&MixedCmd::Add(3)));
+        // More records than one chunk holds.
+        for n in 0..600 {
+            w.step(nth(n % 3).as_str(), mixed(&MixedCmd::Add(1)));
+        }
+        let (of_a, others): (Vec<Envelope>, Vec<Envelope>) =
+            (w.plain.iter().cloned()).partition(|env| env.agent_id == "a");
+        assert_eq!(of_a.len(), 6);
+        let recovered = async |last: &Envelope| {
+            // a's seqs 1 to 5, the others, `last`; read from a's seq 3.
+            let records = of_a[..5].iter().chain(&others).chain([last]).cloned();
+            let records: Vec<(i64, Envelope)> = (0..).zip(records).collect();
+            let journal = MemJournal::new(records.clone(), records.len() as i64);
+            let snaps = MemSnapshots::new(w.snapshot_read().loaded.snapshots, Some(2));
+            let store = store_of::<Mixed>();
+            let keys = AgentKeys::new();
+            let found = recover_under::<Mixed>(at_most(1), &journal, &snaps, &keys, &store).await?;
+            Ok::<_, RuntimeError>((found.replayed, checked_cells(&found, &store).await))
+        };
+        let (replayed, cells) = recovered(&of_a[5]).await.unwrap();
+        assert_eq!(replayed, others.len() + 2, "seqs 5 and 6 of a");
+        assert_eq!(cells, w.cells);
+        // Seq 5 again, after a was evicted at 6: not covered, an error.
+        let err = recovered(&of_a[4]).await.expect_err("seq 5 twice");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::Replay {
+                    agent,
+                    source: ReplayError::SeqGap { expected: 6, found: 5 },
+                    ..
+                } if agent == "a"
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_newer_than_the_node_fails_whatever_page_it_is_on() {
+        for newer in [0, 255, 256, 299] {
+            let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+            for n in 0..300 {
+                w.step(nth(n).as_str(), add(1));
+                w.snapshot(nth(n).as_str());
+            }
+            w.watermark = Some(w.next_offset);
+            let name = nth(newer).to_string();
+            w.snapshots.get_mut(&name).unwrap().schema_version = Counter::SCHEMA_VERSION + 1;
+            let (journal, store) = (w.reader(), store_of::<Counter>());
+            let err =
+                recover_from::<Counter>(&journal, &w.snapshot_read(), &AgentKeys::new(), &store)
+                    .await
+                    .err()
+                    .expect("refused");
+            assert!(
+                matches!(&err, RuntimeError::SnapshotVersion { agent, .. } if *agent == name),
+                "{err:?}"
+            );
+            assert!(journal.asked().is_empty(), "the journal was read");
+            assert!(stored_cells::<Counter>(&store).await.is_empty(), "seeded");
+        }
+    }
+
+    #[tokio::test]
+    async fn unmigrated_snapshot_on_a_later_page_ignores_all_and_nothing_was_seeded() {
+        // The state 7 of the last agent is not migrated.
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        for n in 0..300 {
+            w.step(nth(n).as_str(), add(if n == 299 { 7 } else { 1 }));
+            w.snapshot(nth(n).as_str());
+        }
+        w.watermark = Some(w.next_offset);
+        let (mut journal, snaps) = (w.reader(), w.snapshot_read());
+        let rec = recover_from::<V2NoMigrationFor7>(
+            &journal,
+            &snaps,
+            &AgentKeys::new(),
+            &store_of::<V2NoMigrationFor7>(),
+        )
+        .await
+        .unwrap();
+        let reason = rec.ignored.clone().expect("ignored");
+        assert!(reason.contains("agent s0299"), "{reason}");
+        assert_eq!(snaps.scans(), 2, "read to be seeded");
+        assert_eq!(journal.asked(), [0]);
+        assert_eq!((rec.replayed, rec.from_snapshots), (w.journal.len(), 0));
+        assert_eq!(rec.cells, replayed_as::<V2NoMigrationFor7>(&w));
+        // The journal no longer whole: it fails, the store untouched.
+        journal.start = w.next_offset;
+        let store = store_of::<V2NoMigrationFor7>();
+        let err =
+            recover_from::<V2NoMigrationFor7>(&journal, &snaps, &AgentKeys::new(), &store).await;
+        assert!(matches!(err.err(), Some(RuntimeError::Truncated { .. })));
+        let seeded = stored_cells::<V2NoMigrationFor7>(&store).await;
+        assert!(seeded.is_empty(), "seeded");
+    }
+
+    #[tokio::test]
+    async fn quarantine_reads_only_its_candidates() {
+        let agents: Vec<String> = (0..500).map(|n| nth(n).to_string()).collect();
+        let names: Vec<&str> = agents.iter().map(String::as_str).collect();
+        let mut w = Written::<Counter>::new(keys_for(&names), None);
+        for agent in &agents {
+            w.step(agent, add(1));
+        }
+        let (store, armed, cells_read) = counting_store::<Counter>();
+        let none = MemSnapshots::none();
+        let first = recover_from::<Counter>(&w.reader(), &none, &w.keys, &store)
+            .await
+            .unwrap();
+        assert_eq!((first.key_ids.len(), first.quarantined.len()), (500, 0));
+        // Two keys gone: one lost, one with its agent's erase, after a
+        // record sealed with it.
+        let (lost, erased) = (nth(100), nth(200));
+        w.step(erased.as_str(), add(2));
+        w.step(erased.as_str(), erase_order());
+        let mut held = w.keys.clone();
+        held.remove(lost.as_str());
+        assert_eq!(held.len(), 498);
+
+        armed.store(true, Ordering::SeqCst);
+        let off = Passivation::off();
+        let recovered = recover_under::<Counter>(off, &w.reader(), &none, &held, &store)
+            .await
+            .unwrap();
+        armed.store(false, Ordering::SeqCst);
+        assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
+        assert!(recovered.keyless.contains(&erased), "not a candidate");
+        assert_eq!(recovered.quarantined, HashSet::from([lost]));
+        // The erased agent to be folded, then the two candidates.
+        assert_eq!(cells_read.load(Ordering::SeqCst), 3);
+        assert!(stored_cells::<Counter>(&store).await[&erased].erased);
+    }
+
+    #[tokio::test]
+    async fn key_ids_are_those_stored_after_the_tail_is_folded() {
+        let mut w = Written::<Counter>::new(keys_for(&["a", "b", "c"]), None);
+        w.step("a", add(1));
+        w.step("b", add(1));
+        let store = store_of::<Counter>();
+        let none = MemSnapshots::none();
+        recover_from::<Counter>(&w.reader(), &none, &w.keys, &store)
+            .await
+            .unwrap();
+        // The tail erases b and holds the first records of c, whose key is
+        // lost since.
+        w.step("b", erase_order());
+        w.step("c", add(1));
+        let lost = w.keys.remove("c").unwrap();
+        let again = recover_from::<Counter>(&w.reader(), &none, &w.keys, &store)
+            .await
+            .unwrap();
+        assert!(again.wiped.is_none(), "{:?}", again.wiped);
+        let expected = [("a", w.keys["a"].id()), ("c", lost.id())];
+        let expected = expected.map(|(agent, id)| (AgentId::from(agent), id.to_owned()));
+        assert_eq!(again.key_ids, HashMap::from(expected));
+        assert_eq!(again.quarantined, HashSet::from([AgentId::from("c")]));
+    }
+
+    #[tokio::test]
+    async fn pending_agents_are_read_in_pages_and_the_limit_holds() {
+        let w = many_agents(|_| MixedCmd::Ask);
+        let store = store_of::<Mixed>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        let reference = sorted(&fold::<Mixed>(w.plain.clone()).unwrap().pending);
+        assert_eq!(reference.len(), 5_000);
+        // A full replay, then a trusted open.
+        for wiped in [true, false] {
+            let journal = w.reader();
+            let recovered = recover_under::<Mixed>(at_most(100), &journal, &none, &keys, &store)
+                .await
+                .unwrap();
+            assert_eq!(recovered.replayed == 0, !wiped);
+            assert_eq!(sorted(&recovered.pending), reference);
+            assert!(recovered.cells.len() <= 100, "{}", recovered.cells.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_pages_skip_no_agent_whose_id_extends_the_last_one() {
+        let store = store_of::<Mixed>();
+        let agents = ["a", "a\u{1}", "a/b", "a~", "a\u{e9}", "b"].map(AgentId::from);
+        let rows = agents.iter().map(|agent_id| truso_state::WriteOp::Put {
+            key: format!("p/{agent_id}").into_bytes(),
+            value: Vec::new(),
+        });
+        let rows = rows.collect();
+        store.run(|s| s.write(rows)).await.unwrap();
+        let (mut found, mut after) = (Vec::new(), None::<AgentId>);
+        loop {
+            let last = after.clone();
+            let page = store.run(move |s| s.pending_agents(last.as_ref(), 1));
+            let page = page.await.unwrap();
+            after = page.first().cloned();
+            if after.is_none() {
+                break;
+            }
+            found.extend(page);
+        }
+        assert_eq!(found, agents);
+    }
+
+    #[tokio::test]
+    async fn undecodable_cell_is_found_at_activation_and_the_next_open_rebuilds() {
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        w.step("b", add(2));
+        let store = store_of::<Counter>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        recover_from::<Counter>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        let damaged = truso_state::WriteOp::Put {
+            key: b"c/b".to_vec(),
+            value: b"{".to_vec(),
+        };
+        store.run(|s| s.write(vec![damaged])).await.unwrap();
+        // Nothing needs b: the open does not notice.
+        let off = Passivation::off();
+        let opened = recover_under::<Counter>(off, &w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(opened.wiped.is_none(), "{:?}", opened.wiped);
+        // Its first command reads it.
+        let mut cells = opened.cells;
+        let activated = store
+            .run(move |s| s.activate(&mut cells, [AgentId::from("b")], std::time::Duration::ZERO))
+            .await;
+        assert!(
+            matches!(&activated, Err(RuntimeError::StoredCell { agent, .. }) if agent == "b"),
+            "{activated:?}"
+        );
+        let rebuilt = recover_from::<Counter>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(rebuilt.wiped.is_some());
+        assert_eq!(rebuilt.cells, w.cells);
+    }
+
+    #[tokio::test]
+    async fn undecodable_cell_the_tail_needs_fails_the_open_and_the_next_rebuilds() {
+        let mut w = Written::<Counter>::new(AgentKeys::new(), None);
+        w.step("a", add(1));
+        let store = store_of::<Counter>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        recover_from::<Counter>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        let damaged = truso_state::WriteOp::Put {
+            key: b"c/a".to_vec(),
+            value: b"{".to_vec(),
+        };
+        store.run(|s| s.write(vec![damaged])).await.unwrap();
+        w.step("a", add(2));
+        let failed = recover_from::<Counter>(&w.reader(), &none, &keys, &store).await;
+        assert!(matches!(
+            failed.err(),
+            Some(RuntimeError::StoredCell { .. })
+        ));
+        let rebuilt = recover_from::<Counter>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(rebuilt.wiped.is_some());
+        assert_eq!(rebuilt.cells, w.cells);
+    }
+
+    #[tokio::test]
+    async fn pending_row_without_a_cell_fails_the_open_and_the_next_rebuilds() {
+        let mut w = Written::<Mixed>::new(AgentKeys::new(), None);
+        w.step("a", mixed(&MixedCmd::Ask));
+        let store = store_of::<Mixed>();
+        let (none, keys) = (MemSnapshots::none(), AgentKeys::new());
+        recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        let stray = truso_state::WriteOp::Put {
+            key: b"p/ghost".to_vec(),
+            value: Vec::new(),
+        };
+        store.run(|s| s.write(vec![stray])).await.unwrap();
+        let failed = recover_from::<Mixed>(&w.reader(), &none, &keys, &store).await;
+        assert!(failed.is_err(), "the row was passed over");
+        let rebuilt = recover_from::<Mixed>(&w.reader(), &none, &keys, &store)
+            .await
+            .unwrap();
+        assert!(rebuilt.wiped.is_some());
+        assert_eq!(rebuilt.cells, w.cells);
+        assert_eq!(rebuilt.pending.len(), 1);
     }
 }
