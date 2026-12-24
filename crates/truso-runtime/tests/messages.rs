@@ -8,7 +8,10 @@
 //! restarts; an ask ends once, by a reply, a rejection or its timeout,
 //! across restarts and from snapshots; a message that cannot be sent rejects
 //! its input alone; a command id is handled once inside its window; an
-//! encrypted type's messages are readable only where that is documented.
+//! encrypted type's messages are readable only where that is documented; an
+//! agent evicted from memory (M4c) resumes on whatever names it, and a run
+//! that evicts agents leaves the same journals, outputs and dead letters as
+//! one that does not ([`model::drive`]).
 //!
 //! As in `waits.rs`, the manual clock does not move the arrival timestamps
 //! of commands (storage sets them, in real time): an ask's due time is read
@@ -20,8 +23,11 @@
 
 use std::time::Duration;
 
+use futures::future::join_all;
+use metrics_util::debugging::DebuggingRecorder;
 use serde_json::{Value, json};
 use truso_core::{AgentRef, Envelope, Kind, Peer};
+use truso_runtime::Passivation;
 use truso_storage::{DeadReason, headers, partition_for};
 
 mod support;
@@ -30,13 +36,18 @@ use support::{Log, MARKER};
 #[path = "support/node.rs"]
 mod node;
 use node::{
-    QUIET, advance_to, assert_lone_rejection, assert_replayed, due, firings_sent, has, input_of,
-    json, kinds, of_kind, state_dir, stop,
+    IDLE, QUIET, activated, advance_to, assert_lone_rejection, assert_replayed, due, evict_idle,
+    firings_sent, has, input_of, json, kinds, of_kind, passivated, resident, resident_until,
+    state_dir, stop,
 };
 
 #[path = "support/message.rs"]
 mod message;
 use message::{Clerk, Counts, Desk, Heard, Note, Party, Setup, World, answer_to};
+
+#[path = "support/model.rs"]
+mod model;
+use model::{Did, Echo, Model, ModelCmd};
 
 /// The agent that sends and asks in most tests.
 const DESK: &str = "desk-1";
@@ -826,4 +837,272 @@ async fn encrypted_types_leak_only_the_documented_plaintext() {
     assert_eq!(leaks, 0, "the log holds the marker");
     desks.assert_sound().await;
     clerks.assert_sound().await;
+}
+
+// ---- Evicted agents ---------------------------------------------------------
+
+/// At most one agent per partition stays in memory, however long it is idle.
+const ONE: Passivation = Passivation {
+    max_resident: Some(1),
+    ..Passivation::off()
+};
+
+/// The output of a [`Model`] agent for its `count`-th input, of `kind`.
+fn did(kind: &str, count: u32) -> Did {
+    Did {
+        kind: kind.into(),
+        count,
+    }
+}
+
+#[tokio::test]
+async fn evicted_asker_resumes_on_the_reply() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let world = World::new().await;
+    let (desks, clerks) = two_types(&world).await;
+    let clerk = clerks.agent(CLERK);
+    let dirs = [state_dir(), state_dir()];
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let desk_a = desks.start("a", dirs[0].path(), setup);
+    let clerk_a = clerks.start("a", dirs[1].path(), setup);
+    desks.ask(DESK, &clerk, "later", HOUR).await;
+    let _: Vec<Heard> = outputs_of(&clerks, 1).await;
+    evict_idle(&snapshotter, &desks.name, &world.clock).await;
+
+    clerks.flush(CLERK).await;
+    let counts = Counts {
+        answered: 1,
+        ..Counts::default()
+    };
+    let expected = answered(ask_id(DESK, 1), &clerk, "later", counts);
+    let outs: Vec<Note> = outputs_of(&desks, 1).await;
+    assert_eq!(outs, [expected]);
+    resident_until(&snapshotter, &desks.name, 1).await;
+    assert_eq!(activated(&snapshotter, &desks.name), 1);
+    stop(desk_a).await;
+    stop(clerk_a).await;
+    let records = desks.journal(DESK).await;
+    assert_eq!(of_kind(&records, Kind::WaitClosed).len(), 1);
+    desks.assert_sound().await;
+    clerks.assert_sound().await;
+}
+
+#[tokio::test]
+async fn evicted_asker_resumes_on_the_ask_timeout() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let world = World::new().await;
+    let (desks, clerks) = two_types(&world).await;
+    let clerk = clerks.agent(CLERK);
+    let dirs = [state_dir(), state_dir()];
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let desk_a = desks.start("a", dirs[0].path(), setup);
+    let clerk_a = clerks.start("a", dirs[1].path(), setup);
+    desks.ask(DESK, &clerk, "silent", HOUR).await;
+    let _: Vec<Heard> = outputs_of(&clerks, 1).await;
+    let records = desks.journal(DESK).await;
+    let due_ms = due(of_kind(&records, Kind::WaitOpened)[0]);
+    evict_idle(&snapshotter, &desks.name, &world.clock).await;
+
+    advance_to(&world.clock, due_ms - 1_000);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(resident(&snapshotter, &desks.name), 0, "read back early");
+    assert_eq!(firings_sent(&desks.name, "a"), 0, "timed out early");
+    advance_to(&world.clock, due_ms);
+    let counts = Counts {
+        timed_out: 1,
+        ..Counts::default()
+    };
+    let expected = timed_out(ask_id(DESK, 1), due_ms, counts);
+    let outs: Vec<Note> = outputs_of(&desks, 1).await;
+    assert_eq!(outs, [expected]);
+    resident_until(&snapshotter, &desks.name, 1).await;
+    assert_eq!(activated(&snapshotter, &desks.name), 1);
+    stop(desk_a).await;
+    stop(clerk_a).await;
+    let records = desks.journal(DESK).await;
+    assert_eq!(of_kind(&records, Kind::WaitClosed).len(), 1);
+    desks.assert_sound().await;
+    clerks.assert_sound().await;
+}
+
+#[tokio::test]
+async fn evicted_agent_resumes_on_its_tool_result() {
+    const CALLER: &str = "caller";
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let world = World::new().await;
+    let models: Party<Model> = world.party("model", PARTITIONS).await;
+    // An agent of the same partition, whose command takes the one place.
+    let p = partition_for(CALLER, PARTITIONS);
+    let other = (0..)
+        .map(|n| format!("other-{n}"))
+        .find(|id| partition_for(id, PARTITIONS) == p)
+        .unwrap();
+    let echo = Echo::new(false);
+    let dir = state_dir();
+    let setup = Setup::snapshotting().passivation(ONE);
+    let node = models.start_with("a", dir.path(), setup, vec![echo.clone()]);
+    models
+        .client
+        .send_json(CALLER, &ModelCmd::Tool { n: 7 })
+        .await;
+    echo.called(1).await;
+    models
+        .client
+        .send_json(&other, &ModelCmd::Add { n: 1 })
+        .await;
+    let outs: Vec<Did> = outputs_of(&models, 2).await;
+    assert_eq!(outs, [did("tool", 1), did("add", 1)]);
+    resident_until(&snapshotter, &models.name, 1).await;
+    assert_eq!(passivated(&snapshotter, &models.name, "count"), 1);
+    assert_eq!(activated(&snapshotter, &models.name), 0);
+
+    echo.open();
+    let outs = models.exactly::<Did>(3).await;
+    let result = (CALLER.to_owned(), did("result", 2));
+    assert_eq!(outs[1], result);
+    assert_eq!(activated(&snapshotter, &models.name), 1);
+    echo.called(1).await;
+    stop(node).await;
+    let records = models.journal(CALLER).await;
+    assert_eq!(of_kind(&records, Kind::ToolResult).len(), 1);
+    models.assert_sound().await;
+}
+
+#[tokio::test]
+async fn pending_tool_call_is_redispatched_after_a_restart_on_the_same_store() {
+    const CALLER: &str = "caller";
+    let world = World::new().await;
+    let models: Party<Model> = world.party("model", PARTITIONS).await;
+    let echo = Echo::new(false);
+    let dir = state_dir();
+    let setup = Setup::plain().passivation(ONE);
+    let node = models.start_with("a", dir.path(), setup, vec![echo.clone()]);
+    models
+        .client
+        .send_json(CALLER, &ModelCmd::Tool { n: 7 })
+        .await;
+    echo.called(1).await;
+    // The call's record is not the last one: the open finds the call by its
+    // row in the store, not by reading the end of the journal.
+    for agent in ["other-0", "other-1", "other-2", "other-3"] {
+        models
+            .client
+            .send_json(agent, &ModelCmd::Add { n: 1 })
+            .await;
+    }
+    let outs: Vec<Did> = outputs_of(&models, 5).await;
+    assert_eq!(outs[0], did("tool", 1));
+    stop(node).await;
+
+    let setup = Setup::snapshotting().passivation(ONE);
+    let node = models.start_with("b", dir.path(), setup, vec![echo.clone()]);
+    for r in &models.recovered("b").await {
+        assert!(
+            r.replayed == 0 && r.from_snapshots == 0 && !r.wiped,
+            "{r:?}"
+        );
+    }
+    echo.called(2).await;
+    let outs: Vec<Did> = outputs_of(&models, 5).await;
+    assert_eq!(outs[0], did("tool", 1), "a result came through the gate");
+    echo.open();
+    let outs: Vec<Did> = outputs_of(&models, 6).await;
+    assert_eq!(outs[..2], [did("tool", 1), did("result", 2)]);
+    echo.called(2).await;
+    stop(node).await;
+    let records = models.journal(CALLER).await;
+    assert_eq!(of_kind(&records, Kind::ToolResult).len(), 1);
+    models.assert_cell_is_the_fold(CALLER).await;
+    models.assert_checked().await;
+}
+
+/// The open itself needs every agent with a pending call: they are read to
+/// hand the calls on, and are not all kept.
+#[tokio::test]
+async fn limit_holds_right_after_an_open() {
+    const CALLERS: u32 = 8;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let world = World::new().await;
+    let models: Party<Model> = world.party("model", PARTITIONS).await;
+    let callers: Vec<String> = (0..CALLERS).map(|n| format!("caller-{n}")).collect();
+    let in_first = |id: &&String| partition_for(id, PARTITIONS) == 0;
+    let first = callers.iter().filter(in_first).count();
+    assert!((2..=6).contains(&first), "not two callers per partition");
+    let echo = Echo::new(false);
+    let dir = state_dir();
+    let setup = Setup::plain().passivation(Passivation::off());
+    let node = models.start_with("a", dir.path(), setup, vec![echo.clone()]);
+    for (caller, n) in callers.iter().zip(0..) {
+        models.client.send_json(caller, &ModelCmd::Tool { n }).await;
+    }
+    echo.called(CALLERS).await;
+    resident_until(&snapshotter, &models.name, u64::from(CALLERS)).await;
+    stop(node).await;
+
+    // The calls run again once the open has handed them on; by then the
+    // limit has been applied, with no command and no clock tick to do it.
+    let setup = Setup::snapshotting().passivation(ONE);
+    let node = models.start_with("b", dir.path(), setup, vec![echo.clone()]);
+    echo.called(2 * CALLERS).await;
+    let now = resident(&snapshotter, &models.name);
+    assert!(now <= PARTITIONS as u64, "{now} agents after the open");
+    for r in &models.recovered("b").await {
+        assert!(
+            r.replayed == 0 && r.from_snapshots == 0 && !r.wiped,
+            "{r:?}"
+        );
+    }
+
+    echo.open();
+    let outs = models.exactly::<Did>(2 * CALLERS as usize).await;
+    let expected: Vec<(String, Did)> = callers
+        .iter()
+        .flat_map(|id| [(id.clone(), did("tool", 1)), (id.clone(), did("result", 2))])
+        .collect();
+    assert_eq!(outs, expected);
+    resident_until(&snapshotter, &models.name, PARTITIONS as u64).await;
+    stop(node).await;
+    models.assert_sound().await;
+}
+
+/// The six runs share the test's thread, each with its own agent type and
+/// clock: one after the other they take ten minutes on Kafka.
+#[tokio::test]
+async fn passivated_and_unpassivated_runs_are_identical() {
+    const SEEDS: [u64; 3] = [1, 2, 3];
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    println!("seeds {SEEDS:?}");
+    let run = |policy| SEEDS.map(|seed| model::drive(seed, policy, &snapshotter));
+    let (kept, evicted) = tokio::join!(join_all(run(Passivation::off())), join_all(run(ONE)));
+    for ((seed, kept), evicted) in SEEDS.into_iter().zip(kept).zip(evicted) {
+        let (kept, memory) = kept;
+        assert_eq!((memory.passivated, memory.activated), (0, 0));
+        let (evicted, memory) = evicted;
+        assert!(memory.passivated > 0, "seed {seed}: no agent was evicted");
+        assert!(memory.activated > 0, "seed {seed}: no agent was read back");
+
+        // Not `assert_eq`: a difference is named, not printed.
+        for (agent, journal) in &kept.journals {
+            let other = &evicted.journals[agent];
+            for (n, (a, b)) in journal.iter().zip(other).enumerate() {
+                assert!(a == b, "seed {seed}: record {n} of {agent} differs");
+            }
+            let lengths = (journal.len(), other.len());
+            assert_eq!(lengths.0, lengths.1, "seed {seed}: journal of {agent}");
+        }
+        assert_eq!(kept.outputs, evicted.outputs, "seed {seed}");
+        assert_eq!(kept.dead, evicted.dead, "seed {seed}");
+        assert!(kept == evicted, "seed {seed}: the traces differ");
+        assert!(!kept.dead.is_empty(), "seed {seed}: no dead letter");
+    }
 }

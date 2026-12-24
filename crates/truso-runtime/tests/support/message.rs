@@ -16,27 +16,22 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
 use tokio::time::timeout;
 use truso_core::{
     Agent, AgentCell, AgentRef, Ctx, Decision, Envelope, Input, Kind, ReplyOutcome, ReplyTo,
 };
 use truso_crypt::Aad;
-use truso_runtime::{AgentOptions, BatchOptions, SnapshotPolicy};
+use truso_effects::Tool;
+use truso_runtime::{AgentOptions, BatchOptions, Passivation, SnapshotPolicy};
 use truso_storage::{CommandRecord, DeadRecord, Storage};
 use truso_testkit::{CommandClient, DedupeRule, JournalChecker, ManualClock};
 
 use crate::node::{
     EVERY_RECORD, NO_BATCH, QUIET, Running, T, cell_in, fixture, fold, journal_of,
-    journal_of_until, recovered_n, run, snapshot_of,
+    journal_of_until, recovered_n, run, slot, snapshot_of,
 };
 use crate::support::{Log, Recovery};
-
-/// How many tests run at once: each holds the connections of one storage
-/// for its readers and of one per node, which for all tests together would
-/// pass the 100 a PostgreSQL server allows.
-const TESTS_AT_ONCE: usize = 6;
-static SLOTS: Semaphore = Semaphore::const_new(TESTS_AT_ONCE);
 
 // ---- The agents ------------------------------------------------------------
 
@@ -326,15 +321,17 @@ pub struct Setup {
     encrypted: bool,
     snapshots: Option<SnapshotPolicy>,
     batch: BatchOptions,
+    passivation: Passivation,
 }
 
 impl Setup {
-    /// No encryption, no snapshots, batching off.
+    /// No encryption, no snapshots, batching off, the default passivation.
     pub fn plain() -> Setup {
         Setup {
             encrypted: false,
             snapshots: None,
             batch: NO_BATCH,
+            passivation: Passivation::default(),
         }
     }
 
@@ -362,6 +359,12 @@ impl Setup {
         self.batch = BatchOptions::default();
         self
     }
+
+    /// Agents leave memory by `policy`.
+    pub fn passivation(mut self, policy: Passivation) -> Setup {
+        self.passivation = policy;
+        self
+    }
 }
 
 /// What the agent types of one test share: the storage and the clock.
@@ -376,10 +379,10 @@ pub struct World {
 }
 
 impl World {
-    /// Waits for a free slot ([`TESTS_AT_ONCE`]), then for the backend.
+    /// Waits for a free slot ([`slot`]), then for the backend.
     pub async fn new() -> World {
         Log::global();
-        let slot = SLOTS.acquire().await.expect("the slots are never closed");
+        let slot = slot().await;
         World {
             storage: fixture().await.storage(),
             clock: ManualClock::starting_now(),
@@ -427,11 +430,24 @@ pub struct Party<A> {
 impl<A: Agent> Party<A> {
     /// Starts node `label` of the agent type, its state stores in `dir`.
     pub fn start(&self, label: &str, dir: &Path, setup: Setup) -> Running {
+        self.start_with(label, dir, setup, Vec::new())
+    }
+
+    /// As [`Party::start`], with `tools`, which the agents may call.
+    pub fn start_with(
+        &self,
+        label: &str,
+        dir: &Path,
+        setup: Setup,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> Running {
         let opts = AgentOptions::new(self.partitions)
             .encrypted(setup.encrypted)
             .snapshots(setup.snapshots)
-            .batch(setup.batch);
-        run::<A>(&self.name, label, dir, opts, &self.clock)
+            .passivation(setup.passivation)
+            .batch(setup.batch)
+            .tools(tools.iter().map(|tool| tool.name()));
+        run::<A>(&self.name, label, dir, opts, &self.clock, &tools)
     }
 
     /// Waits until node `label` has recovered every partition; returns the
@@ -575,6 +591,12 @@ impl<A: Agent> Party<A> {
         for agent in self.agents().await {
             self.assert_cell_is_the_fold(&agent).await;
         }
+        self.assert_checked().await;
+    }
+
+    /// Asserts that the journal checker, told the type's dedupe window,
+    /// finds its history clean.
+    pub async fn assert_checked(&self) {
         let dedupe = DedupeRule {
             window: A::DEDUPE_WINDOW,
             max_ids: A::DEDUPE_MAX_IDS,

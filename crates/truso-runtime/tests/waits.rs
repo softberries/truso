@@ -11,7 +11,10 @@
 //! not fire; a reply to a wait that is not open, or one the agent rejects,
 //! changes nothing; an encrypted type's requests, replies and timer ids
 //! are sealed and never logged; a quarantined agent's firing is
-//! dead-lettered once.
+//! dead-lettered once. The same holds for an agent that was evicted from
+//! memory (M4c): it resumes from the node's local store on whatever names
+//! it, a new node on that store reads only the agents it needs, and an
+//! erased or quarantined agent stays so.
 //!
 //! The manual clock does not move the arrival timestamps of commands
 //! (storage sets them, in real time): a due time is the arrival timestamp
@@ -22,15 +25,22 @@
 //! journal. The cell is read from the snapshot the last node commits with
 //! each input. Except in the snapshot test, the nodes before it take none,
 //! so the last one still recovers from the journal or its local store.
-//! The encrypted and the quarantine test do not compare the cell.
+//! The tests of encrypted types do not compare the cell.
+//!
+//! The eviction tests read the passivation metrics from a recorder of their
+//! own: the runtime is current-thread, so the node records on the test's
+//! thread. They assert that the agent left memory before the input that must
+//! bring it back, and that it was read from the store then.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use metrics_util::debugging::DebuggingRecorder;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use truso_core::{Kind, WaitId};
-use truso_runtime::Clock;
-use truso_storage::partition_for;
+use truso_core::{Envelope, Kind, WaitId};
+use truso_runtime::{Clock, Passivation};
+use truso_storage::{Storage, partition_for};
 use truso_testkit::{JournalChecker, ManualClock, Violation, change_keys};
 
 mod support;
@@ -39,14 +49,15 @@ use support::{Log, MARKER};
 #[path = "support/node.rs"]
 mod node;
 use node::{
-    QUIET, T, advance_to, assert_lone_rejection, assert_replayed, due, firings_sent, has, input_of,
-    json, kinds, of_kind, recovered_n, state_dir, stop,
+    IDLE, QUIET, T, activated, advance_to, assert_lone_rejection, assert_replayed, due, evict_idle,
+    firings_sent, has, input_of, journal_of_until, json, kinds, of_kind, passivated, recovered_n,
+    resident, resident_until, state_dir, stop,
 };
 
 #[path = "support/wait.rs"]
 mod wait;
 use wait::{
-    AGENT, Counts, DAY, PARTITIONS, Setup, agent_journal, ask, assert_cell_is_the_fold,
+    AGENT, Cmd, Counts, DAY, PARTITIONS, Setup, agent_journal, ask, assert_cell_is_the_fold,
     assert_checked, assert_fold, cancel, dead_letters, exactly, journal_until, note, notes,
     outputs, recovered, recovered_partitions, send_firing, send_wait_timeout, setup, start, timer,
 };
@@ -61,12 +72,38 @@ fn reply_bytes(text: &str) -> Vec<u8> {
     serde_json::to_vec(text).unwrap()
 }
 
+/// The passivation of the `_when_passivated` tests: idle agents leave, and
+/// one agent per partition stays at most.
+const IDLE_AND_ONE: Passivation = Passivation {
+    max_resident: Some(1),
+    ..IDLE
+};
+
 #[tokio::test]
 async fn seven_day_wait_is_answered_across_restarts() {
-    let (storage, name, client) = setup("wait-answered").await;
+    seven_day_wait_is_answered("wait-answered", Setup::plain()).await;
+}
+
+#[tokio::test]
+async fn seven_day_wait_is_answered_when_passivated() {
+    let setup = Setup::plain().passivation(IDLE_AND_ONE);
+    seven_day_wait_is_answered("wait-answered-passivated", setup).await;
+}
+
+/// A wait opened on one node is answered a week later on another, which
+/// replayed the journal. The first node runs `first_setup`, the second the
+/// same passivation with snapshots; under [`IDLE_AND_ONE`] the agent is
+/// evicted before the reply.
+async fn seven_day_wait_is_answered(prefix: &str, first_setup: Setup) {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let evicts = first_setup.passivation == IDLE_AND_ONE;
+    let second_setup = Setup::snapshotting().passivation(first_setup.passivation);
+    let (storage, name, client, _slot) = setup(prefix).await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
-    let node = start(&name, "a", first.path(), &Setup::plain(), &clock);
+    let node = start(&name, "a", first.path(), &first_setup, &clock);
     ask(&client, "approve?", None).await;
     let asked = outputs(&client, 1, T).await;
     assert_eq!(
@@ -81,8 +118,11 @@ async fn seven_day_wait_is_answered_across_restarts() {
     stop(node).await;
 
     // Another node, on a fresh state directory, a week later.
-    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    let node = start(&name, "b", second.path(), &second_setup, &clock);
     assert_replayed(&recovered(&name, "b").await);
+    if evicts {
+        evict_idle(&snapshotter, &name, &clock).await;
+    }
     clock.advance(7 * DAY);
     client
         .reply(AGENT, &wait_id(1), &reply_bytes("yes"))
@@ -125,19 +165,47 @@ async fn seven_day_wait_is_answered_across_restarts() {
 
 #[tokio::test]
 async fn seven_day_timeout_fires_once_and_not_early() {
-    let (storage, name, client) = setup("wait-timeout").await;
+    seven_day_timeout_fires_once("wait-timeout", Setup::plain()).await;
+}
+
+#[tokio::test]
+async fn seven_day_timeout_fires_once_when_passivated() {
+    let setup = Setup::plain().passivation(IDLE_AND_ONE);
+    seven_day_timeout_fires_once("wait-timeout-passivated", setup).await;
+}
+
+/// A wait's timeout of a week fires on time, once, on a second node that
+/// replayed the journal a second before it. The nodes run as in
+/// [`seven_day_wait_is_answered`]; under [`IDLE_AND_ONE`] the agent is
+/// evicted from the first one before the week passes there.
+async fn seven_day_timeout_fires_once(prefix: &str, first_setup: Setup) {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let evicts = first_setup.passivation == IDLE_AND_ONE;
+    let second_setup = Setup::snapshotting().passivation(first_setup.passivation);
+    let (storage, name, client, _slot) = setup(prefix).await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
-    let node = start(&name, "a", first.path(), &Setup::plain(), &clock);
+    let node = start(&name, "a", first.path(), &first_setup, &clock);
     ask(&client, "approve?", Some(7 * DAY)).await;
     let records = journal_until(&storage, &name, has(Kind::WaitOpened, 1)).await;
     let opened = of_kind(&records, Kind::WaitOpened)[0];
     let due_ms = due(opened);
     assert_eq!(due_ms, opened.timestamp_ms + 7 * DAY.as_millis() as i64);
+    if evicts {
+        evict_idle(&snapshotter, &name, &clock).await;
+    }
     // A second short of the due time, then a restart on a fresh directory.
     advance_to(&clock, due_ms - 1_000);
+    if evicts {
+        // The week alone brings nobody back.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(resident(&snapshotter, &name), 0);
+        assert_eq!(firings_sent(&name, "a"), 0, "a firing was sent early");
+    }
     stop(node).await;
-    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    let node = start(&name, "b", second.path(), &second_setup, &clock);
     assert_replayed(&recovered(&name, "b").await);
     tokio::time::sleep(QUIET).await;
     let records = agent_journal(&storage, &name).await;
@@ -196,19 +264,44 @@ async fn seven_day_timeout_fires_once_and_not_early() {
 
 #[tokio::test]
 async fn seven_day_timer_fires_once_across_restarts() {
-    let (storage, name, client) = setup("timer-7d").await;
+    seven_day_timer_fires_once("timer-7d", Setup::plain()).await;
+}
+
+#[tokio::test]
+async fn seven_day_timer_fires_once_when_passivated() {
+    let setup = Setup::plain().passivation(IDLE_AND_ONE);
+    seven_day_timer_fires_once("timer-7d-passivated", setup).await;
+}
+
+/// As [`seven_day_timeout_fires_once`], for a timer.
+async fn seven_day_timer_fires_once(prefix: &str, first_setup: Setup) {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let evicts = first_setup.passivation == IDLE_AND_ONE;
+    let second_setup = Setup::snapshotting().passivation(first_setup.passivation);
+    let (storage, name, client, _slot) = setup(prefix).await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
-    let node = start(&name, "a", first.path(), &Setup::plain(), &clock);
+    let node = start(&name, "a", first.path(), &first_setup, &clock);
     timer(&client, "remind", 7 * DAY).await;
     let records = journal_until(&storage, &name, has(Kind::TimerScheduled, 1)).await;
     let scheduled = of_kind(&records, Kind::TimerScheduled)[0];
     let due_ms = due(scheduled);
     assert_eq!(due_ms, scheduled.timestamp_ms + 7 * DAY.as_millis() as i64);
     assert_eq!(json(scheduled), json!({"id": "remind", "due": due_ms}));
+    if evicts {
+        evict_idle(&snapshotter, &name, &clock).await;
+    }
     advance_to(&clock, due_ms - 1_000);
+    if evicts {
+        // The week alone brings nobody back.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(resident(&snapshotter, &name), 0);
+        assert_eq!(firings_sent(&name, "a"), 0, "a firing was sent early");
+    }
     stop(node).await;
-    let node = start(&name, "b", second.path(), &Setup::snapshotting(), &clock);
+    let node = start(&name, "b", second.path(), &second_setup, &clock);
     assert_replayed(&recovered(&name, "b").await);
     tokio::time::sleep(QUIET).await;
     let records = agent_journal(&storage, &name).await;
@@ -264,7 +357,7 @@ async fn seven_day_timer_fires_once_across_restarts() {
 
 #[tokio::test]
 async fn overdue_timers_fire_in_due_order_after_restart() {
-    let (storage, name, client) = setup("timer-overdue").await;
+    let (storage, name, client, _slot) = setup("timer-overdue").await;
     let clock = ManualClock::starting_now();
     let dir = state_dir();
     let node = start(&name, "a", dir.path(), &Setup::plain(), &clock);
@@ -319,7 +412,7 @@ async fn overdue_timers_fire_in_due_order_after_restart() {
 
 #[tokio::test]
 async fn cancelled_and_replaced_timers_do_not_fire() {
-    let (storage, name, client) = setup("timer-cancel").await;
+    let (storage, name, client, _slot) = setup("timer-cancel").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
     let node = start(&name, "a", first.path(), &Setup::plain(), &clock);
@@ -385,7 +478,7 @@ async fn cancelled_and_replaced_timers_do_not_fire() {
 
 #[tokio::test]
 async fn snapshot_with_pending_timers_recovers_and_fires() {
-    let (storage, name, client) = setup("timer-snapshot").await;
+    let (storage, name, client, _slot) = setup("timer-snapshot").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
     let setup = Setup::snapshotting();
@@ -454,7 +547,7 @@ async fn snapshot_with_pending_timers_recovers_and_fires() {
 
 #[tokio::test]
 async fn rejected_reply_leaves_the_wait_open_on_a_node() {
-    let (storage, name, client) = setup("wait-rejected").await;
+    let (storage, name, client, _slot) = setup("wait-rejected").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
     let node = start(&name, "a", first.path(), &Setup::plain(), &clock);
@@ -531,7 +624,7 @@ async fn rejected_reply_leaves_the_wait_open_on_a_node() {
 
 #[tokio::test]
 async fn encrypted_wait_leaks_nothing() {
-    let (storage, name, client) = setup("wait-encrypted").await;
+    let (storage, name, client, _slot) = setup("wait-encrypted").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
     let setup = Setup::plain().encrypted();
@@ -625,7 +718,7 @@ async fn encrypted_wait_leaks_nothing() {
 
 #[tokio::test]
 async fn firing_survives_a_partition_move() {
-    let (storage, name, client) = setup("timer-move").await;
+    let (storage, name, client, _slot) = setup("timer-move").await;
     let clock = ManualClock::starting_now();
     let (first, second) = (state_dir(), state_dir());
     let p = partition_for(AGENT, PARTITIONS);
@@ -678,7 +771,7 @@ async fn firing_survives_a_partition_move() {
 
 #[tokio::test]
 async fn firing_for_a_quarantined_agent_is_dead_lettered_once() {
-    let (storage, name, client) = setup("timer-quarantine").await;
+    let (storage, name, client, _slot) = setup("timer-quarantine").await;
     let clock = ManualClock::starting_now();
     let dir = state_dir();
     let setup = Setup::plain().encrypted();
@@ -721,8 +814,13 @@ async fn firing_for_a_quarantined_agent_is_dead_lettered_once() {
 
     assert_eq!(agent_journal(&storage, &name).await, records);
     assert!(outputs(&client, 1, QUIET).await.is_empty());
-    // The checker reports each sealed record of the agent, whose key is
-    // gone, and nothing else.
+    assert_only_undecryptable(&storage, &name, &records).await;
+}
+
+/// Asserts that the journal checker reports each sealed record of
+/// [`AGENT`], whose journal is `records` and whose key is gone, and nothing
+/// else.
+async fn assert_only_undecryptable(storage: &Arc<dyn Storage>, name: &str, records: &[Envelope]) {
     let expected: Vec<Violation> = records
         .iter()
         .filter(|env| env.encryption.is_some())
@@ -732,7 +830,7 @@ async fn firing_for_a_quarantined_agent_is_dead_lettered_once() {
         })
         .collect();
     assert!(!expected.is_empty());
-    let check = JournalChecker::check(storage.as_ref(), &name, PARTITIONS);
+    let check = JournalChecker::check(storage.as_ref(), name, PARTITIONS);
     let mut found = timeout(T, check)
         .await
         .expect("the check did not end")
@@ -743,4 +841,346 @@ async fn firing_for_a_quarantined_agent_is_dead_lettered_once() {
         _ => 0,
     });
     assert_eq!(found, expected);
+}
+
+// ---- Evicted agents ---------------------------------------------------------
+
+/// The [`Counts`] of one timer fired.
+const FIRED: Counts = Counts {
+    fired: 1,
+    answered: 0,
+    timed_out: 0,
+};
+
+/// The timer id of an unencrypted type is content all the same: neither the
+/// eviction nor the refill that reads the timer from the store logs it.
+#[tokio::test]
+async fn evicted_agent_resumes_on_its_timer() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-timer").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let id = format!("t-{MARKER}");
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    timer(&client, &id, DAY).await;
+    let records = journal_until(&storage, &name, has(Kind::TimerScheduled, 1)).await;
+    let due_ms = due(of_kind(&records, Kind::TimerScheduled)[0]);
+    evict_idle(&snapshotter, &name, &clock).await;
+
+    // The day passes with the agent in the store only: the wheel takes the
+    // timer from there.
+    advance_to(&clock, due_ms - 1_000);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(resident(&snapshotter, &name), 0, "read back early");
+    assert_eq!(activated(&snapshotter, &name), 0, "read back early");
+    assert_eq!(firings_sent(&name, "a"), 0, "a firing was sent early");
+    advance_to(&clock, due_ms);
+    let fired = note("fired", &id, Some(due_ms), None, FIRED);
+    let outs = notes(&exactly(&client, 1).await);
+    assert!(outs == std::slice::from_ref(&fired), "another output");
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    assert_eq!(firings_sent(&name, "a"), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
+    assert_checked(&storage, &name).await;
+    let leaks = Log::global().leaks().len();
+    assert_eq!(leaks, 0, "the log holds the timer id");
+}
+
+#[tokio::test]
+async fn evicted_agent_resumes_on_a_human_reply() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-reply").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    ask(&client, "approve?", None).await;
+    journal_until(&storage, &name, has(Kind::WaitOpened, 1)).await;
+    evict_idle(&snapshotter, &name, &clock).await;
+
+    client
+        .reply(AGENT, &wait_id(1), &reply_bytes("yes"))
+        .await
+        .unwrap();
+    let counts = Counts {
+        answered: 1,
+        ..Counts::default()
+    };
+    let answered = note("answered", &wait_id(1).0, None, Some(json!("yes")), counts);
+    let outs = exactly(&client, 2).await;
+    assert_eq!(notes(&outs), std::slice::from_ref(&answered));
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    assert_eq!(of_kind(&records, Kind::WaitClosed).len(), 1);
+    assert_fold(&records, &answered);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
+    assert_checked(&storage, &name).await;
+}
+
+#[tokio::test]
+async fn evicted_agent_resumes_on_its_wait_timeout() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-timeout").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    ask(&client, "approve?", Some(DAY)).await;
+    let records = journal_until(&storage, &name, has(Kind::WaitOpened, 1)).await;
+    let due_ms = due(of_kind(&records, Kind::WaitOpened)[0]);
+    evict_idle(&snapshotter, &name, &clock).await;
+
+    advance_to(&clock, due_ms - 1_000);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(resident(&snapshotter, &name), 0, "read back early");
+    assert_eq!(firings_sent(&name, "a"), 0, "a firing was sent early");
+    advance_to(&clock, due_ms);
+    let counts = Counts {
+        timed_out: 1,
+        ..Counts::default()
+    };
+    let timed_out = note("timed_out", &wait_id(1).0, Some(due_ms), None, counts);
+    let outs = exactly(&client, 2).await;
+    assert_eq!(notes(&outs), std::slice::from_ref(&timed_out));
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    let closed = of_kind(&records, Kind::WaitClosed);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(
+        json(closed[0]),
+        json!({"wait": wait_id(1).0, "how": "timed_out"})
+    );
+    assert_fold(&records, &timed_out);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
+    assert_checked(&storage, &name).await;
+}
+
+#[tokio::test]
+async fn evicted_erased_agent_stays_erased() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-erased").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    // An erase needs a key: the type is encrypted.
+    let setup = Setup::plain().encrypted().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    ask(&client, &format!("approve {MARKER}?"), None).await;
+    client.erase(AGENT).await.unwrap();
+    let erased = journal_until(&storage, &name, has(Kind::Erased, 1)).await;
+    evict_idle(&snapshotter, &name, &clock).await;
+
+    // From the store it comes back erased, not as a new agent.
+    ask(&client, &format!("again {MARKER}?"), None).await;
+    let dead = dead_letters(&storage, &name, 1).await;
+    assert_eq!(
+        dead.into_iter().collect::<Vec<_>>(),
+        [("Erased".to_owned(), 1)]
+    );
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    assert_eq!(exactly(&client, 1).await.len(), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    assert_eq!(records.last().unwrap().kind(), Kind::Erased);
+    assert!(records == erased, "a record was written after the erase");
+    let dead = storage.reader().read_dead(&name).await.unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_checked(&storage, &name).await;
+    let leaks = Log::global().leaks().len();
+    assert_eq!(leaks, 0, "the log holds a command");
+}
+
+#[tokio::test]
+async fn evicted_quarantined_agent_stays_quarantined() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-quarantine").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let setup = Setup::plain().encrypted().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    timer(&client, &format!("t-{MARKER}"), DAY).await;
+    let records = journal_until(&storage, &name, has(Kind::TimerScheduled, 1)).await;
+    stop(node).await;
+
+    // The key is lost: on the same state directory, the agent's cell is
+    // intact and the agent is quarantined.
+    let p = partition_for(AGENT, PARTITIONS);
+    change_keys(storage.as_ref(), &name, PARTITIONS, p, |w| {
+        w.delete_key(AGENT)
+    })
+    .await;
+    let node = start(&name, "b", dir.path(), &setup, &clock);
+    recovered(&name, "b").await;
+    // One command brings it into memory, to be evicted; the next one finds
+    // it in the store.
+    timer(&client, "second", DAY).await;
+    dead_letters(&storage, &name, 1).await;
+    evict_idle(&snapshotter, &name, &clock).await;
+    let before = activated(&snapshotter, &name);
+    timer(&client, "third", DAY).await;
+    let dead = dead_letters(&storage, &name, 2).await;
+    assert_eq!(
+        dead.into_iter().collect::<Vec<_>>(),
+        [("KeyMissing".to_owned(), 2)]
+    );
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), before + 1);
+    // Past the due time: the refills skip the quarantined agent.
+    clock.advance(2 * DAY);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(firings_sent(&name, "b"), 0);
+    stop(node).await;
+
+    let after = agent_journal(&storage, &name).await;
+    assert!(after == records, "a record was written without the key");
+    let dead = storage.reader().read_dead(&name).await.unwrap();
+    assert_eq!(dead.len(), 2);
+    assert!(outputs(&client, 1, QUIET).await.is_empty());
+    assert_only_undecryptable(&storage, &name, &records).await;
+    let leaks = Log::global().leaks().len();
+    assert_eq!(leaks, 0, "the log holds the timer id");
+}
+
+#[tokio::test]
+async fn restart_on_the_same_store_activates_only_what_it_needs() {
+    /// Agents of the type, [`AGENT`] included.
+    const SLEEPERS: usize = 50;
+    const SOON: Duration = Duration::from_secs(30);
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("restart-lazy").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let setup = Setup::plain().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    // One timer in 30 s, one in a day, and a wait each for the others.
+    let later = "sleeper-1";
+    let scheduled = Cmd::Timer {
+        id: "later".into(),
+        after_ms: DAY.as_millis() as u64,
+    };
+    client.send_json(later, &scheduled).await;
+    timer(&client, "soon", SOON).await;
+    let question = || Cmd::Ask {
+        question: "approve?".into(),
+        timeout_ms: None,
+    };
+    for n in 2..SLEEPERS {
+        client.send_json(&format!("sleeper-{n}"), &question()).await;
+    }
+    let records = journal_until(&storage, &name, has(Kind::TimerScheduled, 1)).await;
+    let due_ms = due(of_kind(&records, Kind::TimerScheduled)[0]);
+    let one = has(Kind::TimerScheduled, 1);
+    journal_of_until(&storage, &name, PARTITIONS, later, one).await;
+    let asked = SLEEPERS - 2;
+    assert_eq!(outputs(&client, asked, T).await.len(), asked);
+    resident_until(&snapshotter, &name, SLEEPERS as u64).await;
+    stop(node).await;
+
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let node = start(&name, "b", dir.path(), &setup, &clock);
+    for r in &recovered(&name, "b").await {
+        assert!(
+            r.replayed == 0 && r.from_snapshots == 0 && !r.wiped,
+            "{r:?}"
+        );
+    }
+    for line in Log::global().lines(&name, "b", "partition recovered") {
+        assert_eq!(line["resident"], "0", "agents were read at the open");
+    }
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(resident(&snapshotter, &name), 0);
+    assert_eq!(activated(&snapshotter, &name), 0);
+
+    // A command brings in its agent, and the timer due in 30 s the other;
+    // the one due in a day stays in the store.
+    client.send_json("sleeper-7", &question()).await;
+    assert_eq!(outputs(&client, asked + 1, T).await.len(), asked + 1);
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    advance_to(&clock, due_ms);
+    let fired = note("fired", "soon", Some(due_ms), None, FIRED);
+    let outs = exactly(&client, asked + 2).await;
+    assert_eq!(notes(&outs), std::slice::from_ref(&fired));
+    resident_until(&snapshotter, &name, 2).await;
+    assert_eq!(activated(&snapshotter, &name), 2);
+    assert_eq!(firings_sent(&name, "b"), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
+    assert_checked(&storage, &name).await;
+}
+
+#[tokio::test]
+async fn evicted_agent_with_a_timer_fires_after_a_restart_on_the_same_store() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (storage, name, client, _slot) = setup("evicted-restart").await;
+    let clock = ManualClock::starting_now();
+    let dir = state_dir();
+    let setup = Setup::plain().passivation(IDLE);
+    let node = start(&name, "a", dir.path(), &setup, &clock);
+    timer(&client, "remind", DAY).await;
+    let records = journal_until(&storage, &name, has(Kind::TimerScheduled, 1)).await;
+    let due_ms = due(of_kind(&records, Kind::TimerScheduled)[0]);
+    evict_idle(&snapshotter, &name, &clock).await;
+    assert_eq!(passivated(&snapshotter, &name, "idle"), 1);
+    stop(node).await;
+
+    let setup = Setup::snapshotting().passivation(IDLE);
+    let node = start(&name, "b", dir.path(), &setup, &clock);
+    for r in &recovered(&name, "b").await {
+        assert!(
+            r.replayed == 0 && r.from_snapshots == 0 && !r.wiped,
+            "{r:?}"
+        );
+    }
+    advance_to(&clock, due_ms - 1_000);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(resident(&snapshotter, &name), 0, "read back early");
+    assert_eq!(firings_sent(&name, "b"), 0, "a firing was sent early");
+    advance_to(&clock, due_ms);
+    let fired = note("fired", "remind", Some(due_ms), None, FIRED);
+    assert_eq!(
+        notes(&exactly(&client, 1).await),
+        std::slice::from_ref(&fired)
+    );
+    resident_until(&snapshotter, &name, 1).await;
+    assert_eq!(activated(&snapshotter, &name), 1);
+    stop(node).await;
+
+    let records = agent_journal(&storage, &name).await;
+    assert_eq!(of_kind(&records, Kind::TimerFired).len(), 1);
+    assert_fold(&records, &fired);
+    assert_cell_is_the_fold(&storage, &name, &records).await;
+    assert_checked(&storage, &name).await;
 }
