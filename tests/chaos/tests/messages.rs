@@ -23,7 +23,9 @@
 //! or text, or a command id: agents, seqs and counts only.
 //! `TRUSO_MAX_RESIDENT` runs it with at most that many agents of a
 //! type in memory per partition, and checks that the nodes evicted callers
-//! and read them back (`common/passivation.rs`).
+//! and read them back (`common/passivation.rs`). `TRUSO_IDLE_AFTER_MS`
+//! with it also has agents evicted that are not used for that long, and
+//! checks that some were.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

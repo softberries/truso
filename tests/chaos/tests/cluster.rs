@@ -23,7 +23,10 @@
 //! seed it used.
 //! `TRUSO_MAX_RESIDENT` runs the test with at most that many agents of a
 //! type in memory per partition, and checks that the nodes evicted agents
-//! and read them back (`common/passivation.rs`).
+//! and read them back (`common/passivation.rs`). `TRUSO_IDLE_AFTER_MS`
+//! with it also has agents evicted that are not used for that long, and
+//! checks that some were, were snapshotted for it, and that a partition was
+//! opened from those snapshots (`common/eviction_snapshots.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,6 +42,7 @@ use common::{
 use counter::{Cmd, Output};
 use counter_values::last_values;
 use env_usize::env_usize;
+use eviction_snapshots::assert_eviction_snapshots;
 use passivation::{assert_passivation_happened, limit_for, node_logs};
 use rng::Rng;
 use settled::is_settled;
@@ -53,6 +57,8 @@ mod common;
 mod counter_values;
 #[path = "common/env_usize.rs"]
 mod env_usize;
+#[path = "common/eviction_snapshots.rs"]
+mod eviction_snapshots;
 #[path = "common/passivation.rs"]
 mod passivation;
 mod rng;
@@ -515,6 +521,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     if let Some(limit) = limit {
         let logs = node_logs(cluster.log_dir(), NODES);
         assert_passivation_happened(&logs, &name, limit, agents, rng.seed);
+        assert_eviction_snapshots(&logs, &name, rng.seed);
     }
 }
 

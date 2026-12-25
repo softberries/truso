@@ -28,7 +28,13 @@
 //! the seed it used). `TRUSO_PREV_NODE` names a prebuilt previous node.
 //! `TRUSO_MAX_RESIDENT` runs those two with at most that many agents of a
 //! type in memory per partition, and checks that the nodes evicted agents
-//! and read them back (`common/passivation.rs`).
+//! and read them back (`common/passivation.rs`). `TRUSO_IDLE_AFTER_MS`
+//! with it also has agents evicted that are not used for that long, and
+//! checks that some were. The regeneration test also checks that they were
+//! snapshotted for it and that a partition was opened from those snapshots
+//! (`common/eviction_snapshots.rs`). The compaction test does not: it is over
+//! so soon after its last kill that its idle agents may be snapshotted only
+//! after the last partition was opened.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +47,7 @@ use common::{
     fixture, setup, store,
 };
 use env_usize::env_usize;
+use eviction_snapshots::assert_eviction_snapshots;
 use history::{assert_clean, journals, partition_journal, snapshots};
 use mixed::{Mixed, NO_SNAPSHOTS, REFUSAL_AGENTS, Subject, previous_node_refuses, summary};
 use passivation::{assert_passivation_happened, limit_for, node_logs};
@@ -58,6 +65,8 @@ use truso_testkit::{CommandClient, NodeHandle, ProcessCluster};
 mod common;
 #[path = "common/env_usize.rs"]
 mod env_usize;
+#[path = "common/eviction_snapshots.rs"]
+mod eviction_snapshots;
 #[path = "common/history.rs"]
 mod history;
 #[path = "common/mixed.rs"]
@@ -1192,6 +1201,7 @@ async fn regenerations_survive_kills() {
     if let Some(limit) = limit {
         let logs = node_logs(cluster.log_dir(), NODES);
         assert_passivation_happened(&logs, &name, limit, agents, rng.seed);
+        assert_eviction_snapshots(&logs, &name, rng.seed);
     }
     assert!(
         !redispatched.is_empty() && redispatched.iter().all(|n| *n > 0),

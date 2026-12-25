@@ -1,10 +1,12 @@
-//! A limit on the agents each node holds in memory, for the chaos tests
-//! that kill nodes (`cluster.rs`, `conversation.rs`, `messages.rs`,
-//! `waits.rs`), and what the nodes' logs say it did.
+//! A limit on the agents each node holds in memory, for four of the chaos
+//! suites (`cluster.rs`, `conversation.rs`, `messages.rs`, `waits.rs`), and
+//! what the nodes' logs say it did.
 //!
 //! `TRUSO_MAX_RESIDENT` sets the limit, per partition and agent type; the
 //! nodes inherit it from the test. Without it the tests run as they do
-//! otherwise. Only the counters of the runner's debug lines are read.
+//! otherwise. With `TRUSO_IDLE_AFTER_MS` too, agents not used for that long
+//! are evicted as well, and the checks of a run under a limit require it.
+//! Only the counters of the runner's debug lines are read.
 
 use std::path::Path;
 
@@ -13,6 +15,8 @@ use crate::env_usize::env_usize;
 
 /// The variable that sets the limit.
 const LIMIT: &str = "TRUSO_MAX_RESIDENT";
+/// The variable that sets how long an agent may be unused.
+const IDLE_AFTER: &str = "TRUSO_IDLE_AFTER_MS";
 /// Message of the runner's debug line for a pass that evicted agents.
 const PASSIVATED: &str = " agents passivated ";
 /// Message of the runner's debug line for agents read back from the store.
@@ -25,6 +29,12 @@ const AGENTS_PER_RESIDENT: usize = 10;
 /// `TRUSO_MAX_RESIDENT`; `None` if unset.
 pub fn max_resident() -> Option<usize> {
     std::env::var_os(LIMIT).map(|_| env_usize(LIMIT, 0))
+}
+
+/// Whether `TRUSO_IDLE_AFTER_MS` has the nodes evict agents soon after their
+/// last use, rather than after the library's 5 minutes.
+pub fn evicts_idle() -> bool {
+    std::env::var_os(IDLE_AFTER).is_some()
 }
 
 /// The limit of a run with `agents` agents on state store `store`
@@ -54,6 +64,8 @@ pub fn limit_for(store: &str, agents: usize) -> Option<usize> {
 pub struct Seen {
     /// Agents evicted from memory, for any reason.
     pub passivated: u64,
+    /// Those of them evicted because they were not used.
+    pub idle: u64,
     /// Agents read back from the local store.
     pub activated: u64,
     /// The most agents of a partition left in memory by a pass that evicted
@@ -74,19 +86,27 @@ pub fn seen(log: &str, name: &str) -> Seen {
         if !(passivated || line.contains(ACTIVATED)) || field(line, "agent_type") != Some(name) {
             continue;
         }
-        let number = |key: &str| -> u64 {
-            field(line, key)
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| panic!("no number {key} in {line:?}"))
-        };
         if passivated {
-            seen.passivated += number("idle") + number("count") + number("bytes");
-            seen.most_resident = seen.most_resident.max(number("resident"));
+            let idle = counter(line, "idle");
+            seen.idle += idle;
+            seen.passivated += idle + counter(line, "count") + counter(line, "bytes");
+            seen.most_resident = seen.most_resident.max(counter(line, "resident"));
         } else {
-            seen.activated += number("activated");
+            seen.activated += counter(line, "activated");
         }
     }
     seen
+}
+
+/// The counter in field `key` of a log line.
+///
+/// # Panics
+///
+/// If the line lacks it.
+pub fn counter(line: &str, key: &str) -> u64 {
+    field(line, key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no number {key} in {line:?}"))
 }
 
 /// The log of every node a cluster started, killed ones included, read from
@@ -109,7 +129,8 @@ pub fn node_logs(dir: &Path, initial: usize) -> Vec<(String, bool)> {
 /// started after a kill) ran agent type `name` under a limit of `limit`
 /// agents per partition with `agents` agents: they evicted agents and read
 /// some back, a node started after a kill among them, and no pass left more
-/// than the limit in memory. Prints the figures.
+/// than the limit in memory. If the run evicts idle agents
+/// ([`evicts_idle`]), some were evicted as idle. Prints the figures.
 ///
 /// # Panics
 ///
@@ -121,10 +142,17 @@ pub fn assert_passivation_happened(
     agents: usize,
     seed: u64,
 ) {
+    check(logs, name, limit, agents, seed, evicts_idle());
+}
+
+/// [`assert_passivation_happened`], `idle` saying whether the run evicts
+/// idle agents.
+fn check(logs: &[(String, bool)], name: &str, limit: usize, agents: usize, seed: u64, idle: bool) {
     let (mut all, mut after_kill) = (Seen::default(), 0);
     for (log, started_after_kill) in logs {
         let node = seen(log, name);
         all.passivated += node.passivated;
+        all.idle += node.idle;
         all.activated += node.activated;
         all.most_resident = all.most_resident.max(node.most_resident);
         if *started_after_kill {
@@ -132,10 +160,11 @@ pub fn assert_passivation_happened(
         }
     }
     let figures = format!(
-        "{name}: {agents} agents, at most {limit} resident per partition: {} passivated, {} \
-         activated ({after_kill} by nodes started after a kill), at most {} resident after a \
+        "{name}: {agents} agents, at most {limit} resident per partition: {} passivated ({} \
+         as idle), {} activated ({after_kill} by nodes started after a kill), at most {} resident after a \
          pass, {} nodes; TRUSO_CHAOS_SEED={seed}",
         all.passivated,
+        all.idle,
         all.activated,
         all.most_resident,
         logs.len()
@@ -152,6 +181,10 @@ pub fn assert_passivation_happened(
     assert!(
         after_kill > 0,
         "unproven: no node started after a kill read an agent back: {figures}"
+    );
+    assert!(
+        !idle || all.idle > 0,
+        "unproven: {IDLE_AFTER} is set and no agent was evicted as idle: {figures}"
     );
 }
 
@@ -199,6 +232,7 @@ mod tests {
         .concat();
         let expected = Seen {
             passivated: 326,
+            idle: 1,
             activated: 6,
             most_resident: 7,
         };
@@ -209,12 +243,12 @@ mod tests {
     #[test]
     fn resident_above_the_limit_is_reported() {
         let log = |resident| passivated("a", [0, 1, 0], resident) + &activated("a", 1, 500);
-        let check = |resident| {
+        let run = |resident| {
             let logs = [(log(20), false), (log(resident), true)];
-            assert_passivation_happened(&logs, "a", 20, 1000, 42);
+            check(&logs, "a", 20, 1000, 42, false);
         };
-        check(20);
-        let message = panic_of(|| check(21));
+        run(20);
+        let message = panic_of(|| run(21));
         assert!(
             message.contains("more agents in memory than the limit")
                 && message.contains("at most 21 resident")
@@ -226,9 +260,8 @@ mod tests {
     #[test]
     fn missing_evidence_is_reported() {
         let worked = || passivated("a", [0, 1, 0], 20) + &activated("a", 1, 21);
-        let failure = |logs: Vec<(String, bool)>| {
-            panic_of(move || assert_passivation_happened(&logs, "a", 20, 1000, 42))
-        };
+        let failure =
+            |logs: Vec<(String, bool)>| panic_of(move || check(&logs, "a", 20, 1000, 42, false));
         // Evictions without activations, and the other way around.
         for log in [passivated("a", [0, 1, 0], 20), activated("a", 1, 21)] {
             let message = failure(vec![(log, true)]);
@@ -247,5 +280,21 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn missing_idle_evictions_are_reported() {
+        let run = |idle_evicted, required| {
+            let log = passivated("a", [idle_evicted, 1, 0], 20) + &activated("a", 1, 21);
+            check(&[(log, true)], "a", 20, 1000, 42, required);
+        };
+        run(0, false);
+        run(1, true);
+        let message = panic_of(|| run(0, true));
+        assert!(
+            message.contains("no agent was evicted as idle")
+                && message.contains("TRUSO_CHAOS_SEED=42"),
+            "{message}"
+        );
     }
 }
