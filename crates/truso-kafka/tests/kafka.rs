@@ -1133,6 +1133,38 @@ async fn keys_load_after_the_log_start_moved_past_zero() {
     assert_eq!(loaded.get("d"), Some(&d));
 }
 
+/// A read of a partition to its end does not wait out librdkafka's default
+/// waits: half a second to resolve the log's start and half a second before
+/// the end is reported, which made every such read take over a second however
+/// few records it read. Loading a few keys is such a read, plus a metadata
+/// request.
+#[tokio::test]
+async fn a_read_to_the_end_does_not_wait_out_the_fetch_wait() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("keys-read-time"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    for agent in ["a", "b", "c"] {
+        w.begin().unwrap();
+        w.put_key(agent, &AgentKey::generate().unwrap()).unwrap();
+        w.commit(0, &group).await.unwrap();
+    }
+    let keys = KafkaKeys::new(cfg.clone());
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        assert_eq!(keys.load(&name, 0).await.unwrap().len(), 3);
+        took.push(start.elapsed());
+    }
+    took.sort();
+    // The median, so that one slow round on a busy machine does not fail it.
+    assert!(
+        took[2] < Duration::from_millis(500),
+        "a read to the end took {took:?}"
+    );
+}
+
 /// Loading the keys of a type whose keys topic does not exist (set up
 /// before the keys topic was added, and never ensured since) fails
 /// promptly with an error naming the topic, rather than hanging or

@@ -21,8 +21,17 @@ use crate::error::{blocking, kafka};
 use crate::outputs::output_message;
 use crate::topics::{TopicSet, topic_partitions};
 
-/// Timeout of the committed-offsets request, retries included.
+/// Timeout of the committed-offsets request, retries included, and of the
+/// request for a partition's first offset ([`open_at_start`]).
 const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
+/// `fetch.wait.max.ms` of a read-to-end consumer: how long the broker holds a
+/// fetch that finds no record. The end of a partition is reported only when
+/// such a fetch returns, so the default of 500 ms is added to every read. The
+/// price is that a consumer kept at the end of its partition (the one a
+/// [`ChunkReader`] keeps between chunks, the one a snapshot scan keeps
+/// between pages) fetches up to 100 times a second until it is dropped. Both
+/// live no longer than the recovery that opened them.
+const END_FETCH_WAIT_MS: &str = "10";
 /// Pause before asking again for committed offsets while the group's
 /// coordinator is not ready.
 const COORDINATOR_RETRY: Duration = Duration::from_millis(100);
@@ -329,7 +338,10 @@ pub(crate) async fn fold_to_end<S>(
     mut acc: S,
     mut fold: impl FnMut(&mut S, &BorrowedMessage<'_>) -> Result<(), StorageError>,
 ) -> Result<S, StorageError> {
-    let consumer = open_at(cfg, name, topic, partition, from)?;
+    let consumer = match from {
+        Offset::Beginning => open_at_start(cfg, name, topic, partition).await?,
+        from => open_at(cfg, name, topic, partition, from)?,
+    };
     while let Some(m) = next_or_end(&consumer).await? {
         fold(&mut acc, &m)?;
     }
@@ -342,6 +354,10 @@ pub(crate) type EndConsumer = StreamConsumer<EndIsNotAnError>;
 /// A consumer of the committed records of `topic` partition `partition` from
 /// `from`. It joins no group. An offset that is not in the partition's log
 /// fails the first [`next_or_end`], not this call.
+///
+/// Give a numeric offset: librdkafka resolves [`Offset::Beginning`] only
+/// about half a second after the assignment ([`open_at_start`] asks for it
+/// first instead).
 pub(crate) fn open_at(
     cfg: &KafkaConfig,
     name: &str,
@@ -349,10 +365,46 @@ pub(crate) fn open_at(
     partition: i32,
     from: Offset,
 ) -> Result<EndConsumer, StorageError> {
+    let consumer = end_consumer(cfg, name)?;
+    assign(&consumer, topic, partition, from)?;
+    Ok(consumer)
+}
+
+/// As [`open_at`], from the first offset of the partition's log: asks the
+/// broker for it, then reads from that offset. If the log's start moves past
+/// it before the first fetch (records deleted meanwhile), the first
+/// [`next_or_end`] fails, as for any offset that is not in the log.
+///
+/// If the broker does not answer the question (the partition's leader is
+/// moving, for one), the consumer starts at [`Offset::Beginning`] instead:
+/// slower, but librdkafka then retries until it has a leader, and an error
+/// that does not pass is reported by the first [`next_or_end`].
+pub(crate) async fn open_at_start(
+    cfg: &KafkaConfig,
+    name: &str,
+    topic: &str,
+    partition: i32,
+) -> Result<EndConsumer, StorageError> {
+    let consumer = end_consumer(cfg, name)?;
+    let asked = topic.to_owned();
+    let (consumer, start) = blocking(move || {
+        let start = match consumer.fetch_watermarks(&asked, partition, OFFSETS_TIMEOUT) {
+            Ok((start, _)) => Offset::Offset(start),
+            Err(_) => Offset::Beginning,
+        };
+        Ok((consumer, start))
+    })
+    .await?;
+    assign(&consumer, topic, partition, start)?;
+    Ok(consumer)
+}
+
+/// A read-to-end consumer of agent type `name`, not yet assigned.
+fn end_consumer(cfg: &KafkaConfig, name: &str) -> Result<EndConsumer, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
-    // `auto.offset.reset=error`: if `from` is outside the log (for
+    // `auto.offset.reset=error`: if the offset is outside the log (for
     // example below the log start of a truncated journal), the read fails
     // instead of jumping to the end and returning nothing, which would let an
     // agent restart at seq 1 on top of old history.
@@ -360,13 +412,22 @@ pub(crate) fn open_at(
         .set("isolation.level", "read_committed")
         .set("enable.partition.eof", "true")
         .set("enable.auto.commit", "false")
-        .set("auto.offset.reset", "error");
-    let consumer: EndConsumer = c.create_with_context(EndIsNotAnError).map_err(kafka)?;
+        .set("auto.offset.reset", "error")
+        .set("fetch.wait.max.ms", END_FETCH_WAIT_MS);
+    c.create_with_context(EndIsNotAnError).map_err(kafka)
+}
+
+/// Starts `consumer` at `from` of `topic` partition `partition`.
+fn assign(
+    consumer: &EndConsumer,
+    topic: &str,
+    partition: i32,
+    from: Offset,
+) -> Result<(), StorageError> {
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, partition, from)
         .map_err(kafka)?;
-    consumer.assign(&tpl).map_err(kafka)?;
-    Ok(consumer)
+    consumer.assign(&tpl).map_err(kafka)
 }
 
 /// The next committed record of a consumer of [`open_at`], or `None` at the
