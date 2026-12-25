@@ -20,7 +20,7 @@
 //! [`AgentOptions::slow_handle`]), and `truso_snapshot_blocked_total`
 //! (counter of stragglers whose snapshot could not be written, per forced
 //! pass; see [`SnapshotPolicy::max_lag`]). They are recorded only if the embedding
-//! application installs a recorder.
+//! application installs a recorder. Passivation has its own, below.
 //!
 //! Each owned partition has a local state store ([`StateStore`]), a cache of
 //! its journal: after each committed transaction, the state of every agent
@@ -28,6 +28,18 @@
 //! next journal offset to apply are written to it, in one write. Taking over a partition loads the store and
 //! replays only the journal from that offset on; a store that does not match
 //! the journal is wiped and rebuilt from the whole journal.
+//!
+//! An agent not in use leaves memory by its type's [`Passivation`] policy,
+//! after the store holds its state, and is read back from the store when a
+//! command, firing or outcome names it, or its snapshot is due. A store that
+//! keeps its data in memory turns the policy off. Metrics, each with the
+//! label `agent_type`: `truso_resident_agents` and `truso_resident_bytes`
+//! (gauges of what the node holds in memory), `truso_passivated_total`
+//! (counter of evictions, label `reason`: `idle`, `count` or `bytes`),
+//! `truso_activated_total` (counter of agents read back),
+//! `truso_activation_seconds` (histogram of each such read) and
+//! `truso_passivation_thrash_total` (counter of agents read back within a
+//! second of their eviction for a limit: the limit is too small).
 //!
 //! A commands record the node cannot process (no key, a key or header that is
 //! not UTF-8, a key that hashes to another partition, a record over the size
@@ -50,6 +62,7 @@ mod node;
 mod partition;
 mod recovery;
 mod regenerate;
+mod resident;
 mod runner;
 mod signal;
 mod snapshots;
@@ -64,6 +77,7 @@ pub use batch::BatchOptions;
 pub use blobs::{BLOB_THRESHOLD, BlobOptions};
 pub use clock::{Clock, SystemClock};
 pub use node::{AgentOptions, Node, NodeBuilder};
+pub use resident::Passivation;
 pub use signal::stop_signal;
 pub use snapshots::SnapshotPolicy;
 pub use truso_blob::{BlobError, BlobStore};
@@ -92,7 +106,9 @@ pub enum RuntimeError {
     },
     /// A partition's local state store failed. A failed write after a
     /// commit leaves the store behind the journal; the next takeover of the
-    /// partition replays the difference.
+    /// partition replays the difference. Also a stored timer that does not
+    /// decode: the store is marked untrusted, so the next owner that opens it
+    /// rebuilds it from the journal; the text never holds the timer's id.
     #[error("state store of {agent_type} partition {partition} failed: {source}")]
     State {
         /// Agent type name.
@@ -107,6 +123,23 @@ pub enum RuntimeError {
     StateEncode {
         /// Agent type name.
         agent_type: String,
+        /// Agent id.
+        agent: String,
+        /// What went wrong.
+        reason: String,
+    },
+    /// An agent's cell in the local state store does not decode. The store
+    /// is marked untrusted: the next owner of the partition that opens it
+    /// wipes it and rebuilds it from the journal. The reason never holds the
+    /// agent's state.
+    #[error(
+        "stored cell of {agent_type} partition {partition} agent {agent} does not decode: {reason}"
+    )]
+    StoredCell {
+        /// Agent type name.
+        agent_type: String,
+        /// Partition of the agent.
+        partition: i32,
         /// Agent id.
         agent: String,
         /// What went wrong.
@@ -166,8 +199,8 @@ pub enum RuntimeError {
         /// The record's seq.
         seq: u64,
     },
-    /// An agent's snapshot could not be built (its cell does not encode or
-    /// could not be sealed; nothing of the unit of work was committed) or,
+    /// An agent's snapshot could not be built (its cell does not encode, its
+    /// stored cell does not decode or it could not be sealed; nothing of the unit of work was committed) or,
     /// on recovery, read (its payload does not decode or does not match the
     /// record, its blob cannot be fetched; the partition is not opened). The
     /// reason never holds the agent's state.

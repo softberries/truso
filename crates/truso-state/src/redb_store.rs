@@ -159,6 +159,25 @@ impl StateStore for RedbStore {
         Ok(entries)
     }
 
+    fn scan_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<Entry>, StateError> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read().map_err(|e| backend("begin read", e))?;
+        let table = txn
+            .open_table(TABLE)
+            .map_err(|e| backend("open table", e))?;
+        table
+            .range(start..end)
+            .map_err(|e| backend("range", e))?
+            .take(limit)
+            .map(|item| {
+                let (key, value) = item.map_err(|e| backend("range item", e))?;
+                Ok((key.value().to_vec(), value.value().to_vec()))
+            })
+            .collect()
+    }
+
     fn clear(&mut self) -> Result<(), StateError> {
         let txn = self
             .db

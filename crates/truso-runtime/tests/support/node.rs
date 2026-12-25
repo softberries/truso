@@ -1,7 +1,8 @@
 //! Helpers shared by the node tests of timers and human waits (`waits.rs`)
 //! and of messages between agents (`messages.rs`): the storage fixture, a
 //! node of one agent type on a shared [`ManualClock`] ([`run`], [`stop`]),
-//! and the readers of one agent's journal and cell.
+//! the readers of its passivation metrics, and those of one agent's journal
+//! and cell.
 //!
 //! Included by path from those two test crates only, so that every item
 //! here is used by both and the other test crates do not build it.
@@ -10,17 +11,34 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use metrics::{Key, Level, Metadata};
+use metrics_util::debugging::{DebugValue, Snapshotter};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::sync::{OnceCell, oneshot};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_core::{Agent, AgentCell, AgentId, Envelope, Kind, apply_journal};
-use truso_runtime::{AgentOptions, BatchOptions, Clock, Node, RuntimeError, SnapshotPolicy};
+use truso_effects::Tool;
+use truso_runtime::{
+    AgentOptions, BatchOptions, Clock, Node, Passivation, RuntimeError, SnapshotPolicy,
+};
 use truso_storage::{SnapshotRecord, Storage, partition_for};
 use truso_testkit::{ManualClock, StorageFixture};
 
 use crate::support::{Log, Recovery, node_id};
+
+/// How many tests of a process run at once: each holds the connections of
+/// one storage for its readers and of one per node, which for all tests
+/// together would pass the 100 a PostgreSQL server allows.
+const TESTS_AT_ONCE: usize = 6;
+static SLOTS: Semaphore = Semaphore::const_new(TESTS_AT_ONCE);
+
+/// Waits for one of the [`TESTS_AT_ONCE`] slots; the test holds it while it
+/// runs.
+pub async fn slot() -> SemaphorePermit<'static> {
+    SLOTS.acquire().await.expect("the slots are never closed")
+}
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -49,6 +67,12 @@ pub const NO_BATCH: BatchOptions = BatchOptions {
     max_commands: 1,
     max_wait: Duration::ZERO,
 };
+/// An agent leaves memory after a minute without use ([`evict_idle`]).
+pub const IDLE: Passivation = Passivation {
+    idle_after: Some(Duration::from_secs(60)),
+    max_resident: None,
+    max_bytes: None,
+};
 
 // ---- Nodes -----------------------------------------------------------------
 
@@ -60,19 +84,24 @@ pub struct Running {
 
 /// Starts node `label` running `A` as agent type `name`, deployed by
 /// `opts`, on `clock`, its state stores in `dir`, with its own storage
-/// clients.
+/// clients and with `tools` registered.
 pub fn run<A: Agent>(
     name: &str,
     label: &str,
     dir: &Path,
     opts: AgentOptions,
     clock: &ManualClock,
+    tools: &[Arc<dyn Tool>],
 ) -> Running {
     let storage = STORAGE
         .get()
         .expect("the fixture is started")
         .storage_with_liveness_timeout(LIVENESS_TIMEOUT);
-    let node = Node::builder()
+    let mut node = Node::builder();
+    for tool in tools {
+        node = node.tool(Arc::clone(tool));
+    }
+    let node = node
         .storage(storage)
         .node_id(node_id(name, label))
         .state_dir(dir)
@@ -81,9 +110,18 @@ pub fn run<A: Agent>(
         .build()
         .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let handle = tokio::spawn(node.run(async move {
-        let _ = stopped.await;
-    }));
+    let who = node_id(name, label);
+    let handle = tokio::spawn(async move {
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        let ended = node.run(stopped).await;
+        if let Err(e) = &ended {
+            // Shown if the test fails, which may be long before `stop`.
+            eprintln!("node {who} stopped: {e}");
+        }
+        ended
+    });
     Running { stop, handle }
 }
 
@@ -143,6 +181,109 @@ pub fn advance_to(clock: &ManualClock, at_ms: i64) {
     let now = clock.now().as_millis();
     assert!(at_ms >= now, "the clock is past {at_ms}: {now}");
     clock.advance(Duration::from_millis((at_ms - now) as u64));
+}
+
+// ---- Passivation -----------------------------------------------------------
+
+/// The value of every gauge and counter `metric` of agent type `name`, with
+/// the value of its `reason` label.
+///
+/// [`Snapshotter::snapshot`] resets what it reads, so a second reading of a
+/// gauge nobody set in between would be 0. The values read are put back, on
+/// the test's thread, the only one that records: nothing comes between.
+/// Histograms are lost.
+fn values(snapshotter: &Snapshotter, metric: &str, name: &str) -> Vec<(Option<String>, u64)> {
+    static METADATA: Metadata<'static> = Metadata::new(module_path!(), Level::INFO, None);
+    let label = |key: &Key, label: &str| {
+        let mut labels = key.labels();
+        labels
+            .find(|l| l.key() == label)
+            .map(|l| l.value().to_owned())
+    };
+    let mut found = Vec::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let key = key.key();
+        let value = match value {
+            DebugValue::Counter(n) => {
+                metrics::with_recorder(|r| r.register_counter(key, &METADATA).increment(n));
+                n
+            }
+            DebugValue::Gauge(v) => {
+                metrics::with_recorder(|r| r.register_gauge(key, &METADATA).set(v.into_inner()));
+                v.into_inner() as u64
+            }
+            DebugValue::Histogram(_) => continue,
+        };
+        if key.name() == metric && label(key, "agent_type").as_deref() == Some(name) {
+            found.push((label(key, "reason"), value));
+        }
+    }
+    found
+}
+
+/// How many agents of type `name` are in memory, on all its nodes in this
+/// test: the gauge `truso_resident_agents`, 0 if it was never set. The
+/// test's thread must record into the snapshotter's recorder.
+pub fn resident(snapshotter: &Snapshotter, name: &str) -> u64 {
+    let found = values(snapshotter, "truso_resident_agents", name);
+    found.iter().map(|(_, n)| n).sum()
+}
+
+/// Waits until exactly `n` agents of type `name` are in memory
+/// ([`resident`]).
+pub async fn resident_until(snapshotter: &Snapshotter, name: &str, n: u64) {
+    let reached = timeout(T, async {
+        while resident(snapshotter, name) != n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    if reached.await.is_err() {
+        let now = resident(snapshotter, name);
+        panic!("{now} agents of {name} are in memory, not {n}");
+    }
+}
+
+/// How many times an agent of type `name` left memory for `reason`: the
+/// counter `truso_passivated_total`.
+pub fn passivated(snapshotter: &Snapshotter, name: &str, reason: &str) -> u64 {
+    let found = values(snapshotter, "truso_passivated_total", name);
+    let of = found.iter().filter(|(r, _)| r.as_deref() == Some(reason));
+    of.map(|(_, n)| n).sum()
+}
+
+/// How many times an agent of type `name` was read back into memory from
+/// the local store: the counter `truso_activated_total`.
+pub fn activated(snapshotter: &Snapshotter, name: &str) -> u64 {
+    let found = values(snapshotter, "truso_activated_total", name);
+    found.iter().map(|(_, n)| n).sum()
+}
+
+/// Moves `clock` two minutes, past the idle limit of [`IDLE`], and waits
+/// until no agent of type `name` is in memory. First waits until one is, so
+/// the gauge's 0 is an eviction and not a node that has not begun.
+///
+/// A test sees an input committed before the node has it in memory. If the
+/// clock moves in between, the agent counts as used after the move and stays;
+/// the clock is then moved again.
+pub async fn evict_idle(snapshotter: &Snapshotter, name: &str, clock: &ManualClock) {
+    let before = passivated(snapshotter, name, "idle");
+    let evicted = timeout(T, async {
+        while resident(snapshotter, name) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        loop {
+            clock.advance(Duration::from_secs(120));
+            let gone = resident_until(snapshotter, name, 0);
+            if timeout(QUIET, gone).await.is_ok() {
+                return;
+            }
+        }
+    });
+    evicted.await.expect("the agents were not evicted");
+    assert!(
+        passivated(snapshotter, name, "idle") > before,
+        "no agent of {name} was evicted as idle"
+    );
 }
 
 // ---- Journal and cell ------------------------------------------------------

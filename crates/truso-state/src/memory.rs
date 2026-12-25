@@ -1,6 +1,7 @@
 //! An in-memory store: nothing survives the process.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use crate::{Entry, StateError, StateStore, WriteOp};
 
@@ -42,6 +43,23 @@ impl StateStore for MemoryStore {
             .collect())
     }
 
+    fn scan_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<Entry>, StateError> {
+        // `BTreeMap::range` panics on a start past the end.
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .entries
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .take(limit)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    fn in_memory(&self) -> bool {
+        true
+    }
+
     fn clear(&mut self) -> Result<(), StateError> {
         self.entries.clear();
         Ok(())
@@ -52,6 +70,11 @@ impl StateStore for MemoryStore {
 mod tests {
     use super::*;
     use crate::contract;
+
+    #[test]
+    fn memory_store_is_in_memory() {
+        assert!(MemoryStore::default().in_memory());
+    }
 
     #[test]
     fn memory_passes_contract() {

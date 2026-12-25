@@ -894,6 +894,10 @@ impl StateStore for Watched {
         self.inner.scan_prefix(prefix)
     }
 
+    fn scan_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<Entry>, StateError> {
+        self.inner.scan_range(start, end, limit)
+    }
+
     fn clear(&mut self) -> Result<(), StateError> {
         self.clears.fetch_add(1, Ordering::SeqCst);
         self.inner.clear()

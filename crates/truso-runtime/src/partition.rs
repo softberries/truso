@@ -1,28 +1,40 @@
 //! The state a node holds for one owned partition.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use truso_core::{Agent, AgentCell, AgentId, EffectRequest};
-use truso_storage::{AgentKeys, CommandSource, JournalRead};
+use truso_core::{Agent, AgentId, EffectRequest, Timestamp};
+use truso_storage::{AgentKeys, CommandSource};
 
 use crate::RuntimeError;
-use crate::recovery::{Recovered, recover};
+use crate::recovery::{OpenCache, Recovered, recover};
+use crate::resident::{Passivation, Reason, Resident};
 use crate::runner::{RunnerConfig, Writer};
 use crate::snapshots::Tracker;
 use crate::store::{BlockingStore, PartitionStore};
-use crate::timers::Wheel;
+use crate::timers::{WHEEL_MAX_AHEAD, WHEEL_WINDOW, Wheel};
 
 /// An owned partition: its writer, the agents it holds and its local state
 /// store. The writer is a [`Writer`] except in unit tests of the runner.
 pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// The partition's writer, opened from the runner's command source.
     pub writer: W,
-    /// Agent state as of the last committed transaction.
-    pub cells: HashMap<AgentId, AgentCell<A>>,
+    /// The state of the agents in memory, as of the last committed
+    /// transaction written to `store`, which holds every agent's.
+    pub cells: Resident<A>,
+    /// When and why each agent was last evicted for a limit, for the
+    /// evictions of the last second; see [`crate::Passivation`].
+    pub evicted: HashMap<AgentId, (Duration, Reason)>,
+    /// The [`crate::clock::Clock::monotonic`] time of the last warning that
+    /// agents are read back right after their eviction.
+    pub thrash_warned: Option<Duration>,
+    /// The dirty agents evicted as idle and not named by a unit of work
+    /// since: the next units snapshot them from their stored cells, without
+    /// making them resident. Not kept across an open.
+    pub snapshot_wanted: BTreeSet<AgentId>,
     /// The cells, offset index and applied offset, written after each
-    /// committed transaction; may lag `cells` by a crash.
+    /// committed transaction.
     pub store: BlockingStore,
     /// The key of each agent of the partition, as of the last committed
     /// transaction.
@@ -38,8 +50,10 @@ pub(crate) struct PartitionState<A: Agent, W = Writer> {
     /// about each straggler whose snapshot the forced pass could not write;
     /// see [`crate::SnapshotPolicy::max_lag`].
     pub blocked_warned: HashMap<AgentId, Duration>,
-    /// When the timers and wait timeouts of `cells` come due, as of the last
-    /// committed transaction; erased and quarantined agents hold nothing.
+    /// When the timers and wait timeouts of every agent that come due soon
+    /// do, evicted agents included, as of the last committed transaction;
+    /// erased and quarantined agents hold nothing. The rest are in `store`,
+    /// from which the wheel is refilled ([`PartitionState::refill_wheel`]).
     pub wheel: Wheel,
 }
 
@@ -48,16 +62,22 @@ impl<A: Agent> PartitionState<A> {
     /// fences any older owner and aborts its open unit of work, then opens
     /// the partition's store with `cfg.store` and rebuilds state from it (or,
     /// without a usable store, from the snapshots in `cfg.storage`) and
-    /// the journal's tail, read with `reader`, with the payloads replay
+    /// the journal's tail, read from `cfg.storage`, with the payloads replay
     /// reads fetched from `cfg.blobs` and decrypted with the partition's
     /// keys, loaded from `cfg.storage` once the writer is open. Returns the
-    /// state and the effects found pending
-    /// ([`PartitionState::from_recovered`]).
+    /// state, its wheel filled from the store, and the effects found pending
+    /// ([`PartitionState::from_recovered`]). A store found undecodable on the
+    /// way is rebuilt ([`recover`]).
+    ///
+    /// Not every agent is made resident ([`recover`]), and those that are
+    /// leave again by [`cache_policy`]. `held` is the number of partitions
+    /// the runner holds once this open is done, for the partition's share of
+    /// [`Passivation::max_bytes`] ([`byte_share`]).
     pub async fn open(
         source: &dyn CommandSource,
-        reader: &dyn JournalRead,
         cfg: &RunnerConfig,
         partition: i32,
+        held: usize,
     ) -> Result<(Self, Vec<(AgentId, EffectRequest)>), RuntimeError> {
         let (node_id, name, clock) = (cfg.node_id.as_str(), cfg.name.as_str(), cfg.clock.as_ref());
         let started = clock.now();
@@ -81,14 +101,21 @@ impl<A: Agent> PartitionState<A> {
             A::SCHEMA_VERSION,
         ));
         let snapshots = cfg.storage.snapshots();
+        let policy = cache_policy(&store, cfg);
+        let cache = OpenCache {
+            policy,
+            bytes: byte_share(policy, held),
+            clock,
+        };
         let recovered = recover::<A>(
-            reader,
+            || cfg.storage.reader(),
             snapshots.as_ref(),
             cfg.blobs.as_deref(),
             &keys,
             name,
             partition,
             &store,
+            cache,
         )
         .await?;
         if let Some(reason) = &recovered.ignored {
@@ -113,7 +140,7 @@ impl<A: Agent> PartitionState<A> {
             node_id,
             agent_type = name,
             partition,
-            agents = recovered.cells.len(),
+            resident = recovered.cells.len(),
             pending = recovered.pending.len(),
             replayed = recovered.replayed,
             wiped = recovered.wiped.is_some(),
@@ -134,16 +161,13 @@ impl<A: Agent> PartitionState<A> {
 
 impl<A: Agent, W> PartitionState<A, W> {
     /// The state of `partition` with `writer`, `store` and the loaded
-    /// `keys`, from what recovery found, and the effects found pending that
-    /// may be dispatched. Its tracker holds the dirty agents and watermark
+    /// `keys`, from what recovery found, and the effects found pending, to
+    /// be dispatched. Its resident agents, quarantined agents and wheel are
+    /// those recovery gives, its tracker holds the dirty agents and watermark
     /// recovery found, its head the journal end recovery read to.
     ///
-    /// Its quarantined agents are computed from `recovered` and `keys`
-    /// ([`quarantine`]); each is reported once, with an error log line that
-    /// names it by ids only and the metric `truso_key_missing_total`. Their
-    /// pending effects are not returned, and their timers and waits are not
-    /// in its wheel, which holds those of every other agent not erased, due
-    /// times already passed included.
+    /// Each quarantined agent is reported once, with an error log line that
+    /// names it by ids only and the metric `truso_key_missing_total`.
     pub fn from_recovered(
         writer: W,
         store: BlockingStore,
@@ -155,15 +179,14 @@ impl<A: Agent, W> PartitionState<A, W> {
         let Recovered {
             cells,
             pending,
-            keyless,
             key_ids,
-            hollow,
+            quarantined,
+            wheel,
             dirty,
             watermark,
             end,
             ..
         } = recovered;
-        let quarantined = quarantine(&cells, &key_ids, &hollow, &keyless, &keys);
         let mut sorted: Vec<&AgentId> = quarantined.iter().collect();
         sorted.sort();
         for agent_id in sorted {
@@ -179,14 +202,12 @@ impl<A: Agent, W> PartitionState<A, W> {
             metrics::counter!("truso_key_missing_total", "agent_type" => cfg.name.clone())
                 .increment(1);
         }
-        let pending = pending
-            .into_iter()
-            .filter(|(agent_id, _)| !quarantined.contains(agent_id))
-            .collect();
-        let wheel = Wheel::rebuild(&cells, &quarantined);
         let state = PartitionState {
             writer,
             cells,
+            evicted: HashMap::new(),
+            thrash_warned: None,
+            snapshot_wanted: BTreeSet::new(),
             store,
             keys,
             quarantined,
@@ -196,15 +217,60 @@ impl<A: Agent, W> PartitionState<A, W> {
         };
         (state, pending)
     }
+
+    /// Refills the wheel from the store, on the node's clock: with every
+    /// timer and wait already due, and those due within [`WHEEL_WINDOW`], at
+    /// most [`WHEEL_MAX_AHEAD`] of them, of every agent not quarantined.
+    /// Called when the store holds the last committed transaction, between
+    /// units of work. Fails if the store does, or holds a row that does not
+    /// decode ([`PartitionStore::timer_window`]).
+    pub async fn refill_wheel(&mut self, cfg: &RunnerConfig) -> Result<(), RuntimeError> {
+        let now = cfg.clock.now();
+        refill(&mut self.wheel, &self.store, &self.quarantined, now).await
+    }
 }
 
-/// The agents of a partition that are quarantined: every agent not erased
-/// in `cells` that is in `keyless` (a record replay read names a key it
+/// Refills `wheel` from `store` at the wall-clock time `now`, the agents in
+/// `quarantined` left out ([`PartitionState::refill_wheel`]).
+pub(crate) async fn refill(
+    wheel: &mut Wheel,
+    store: &BlockingStore,
+    quarantined: &HashSet<AgentId>,
+    now: Timestamp,
+) -> Result<(), RuntimeError> {
+    let window = store
+        .run(move |store| store.timer_window(now, WHEEL_WINDOW, WHEEL_MAX_AHEAD))
+        .await?;
+    wheel.refill(window, quarantined, now);
+    Ok(())
+}
+
+/// The policy the agents of a partition with `store` are evicted by:
+/// `cfg.passivation`, or none if the store keeps its data in memory: evicting
+/// would free nothing.
+pub(crate) fn cache_policy(store: &BlockingStore, cfg: &RunnerConfig) -> Passivation {
+    if store.in_memory() {
+        Passivation::off()
+    } else {
+        cfg.passivation
+    }
+}
+
+/// The share of `policy`'s [`Passivation::max_bytes`] of each of `held`
+/// partitions.
+pub(crate) fn byte_share(policy: Passivation, held: usize) -> Option<u64> {
+    let held = held.max(1) as u64;
+    policy.max_bytes.map(|max| max / held)
+}
+
+/// The agents of a partition that are quarantined: every agent not in
+/// `erased` that is in `keyless` (a record replay read names a key it
 /// lacks), or in `hollow` (folded without its payloads by an earlier
 /// open), or whose key id in `key_ids` is not the id of its key in `keys`
-/// (its key is absent, or another one).
-pub(crate) fn quarantine<A: Agent>(
-    cells: &HashMap<AgentId, AgentCell<A>>,
+/// (its key is absent, or another one). With no `erased`, the agents whose
+/// cell decides whether they are.
+pub(crate) fn quarantine(
+    erased: &HashSet<AgentId>,
     key_ids: &HashMap<AgentId, String>,
     hollow: &HashSet<AgentId>,
     keyless: &HashSet<AgentId>,
@@ -221,27 +287,19 @@ pub(crate) fn quarantine<A: Agent>(
         .iter()
         .chain(hollow)
         .chain(lost)
-        .filter(|agent_id| !cells.get(*agent_id).is_some_and(|cell| cell.erased))
+        .filter(|agent_id| !erased.contains(*agent_id))
         .cloned()
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use counter::Counter;
     use truso_crypt::AgentKey;
 
     use super::*;
 
     fn ids(agents: &[&str]) -> HashSet<AgentId> {
         agents.iter().map(|a| AgentId::from(*a)).collect()
-    }
-
-    fn cells(agents: &[&str]) -> HashMap<AgentId, AgentCell<Counter>> {
-        agents
-            .iter()
-            .map(|a| (AgentId::from(*a), AgentCell::default()))
-            .collect()
     }
 
     #[test]
@@ -256,25 +314,18 @@ mod tests {
         ]);
         let keys = AgentKeys::from([("ok".to_owned(), kept), ("swapped".to_owned(), other)]);
         let none = HashSet::new();
-        let quarantined = quarantine(
-            &cells(&["ok", "gone", "swapped"]),
-            &key_ids,
-            &none,
-            &none,
-            &keys,
-        );
+        let quarantined = quarantine(&none, &key_ids, &none, &none, &keys);
         assert_eq!(quarantined, ids(&["gone", "swapped"]));
     }
 
     #[test]
     fn quarantine_ignores_erased_agents_and_agents_that_never_had_a_key() {
-        let mut cells = cells(&["never", "erased", "hollow", "keyless"]);
-        cells.get_mut(&AgentId::from("erased")).unwrap().erased = true;
         // The erased agent is listed everywhere a lost key shows.
         let key_ids = HashMap::from([(AgentId::from("erased"), "0123456789abcdef".to_owned())]);
         let hollow = ids(&["erased", "hollow"]);
         let keyless = ids(&["erased", "keyless"]);
-        let quarantined = quarantine(&cells, &key_ids, &hollow, &keyless, &AgentKeys::new());
+        let erased = ids(&["erased"]);
+        let quarantined = quarantine(&erased, &key_ids, &hollow, &keyless, &AgentKeys::new());
         assert_eq!(quarantined, ids(&["hollow", "keyless"]));
     }
 }

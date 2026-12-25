@@ -14,6 +14,9 @@ pub fn run_all(make: impl Fn() -> Box<dyn StateStore>) {
     delete_removes(make());
     batch_is_atomic(make());
     scan_prefix_is_ordered_and_bounded(make());
+    scan_range_is_ordered_bounded_and_limited(make());
+    scan_range_pages_without_gaps_or_repeats(make());
+    scan_range_sees_the_last_write(make());
     clear_empties(make());
 }
 
@@ -36,6 +39,15 @@ pub fn run_reopen(make: impl Fn() -> Box<dyn StateStore>) {
         store.scan_prefix(b"a/").unwrap(),
         [(b"a/1".to_vec(), b"1".to_vec())],
         "run_reopen: scan after reopen"
+    );
+    assert_eq!(
+        store.scan_range(b"a/", b"a0", 10).unwrap(),
+        [(b"a/1".to_vec(), b"1".to_vec())],
+        "run_reopen: range scan after reopen"
+    );
+    assert!(
+        !store.in_memory(),
+        "run_reopen: a store that persists is not in memory"
     );
 }
 
@@ -121,6 +133,135 @@ fn scan_prefix_is_ordered_and_bounded(mut store: Box<dyn StateStore>) {
     );
 }
 
+/// The keys [`StateStore::scan_range`] returns.
+fn keys_in(store: &dyn StateStore, start: &[u8], end: &[u8], limit: usize) -> Vec<Vec<u8>> {
+    store
+        .scan_range(start, end, limit)
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn scan_range_is_ordered_bounded_and_limited(mut store: Box<dyn StateStore>) {
+    store
+        .write(vec![
+            put(b"b/1", b"5"),
+            put(b"a/3", b"3"),
+            put(b"a0", b"4"),
+            put(b"a/1", b"1"),
+            put(b"a/2", b"2"),
+        ])
+        .unwrap();
+    let name = "scan_range_is_ordered_bounded_and_limited";
+    assert_eq!(
+        store.scan_range(b"a/", b"a0", 10).unwrap(),
+        [
+            (b"a/1".to_vec(), b"1".to_vec()),
+            (b"a/2".to_vec(), b"2".to_vec()),
+            (b"a/3".to_vec(), b"3".to_vec())
+        ],
+        "{name}: end is exclusive"
+    );
+    assert_eq!(
+        keys_in(&*store, b"a/2", b"b0", 10),
+        [&b"a/2"[..], b"a/3", b"a0", b"b/1"],
+        "{name}: start is inclusive"
+    );
+    assert_eq!(
+        keys_in(&*store, b"a/", b"a0", 2),
+        [&b"a/1"[..], b"a/2"],
+        "{name}: limit"
+    );
+    assert!(
+        keys_in(&*store, b"a/", b"a0", 0).is_empty(),
+        "{name}: limit 0"
+    );
+    assert!(
+        keys_in(&*store, b"a/2", b"a/2", 10).is_empty(),
+        "{name}: start == end"
+    );
+    assert!(
+        keys_in(&*store, b"b", b"a", 10).is_empty(),
+        "{name}: start > end"
+    );
+    assert_eq!(
+        keys_in(&*store, b"", b"\xff", 10),
+        [&b"a/1"[..], b"a/2", b"a/3", b"a0", b"b/1"],
+        "{name}: empty start"
+    );
+    store
+        .write(vec![put(&[0x80], b"high"), put(&[0x7f], b"low")])
+        .unwrap();
+    assert_eq!(
+        keys_in(&*store, &[0x7f], b"\xff", 10),
+        [[0x7f], [0x80]],
+        "{name}: unsigned byte order"
+    );
+}
+
+fn scan_range_pages_without_gaps_or_repeats(mut store: Box<dyn StateStore>) {
+    let batch = (0..250)
+        .map(|i| put(format!("k/{i:03}").as_bytes(), format!("{i}").as_bytes()))
+        .collect();
+    store.write(batch).unwrap();
+    let mut start = b"k/".to_vec();
+    let mut sizes = Vec::new();
+    let mut paged = Vec::new();
+    // A store that ignores `start` would never return an empty page.
+    while sizes.len() < 5 {
+        let page = store.scan_range(&start, b"k0", 100).unwrap();
+        sizes.push(page.len());
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        start = last.clone();
+        start.push(0);
+        paged.extend(page);
+    }
+    assert_eq!(
+        sizes,
+        [100, 100, 50, 0],
+        "scan_range_pages_without_gaps_or_repeats: page sizes"
+    );
+    assert_eq!(
+        paged,
+        store.scan_prefix(b"k/").unwrap(),
+        "scan_range_pages_without_gaps_or_repeats"
+    );
+}
+
+fn scan_range_sees_the_last_write(mut store: Box<dyn StateStore>) {
+    store
+        .write(vec![put(b"a", b"1"), put(b"b", b"2"), put(b"c", b"3")])
+        .unwrap();
+    store
+        .write(vec![
+            put(b"d", b"4"),
+            put(b"b", b"new"),
+            WriteOp::Delete { key: b"c".to_vec() },
+        ])
+        .unwrap();
+    let scanned = store.scan_range(b"a", b"z", 10).unwrap();
+    assert_eq!(
+        scanned,
+        [
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"new".to_vec()),
+            (b"d".to_vec(), b"4".to_vec())
+        ],
+        "scan_range_sees_the_last_write"
+    );
+    for key in [&b"a"[..], b"b", b"c", b"d"] {
+        let in_scan = scanned.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        assert_eq!(
+            store.get(key).unwrap().as_ref(),
+            in_scan,
+            "scan_range_sees_the_last_write: differs from get"
+        );
+    }
+}
+
 fn clear_empties(mut store: Box<dyn StateStore>) {
     store
         .write(vec![put(b"a/1", b"1"), put(b"b", b"2")])
@@ -153,6 +294,14 @@ mod tests {
         }
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.0.lock().unwrap().scan_prefix(prefix)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.0.lock().unwrap().scan_range(start, end, limit)
         }
         fn clear(&mut self) -> Result<(), StateError> {
             self.0.lock().unwrap().clear()

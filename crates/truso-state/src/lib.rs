@@ -83,8 +83,21 @@ pub trait StateStore: Send + 'static {
     /// Every entry whose key starts with `prefix`, ascending by key.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError>;
 
+    /// The entries with `start <= key < end`, ascending by the bytes of the
+    /// key (unsigned), at most `limit` of them. Empty for `limit == 0` and for
+    /// `start >= end`; an empty `start` begins at the first key. Nothing past
+    /// `limit` entries or `end` is read. To page, pass the last key returned
+    /// with one `0x00` byte appended as the next `start`.
+    fn scan_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<Entry>, StateError>;
+
     /// Removes every entry.
     fn clear(&mut self) -> Result<(), StateError>;
+
+    /// Whether the store keeps its data in the process's memory, so that
+    /// dropping a value read from it frees nothing.
+    fn in_memory(&self) -> bool {
+        false
+    }
 }
 
 /// Which [`StateStore`] implementation to open.
@@ -207,6 +220,23 @@ mod tests {
         assert_eq!("redb".parse::<StoreKind>().unwrap(), StoreKind::Redb);
         let err = "lmdb".parse::<StoreKind>().unwrap_err();
         assert!(err.to_string().contains("memory, redb"), "{err}");
+    }
+
+    fn is_not_in_memory(kind: StoreKind) {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!open(kind, Some(dir.path())).unwrap().in_memory());
+    }
+
+    #[cfg(feature = "redb")]
+    #[test]
+    fn redb_is_not_in_memory() {
+        is_not_in_memory(StoreKind::Redb);
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn rocksdb_is_not_in_memory() {
+        is_not_in_memory(StoreKind::RocksDb);
     }
 
     #[cfg(feature = "redb")]

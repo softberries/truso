@@ -1945,6 +1945,22 @@ mod tests {
             })
         }
 
+        fn read_chunk<'a>(
+            &'a self,
+            agent_type: &'a str,
+            partition: i32,
+            from_offset: i64,
+            max: usize,
+        ) -> truso_storage::BoxFuture<'a, Result<truso_storage::JournalChunk, StorageError>>
+        {
+            Box::pin(async move {
+                let records = self
+                    .read_partition(agent_type, partition, from_offset)
+                    .await?;
+                crate::test_support::chunk_of(records, max)
+            })
+        }
+
         fn offsets<'a>(
             &'a self,
             _agent_type: &'a str,

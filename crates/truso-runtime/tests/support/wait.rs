@@ -12,15 +12,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::SemaphorePermit;
 use tokio::time::timeout;
 use truso_core::{Agent, AgentCell, Ctx, Decision, Envelope, Input, WaitId};
-use truso_runtime::{AgentOptions, SnapshotPolicy};
+use truso_runtime::{AgentOptions, Passivation, SnapshotPolicy};
 use truso_storage::{Storage, headers};
 use truso_testkit::{CommandClient, JournalChecker, ManualClock};
 
 use crate::node::{
     EVERY_RECORD, NO_BATCH, QUIET, Running, T, cell_in, fixture, fold, journal_of,
-    journal_of_until, recovered_n, run, snapshot_of,
+    journal_of_until, recovered_n, run, slot, snapshot_of,
 };
 use crate::support::{Log, Recovery};
 
@@ -192,10 +193,12 @@ pub struct Setup {
     pub encrypted: bool,
     /// The snapshot policy, if any.
     pub snapshots: Option<SnapshotPolicy>,
+    /// When agents leave memory.
+    pub passivation: Passivation,
 }
 
 impl Setup {
-    /// No encryption, no snapshots.
+    /// No encryption, no snapshots, the default passivation.
     pub fn plain() -> Setup {
         Setup::default()
     }
@@ -216,6 +219,12 @@ impl Setup {
             ..Setup::default()
         }
     }
+
+    /// Agents leave memory by `policy`.
+    pub fn passivation(mut self, policy: Passivation) -> Setup {
+        self.passivation = policy;
+        self
+    }
 }
 
 /// Starts node `label` running [`Sleeper`] as agent type `name` on `clock`,
@@ -224,8 +233,9 @@ pub fn start(name: &str, label: &str, dir: &Path, setup: &Setup, clock: &ManualC
     let opts = AgentOptions::new(PARTITIONS)
         .encrypted(setup.encrypted)
         .snapshots(setup.snapshots)
+        .passivation(setup.passivation)
         .batch(NO_BATCH);
-    run::<Sleeper>(name, label, dir, opts, clock)
+    run::<Sleeper>(name, label, dir, opts, clock, &[])
 }
 
 /// Waits until node `label` has recovered every partition; returns the
@@ -243,15 +253,24 @@ pub fn recovered_partitions(name: &str, label: &str) -> Vec<i32> {
         .collect()
 }
 
-/// Sets up a new agent type; returns a storage instance for readers, its
-/// name and a client.
-pub async fn setup(prefix: &str) -> (Arc<dyn Storage>, String, CommandClient) {
+/// Sets up a new agent type once a slot is free; returns a storage instance
+/// for readers, its name, a client, and the slot, to hold while the test
+/// runs.
+pub async fn setup(
+    prefix: &str,
+) -> (
+    Arc<dyn Storage>,
+    String,
+    CommandClient,
+    SemaphorePermit<'static>,
+) {
     Log::global();
+    let slot = slot().await;
     let f = fixture().await;
     let (storage, name) = (f.storage(), f.unique_name(prefix));
     storage.ensure(&name, PARTITIONS).await.unwrap();
     let client = CommandClient::new(Arc::clone(&storage), &name);
-    (storage, name, client)
+    (storage, name, client, slot)
 }
 
 // ---- Commands and outputs --------------------------------------------------

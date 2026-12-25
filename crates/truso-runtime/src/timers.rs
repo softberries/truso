@@ -3,8 +3,17 @@
 //!
 //! The wheel is a view of the partition's cells, never a source of truth: it
 //! holds an entry for each timer a cell holds and each open wait with a
-//! timeout, with its due time, and is rebuilt from the cells when the
-//! partition is opened. An erased or quarantined agent holds no entry.
+//! timeout, with its due time, if that is before its horizon. An erased or
+//! quarantined agent holds no entry.
+//!
+//! The wheel is filled from the partition's store, which has a row for each
+//! timer and wait of every agent, evicted ones included
+//! ([`crate::store::PartitionStore::timer_window`]): when the partition is
+//! opened, and again when the wheel asks for it ([`Wheel::refill_wanted`]).
+//! A refill moves the horizon to [`WHEEL_WINDOW`] ahead, or less far if more
+//! than [`WHEEL_MAX_AHEAD`] entries come due before that. The next one is
+//! wanted halfway to the horizon, so an entry left out is in the wheel
+//! before it is due.
 //!
 //! Firing an entry queues a command to the agent's partition
 //! ([`crate::dispatch::Dispatcher::fire`]); `step` consumes it only if the
@@ -18,14 +27,24 @@
 //! being sent: the queue holds each firing at most once, however slow the sends
 //! are. A firing is never sent before its due time on the node's wall clock.
 //!
-//! The intervals are kept in the wheel only. A rebuilt wheel, and an entry
-//! that left the wheel and came back, start again at [`RESEND_AFTER`].
+//! The intervals are kept in the wheel only, so an entry returned stays in it
+//! whatever the horizon. The wheel of a new owner, and an entry whose timer
+//! was dropped by its cell and came back, start again at [`RESEND_AFTER`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use truso_core::{Agent, AgentCell, AgentId, Timestamp, WaitId};
+
+use crate::store::{TimerRow, Window};
+
+/// How far ahead a refill of the wheel reads the store.
+pub(crate) const WHEEL_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most entries not yet due a refill of the wheel reads. Those already
+/// due are always read.
+pub(crate) const WHEEL_MAX_AHEAD: usize = 10_000;
 
 /// How long after the first send of a firing ended the wheel returns it
 /// again if the cell has not consumed it, on the node's monotonic clock.
@@ -105,38 +124,108 @@ impl Sent {
     }
 }
 
-/// The due timers and wait timeouts of one partition's agents.
+/// How far a wheel reaches since its last refill.
+#[derive(Debug)]
+struct Reach {
+    /// The wheel holds the entries due before this time.
+    horizon: Timestamp,
+    /// Whether the store may hold rows due at or after `horizon`.
+    more: bool,
+    /// When the next refill is wanted if there are `more`.
+    refill_at: Timestamp,
+    /// Whether the wheel has held an entry since the refill.
+    filled: bool,
+}
+
+/// The timers and wait timeouts of one partition's agents that come due
+/// soon.
 #[derive(Debug, Default)]
 pub(crate) struct Wheel {
-    /// Every entry by due time, agent and id, with its last firing if
+    /// The entries by due time, agent and id, each with its last firing if
     /// [`Wheel::take_due`] returned it.
     entries: BTreeMap<(Timestamp, AgentId, What), Option<Sent>>,
     /// Firings not sent yet whose entry has left the wheel, so that an
     /// entry coming back with the same key is not queued a second time.
     leaving: HashMap<(Timestamp, AgentId, What), Sent>,
     /// The keys of each agent's entries.
-    by_agent: HashMap<AgentId, Vec<(Timestamp, What)>>,
+    by_agent: HashMap<AgentId, BTreeSet<(Timestamp, What)>>,
+    /// What the last refill read; `None` before the first, when the wheel
+    /// holds every entry it is given.
+    reach: Option<Reach>,
 }
 
 impl Wheel {
-    /// The wheel of `cells`, of which the agents in `quarantined` hold
-    /// nothing; due times already passed are kept, and fire at the first
-    /// [`Wheel::take_due`].
-    pub fn rebuild<A: Agent>(
-        cells: &HashMap<AgentId, AgentCell<A>>,
-        quarantined: &HashSet<AgentId>,
-    ) -> Wheel {
-        let mut wheel = Wheel::default();
-        for (agent_id, cell) in cells {
-            wheel.update(agent_id, cell, quarantined.contains(agent_id));
+    /// Takes in what the store holds up to `window.horizon`, read at the
+    /// wall-clock time `now`: adds the rows the wheel lacks, except those of
+    /// the agents in `quarantined`, and drops the entries due at or after
+    /// the horizon, which a later refill reads again. An entry already
+    /// returned is neither dropped nor changed, so a refill resends nothing.
+    pub fn refill(&mut self, window: Window, quarantined: &HashSet<AgentId>, now: Timestamp) {
+        let Window {
+            rows,
+            horizon,
+            more,
+        } = window;
+        let first = (horizon, AgentId::from(""), What::Timer(String::new()));
+        for (key, sent) in self.entries.split_off(&first) {
+            if sent.is_some() {
+                self.entries.insert(key, sent);
+                continue;
+            }
+            let (due, agent_id, what) = key;
+            if let Some(held) = self.by_agent.get_mut(&agent_id) {
+                held.remove(&(due, what));
+                if held.is_empty() {
+                    self.by_agent.remove(&agent_id);
+                }
+            }
         }
-        wheel
+        for row in rows {
+            let TimerRow {
+                due,
+                agent_id,
+                what,
+            } = row;
+            if quarantined.contains(&agent_id) {
+                continue;
+            }
+            let held = self.by_agent.entry(agent_id.clone()).or_default();
+            if held.insert((due, what.clone())) {
+                self.entries.insert((due, agent_id, what), None);
+            }
+        }
+        // At least a millisecond on, however near the horizon is: a refill
+        // never wants another at once.
+        let ahead = horizon.as_millis().saturating_sub(now.as_millis());
+        let refill_at = now.as_millis().saturating_add((ahead / 2).max(1));
+        self.reach = Some(Reach {
+            horizon,
+            more,
+            refill_at: Timestamp::from_millis(refill_at),
+            filled: !self.entries.is_empty(),
+        });
+    }
+
+    /// Whether to refill the wheel at the wall-clock time `now`: the store
+    /// may hold rows beyond the horizon, and either half the time to it has
+    /// passed or the wheel has run empty since the last refill.
+    pub fn refill_wanted(&self, now: Timestamp) -> bool {
+        self.reach.as_ref().is_some_and(|reach| {
+            let ran_empty = reach.filled && self.entries.is_empty();
+            reach.more && (now >= reach.refill_at || ran_empty)
+        })
+    }
+
+    /// The number of entries in the wheel.
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// Makes the entries of `agent_id` those `cell` holds: its timers and
     /// its open waits with a timeout; none if the cell is erased or the
     /// agent `quarantined`. An entry the cell still holds with the same due
-    /// time keeps its last firing.
+    /// time keeps its last firing. One due at or after the horizon is left
+    /// out, for a refill to read, unless it was returned already.
     pub fn update<A: Agent>(&mut self, agent_id: &AgentId, cell: &AgentCell<A>, quarantined: bool) {
         let wanted: Vec<(Timestamp, What)> = if cell.erased || quarantined {
             Vec::new()
@@ -161,46 +250,62 @@ impl Wheel {
                 Some(((due, what), sent))
             })
             .collect();
-        for (due, what) in &wanted {
-            let key = (*due, agent_id.clone(), what.clone());
-            let sent = match kept.remove(&(*due, what.clone())) {
+        let mut held = BTreeSet::new();
+        for (due, what) in wanted {
+            let key = (due, agent_id.clone(), what.clone());
+            let sent = match kept.remove(&(due, what.clone())) {
                 Some(sent) => sent,
                 None => self
                     .leaving
                     .remove(&key)
                     .filter(|sent| sent.sending.ended().is_none()),
             };
+            if let Some(reach) = &mut self.reach {
+                if sent.is_none() && due >= reach.horizon {
+                    reach.more = true;
+                    continue;
+                }
+                reach.filled = true;
+            }
             self.entries.insert(key, sent);
+            held.insert((due, what));
         }
         for ((due, what), sent) in kept {
             if let Some(sent) = sent.filter(|sent| sent.sending.ended().is_none()) {
                 self.leaving.insert((due, agent_id.clone(), what), sent);
             }
         }
-        if !wanted.is_empty() {
-            self.by_agent.insert(agent_id.clone(), wanted);
+        if !held.is_empty() {
+            self.by_agent.insert(agent_id.clone(), held);
         }
     }
 
     /// When to call [`Wheel::take_due`] next, in the node's monotonic time,
     /// at the wall-clock time `now` and the monotonic time `mono`; `None`
-    /// if the wheel is empty. It is `mono` if an entry due was never
-    /// returned, else the earliest of the next due time and the times at
-    /// which the due entries already returned are to be looked at again.
+    /// if the wheel is empty and the store holds nothing beyond it. It is
+    /// `mono` if an entry due was never returned, else the earliest of the
+    /// next due time, the times at which the due entries already returned
+    /// are to be looked at again and, while the store may hold more, the
+    /// time of the next refill ([`Wheel::refill_wanted`]).
     ///
     /// An entry not due at `now` counts by its due time only, also if it
     /// was returned before the wall clock was stepped back: `take_due` does
-    /// not return it before that. So after a `take_due` that returned
-    /// nothing, this is later than `mono`, and the runner does not spin.
+    /// not return it before that. So after the refill, if one is wanted,
+    /// and a `take_due` that returned nothing, this is later than `mono`,
+    /// and the runner does not spin.
     pub fn next_wake(&self, now: Timestamp, mono: Duration) -> Option<Duration> {
-        let mut wake: Option<Duration> = None;
+        let until = |at: Timestamp| {
+            let ahead = at.as_millis().saturating_sub(now.as_millis());
+            mono + Duration::from_millis(u64::try_from(ahead).unwrap_or_default())
+        };
+        let refill = self.reach.as_ref().filter(|reach| reach.more);
+        let mut wake = refill.map(|reach| until(reach.refill_at));
         for ((at, _, _), sent) in &self.entries {
             let due = *at <= now;
             let next = if due {
                 sent.as_ref().map_or(mono, Sent::next)
             } else {
-                let ahead = at.as_millis().saturating_sub(now.as_millis());
-                mono + Duration::from_millis(u64::try_from(ahead).unwrap_or_default())
+                until(*at)
             };
             wake = Some(wake.map_or(next, |wake| wake.min(next)));
             if !due {
@@ -260,6 +365,7 @@ mod tests {
     use counter::Counter;
 
     use super::*;
+    use crate::store::TimerRow;
 
     fn ms(ms: i64) -> Timestamp {
         Timestamp::from_millis(ms)
@@ -295,6 +401,24 @@ mod tests {
                 (f.agent_id.as_str().to_owned(), f.due.as_millis(), what)
             })
             .collect()
+    }
+
+    fn none() -> HashSet<AgentId> {
+        HashSet::new()
+    }
+
+    /// What the store returns for the timers `rows`, `(agent, due, id)`.
+    fn window(rows: &[(&str, i64, &str)], horizon: i64, more: bool) -> Window {
+        let rows = rows.iter().map(|(agent, due, timer)| TimerRow {
+            due: ms(*due),
+            agent_id: id(agent),
+            what: What::Timer((*timer).into()),
+        });
+        Window {
+            rows: rows.collect(),
+            horizon: ms(horizon),
+            more,
+        }
     }
 
     fn row(agent: &str, due: i64, what: &str) -> (String, i64, String) {
@@ -357,8 +481,8 @@ mod tests {
     #[test]
     fn resends_of_an_unconsumed_entry_back_off_up_to_600s() {
         let held = cell(&[("t", 10)], &[]);
-        let cells = HashMap::from([(id("a"), held.clone())]);
-        let mut wheel = Wheel::rebuild(&cells, &HashSet::new());
+        let mut wheel = Wheel::default();
+        wheel.update(&id("a"), &held, false);
         let late = ms(100_000_000);
         let mut mono = Duration::ZERO;
         let mut firing = wheel.take_due(late, mono).remove(0);
@@ -379,11 +503,13 @@ mod tests {
         }
 
         // An entry that left the wheel after its send ended, and one of a
-        // rebuilt wheel, start again at 30 s.
+        // new wheel, start again at 30 s.
         firing.sending.end(mono);
         wheel.update(&id("a"), &cell(&[], &[]), false);
         wheel.update(&id("a"), &held, false);
-        for mut wheel in [wheel, Wheel::rebuild(&cells, &HashSet::new())] {
+        let mut new = Wheel::default();
+        new.refill(window(&[("a", 10, "t")], 60_000, false), &none(), ms(0));
+        for mut wheel in [wheel, new] {
             wheel.take_due(late, mono)[0].sending.end(mono);
             let resend = mono + Duration::from_secs(30);
             assert_eq!(wheel.next_wake(late, mono), Some(resend));
@@ -541,16 +667,11 @@ mod tests {
     fn wheel_skips_erased_and_quarantined() {
         let mut erased = cell(&[("t", 10)], &[]);
         erased.erased = true;
-        let cells = HashMap::from([
-            (id("ok"), cell(&[("t", 10)], &[])),
-            (id("erased"), erased),
-            (
-                id("quarantined"),
-                cell(&[("t", 10)], &[("quarantined:w1", Some(10))]),
-            ),
-        ]);
-        let quarantined = HashSet::from([id("quarantined")]);
-        let mut wheel = Wheel::rebuild(&cells, &quarantined);
+        let mut wheel = Wheel::default();
+        wheel.update(&id("ok"), &cell(&[("t", 10)], &[]), false);
+        wheel.update(&id("erased"), &erased, false);
+        let held = cell(&[("t", 10)], &[("quarantined:w1", Some(10))]);
+        wheel.update(&id("quarantined"), &held, true);
         assert_eq!(
             seen(&wheel.take_due(ms(10), Duration::ZERO)),
             [row("ok", 10, "t:t")]
@@ -598,29 +719,202 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_equals_updates() {
-        let cells = HashMap::from([
-            (
-                id("a"),
-                cell(
-                    &[("t1", 30), ("t2", 10)],
-                    &[("a:w1", Some(5)), ("a:w2", None)],
-                ),
-            ),
-            (id("b"), cell(&[("t1", 10)], &[])),
-            (id("c"), cell(&[], &[])),
-        ]);
-        let mut rebuilt = Wheel::rebuild(&cells, &HashSet::new());
+    fn refill_equals_updates() {
         let mut updated = Wheel::default();
         updated.update(&id("c"), &cell(&[("old", 1)], &[]), false);
-        updated.update(&id("b"), &cells[&id("b")], false);
+        updated.update(&id("b"), &cell(&[("t1", 10)], &[]), false);
         updated.update(&id("a"), &cell(&[("x", 99)], &[]), false);
-        updated.update(&id("a"), &cells[&id("a")], false);
-        updated.update(&id("c"), &cells[&id("c")], false);
-        assert_eq!(rebuilt.entries, updated.entries);
+        let a = cell(
+            &[("t1", 30), ("t2", 10)],
+            &[("a:w1", Some(5)), ("a:w2", None)],
+        );
+        updated.update(&id("a"), &a, false);
+        updated.update(&id("c"), &cell(&[], &[]), false);
+        let mut rows = window(
+            &[("a", 10, "t2"), ("b", 10, "t1"), ("a", 30, "t1")],
+            60_000,
+            false,
+        );
+        rows.rows.push(TimerRow {
+            due: ms(5),
+            agent_id: id("a"),
+            what: What::Wait(WaitId("a:w1".into())),
+        });
+        let mut refilled = Wheel::default();
+        refilled.refill(rows, &none(), ms(0));
+        assert_eq!(refilled.entries, updated.entries);
+        assert_eq!(refilled.by_agent, updated.by_agent);
         assert_eq!(
-            rebuilt.take_due(ms(100), Duration::ZERO),
+            refilled.take_due(ms(100), Duration::ZERO),
             updated.take_due(ms(100), Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn refilled_wheel_leaves_out_entries_at_or_after_the_horizon() {
+        let mut wheel = Wheel::default();
+        // Never refilled, it holds every entry.
+        let held = cell(&[("near", 10), ("at", 60_000), ("far", 900_000)], &[]);
+        wheel.update(&id("a"), &held, false);
+        assert_eq!(wheel.len(), 3);
+        wheel.refill(window(&[("a", 10, "near")], 60_000, true), &none(), ms(0));
+        assert_eq!(wheel.len(), 1);
+        wheel.update(&id("a"), &held, false);
+        assert_eq!(wheel.len(), 1);
+        assert_eq!(
+            seen(&wheel.take_due(ms(10), Duration::ZERO)),
+            [row("a", 10, "t:near")]
+        );
+        // One dropped by a refill leaves nothing behind.
+        wheel.update(&id("a"), &cell(&[], &[]), false);
+        wheel.update(&id("b"), &cell(&[("t", 50_000)], &[]), false);
+        wheel.refill(window(&[], 40_000, true), &none(), ms(0));
+        assert!(wheel.entries.is_empty() && wheel.by_agent.is_empty());
+    }
+
+    #[test]
+    fn update_inside_the_window_enters_and_outside_asks_for_more() {
+        let mut wheel = Wheel::default();
+        wheel.refill(window(&[], 60_000, false), &none(), ms(0));
+        wheel.update(&id("a"), &cell(&[("in", 59_999)], &[]), false);
+        assert_eq!(wheel.len(), 1);
+        assert!(!wheel.refill_wanted(ms(59_999)), "nothing is left out");
+        let waits = [("b:w1", Some(60_000))];
+        wheel.update(&id("b"), &cell(&[], &waits), false);
+        assert_eq!(wheel.len(), 1);
+        assert!(!wheel.refill_wanted(ms(29_999)));
+        assert!(wheel.refill_wanted(ms(30_000)));
+        // Moved to a due time inside the window, it enters.
+        wheel.update(&id("b"), &cell(&[], &[("b:w1", Some(100))]), false);
+        assert_eq!(
+            seen(&wheel.take_due(ms(100), Duration::ZERO)),
+            [row("b", 100, "w:b:w1")]
+        );
+    }
+
+    #[test]
+    fn refill_keeps_the_resend_state_of_entries_it_holds() {
+        let mut wheel = Wheel::default();
+        let rows = [("a", 10, "ended"), ("a", 20, "sending")];
+        wheel.refill(window(&rows, 60_000, false), &none(), ms(0));
+        let first = wheel.take_due(ms(20), Duration::ZERO);
+        assert_eq!(first.len(), 2);
+        first[0].sending.end(Duration::ZERO);
+        wheel.refill(window(&rows, 90_000, false), &none(), ms(30_000));
+        assert_eq!(wheel.len(), 2);
+        let almost = RESEND_AFTER - Duration::from_millis(1);
+        assert!(wheel.take_due(ms(30_000), almost).is_empty());
+        assert_eq!(
+            seen(&wheel.take_due(ms(30_000), RESEND_AFTER)),
+            [row("a", 10, "t:ended")]
+        );
+    }
+
+    /// The wall clock steps back so far that a firing already returned is
+    /// due beyond the new horizon: neither a refill nor an update forgets
+    /// that it was sent.
+    #[test]
+    fn returned_entry_beyond_the_horizon_keeps_its_resend_state() {
+        let mut wheel = Wheel::default();
+        let held = cell(&[("t", 100_000)], &[]);
+        wheel.update(&id("a"), &held, false);
+        let first = wheel.take_due(ms(100_000), Duration::ZERO);
+        wheel.refill(window(&[], 60_000, true), &none(), ms(0));
+        wheel.update(&id("a"), &held, false);
+        // Cancelled and set again while still being sent.
+        wheel.update(&id("a"), &cell(&[], &[]), false);
+        wheel.update(&id("a"), &held, false);
+        first[0].sending.end(Duration::ZERO);
+        wheel.refill(
+            window(&[("a", 100_000, "t")], 160_000, false),
+            &none(),
+            ms(100_000),
+        );
+        let almost = RESEND_AFTER - Duration::from_millis(1);
+        assert!(wheel.take_due(ms(100_000), almost).is_empty());
+        assert_eq!(wheel.take_due(ms(100_000), RESEND_AFTER).len(), 1);
+    }
+
+    #[test]
+    fn refill_skips_quarantined_agents() {
+        let mut wheel = Wheel::default();
+        let rows = [("held", 10, "t"), ("ok", 10, "t")];
+        let quarantined = HashSet::from([id("held")]);
+        wheel.refill(window(&rows, 60_000, false), &quarantined, ms(0));
+        assert_eq!(
+            seen(&wheel.take_due(ms(10), Duration::ZERO)),
+            [row("ok", 10, "t:t")]
+        );
+    }
+
+    #[test]
+    fn refill_is_wanted_at_half_the_window() {
+        let mut wheel = Wheel::default();
+        assert!(!wheel.refill_wanted(ms(i64::MAX)), "never refilled");
+        let rows = [("a", 50_000, "t")];
+        wheel.refill(window(&rows, 61_000, true), &none(), ms(1_000));
+        assert!(!wheel.refill_wanted(ms(30_999)));
+        assert!(wheel.refill_wanted(ms(31_000)));
+        // Just before a horizon the next refill is still ahead.
+        wheel.refill(window(&rows, 31_001, true), &none(), ms(31_000));
+        assert!(!wheel.refill_wanted(ms(31_000)));
+        assert!(wheel.refill_wanted(ms(31_001)));
+    }
+
+    #[test]
+    fn refill_is_wanted_when_the_wheel_runs_empty() {
+        let mut wheel = Wheel::default();
+        wheel.refill(window(&[("a", 10, "t")], 60_000, true), &none(), ms(0));
+        assert!(!wheel.refill_wanted(ms(10)));
+        assert_eq!(wheel.take_due(ms(10), Duration::ZERO).len(), 1);
+        assert!(!wheel.refill_wanted(ms(10)), "the firing is not consumed");
+        wheel.update(&id("a"), &cell(&[], &[]), false);
+        assert!(wheel.refill_wanted(ms(10)));
+        wheel.refill(window(&[], 60_010, true), &none(), ms(10));
+        assert!(!wheel.refill_wanted(ms(10)));
+    }
+
+    #[test]
+    fn empty_refill_does_not_ask_again_before_half_the_window() {
+        let mut wheel = Wheel::default();
+        wheel.refill(window(&[], 60_000, true), &none(), ms(0));
+        for now in [0, 1, 29_999] {
+            assert!(!wheel.refill_wanted(ms(now)), "{now}");
+        }
+        assert!(wheel.refill_wanted(ms(30_000)));
+        // The same if every row it read is a quarantined agent's.
+        let quarantined = HashSet::from([id("a")]);
+        wheel.refill(window(&[("a", 10, "t")], 60_000, true), &quarantined, ms(0));
+        assert!(!wheel.refill_wanted(ms(29_999)));
+    }
+
+    #[test]
+    fn no_refill_is_wanted_while_everything_is_in_the_wheel() {
+        let mut wheel = Wheel::default();
+        wheel.refill(window(&[("a", 10, "t")], 60_000, false), &none(), ms(0));
+        assert!(!wheel.refill_wanted(ms(1_000_000)));
+        wheel.update(&id("a"), &cell(&[], &[]), false);
+        assert!(!wheel.refill_wanted(ms(1_000_000)));
+        assert_eq!(wheel.next_wake(ms(1_000_000), Duration::ZERO), None);
+    }
+
+    #[test]
+    fn next_wake_includes_the_refill_time() {
+        let mut wheel = Wheel::default();
+        let mono = Duration::from_secs(7);
+        wheel.refill(window(&[], 60_000, true), &none(), ms(0));
+        assert_eq!(
+            wheel.next_wake(ms(0), mono),
+            Some(mono + Duration::from_secs(30))
+        );
+        assert_eq!(wheel.next_wake(ms(40_000), mono), Some(mono));
+        // The earlier of the refill and the next due time counts.
+        for (due, wake) in [(10_000, 10_000), (50_000, 30_000)] {
+            let rows = [("a", due, "t")];
+            wheel = Wheel::default();
+            wheel.refill(window(&rows, 60_000, true), &none(), ms(0));
+            let wake = Duration::from_millis(wake);
+            assert_eq!(wheel.next_wake(ms(0), Duration::ZERO), Some(wake));
+        }
     }
 }

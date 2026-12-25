@@ -5,16 +5,19 @@
 //! starting after the last row of the one before (keyset pagination). No
 //! statement grows with the length of a partition, so none runs into the
 //! transaction timeout every pooled connection has (the liveness timeout),
-//! however long the history a replay reads.
+//! however long the history a replay reads. A chunk of the journal
+//! ([`JournalRead::read_chunk`]) is one such page, of the size its caller
+//! asks for.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 use truso_core::Envelope;
 use truso_storage::{
-    BoxFuture, CommandRecord, DeadReason, DeadRecord, JournalRead, OutputMessage, StorageError,
-    commands_store, headers,
+    BoxFuture, CommandRecord, DeadReason, DeadRecord, JournalChunk, JournalRead, OutputMessage,
+    StorageError, commands_store, headers,
 };
 
 use crate::error::{corrupt, sql};
@@ -42,37 +45,67 @@ impl JournalRead for PgReader {
         from_offset: i64,
     ) -> BoxFuture<'a, Result<Vec<(i64, Envelope)>, StorageError>> {
         Box::pin(async move {
-            if from_offset < 0 {
-                return Err(StorageError::Config(format!(
-                    "journal {agent_type}/{partition}: offset {from_offset} is below the first, 0"
-                )));
-            }
-            let stmts = &self.db.stmts;
-            let Some((start, end)) = bounds(&self.db, agent_type, partition).await? else {
+            let Some(range) = journal_range(&self.db, agent_type, partition, from_offset).await?
+            else {
                 return Ok(Vec::new());
             };
-            if from_offset < start {
-                return Err(StorageError::Config(format!(
-                    "journal {agent_type}/{partition}: offset {from_offset} is below the first \
-                     offset still stored, {start}"
-                )));
-            }
             read_range(
                 &self.db,
-                &stmts.select_journal,
+                &self.db.stmts.select_journal,
                 agent_type,
                 partition,
-                from_offset..end,
+                range,
                 |row| {
-                    let offset: i64 = row.try_get(0).map_err(sql)?;
-                    let bytes: &[u8] = row.try_get(1).map_err(sql)?;
-                    let env = Envelope::decode_from(bytes).map_err(|e| {
-                        corrupt(format!("journal {agent_type}/{partition}/{offset}: {e}"))
-                    })?;
-                    Ok((offset, (offset, env)))
+                    let record = journal_from_row(agent_type, partition, row)?;
+                    Ok((record.0, record))
                 },
             )
             .await
+        })
+    }
+
+    /// One page of the statement [`JournalRead::read_partition`] pages with,
+    /// of at most `max` rows. Fails, and reads a partition that is not set
+    /// up as empty, as that does.
+    fn read_chunk<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from_offset: i64,
+        max: usize,
+    ) -> BoxFuture<'a, Result<JournalChunk, StorageError>> {
+        Box::pin(async move {
+            if max == 0 {
+                return Err(StorageError::Config(
+                    "a journal chunk of at most 0 records".into(),
+                ));
+            }
+            let Some(range) = journal_range(&self.db, agent_type, partition, from_offset).await?
+            else {
+                return Ok(JournalChunk {
+                    records: Vec::new(),
+                    next: None,
+                });
+            };
+            let end = range.end;
+            let rows = read_page(
+                &self.db,
+                &self.db.stmts.select_journal,
+                agent_type,
+                partition,
+                range,
+                i64::try_from(max).unwrap_or(i64::MAX),
+            )
+            .await?;
+            let records = rows
+                .iter()
+                .map(|row| journal_from_row(agent_type, partition, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let next = records
+                .last()
+                .map(|(offset, _)| offset + 1)
+                .filter(|next| records.len() == max && *next < end);
+            Ok(JournalChunk { records, next })
         })
     }
 
@@ -255,6 +288,68 @@ async fn bounds(
     Ok(Some((start.unwrap_or(end), end)))
 }
 
+/// The offsets a journal read from `from_offset` covers, up to the
+/// partition's end now; `None` if the partition is not set up. Fails with
+/// [`StorageError::Config`] if `from_offset` is below the first offset still
+/// stored.
+async fn journal_range(
+    db: &Db,
+    agent_type: &str,
+    partition: i32,
+    from_offset: i64,
+) -> Result<Option<Range<i64>>, StorageError> {
+    if from_offset < 0 {
+        return Err(StorageError::Config(format!(
+            "journal {agent_type}/{partition}: offset {from_offset} is below the first, 0"
+        )));
+    }
+    let Some((start, end)) = bounds(db, agent_type, partition).await? else {
+        return Ok(None);
+    };
+    if from_offset < start {
+        return Err(StorageError::Config(format!(
+            "journal {agent_type}/{partition}: offset {from_offset} is below the first \
+             offset still stored, {start}"
+        )));
+    }
+    Ok(Some(from_offset..end))
+}
+
+/// A row of `SELECT_JOURNAL`: a journal record with its offset.
+fn journal_from_row(
+    agent_type: &str,
+    partition: i32,
+    row: &PgRow,
+) -> Result<(i64, Envelope), StorageError> {
+    let offset: i64 = row.try_get(0).map_err(sql)?;
+    let bytes: &[u8] = row.try_get(1).map_err(sql)?;
+    let env = Envelope::decode_from(bytes)
+        .map_err(|e| corrupt(format!("journal {agent_type}/{partition}/{offset}: {e}")))?;
+    Ok((offset, env))
+}
+
+/// At most the first `limit` rows of one partition with offsets in `range`,
+/// in offset order, read by one statement `stmt` (parameters as for
+/// [`read_range`]).
+async fn read_page(
+    db: &Db,
+    stmt: &Stmt,
+    agent_type: &str,
+    partition: i32,
+    range: Range<i64>,
+    limit: i64,
+) -> Result<Vec<PgRow>, StorageError> {
+    sqlx::query(stmt.sql())
+        .bind(agent_type)
+        .bind(partition)
+        .bind(range.start)
+        .bind(range.end)
+        .bind(limit)
+        .fetch_all(&db.pool)
+        .await
+        .map_err(sql)
+}
+
 /// The records of one partition with offsets in `range`, in offset order,
 /// read by `stmt` (`$1` agent type, `$2` partition, `$3`..`$4` the offsets,
 /// `$5` the most rows) in pages of at most [`POLL_BATCH`] rows, one
@@ -269,21 +364,13 @@ async fn read_range<T>(
     stmt: &Stmt,
     agent_type: &str,
     partition: i32,
-    range: std::ops::Range<i64>,
+    range: Range<i64>,
     decode: impl Fn(&PgRow) -> Result<(i64, T), StorageError>,
 ) -> Result<Vec<T>, StorageError> {
     let mut records = Vec::new();
     let mut next = range.start;
     while next < range.end {
-        let rows = sqlx::query(stmt.sql())
-            .bind(agent_type)
-            .bind(partition)
-            .bind(next)
-            .bind(range.end)
-            .bind(PAGE)
-            .fetch_all(&db.pool)
-            .await
-            .map_err(sql)?;
+        let rows = read_page(db, stmt, agent_type, partition, next..range.end, PAGE).await?;
         for row in &rows {
             let (offset, record) = decode(row)?;
             next = offset + 1;

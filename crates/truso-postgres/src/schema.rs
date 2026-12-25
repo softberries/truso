@@ -331,6 +331,30 @@ const SELECT_SNAPSHOTS: &str = "SELECT s.agent_id, s.record, p.watermark FROM {s
      LEFT JOIN {s}.snapshots s ON s.agent_type = p.agent_type AND s.partition = p.partition \
      WHERE p.agent_type = $1 AND p.partition = $2";
 
+/// The watermark of one partition, NULL if none; no row if the partition is
+/// not set up. `$1` agent type, `$2` partition.
+const SELECT_WATERMARK: &str =
+    "SELECT watermark FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
+
+/// The first page of a partition's snapshots (agent id, record), at most
+/// `$3`. `$1` agent type, `$2` partition.
+///
+/// Has no lower bound: the empty id is an agent id, and none is below it. A
+/// statement of its own, so that [`SELECT_SNAPSHOTS_PAGE_AFTER`] needs no
+/// `$3 IS NULL OR`, which would keep a generic plan from starting its index
+/// scan at `$3`.
+const SELECT_SNAPSHOTS_PAGE: &str = "SELECT agent_id, record FROM {s}.snapshots \
+     WHERE agent_type = $1 AND partition = $2 ORDER BY agent_id LIMIT $3";
+
+/// A later page: as [`SELECT_SNAPSHOTS_PAGE`], the agents after `$3`, at
+/// most `$4`.
+///
+/// The comparison and the sort must use one collation, or a page passes
+/// agents over. Both use the column's, the database's default, which is also
+/// the primary key's, so that the key serves both.
+const SELECT_SNAPSHOTS_PAGE_AFTER: &str = "SELECT agent_id, record FROM {s}.snapshots \
+     WHERE agent_type = $1 AND partition = $2 AND agent_id > $3 ORDER BY agent_id LIMIT $4";
+
 /// Fences every earlier writer of one partition. `$1` agent type, `$2`
 /// partition. Returns the new epoch and the committed command position, or
 /// no row if the partition is not set up.
@@ -646,6 +670,9 @@ pub(crate) struct Statements {
     pub(crate) select_owners: Stmt,
     pub(crate) select_keys: Stmt,
     pub(crate) select_snapshots: Stmt,
+    pub(crate) select_watermark: Stmt,
+    pub(crate) select_snapshots_page: Stmt,
+    pub(crate) select_snapshots_page_after: Stmt,
     pub(crate) open: Stmt,
     pub(crate) commit: Stmt,
     pub(crate) poll_commands: Stmt,
@@ -684,6 +711,9 @@ impl Statements {
             select_owners: s(SELECT_OWNERS),
             select_keys: s(SELECT_KEYS),
             select_snapshots: s(SELECT_SNAPSHOTS),
+            select_watermark: s(SELECT_WATERMARK),
+            select_snapshots_page: s(SELECT_SNAPSHOTS_PAGE),
+            select_snapshots_page_after: s(SELECT_SNAPSHOTS_PAGE_AFTER),
             open: s(OPEN),
             commit: s(COMMIT),
             poll_commands: s(POLL_COMMANDS),

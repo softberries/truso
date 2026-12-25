@@ -33,9 +33,10 @@ use crate::crypt::{self, CommandRefusal, Secrecy};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
 use crate::node::StoreFactory;
-use crate::partition::PartitionState;
+use crate::partition::{PartitionState, byte_share};
+use crate::resident::{NotActivated, Passivation, Reason};
 use crate::snapshots::{self, Dirty, SNAPSHOT_UNIT_MAX, SnapshotPolicy};
-use crate::store::{SnapshotEntries, commit_ops};
+use crate::store::{BlockingStore, SnapshotEntries, Written, commit_ops};
 use crate::targets::Targets;
 use crate::tools::{self, Origin};
 
@@ -59,6 +60,11 @@ const BLOCKED_WARN_EVERY: Duration = Duration::from_secs(60);
 /// node stops (decision 029): a revocation normally follows a fence well
 /// within it.
 const FENCE_GRACE: Duration = Duration::from_secs(10);
+/// An agent read back sooner than this after a limit evicted it thrashes:
+/// the limit is smaller than what the workload uses at a time.
+const THRASH_WINDOW: Duration = Duration::from_secs(1);
+/// How often, at most, a partition warns that its agents thrash.
+const THRASH_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// Settings of one registered agent type.
 pub(crate) struct RunnerConfig {
@@ -101,6 +107,10 @@ pub(crate) struct RunnerConfig {
     /// When the agent type's agents are snapshotted; `None` writes only
     /// the erased markers of erases. See [`crate::AgentOptions::snapshots`].
     pub snapshots: Option<SnapshotPolicy>,
+    /// When the agent type's agents leave memory; not applied to a
+    /// partition whose store keeps its data in memory. See
+    /// [`crate::AgentOptions::passivation`].
+    pub passivation: Passivation,
     /// The agent type's conversation policy, passed to every step; `None`
     /// compacts nothing. See [`crate::AgentOptions::conversation`].
     pub conversation: Option<ConversationPolicy>,
@@ -241,6 +251,8 @@ pub(crate) struct Runner<A: Agent, W = Writer> {
     dispatcher: Dispatcher,
     /// Where this node is published as the owner of each partition it opens.
     owners: Arc<dyn OwnerMap>,
+    /// Whether it was logged that passivation is inactive.
+    inactive_logged: bool,
 }
 
 impl<A: Agent> Runner<A> {
@@ -263,7 +275,7 @@ impl<A: Agent> Runner<A> {
         let source = storage.commands(name).await?;
         let served = self.serve(source.as_ref(), &mut stop).await;
         // The writers first, on every exit: they hold the source's membership too.
-        self.parts.clear();
+        self.drop_partitions();
         if served.is_ok() {
             // A graceful stop: leave now, so that the other nodes take the
             // partitions without waiting for the liveness timeout.
@@ -299,8 +311,8 @@ impl<A: Agent> Runner<A> {
                 return Ok(());
             };
             match next? {
-                // Nothing to handle: `poll` checked the fence marks and
-                // sent the due firings.
+                // Nothing to handle: `poll` checked the fence marks, sent
+                // the due firings and evicted the idle agents.
                 Next::Wake => {}
                 Next::Assigned { partitions, stale } => {
                     tracing::info!(
@@ -313,6 +325,7 @@ impl<A: Agent> Runner<A> {
                     self.unfence(&partitions);
                     self.open(source, &partitions).await?;
                     // Timers that came due while no node held the partitions.
+                    self.refill_wheels().await?;
                     self.fire_due();
                 }
                 Next::Revoked {
@@ -333,6 +346,7 @@ impl<A: Agent> Runner<A> {
                 }
                 Next::Batch(commands) => {
                     self.process(&store, commands).await?;
+                    self.refill_wheels().await?;
                     self.fire_due();
                 }
                 Next::Dead(rec) => {
@@ -366,16 +380,40 @@ impl<A: Agent> Runner<A> {
         new.sort_unstable();
         new.dedup();
         let c = &self.config;
-        let reader = c.storage.reader();
-        let reader = reader.as_ref();
+        let holds = self.parts.len() + new.len();
         // Each open's result with the clock reading taken when it finished.
         let opened = join_all(new.iter().map(|&p| async move {
-            let opened = PartitionState::<A>::open(source, reader, c, p).await;
+            let opened = PartitionState::<A>::open(source, c, p, holds).await;
             (opened, c.clock.monotonic())
         }))
         .await;
-        let mut held = Vec::with_capacity(new.len());
-        for (p, (opened, opened_at)) in new.into_iter().zip(opened) {
+        let held = self.hold_opened(new.into_iter().zip(opened)).await?;
+        self.publish_owners(held);
+        Ok(())
+    }
+}
+
+/// What an open gave ([`PartitionState::open`]) and the
+/// [`Clock::monotonic`] time it finished.
+type OpenResult<A, W> = (
+    Result<(PartitionState<A, W>, Vec<(AgentId, EffectRequest)>), RuntimeError>,
+    Duration,
+);
+
+impl<A: Agent, W: TxnWrite> Runner<A, W> {
+    /// Holds the partitions in `opened`, each with the result of its open,
+    /// and returns them. One whose writer was fenced while opening is marked
+    /// fenced; any other error is returned.
+    ///
+    /// Every partition held is then passivated ([`Runner::passivate`]): each
+    /// has a smaller share of [`Passivation::max_bytes`] than before, and the
+    /// agents an open made resident were not all evicted by it.
+    async fn hold_opened(
+        &mut self,
+        opened: impl IntoIterator<Item = (i32, OpenResult<A, W>)>,
+    ) -> Result<Vec<i32>, RuntimeError> {
+        let mut held = Vec::new();
+        for (p, (opened, opened_at)) in opened {
             match opened {
                 Ok((state, pending)) => {
                     self.hold(p, state, pending, opened_at);
@@ -385,14 +423,20 @@ impl<A: Agent> Runner<A> {
                 Err(e) => return Err(e),
             }
         }
-        self.publish_owners(held);
-        Ok(())
+        self.passivate_all();
+        Ok(held)
     }
-}
 
-impl<A: Agent, W: TxnWrite> Runner<A, W> {
+    /// Drops every partition held, and its writer with it.
+    fn drop_partitions(&mut self) {
+        self.parts.clear();
+        self.observe_resident();
+    }
+
     /// Holds partition `p` with `state`, as opened at the monotonic time
-    /// `opened_at`, and hands on the effects its open found `pending`.
+    /// `opened_at`, and hands on the effects its open found `pending`. Logs,
+    /// once per runner, that a passivation policy is set and inactive,
+    /// because the partition's store keeps its data in memory.
     fn hold(
         &mut self,
         p: i32,
@@ -400,7 +444,16 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         pending: Vec<(AgentId, EffectRequest)>,
         opened_at: Duration,
     ) {
+        if state.cells.policy() != self.config.passivation && !self.inactive_logged {
+            self.inactive_logged = true;
+            tracing::info!(
+                node_id = self.config.node_id,
+                agent_type = self.config.name,
+                "passivation is inactive: the state store keeps its data in memory"
+            );
+        }
         self.parts.insert(p, state);
+        self.observe_resident();
         for (agent_id, effect) in pending {
             self.hand_off(&agent_id, p, effect, Origin::Recovered { opened_at });
         }
@@ -433,6 +486,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             fenced: HashMap::new(),
             dispatcher,
             owners,
+            inactive_logged: false,
         })
     }
 
@@ -535,6 +589,12 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// Each command is stepped against a working copy of its agent's state,
     /// taken from the live state on the agent's first command in the batch.
+    /// The agents the batch names, and the stragglers of the forced pass, are
+    /// read from the partition's store first if they are not resident
+    /// ([`PartitionState::activate`]); a cell that cannot be read stops the
+    /// runner with nothing of the batch begun. Once the store holds the
+    /// steps, the partition's passivation policy evicts agents
+    /// ([`Runner::passivate`]), those of the batch last.
     /// A command in another partition than its key's (for an encrypted
     /// type, its row blanked: [`blanks_commands`]), and one whose step
     /// panics while folded into a copy, are dead-lettered in the same
@@ -613,6 +673,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// snapshot in the transaction. After a blob store failure, in the pass
     /// or here, the store is not called again for snapshots of the batch.
     ///
+    /// The transaction also snapshots agents marked at their eviction for
+    /// idleness ([`PartitionState::snapshot_wanted`]), as many as leave it at
+    /// most [`SNAPSHOT_UNIT_MAX`] with the stragglers, built at the same point
+    /// from their stored cells without making them resident
+    /// ([`wanted_set`]). Once it commits they are unmarked, those whose
+    /// snapshot was not written included; if it does not, they stay marked.
+    ///
     /// If storage refuses the transaction as holding a record over the size
     /// limit while it puts snapshots other than erased markers, or a
     /// watermark, it is tried once more without them (the erased markers
@@ -622,7 +689,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     ///
     /// Once it commits, the partition's wheel takes the timers and wait
     /// timeouts of every agent the batch stepped as their cells now hold
-    /// them; an erased or quarantined agent holds none. A firing for an
+    /// them, those beyond its horizon left to a refill; an erased or quarantined agent holds none. A firing for an
     /// erased or quarantined agent (sent before it was) is dead-lettered as
     /// any other command for it.
     ///
@@ -650,6 +717,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let stragglers = self
             .snapshot_stragglers(p, first.offset, &mut failed)
             .await?;
+        let named: Vec<AgentId> = commands
+            .iter()
+            .filter(|rec| partition_for(&rec.agent_id, self.config.partitions) == p)
+            .map(|rec| AgentId::from(rec.agent_id.as_str()))
+            .chain(stragglers.iter().cloned())
+            .collect();
+        self.activate(p, named).await?;
         let Some(part) = self.parts.get_mut(&p) else {
             return Ok(Outcome::Committed);
         };
@@ -666,10 +740,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 continue;
             }
             let agent_id = AgentId::from(rec.agent_id.as_str());
-            let erased = working
-                .get(&agent_id)
-                .or_else(|| part.cells.get(&agent_id))
-                .is_some_and(|cell| cell.erased);
+            let erased = current(&working, part, &agent_id)?.is_some_and(|cell| cell.erased);
             if erased {
                 // Before anything reads the command: nothing is journaled
                 // for an erased agent, no key is used or created, no blob
@@ -742,7 +813,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             let policy = cfg.conversation.as_ref();
             let mut took = Duration::ZERO;
             let mut folded = {
-                let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
+                let current = current(&working, part, &agent_id)?;
                 // The input is kept: it is stepped again if it is refused.
                 let stepped = input.clone();
                 fold_step(current, |cell| {
@@ -766,7 +837,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 let reply = refused.is_none();
                 let reason = *refused.get_or_insert(reason);
                 // The cell before the step, as the step saw it.
-                let current = working.get(&agent_id).or_else(|| part.cells.get(&agent_id));
+                let current = current(&working, part, &agent_id)?;
                 folded = fold_step(current, |cell| {
                     refuse(&agent_id, cell, &input, reason, reply)
                 });
@@ -880,8 +951,8 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             if forced.contains(agent_id) {
                 continue;
             }
-            let Some(cell) = part.cells.get(agent_id) else {
-                continue;
+            let Some(cell) = live(part, agent_id)? else {
+                return Err(lost_cell(&part.store, agent_id).await);
             };
             let key = part
                 .keys
@@ -890,6 +961,10 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             let record = snapshots::build::<A>(&cfg.name, p, agent_id, cell, key)?;
             snapshots.push((agent_id.clone(), record));
         }
+        // The agents evicted as idle, from their stored cells: none has a
+        // step here, or it would have been activated and its mark dropped.
+        let wanted = part.take_wanted(SNAPSHOT_UNIT_MAX - stragglers.len());
+        snapshots.extend(wanted_set(cfg, p, part, &wanted).await?);
         let stragglers: HashSet<AgentId> = stragglers.into_iter().collect();
         let mut snapshots = fit_snapshots(cfg, p, part, snapshots, &stragglers, &mut failed).await;
         let mut covered: HashSet<AgentId> = snapshots
@@ -957,6 +1032,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             Err(e) => return Err(e.into()),
         };
         failpoint::hit("after_commit_before_apply");
+        // Also those whose snapshot was not written: the forced pass takes
+        // and reports them once they are stragglers.
+        for agent_id in &wanted {
+            part.snapshot_wanted.remove(agent_id);
+        }
 
         for item in &items {
             if let Item::Dead { rec, .. } = item {
@@ -1015,9 +1095,13 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .filter_map(|agent_id| Some((agent_id, part.tracker.dirty(agent_id)?)))
             .collect();
         let covered: Vec<&AgentId> = snapshots.iter().map(|(agent_id, _)| agent_id).collect();
-        let ops = commit_ops::<A>(
+        let cells = working
+            .iter()
+            .map(|(agent_id, cell)| Ok((agent_id, live(part, agent_id)?, cell)))
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+        let Written { ops, sizes } = commit_ops::<A>(
             &cfg.name,
-            &working,
+            cells,
             &journal,
             &info.journal_offsets,
             &key_ids,
@@ -1031,8 +1115,6 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         if !ops.is_empty() {
             part.store.run(move |store| store.write(ops)).await?;
         }
-        let stepped: Vec<AgentId> = working.keys().cloned().collect();
-        part.cells.extend(working);
         part.keys.extend(
             new_keys
                 .into_iter()
@@ -1042,12 +1124,20 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             part.keys.remove(agent_id.as_str());
             part.quarantined.remove(agent_id);
         }
-        for agent_id in &stepped {
-            if let Some(cell) = part.cells.get(agent_id) {
-                let quarantined = part.quarantined.contains(agent_id);
-                part.wheel.update(agent_id, cell, quarantined);
-            }
+        for (agent_id, cell) in &working {
+            let quarantined = part.quarantined.contains(agent_id);
+            part.wheel.update(agent_id, cell, quarantined);
         }
+        // Only now that the store holds them: a resident cell may be
+        // evicted at any time. A cell without a size was not written, being
+        // unchanged.
+        let stepped: HashSet<AgentId> = working.keys().cloned().collect();
+        let written = working.into_iter().filter_map(|(agent_id, cell)| {
+            let size = *sizes.get(&agent_id)?;
+            Some((agent_id, cell, size))
+        });
+        part.cells.written(written, cfg.clock.monotonic());
+        self.passivate(p, &stepped);
         for item in items {
             if let Item::Step { agent_id, out, .. } = item {
                 for message in &out.messages {
@@ -1080,16 +1170,19 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// straggler is not snapshotted, its cell being hollow: its erase
     /// releases it. The last [`SNAPSHOT_UNIT_MAX`] of the others are
     /// returned unbuilt, for the batch's unit to snapshot once it is known to
-    /// commit ([`Runner::process_batch`]).
+    /// commit ([`Runner::process_batch`]). A straggler the store holds no cell
+    /// for stops the runner ([`lost_cell`]).
     ///
     /// The ones before them are committed first, chunk by chunk, in extra
-    /// units of at most [`SNAPSHOT_UNIT_MAX`]: each chunk's snapshots are
+    /// units of at most [`SNAPSHOT_UNIT_MAX`]: each chunk's agents are read
+    /// from the partition's store if they are not resident, its snapshots
     /// built from the live cells, made to fit ([`fit`]; after a blob store
     /// failure, recorded in `failed`, the store is not called again in the
     /// pass) and committed with the watermark by the rule of a batch's unit
     /// and the command position `first_offset`, so the unit consumes no
     /// command; after each commit the tracker, then the partition's store,
-    /// record it. Only one chunk's records are held at a time.
+    /// record it, and the partition's passivation policy evicts agents
+    /// ([`Runner::passivate`]). Only one chunk's records are held at a time.
     ///
     /// A straggler not snapshotted stays dirty and is reported
     /// ([`report_blocked`]). A fenced extra unit marks the partition fenced
@@ -1108,23 +1201,28 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let Some(part) = self.parts.get_mut(&p) else {
             return Ok(Vec::new());
         };
-        let cfg = &self.config;
         let mut blocked = Vec::new();
         let mut ids = Vec::new();
         for agent_id in part.tracker.stragglers(policy.max_lag) {
             if part.quarantined.contains(&agent_id) {
                 blocked.push((agent_id, Blocked::KeyMissing));
-            } else if part.cells.contains_key(&agent_id) {
-                // A dirty agent has a cell: its records were folded into it.
+            } else {
                 ids.push(agent_id);
             }
         }
         let rest = ids.split_off(ids.len().saturating_sub(SNAPSHOT_UNIT_MAX));
         let mut fenced = false;
         for chunk in ids.chunks(SNAPSHOT_UNIT_MAX) {
+            self.activate(p, chunk.iter().cloned()).await?;
+            let Some(part) = self.parts.get_mut(&p) else {
+                return Ok(Vec::new());
+            };
+            let cfg = &self.config;
             let mut unit = Vec::with_capacity(chunk.len());
             for agent_id in chunk {
-                let cell = &part.cells[agent_id];
+                let Some(cell) = live(part, agent_id)? else {
+                    return Err(lost_cell(&part.store, agent_id).await);
+                };
                 let key = part.keys.get(agent_id.as_str());
                 let record = snapshots::build::<A>(&cfg.name, p, agent_id, cell, key)?;
                 match fit(cfg, agent_id, record, failed).await {
@@ -1136,6 +1234,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 }
             }
             if unit.is_empty() {
+                self.passivate(p, &HashSet::new());
                 continue;
             }
             let covered: HashSet<AgentId> =
@@ -1166,7 +1265,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             part.tracker.committed(&[], &covered, watermark);
             let covered: Vec<&AgentId> = unit.iter().map(|(agent_id, _)| agent_id).collect();
-            let ops = commit_ops::<A>(
+            let Written { ops, .. } = commit_ops::<A>(
                 &cfg.name,
                 [],
                 &[],
@@ -1180,8 +1279,11 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 },
             )?;
             part.store.run(move |store| store.write(ops)).await?;
+            self.passivate(p, &HashSet::new());
         }
-        report_blocked(cfg, p, part, &blocked);
+        if let Some(part) = self.parts.get_mut(&p) {
+            report_blocked(&self.config, p, part, &blocked);
+        }
         if fenced {
             self.mark_fenced(p).await;
             return Ok(Vec::new());
@@ -1204,12 +1306,22 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// One whose key names a quarantined agent is written as
     /// [`key_missing_dead`] makes it, whatever its reason
     /// ([`protect_dead`]): no key is created for it.
+    ///
+    /// The agent the key names is read from the partition's store first if
+    /// it is not resident; after the commit the partition's passivation
+    /// policy evicts agents ([`Runner::passivate`]).
     async fn dead_letter(
         &mut self,
         commands_store: &str,
         rec: DeadRecord,
     ) -> Result<(), RuntimeError> {
         let p = rec.partition;
+        let agent = rec
+            .key
+            .as_deref()
+            .and_then(|key| std::str::from_utf8(key).ok())
+            .map(AgentId::from);
+        self.activate(p, agent.clone()).await?;
         let Some(part) = self.parts.get_mut(&p) else {
             return Ok(());
         };
@@ -1217,12 +1329,9 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         let next_offset = rec.offset + 1;
         // Rare path: the record is copied into each attempt's transaction.
         let mut rec = rec;
-        let agent = rec
-            .key
-            .as_deref()
-            .and_then(|key| std::str::from_utf8(key).ok())
-            .map(AgentId::from);
-        if agent.is_some_and(|agent| part.cells.get(&agent).is_some_and(|cell| cell.erased)) {
+        if let Some(agent) = &agent
+            && live(part, agent)?.is_some_and(|cell| cell.erased)
+        {
             rec = erased_dead(rec);
         }
         let mut new_keys = HashMap::new();
@@ -1247,7 +1356,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 if !new_keys.is_empty() {
                     let key_ids: Vec<(&AgentId, &str)> =
                         new_keys.iter().map(|(a, k)| (a, k.id())).collect();
-                    let ops = commit_ops::<A>(
+                    let Written { ops, .. } = commit_ops::<A>(
                         &cfg.name,
                         [],
                         &[],
@@ -1263,6 +1372,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                             .map(|(agent_id, key)| (agent_id.as_str().to_owned(), key)),
                     );
                 }
+                self.passivate(p, &HashSet::new());
                 Ok(())
             }
             Err(StorageError::Fenced) => {
@@ -1271,6 +1381,112 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Makes the agents in `named` ready for a unit of work of partition `p`
+    /// ([`PartitionState::activate`]); nothing if it is not held.
+    async fn activate(
+        &mut self,
+        p: i32,
+        named: impl IntoIterator<Item = AgentId>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(part) = self.parts.get_mut(&p) {
+            part.activate(&self.config, p, named).await?;
+            self.observe_resident();
+        }
+        Ok(())
+    }
+
+    /// Evicts agents of partition `p` by its passivation policy
+    /// ([`crate::resident::Resident::evict`]), those in `keep` last. Called
+    /// only when the partition's store holds every resident cell as it is:
+    /// after a unit's store write, or between units. The partition's share
+    /// of [`Passivation::max_bytes`] is an equal part for each partition
+    /// held now.
+    ///
+    /// With a [`SnapshotPolicy`], a dirty agent evicted as idle is marked for
+    /// a snapshot in the partition's next units
+    /// ([`PartitionState::snapshot_wanted`]), unless it is quarantined. This
+    /// begins no unit itself.
+    ///
+    /// Counted in `truso_passivated_total` and logged without agent ids.
+    fn passivate(&mut self, p: i32, keep: &HashSet<AgentId>) {
+        let held = self.parts.len();
+        let Some(part) = self.parts.get_mut(&p) else {
+            return;
+        };
+        let cfg = &self.config;
+        let now = cfg.clock.monotonic();
+        let share = byte_share(part.cells.policy(), held);
+        let evicted = part.cells.evict(now, keep, share);
+        part.evicted
+            .retain(|_, (at, _)| now.saturating_sub(*at) < THRASH_WINDOW);
+        if !evicted.is_empty() {
+            let (mut idle, mut count, mut bytes) = (0_u64, 0_u64, 0_u64);
+            for (agent_id, reason) in evicted {
+                match reason {
+                    Reason::Idle => {
+                        idle += 1;
+                        if cfg.snapshots.is_some()
+                            && part.tracker.dirty(&agent_id).is_some()
+                            && !part.quarantined.contains(&agent_id)
+                        {
+                            part.snapshot_wanted.insert(agent_id);
+                        }
+                        continue;
+                    }
+                    Reason::Count => count += 1,
+                    Reason::Bytes => bytes += 1,
+                }
+                part.evicted.insert(agent_id, (now, reason));
+            }
+            for (reason, n) in [
+                (Reason::Idle, idle),
+                (Reason::Count, count),
+                (Reason::Bytes, bytes),
+            ] {
+                if n > 0 {
+                    metrics::counter!(
+                        "truso_passivated_total",
+                        "agent_type" => cfg.name.clone(),
+                        "reason" => reason.as_str()
+                    )
+                    .increment(n);
+                }
+            }
+            tracing::debug!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition = p,
+                idle,
+                count,
+                bytes,
+                resident = part.cells.len(),
+                resident_bytes = part.cells.bytes(),
+                "agents passivated"
+            );
+        }
+        self.observe_resident();
+    }
+
+    /// Evicts agents of every partition held ([`Runner::passivate`]), none
+    /// kept. Called between units.
+    fn passivate_all(&mut self) {
+        let partitions: Vec<i32> = self.parts.keys().copied().collect();
+        for p in partitions {
+            self.passivate(p, &HashSet::new());
+        }
+    }
+
+    /// Sets the gauges `truso_resident_agents` and `truso_resident_bytes`
+    /// to what the partitions held have in memory.
+    fn observe_resident(&self) {
+        let (agents, bytes) = self.parts.values().fold((0, 0), |(agents, bytes), part| {
+            (agents + part.cells.len(), bytes + part.cells.bytes())
+        });
+        let name = &self.config.name;
+        metrics::gauge!("truso_resident_agents", "agent_type" => name.clone()).set(agents as f64);
+        metrics::gauge!("truso_resident_bytes", "agent_type" => name.clone()).set(bytes as f64);
     }
 
     /// Drops partition `p`: its writer was fenced, so another node owns it
@@ -1293,6 +1509,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
              and stops if it is not revoked or assigned again within {FENCE_GRACE:?}"
         );
         self.parts.remove(&p);
+        self.observe_resident();
         self.fenced
             .entry(p)
             .or_insert(self.config.clock.monotonic());
@@ -1300,14 +1517,18 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     }
 
     /// What the runner handles next, from [`next`] with the earliest fence
-    /// deadline or due timer ([`Runner::timer_wake`]) as its wake time;
-    /// `None` once `stop` is true.
+    /// deadline, due timer ([`Runner::timer_wake`]) or idle agent
+    /// ([`Runner::idle_deadline`]) as its wake time; `None` once `stop` is
+    /// true.
     ///
     /// The fence marks are checked only when [`next`] hands out
     /// [`Next::Wake`], which it does after any rebalance event already
     /// queued in `src`: a revocation that explains a fence is applied first,
-    /// even if the grace ran out while a batch was processed. The due
-    /// firings are then sent ([`Runner::fire_due`]).
+    /// even if the grace ran out while a batch was processed. The wheels
+    /// that want it are then refilled ([`Runner::refill_wheels`]), the due
+    /// firings sent ([`Runner::fire_due`]) and every partition is
+    /// passivated with no agent kept, so that none is left whose idle
+    /// deadline has passed: it would wake the runner again at once.
     async fn poll(
         &mut self,
         src: &mut impl EventSource,
@@ -1319,13 +1540,18 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .fence_deadline()
             .into_iter()
             .chain(self.timer_wake())
+            .chain(self.idle_deadline())
             .min();
         let next = next(src, batches, clock.as_ref(), wake, stop).await?;
         if matches!(next, Ok(Next::Wake)) {
             if let Err(e) = self.check_fences() {
                 return Some(Err(e));
             }
+            if let Err(e) = self.refill_wheels().await {
+                return Some(Err(e));
+            }
             self.fire_due();
+            self.passivate_all();
         }
         Some(next.map_err(RuntimeError::from))
     }
@@ -1341,6 +1567,38 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
             .values()
             .filter_map(|part| part.wheel.next_wake(now, mono))
             .min()
+    }
+
+    /// When the next resident agent of an owned partition becomes idle
+    /// ([`crate::resident::Resident::idle_deadline`]), in
+    /// [`Clock::monotonic`] time; `None` if none does.
+    fn idle_deadline(&self) -> Option<Duration> {
+        self.parts
+            .values()
+            .filter_map(|part| part.cells.idle_deadline())
+            .min()
+    }
+
+    /// Refills the wheel of every owned partition that wants it on the
+    /// node's clock ([`crate::timers::Wheel::refill_wanted`]) from its store
+    /// ([`PartitionState::refill_wheel`]). Called before
+    /// [`Runner::fire_due`], between units of work.
+    async fn refill_wheels(&mut self) -> Result<(), RuntimeError> {
+        let cfg = &self.config;
+        for (p, part) in &mut self.parts {
+            if !part.wheel.refill_wanted(cfg.clock.now()) {
+                continue;
+            }
+            part.refill_wheel(cfg).await?;
+            tracing::debug!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition = p,
+                entries = part.wheel.len(),
+                "timer wheel refilled"
+            );
+        }
+        Ok(())
     }
 
     /// Sends the firings of every owned partition that are due on the
@@ -1409,6 +1667,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
     /// commands, so no transaction is open.
     async fn release(&mut self, p: i32) {
         self.parts.remove(&p);
+        self.observe_resident();
         self.fenced.remove(&p);
         self.dispatcher.cancel_partition(p).await;
     }
@@ -1486,6 +1745,158 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
         }
         self.dispatcher
             .dispatch(agent_id, partition, effect, origin, secrecy);
+    }
+}
+
+impl<A: Agent, W> PartitionState<A, W> {
+    /// Starts a unit of work of this partition, `partition` of agent type
+    /// `cfg`, on the agents in `named`: reads those not resident from the
+    /// store, in one call. After it, each of them is resident or known not
+    /// to exist yet, until the next unit starts. A store that fails, or a
+    /// stored cell that does not decode ([`RuntimeError::StoredCell`]),
+    /// fails it: the agent must not be stepped as a new one. None of them is
+    /// marked for a snapshot ([`PartitionState::snapshot_wanted`]) any more.
+    ///
+    /// The agents read count in `truso_activated_total`, and the time the
+    /// read took in `truso_activation_seconds`. Each one evicted for a limit
+    /// less than [`THRASH_WINDOW`] ago counts in
+    /// `truso_passivation_thrash_total`, with a warning that names the
+    /// limit at most once per [`THRASH_WARN_EVERY`].
+    async fn activate(
+        &mut self,
+        cfg: &RunnerConfig,
+        partition: i32,
+        named: impl IntoIterator<Item = AgentId>,
+    ) -> Result<(), RuntimeError> {
+        let started = cfg.clock.monotonic();
+        // An agent in use is snapshotted by its count or as a straggler.
+        let wanted = &mut self.snapshot_wanted;
+        let named = named.into_iter().inspect(|agent_id| {
+            wanted.remove(agent_id);
+        });
+        let unloaded = self.cells.begin(named, started);
+        if unloaded.is_empty() {
+            return Ok(());
+        }
+        let read = self
+            .store
+            .run(move |store| store.read_cells::<A>(&unloaded))
+            .await?;
+        let now = cfg.clock.monotonic();
+        let (mut activated, mut thrashed) = (0_u64, 0_u64);
+        let mut limit = None;
+        for (agent_id, stored) in read {
+            let Some((cell, bytes)) = stored else {
+                self.cells.missing(agent_id);
+                continue;
+            };
+            activated += 1;
+            if let Some((at, reason)) = self.evicted.remove(&agent_id)
+                && started.saturating_sub(at) < THRASH_WINDOW
+            {
+                thrashed += 1;
+                limit.get_or_insert(reason.limit());
+            }
+            self.cells.loaded(agent_id, cell, bytes, now);
+        }
+        if activated == 0 {
+            return Ok(());
+        }
+        metrics::counter!("truso_activated_total", "agent_type" => cfg.name.clone())
+            .increment(activated);
+        metrics::histogram!("truso_activation_seconds", "agent_type" => cfg.name.clone())
+            .record(now.saturating_sub(started).as_secs_f64());
+        tracing::debug!(
+            node_id = cfg.node_id,
+            agent_type = cfg.name,
+            partition,
+            activated,
+            resident = self.cells.len(),
+            "agents activated"
+        );
+        let Some(limit) = limit else {
+            return Ok(());
+        };
+        metrics::counter!("truso_passivation_thrash_total", "agent_type" => cfg.name.clone())
+            .increment(thrashed);
+        let due = self
+            .thrash_warned
+            .is_none_or(|at| now.saturating_sub(at) >= THRASH_WARN_EVERY);
+        if due {
+            self.thrash_warned = Some(now);
+            tracing::warn!(
+                node_id = cfg.node_id,
+                agent_type = cfg.name,
+                partition,
+                limit,
+                "agents are evicted and read back within a second; the limit is too small for \
+                 the workload"
+            );
+        }
+        Ok(())
+    }
+
+    /// The agents the next unit of work snapshots for their eviction: the
+    /// first `max` marked ones ([`PartitionState::snapshot_wanted`]) in id
+    /// order. They stay marked until the unit commits. A marked agent that is
+    /// clean, quarantined or resident by now is passed over and unmarked.
+    fn take_wanted(&mut self, max: usize) -> Vec<AgentId> {
+        let (mut taken, mut stale) = (Vec::new(), Vec::new());
+        for agent_id in &self.snapshot_wanted {
+            if taken.len() == max {
+                break;
+            }
+            let wanted = self.tracker.dirty(agent_id).is_some()
+                && !self.quarantined.contains(agent_id)
+                && !self.cells.contains(agent_id);
+            let list = if wanted { &mut taken } else { &mut stale };
+            list.push(agent_id.clone());
+        }
+        for agent_id in &stale {
+            self.snapshot_wanted.remove(agent_id);
+        }
+        taken
+    }
+}
+
+/// The error of a dirty agent `store` holds no cell for, which stops the
+/// runner. It has journal records, so it had a cell: the store lost it.
+/// Passed over, the agent would hold the watermark back for good. The store
+/// is marked untrusted, so its next open rebuilds it from the journal and
+/// does not fail here again.
+async fn lost_cell(store: &BlockingStore, agent_id: &AgentId) -> RuntimeError {
+    let reason = format!("dirty agent {agent_id} has no stored cell");
+    let mark = reason.clone();
+    match store.run(move |store| store.distrust(&mark)).await {
+        Ok(()) => RuntimeError::Runner(reason),
+        Err(e) => e,
+    }
+}
+
+/// The cell of `agent_id` as of the last commit; `None` for an agent that
+/// does not exist yet. Fails for one that is neither resident nor known not
+/// to exist: taking it for a new agent would lose its state.
+fn live<'a, A: Agent, W>(
+    part: &'a PartitionState<A, W>,
+    agent_id: &AgentId,
+) -> Result<Option<&'a AgentCell<A>>, RuntimeError> {
+    part.cells.current(agent_id).map_err(|NotActivated| {
+        RuntimeError::Runner(format!(
+            "agent {agent_id} was not activated before its step"
+        ))
+    })
+}
+
+/// The cell of `agent_id` as the next step of a unit sees it: its copy in
+/// `working` if the unit stepped it before, else its [`live`] one.
+fn current<'a, A: Agent, W>(
+    working: &'a HashMap<AgentId, AgentCell<A>>,
+    part: &'a PartitionState<A, W>,
+    agent_id: &AgentId,
+) -> Result<Option<&'a AgentCell<A>>, RuntimeError> {
+    match working.get(agent_id) {
+        Some(cell) => Ok(Some(cell)),
+        None => live(part, agent_id),
     }
 }
 
@@ -2116,6 +2527,46 @@ fn snapshot_set<A: Agent, W>(
     Ok(snapshots)
 }
 
+/// The snapshots of `wanted`, agents of partition `partition` that are
+/// dirty and not resident, built from the cells its store holds without
+/// decoding their state ([`snapshots::build_stored`]) and sealed with the
+/// key the partition holds for each. [`fit_snapshots`] then makes them fit.
+///
+/// Stored bytes that cannot be read, or an agent without a stored cell
+/// ([`lost_cell`]), mark the store untrusted and fail it.
+async fn wanted_set<A: Agent, W>(
+    cfg: &RunnerConfig,
+    partition: i32,
+    part: &mut PartitionState<A, W>,
+    wanted: &[AgentId],
+) -> Result<Vec<(AgentId, SnapshotRecord)>, RuntimeError> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let agents = wanted.to_vec();
+    let read = part.store.run(move |store| store.read_raw(&agents)).await?;
+    if read.len() < wanted.len() {
+        let found: HashSet<&AgentId> = read.iter().map(|(agent_id, _)| agent_id).collect();
+        if let Some(lost) = wanted.iter().find(|agent_id| !found.contains(agent_id)) {
+            return Err(lost_cell(&part.store, lost).await);
+        }
+    }
+    let mut snapshots = Vec::with_capacity(read.len());
+    for (agent_id, stored) in read {
+        let key = part.keys.get(agent_id.as_str());
+        match snapshots::build_stored::<A>(&cfg.name, partition, &agent_id, stored, key) {
+            Ok(record) => snapshots.push((agent_id, record)),
+            Err(e) => {
+                // Its text holds no content.
+                let mark = e.to_string();
+                part.store.run(move |store| store.distrust(&mark)).await?;
+                return Err(e);
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
 /// What [`fit`] made of a snapshot.
 enum Fit {
     /// The record as it is written.
@@ -2579,8 +3030,11 @@ mod tests {
     use truso_storage::ConsumerEvent;
 
     use crate::clock::{SystemClock, TestClock};
+    use crate::partition::cache_policy;
+    use crate::recovery::{OpenCache, Recovered};
+    use crate::resident::Resident;
     use crate::snapshots::{Tracker, open_cell};
-    use crate::store::{BlockingStore, PartitionStore, Restored};
+    use crate::store::{PartitionStore, Restored, stored_cells};
     use crate::test_support::TypesStorage;
 
     /// Partition count of the runner under test.
@@ -2852,10 +3306,10 @@ mod tests {
         let (runner, p) = fake_runner_with_store(writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         let restored = store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        assert!(restored.wiped.is_none() && !restored.has_cells);
         (runner, p)
     }
 
@@ -2898,6 +3352,7 @@ mod tests {
             blob_options: BlobOptions::default(),
             encrypted: false,
             snapshots: Some(SnapshotPolicy::default()),
+            passivation: Passivation::off(),
             conversation: None,
         }
     }
@@ -2911,12 +3366,16 @@ mod tests {
     ) -> (Runner<A, FakeWriter>, i32) {
         let mut runner = Runner::new(config).unwrap();
         let p = partition_for("a", PARTS);
+        let store = BlockingStore::new(PartitionStore::new(store, "t", p, A::SCHEMA_VERSION));
         runner.parts.insert(
             p,
             PartitionState {
                 writer,
-                cells: HashMap::new(),
-                store: BlockingStore::new(PartitionStore::new(store, "t", p, A::SCHEMA_VERSION)),
+                cells: Resident::new(cache_policy(&store, &runner.config)),
+                evicted: HashMap::new(),
+                thrash_warned: None,
+                snapshot_wanted: BTreeSet::new(),
+                store,
                 keys: Default::default(),
                 quarantined: HashSet::new(),
                 tracker: crate::snapshots::Tracker::default(),
@@ -2925,6 +3384,21 @@ mod tests {
             },
         );
         (runner, p)
+    }
+
+    /// `cells`, which `store` holds, all resident in the cache its partition
+    /// has under `cfg`.
+    fn resident<A: Agent>(
+        cells: HashMap<AgentId, AgentCell<A>>,
+        store: &BlockingStore,
+        cfg: &RunnerConfig,
+    ) -> Resident<A> {
+        let mut resident = Resident::new(cache_policy(store, cfg));
+        for (agent_id, cell) in cells {
+            let bytes = crate::store::encode_cell(&cell).unwrap().len();
+            resident.loaded(agent_id, cell, bytes, cfg.clock.monotonic());
+        }
+        resident
     }
 
     /// `Add 1` for agent `a` at `offset` of commands partition `p`.
@@ -3058,7 +3532,7 @@ mod tests {
             "{err:?}"
         );
         assert!(
-            runner.parts[&p].cells.is_empty(),
+            runner.parts[&p].cells.len() == 0,
             "aborted batch changed the state"
         );
         assert_store_matches(&runner, p).await;
@@ -3164,6 +3638,14 @@ mod tests {
             Err(StateError::Backend("disk full".into()))
         }
         fn scan_prefix(&self, _prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
+            Ok(Vec::new())
+        }
+        fn scan_range(
+            &self,
+            _start: &[u8],
+            _end: &[u8],
+            _limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
             Ok(Vec::new())
         }
         fn clear(&mut self) -> Result<(), StateError> {
@@ -3321,6 +3803,14 @@ mod tests {
         assert!(runner.fenced.is_empty());
     }
 
+    /// The resident cells of `part`.
+    fn cells_of<A: Agent>(part: &PartitionState<A, FakeWriter>) -> HashMap<AgentId, AgentCell<A>> {
+        part.cells
+            .entries()
+            .map(|(agent_id, cell, _)| (agent_id.clone(), cell.clone()))
+            .collect()
+    }
+
     /// Asserts that restoring the store of partition `p` as a takeover
     /// would gives what the runner holds, with nothing left to replay.
     async fn assert_store_matches(runner: &Runner<Counter, FakeWriter>, p: i32) {
@@ -3328,7 +3818,7 @@ mod tests {
         let part = &runner.parts[&p];
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, journal_end, &HashSet::new()))
+            .run(move |s| s.restore(0, journal_end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -3338,7 +3828,7 @@ mod tests {
             restored.from, after_last_record,
             "offset after the last record"
         );
-        assert_eq!(restored.cells, part.cells);
+        assert_eq!(stored_cells(&part.store).await, cells_of(part));
     }
 
     /// The fake journal's end: the offset after the last commit marker.
@@ -3657,7 +4147,7 @@ mod tests {
         let (runner, p) = runner_with(config, writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -3739,7 +4229,7 @@ mod tests {
         let log = log.lock().unwrap();
         assert_eq!(log.begun, 0, "a transaction was begun");
         assert!(log.committed.is_empty() && log.journal.is_empty());
-        assert!(runner.parts[&p].cells.is_empty());
+        assert!(runner.parts[&p].cells.len() == 0);
     }
 
     #[tokio::test]
@@ -3784,11 +4274,11 @@ mod tests {
         let end = log.lock().unwrap().next_journal_offset;
         let restored = part
             .store
-            .run(move |s| s.restore::<Big>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
-        assert_eq!(restored.cells, part.cells);
+        assert_eq!(stored_cells(&part.store).await, cells_of(part));
     }
 
     /// Command `n` for agent `a` at `offset` of commands partition `p`, sent
@@ -3901,7 +4391,7 @@ mod tests {
         let (mut runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
 
@@ -4120,7 +4610,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -4189,7 +4679,7 @@ mod tests {
         // The store holds the tracker's value.
         let restored = part
             .store
-            .run(|s| s.restore::<Counter>(0, i64::MAX, &HashSet::new()))
+            .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -4316,10 +4806,10 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         let restored = runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.wiped.is_none() && restored.cells.is_empty());
+        assert!(restored.wiped.is_none() && !restored.has_cells);
         (runner, p)
     }
 
@@ -4787,7 +5277,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Brittle>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -5361,10 +5851,10 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
-        assert!(restored.cells[&AgentId::from("a")].erased);
+        assert!(stored_cells::<Counter>(&runner.parts[&p].store).await[&AgentId::from("a")].erased);
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
     }
 
@@ -5418,7 +5908,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
@@ -5776,7 +6266,7 @@ mod tests {
         let end = log_end(&runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -5812,6 +6302,14 @@ mod tests {
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.0.lock().unwrap().scan_prefix(prefix)
         }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.0.lock().unwrap().scan_range(start, end, limit)
+        }
         fn clear(&mut self) -> Result<(), StateError> {
             self.0.lock().unwrap().clear()
         }
@@ -5826,7 +6324,7 @@ mod tests {
         runner.config.encrypted = true;
         let store = &runner.parts[&p].store;
         store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         runner
@@ -5845,11 +6343,9 @@ mod tests {
         assert_eq!(log.lock().unwrap().committed, [1]);
         // What the partition's store holds is as before the erase.
         let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
-        let restored = reopened
-            .restore::<Counter>(0, end, &HashSet::new())
-            .unwrap();
+        let restored = reopened.restore(0, end, &HashSet::new()).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
-        let cell = &restored.cells[&AgentId::from("a")];
+        let cell = &reopened.cells::<Counter>()[&AgentId::from("a")];
         assert!(!cell.erased);
         assert_eq!(cell.state.value, 5);
         assert_eq!(restored.key_ids[&AgentId::from("a")], key_id);
@@ -5896,7 +6392,7 @@ mod tests {
             assert!(
                 !runner.parts[&p]
                     .cells
-                    .contains_key(&AgentId::from(elsewhere.as_str()))
+                    .contains(&AgentId::from(elsewhere.as_str()))
             );
         }
     }
@@ -6039,12 +6535,12 @@ mod tests {
         let present: HashSet<String> = part.keys.keys().cloned().collect();
         let restored = part
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &present))
+            .run(move |s| s.restore(0, end, &present))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         part.quarantined = crate::partition::quarantine(
-            &part.cells,
+            &HashSet::new(),
             &restored.key_ids,
             &restored.hollow,
             &HashSet::new(),
@@ -6218,7 +6714,7 @@ mod tests {
             let end = log_end(&runner, p);
             let restored = runner.parts[&p]
                 .store
-                .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+                .run(move |s| s.restore(0, end, &HashSet::new()))
                 .await
                 .unwrap();
             assert!(restored.key_ids.is_empty(), "{:?}", restored.key_ids);
@@ -6229,7 +6725,6 @@ mod tests {
     async fn quarantined_agents_pending_calls_are_not_dispatched() {
         // Agents a and b of one partition each with an LLM call pending.
         let writer = FakeWriter::new([]);
-        let log = Arc::clone(&writer.log);
         let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(writer, false).await;
         let b = agents_in(p, 2).pop().unwrap();
         let ask = serde_json::to_vec(&echo_llm::Cmd::Ask { text: "hi".into() }).unwrap();
@@ -6240,30 +6735,19 @@ mod tests {
             )
             .await
             .unwrap();
-        let journal = log.lock().unwrap().journal.clone();
-        let mut recovered = crate::recovery::fold::<echo_llm::EchoLlm>(journal).unwrap();
-        assert_eq!(recovered.pending.len(), 2);
         // Opened again with the key of a missing.
-        recovered.key_ids = HashMap::from([(AgentId::from("a"), "0123456789abcdef".to_owned())]);
+        let key_id = WriteOp::Put {
+            key: b"k/a".to_vec(),
+            value: b"0123456789abcdef".to_vec(),
+        };
+        let store = &runner.parts[&p].store;
+        store.run(|s| s.write(vec![key_id])).await.unwrap();
         let (lines, _guard) = crate::crypt::captured::Lines::capture();
-        let store = BlockingStore::new(PartitionStore::new(
-            Box::new(MemoryStore::default()),
-            "t",
-            p,
-            1,
-        ));
-        let (state, pending) = PartitionState::from_recovered(
-            FakeWriter::new([]),
-            store,
-            AgentKeys::new(),
-            recovered,
-            &runner.config,
-            p,
-        );
+        let journal = committed(&runner, p);
+        assert_eq!(takeover(&mut runner, p, &journal).await, 1);
+        let state = &runner.parts[&p];
         assert_eq!(state.quarantined, HashSet::from([AgentId::from("a")]));
-        assert_eq!(pending.len(), 1);
-        runner.parts.remove(&p);
-        runner.hold(p, state, pending, Duration::ZERO);
+        assert!(!is_resident(&runner, p, "a"));
         let lines = lines.all();
         let dispatched: Vec<&String> = lines
             .iter()
@@ -6321,7 +6805,7 @@ mod tests {
             let end = log_end(&runner, p);
             let restored = runner.parts[&p]
                 .store
-                .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+                .run(move |s| s.restore(0, end, &HashSet::new()))
                 .await
                 .unwrap();
             assert_eq!(restored.key_ids[&AgentId::from("a")], lost);
@@ -6346,11 +6830,11 @@ mod tests {
     }
 
     /// What restoring the store of partition `p` as a takeover would find.
-    async fn stored(runner: &Runner<Counter, FakeWriter>, p: i32) -> Restored<Counter> {
+    async fn stored(runner: &Runner<Counter, FakeWriter>, p: i32) -> Restored {
         let end = log_end(runner, p);
         let restored = runner.parts[&p]
             .store
-            .run(move |s| s.restore::<Counter>(0, end, &HashSet::new()))
+            .run(move |s| s.restore(0, end, &HashSet::new()))
             .await
             .unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
@@ -6476,7 +6960,7 @@ mod tests {
         runner.config.snapshots = every(4);
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         runner
@@ -6502,9 +6986,7 @@ mod tests {
         }
         // The store still holds a as dirty and no watermark.
         let mut reopened = PartitionStore::new(Box::new(disk), "t", p, Counter::SCHEMA_VERSION);
-        let restored = reopened
-            .restore::<Counter>(0, end, &HashSet::new())
-            .unwrap();
+        let restored = reopened.restore(0, end, &HashSet::new()).unwrap();
         assert!(restored.wiped.is_none(), "{:?}", restored.wiped);
         assert_eq!(
             restored.dirty,
@@ -6752,12 +7234,21 @@ mod tests {
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Entry>, StateError> {
             self.store.scan_prefix(prefix)
         }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> Result<Vec<Entry>, StateError> {
+            self.store.scan_range(start, end, limit)
+        }
         fn clear(&mut self) -> Result<(), StateError> {
             self.store.clear()
         }
     }
 
     /// The journal a [`FakeWriter`] committed, as a reader sees it.
+    #[derive(Clone)]
     struct FakeJournal {
         records: Vec<(i64, Envelope)>,
         end: i64,
@@ -6777,6 +7268,22 @@ mod tests {
                 .cloned()
                 .collect();
             Box::pin(async move { Ok(records) })
+        }
+
+        fn read_chunk<'a>(
+            &'a self,
+            agent_type: &'a str,
+            partition: i32,
+            from_offset: i64,
+            max: usize,
+        ) -> truso_storage::BoxFuture<'a, Result<truso_storage::JournalChunk, StorageError>>
+        {
+            Box::pin(async move {
+                let records = self
+                    .read_partition(agent_type, partition, from_offset)
+                    .await?;
+                crate::test_support::chunk_of(records, max)
+            })
         }
 
         fn offsets<'a>(
@@ -6837,34 +7344,68 @@ mod tests {
         {
             panic!("a recovery that resumes its store loaded the snapshots")
         }
+
+        fn scan<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _partition: i32,
+        ) -> truso_storage::BoxFuture<'a, Result<Box<dyn truso_storage::SnapshotScan>, StorageError>>
+        {
+            panic!("a recovery that resumes its store scanned the snapshots")
+        }
     }
 
-    /// Reopens partition `p` of `runner` from its store and the journal
-    /// its writer committed, as a takeover does: the cells and the tracker
-    /// are those recovery finds. The writer is kept.
-    async fn reopen(runner: &mut Runner<Counter, FakeWriter>, p: i32) {
-        let journal = {
-            let log = runner.parts[&p].writer.log.lock().unwrap();
-            FakeJournal {
-                records: log.records.clone(),
-                end: log.next_journal_offset,
-            }
-        };
-        let part = runner.parts.get_mut(&p).unwrap();
-        let recovered = crate::recovery::recover::<Counter>(
-            &journal,
+    /// The journal the writer of partition `p` of `runner` committed.
+    fn committed<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32) -> FakeJournal {
+        let log = runner.parts[&p].writer.log.lock().unwrap();
+        FakeJournal {
+            records: log.records.clone(),
+            end: log.next_journal_offset,
+        }
+    }
+
+    /// Opens partition `p` of `runner` again from its store and `journal`,
+    /// as a takeover does, and holds it: its state is what recovery finds.
+    /// The writer and the keys are kept. Returns the number of effects found
+    /// pending.
+    async fn takeover<A: Agent>(
+        runner: &mut Runner<A, FakeWriter>,
+        p: i32,
+        journal: &FakeJournal,
+    ) -> usize {
+        let held = runner.parts.len();
+        let old = runner.parts.remove(&p).unwrap();
+        let cfg = &runner.config;
+        let policy = cache_policy(&old.store, cfg);
+        let recovered = crate::recovery::recover::<A>(
+            || Arc::new(journal.clone()),
             &UnreadSnapshots,
             None,
-            &part.keys,
+            &old.keys,
             "t",
             p,
-            &part.store,
+            &old.store,
+            OpenCache {
+                policy,
+                bytes: byte_share(policy, held),
+                clock: cfg.clock.as_ref(),
+            },
         )
         .await
         .unwrap();
         assert!(recovered.wiped.is_none(), "{:?}", recovered.wiped);
-        part.cells = recovered.cells;
-        part.tracker = Tracker::new(recovered.dirty, recovered.end, recovered.watermark);
+        let (state, pending) =
+            PartitionState::from_recovered(old.writer, old.store, old.keys, recovered, cfg, p);
+        let effects = pending.len();
+        runner.hold(p, state, pending, runner.config.clock.monotonic());
+        effects
+    }
+
+    /// Opens partition `p` of `runner` again from its store and the journal
+    /// its writer committed ([`takeover`]).
+    async fn reopen(runner: &mut Runner<Counter, FakeWriter>, p: i32) {
+        let journal = committed(runner, p);
+        takeover(runner, p, &journal).await;
     }
 
     #[tokio::test]
@@ -6879,7 +7420,7 @@ mod tests {
         let (mut runner, p) = fake_runner_with_store(writer, Box::new(disk));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Counter>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         // Every 6 records (two commands); a watermark at each advance of 7
@@ -6975,7 +7516,7 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -7160,7 +7701,9 @@ mod tests {
                 next_seq: 3,
                 ..AgentCell::default()
             };
-            part.cells.insert(agent_id.clone(), cell);
+            let bytes = crate::store::encode_cell(&cell).unwrap().len();
+            part.cells
+                .loaded(agent_id.clone(), cell, bytes, Duration::ZERO);
             dirty.insert(
                 agent_id.clone(),
                 Dirty {
@@ -7553,7 +8096,7 @@ mod tests {
         let (runner, p) = runner_with::<Big>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<Big>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p, log)
@@ -7614,7 +8157,7 @@ mod tests {
         assert_eq!(part.tracker.candidate(&HashSet::new()), dirty.offset);
         let stored = part
             .store
-            .run(|s| s.restore::<Big>(0, i64::MAX, &HashSet::new()))
+            .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
             .await
             .unwrap();
         assert_eq!(stored.dirty.get(&a), Some(&dirty));
@@ -7734,7 +8277,7 @@ mod tests {
         let (runner, p) = runner_with::<A>(config, writer, Box::new(MemoryStore::default()));
         runner.parts[&p]
             .store
-            .run(|s| s.restore::<A>(0, 0, &HashSet::new()))
+            .run(|s| s.restore(0, 0, &HashSet::new()))
             .await
             .unwrap();
         (runner, p)
@@ -8107,6 +8650,7 @@ mod tests {
     enum AlarmCmd {
         Set { id: String, after_ms: u64 },
         Ask { timeout_ms: u64 },
+        Cancel { id: String },
     }
 
     impl Agent for Alarm {
@@ -8128,6 +8672,10 @@ mod tests {
                 }
                 Input::Command(AlarmCmd::Ask { timeout_ms }) => {
                     ctx.await_human(&"q", Some(Duration::from_millis(timeout_ms)));
+                    Decision::Accept(vec![])
+                }
+                Input::Command(AlarmCmd::Cancel { id }) => {
+                    ctx.cancel(&id);
                     Decision::Accept(vec![])
                 }
                 Input::TimerFired(_) => Decision::Accept(vec!["fired".into()]),
@@ -8239,13 +8787,24 @@ mod tests {
         clock: &TestClock,
         writer: FakeWriter,
     ) -> (Runner<Alarm, FakeWriter>, i32, SentSink) {
-        let config = test_config(
+        let store = Box::new(MemoryStore::default());
+        alarm_runner_on(clock, writer, store, Passivation::off())
+    }
+
+    /// [`alarm_runner`] with `store`, passivating by `policy`.
+    fn alarm_runner_on(
+        clock: &TestClock,
+        writer: FakeWriter,
+        store: Box<dyn StateStore>,
+        policy: Passivation,
+    ) -> (Runner<Alarm, FakeWriter>, i32, SentSink) {
+        let mut config = test_config(
             Arc::new(clock.clone()),
             ToolRegistry::default(),
             AllowList::Only(Default::default()),
         );
-        let (mut runner, p) =
-            runner_with::<Alarm>(config, writer, Box::new(MemoryStore::default()));
+        config.passivation = policy;
+        let (mut runner, p) = runner_with::<Alarm>(config, writer, store);
         let sink = SentSink::default();
         let c = &runner.config;
         let setup = ToolSetup {
@@ -8356,6 +8915,30 @@ mod tests {
         let resent = sent(&sink).await;
         assert_eq!(resent.len(), 3, "only the wait timeout is resent");
         assert_eq!(resent[2].3[0].1, headers::KIND_WAIT_TIMED_OUT);
+    }
+
+    #[tokio::test]
+    async fn moved_timer_leaves_one_row_in_the_store() {
+        let config = test_config(
+            Arc::new(TestClock::default()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let disk = SharedStore::default();
+        let writer = FakeWriter::new([]);
+        let (mut runner, p) = runner_with::<Alarm>(config, writer, Box::new(disk.clone()));
+        for (offset, after_ms) in [(0, 5_000), (1, 9_000)] {
+            let cmd = set(p, offset, 1_000, "remind", after_ms);
+            runner.process("t.commands", vec![cmd]).await.unwrap();
+        }
+        // The runner gave the agent's cell before each transaction, so the
+        // second deleted the first one's row.
+        let rows = disk.scan_prefix(b"t/").unwrap();
+        let dues: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(_, row)| serde_json::from_slice::<serde_json::Value>(row).unwrap()["due"].take())
+            .collect();
+        assert_eq!(dues, [10_000]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -8574,34 +9157,27 @@ mod tests {
         };
         let mut erased = cell(&[("gone", 1)]);
         erased.erased = true;
-        let recovered = crate::recovery::Recovered {
-            cells: HashMap::from([
-                (
-                    AgentId::from("a"),
-                    cell(&[("late", 2_000), ("later", 50_000)]),
-                ),
-                (AgentId::from("hollow"), cell(&[("held", 1)])),
-                (AgentId::from("erased"), erased),
-            ]),
-            pending: Vec::new(),
-            replayed: 0,
-            wiped: None,
-            keyless: HashSet::new(),
-            key_ids: HashMap::new(),
-            hollow: HashSet::from([AgentId::from("hollow")]),
-            dirty: HashMap::new(),
-            watermark: None,
-            end: 0,
-            from_snapshots: 0,
-            ignored: None,
-        };
-        let store = BlockingStore::new(PartitionStore::new(
+        let cells = HashMap::from([
+            (
+                AgentId::from("a"),
+                cell(&[("late", 2_000), ("later", 50_000)]),
+            ),
+            (AgentId::from("hollow"), cell(&[("held", 1)])),
+            (AgentId::from("erased"), erased),
+        ]);
+        let hollow = HashSet::from([AgentId::from("hollow")]);
+        let mut store = PartitionStore::new(
             Box::new(MemoryStore::default()),
             "t",
             p,
             Alarm::SCHEMA_VERSION,
-        ));
-        let (state, pending) = PartitionState::from_recovered(
+        );
+        // The store holds what recovery returns.
+        store.seed(&cells, &hollow, None).unwrap();
+        let store = BlockingStore::new(store);
+        let mut recovered = Recovered::nothing(Passivation::off());
+        recovered.quarantined = hollow;
+        let (mut state, pending) = PartitionState::from_recovered(
             FakeWriter::new([]),
             store,
             Default::default(),
@@ -8609,6 +9185,7 @@ mod tests {
             &runner.config,
             p,
         );
+        state.refill_wheel(&runner.config).await.unwrap();
         runner.parts.remove(&p);
         runner.hold(p, state, pending, clock.monotonic());
         runner.fire_due();
@@ -8702,6 +9279,302 @@ mod tests {
         for line in &all {
             assert!(!line.contains(ID), "{line}");
         }
+    }
+
+    // ---- The windowed wheel ------------------------------------------------
+
+    /// An [`alarm_runner_on`] a disk, returned, that holds `cells`, with its
+    /// wheel filled as an open fills it.
+    async fn opened_alarms(
+        clock: &TestClock,
+        policy: Passivation,
+        cells: HashMap<AgentId, AgentCell<Alarm>>,
+    ) -> (Runner<Alarm, FakeWriter>, i32, SentSink, SharedStore) {
+        let disk = SharedStore::default();
+        let store = Box::new(disk.clone());
+        let (mut runner, p, sink) = alarm_runner_on(clock, FakeWriter::new([]), store, policy);
+        let part = runner.parts.get_mut(&p).unwrap();
+        let seeded = cells.clone();
+        part.store
+            .run(move |store| {
+                store.restore(0, 0, &HashSet::new())?;
+                store.seed(&seeded, &HashSet::new(), None)?;
+                store.seeded(Some(0))
+            })
+            .await
+            .unwrap();
+        part.cells = resident(cells, &part.store, &runner.config);
+        part.refill_wheel(&runner.config).await.unwrap();
+        (runner, p, sink, disk)
+    }
+
+    /// Advances `clock` by `by`, then polls as long as the runner has a
+    /// wake time that has come.
+    async fn tick(runner: &mut Runner<Alarm, FakeWriter>, clock: &TestClock, by: Duration) {
+        clock.advance(by);
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        for _ in 0..5 {
+            let wake = runner
+                .timer_wake()
+                .into_iter()
+                .chain(runner.idle_deadline());
+            if wake.min().is_none_or(|wake| wake > clock.monotonic()) {
+                return;
+            }
+            let next = runner.poll(&mut src, &mut batches, &mut stop).await;
+            assert_eq!(next.unwrap().unwrap(), Next::Wake);
+        }
+        panic!("the runner spins");
+    }
+
+    /// Processes `batch` as [`Runner::serve`] does.
+    async fn serve_batch(runner: &mut Runner<Alarm, FakeWriter>, batch: Vec<CommandRecord>) {
+        run_batch(runner, batch).await;
+        runner.refill_wheels().await.unwrap();
+        runner.fire_due();
+    }
+
+    /// The firing `sent`, delivered at `offset`.
+    fn firing_of(sent: &Sent, offset: i64) -> CommandRecord {
+        let (p, agent, payload, headers) = sent;
+        let mut rec = command(agent, *p, offset, payload);
+        rec.kind = headers[0].1.clone();
+        rec.command_id = None;
+        rec.headers = headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone().into_bytes()))
+            .collect();
+        rec
+    }
+
+    fn timer_rows(disk: &SharedStore) -> usize {
+        disk.scan_prefix(b"t/").unwrap().len()
+    }
+
+    const HALF_MINUTE: Duration = Duration::from_secs(30);
+    const TEN_MINUTES_MS: u64 = 600_000;
+
+    #[tokio::test]
+    async fn timer_beyond_the_horizon_fires_after_refills() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        assert_eq!(timer_rows(&disk), 1);
+        for _ in 0..19 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+            assert!(sent(&sink).await.is_empty(), "at {}", clock.now());
+        }
+        tick(&mut runner, &clock, HALF_MINUTE - Duration::from_millis(1)).await;
+        assert!(sent(&sink).await.is_empty());
+        tick(&mut runner, &clock, Duration::from_millis(1)).await;
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "600000")]);
+        let firing = firing_of(&sink.all()[0], 1);
+        serve_batch(&mut runner, vec![firing]).await;
+        for _ in 0..20 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_timer_outside_the_window_never_fires() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        tick(&mut runner, &clock, HALF_MINUTE).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        let cancel = alarm(p, 1, 30_000, &AlarmCmd::Cancel { id: "t".into() });
+        serve_batch(&mut runner, vec![cancel]).await;
+        assert_eq!(timer_rows(&disk), 0);
+        for _ in 0..25 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert!(sent(&sink).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_moved_into_the_window_fires_once() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, _) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        tick(&mut runner, &clock, HALF_MINUTE).await;
+        serve_batch(&mut runner, vec![set(p, 1, 30_000, "t", 10_000)]).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 1);
+        tick(&mut runner, &clock, Duration::from_secs(10)).await;
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "40000")]);
+        let firing = firing_of(&sink.all()[0], 2);
+        serve_batch(&mut runner, vec![firing]).await;
+        for _ in 0..25 {
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn evicted_agents_timer_fires_and_activates_it() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, _) = opened_alarms(&clock, at_most(1), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", TEN_MINUTES_MS)]).await;
+        let other = agents_in(p, 2).pop().unwrap();
+        let mut rec = set(p, 1, 0, "other", 2 * TEN_MINUTES_MS);
+        rec.agent_id = other.clone();
+        serve_batch(&mut runner, vec![rec]).await;
+        assert!(!is_resident(&runner, p, "a"));
+        for _ in 0..20 {
+            assert!(sent(&sink).await.is_empty());
+            tick(&mut runner, &clock, HALF_MINUTE).await;
+        }
+        assert_eq!(sent(&sink).await, [timer_fired(p, "t", "600000")]);
+        assert!(!is_resident(&runner, p, "a"), "firing needs no cell");
+        let firing = firing_of(&sink.all()[0], 2);
+        serve_batch(&mut runner, vec![firing]).await;
+        let a = &runner.parts[&p].cells[&AgentId::from("a")];
+        assert_eq!(a.state, ["fired"]);
+        assert!(a.timers.is_empty());
+        assert!(!is_resident(&runner, p, &other));
+    }
+
+    #[tokio::test]
+    async fn unconsumed_firing_keeps_its_row_and_a_consumed_one_loses_it() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", 10)]).await;
+        tick(&mut runner, &clock, Duration::from_millis(10)).await;
+        assert_eq!(sent(&sink).await.len(), 1);
+        assert_eq!(timer_rows(&disk), 1);
+        // A refill finds the entry it holds and does not send it again; the
+        // wheel of a new owner does.
+        for (new_owner, firings) in [(false, 1), (true, 2)] {
+            let part = runner.parts.get_mut(&p).unwrap();
+            if new_owner {
+                part.wheel = crate::timers::Wheel::default();
+            }
+            part.refill_wheel(&runner.config).await.unwrap();
+            assert_eq!(part.wheel.len(), 1);
+            runner.fire_due();
+            assert_eq!(sent(&sink).await.len(), firings);
+        }
+        let firing = firing_of(&sink.all()[0], 1);
+        serve_batch(&mut runner, vec![firing]).await;
+        assert_eq!(timer_rows(&disk), 0);
+        let part = runner.parts.get_mut(&p).unwrap();
+        part.wheel = crate::timers::Wheel::default();
+        part.refill_wheel(&runner.config).await.unwrap();
+        assert_eq!(part.wheel.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wheel_holds_at_most_the_bound_ahead_and_every_timer_fires_once() {
+        use crate::timers::WHEEL_MAX_AHEAD;
+        const AGENTS: usize = 3_000;
+        const TIMERS: usize = 30_000;
+        // Timer n is due at 2n + 1 ms, the last just before 60 s.
+        let clock = TestClock::default();
+        let mut cells: HashMap<AgentId, AgentCell<Alarm>> = HashMap::new();
+        let agents = agents_in(partition_for("a", PARTS), AGENTS);
+        for n in 0..TIMERS {
+            let cell = cells.entry(agents[n % AGENTS].as_str().into()).or_default();
+            let due = Timestamp::from_millis(2 * n as i64 + 1);
+            cell.timers.insert(format!("t{n}"), due);
+        }
+        let (mut runner, p, sink, disk) = opened_alarms(&clock, Passivation::off(), cells).await;
+        assert_eq!(runner.parts[&p].wheel.len(), WHEEL_MAX_AHEAD);
+
+        let mut consumed = 0;
+        for second in 1..=60 {
+            tick(&mut runner, &clock, Duration::from_secs(1)).await;
+            // Those due by now: 500 a second.
+            let due = 500 * second;
+            for _ in 0..100_000 {
+                if sink.0.lock().unwrap().len() >= due {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let all = sent(&sink).await;
+            assert_eq!(all.len(), due, "second {second}");
+            let batch = (consumed as i64..)
+                .zip(&all[consumed..])
+                .map(|(offset, sent)| firing_of(sent, offset));
+            serve_batch(&mut runner, batch.collect()).await;
+            consumed = due;
+            let held = runner.parts[&p].wheel.len();
+            assert!(held <= WHEEL_MAX_AHEAD, "{held} in second {second}");
+        }
+        let fired: Vec<String> = sink.timer_ids();
+        let expected: Vec<String> = (0..TIMERS).map(|n| format!("t{n}")).collect();
+        assert_eq!(fired, expected, "each once, in due order");
+        assert_eq!(timer_rows(&disk), 0);
+        assert_eq!(runner.timer_wake(), None);
+    }
+
+    /// More timers due at one instant than the bound: none is in the wheel
+    /// before it, all fire at it, and the refills on the way there are few.
+    #[tokio::test]
+    async fn more_timers_than_the_bound_at_one_instant_all_fire_on_time() {
+        let clock = TestClock::default();
+        let mut cell = AgentCell::<Alarm>::default();
+        for n in 0..=crate::timers::WHEEL_MAX_AHEAD {
+            let due = Timestamp::from_millis(50_000);
+            cell.timers.insert(format!("t{n}"), due);
+        }
+        let all = cell.timers.len();
+        let cells = HashMap::from([(AgentId::from("a"), cell)]);
+        let (mut runner, p, sink, _) = opened_alarms(&clock, Passivation::off(), cells).await;
+        assert_eq!(runner.parts[&p].wheel.len(), 0);
+        let mut wakes = 0;
+        while clock.now().as_millis() < 50_000 {
+            assert!(sent(&sink).await.is_empty());
+            let wake = runner.timer_wake().unwrap();
+            assert!(wake <= Duration::from_secs(50), "past the due time");
+            tick(&mut runner, &clock, wake - clock.monotonic()).await;
+            wakes += 1;
+        }
+        assert!(wakes <= 20, "{wakes} refills");
+        assert_eq!(runner.parts[&p].wheel.len(), all);
+        for _ in 0..100_000 {
+            if sink.0.lock().unwrap().len() >= all {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let ids: HashSet<String> = sink.timer_ids().into_iter().collect();
+        assert_eq!((sink.all().len(), ids.len()), (all, all));
+    }
+
+    #[tokio::test]
+    async fn undecodable_timer_row_stops_the_runner() {
+        let clock = TestClock::default();
+        let (mut runner, p, sink, mut disk) =
+            opened_alarms(&clock, Passivation::off(), HashMap::new()).await;
+        serve_batch(&mut runner, vec![set(p, 0, 0, "t", 90_000)]).await;
+        disk.write(vec![WriteOp::Put {
+            key: format!("t/{:020}/a/t:{MARKER}", 70_000).into_bytes(),
+            value: MARKER.as_bytes().to_vec(),
+        }])
+        .unwrap();
+        clock.advance(HALF_MINUTE);
+        // The refill is due: the poll below does not wait.
+        assert_eq!(runner.timer_wake(), Some(HALF_MINUTE));
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let next = runner.poll(&mut src, &mut batches, &mut stop).await;
+        let err = next.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::State { partition, .. } if *partition == p),
+            "another error"
+        );
+        assert!(!format!("{err} {err:?}").contains(MARKER));
+        assert!(disk.get(b"m/untrusted").unwrap().is_some());
+        assert!(sent(&sink).await.is_empty());
     }
 
     // ---- Messages between agents -------------------------------------------
@@ -9190,7 +10063,7 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(log.lock().unwrap().begun, 0);
-        assert!(runner.parts[&p].cells.is_empty(), "nothing changed");
+        assert!(runner.parts[&p].cells.len() == 0, "nothing changed");
         // Delivered again once storage is back.
         types.fail(false);
         runner.process("t.commands", batch).await.unwrap();
@@ -9465,5 +10338,1391 @@ mod tests {
             assert!(!line.contains(MARKER), "{line}");
             assert!(!line.contains("target-9"), "{line}");
         }
+    }
+
+    // ---- Passivation -------------------------------------------------------
+
+    /// Evicts every agent no unit is using.
+    const EAGER: Passivation = Passivation {
+        idle_after: Some(Duration::ZERO),
+        ..Passivation::off()
+    };
+
+    /// At most `max` resident agents, and no other limit.
+    fn at_most(max: usize) -> Passivation {
+        Passivation {
+            max_resident: Some(max),
+            ..Passivation::off()
+        }
+    }
+
+    /// A counter runner on a [`TestClock`] owning the partition of agent `a`
+    /// with `writer` and `disk`, a store that is not in memory, opened as a
+    /// takeover opens it, that passivates by `policy`.
+    async fn passivating_on(
+        policy: Passivation,
+        writer: FakeWriter,
+        disk: Box<dyn StateStore>,
+    ) -> (Runner<Counter, FakeWriter>, i32, TestClock) {
+        let clock = TestClock::default();
+        let mut config = test_config(
+            Arc::new(clock.clone()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        config.passivation = policy;
+        let (runner, p) = runner_with(config, writer, disk);
+        let restored = runner.parts[&p]
+            .store
+            .run(|s| s.restore(0, 0, &HashSet::new()))
+            .await
+            .unwrap();
+        assert!(restored.wiped.is_none() && !restored.has_cells);
+        assert_eq!(runner.parts[&p].cells.policy(), policy);
+        (runner, p, clock)
+    }
+
+    async fn passivating_runner(
+        policy: Passivation,
+    ) -> (Runner<Counter, FakeWriter>, i32, TestClock) {
+        let disk = Box::new(SharedStore::default());
+        passivating_on(policy, FakeWriter::new([]), disk).await
+    }
+
+    /// Makes partition `p` of `runner` passivate by `policy` from now on,
+    /// whatever its store, which must hold its resident cells.
+    fn set_policy<A: Agent>(runner: &mut Runner<A, FakeWriter>, p: i32, policy: Passivation) {
+        runner.config.passivation = policy;
+        let now = runner.config.clock.monotonic();
+        let part = runner.parts.get_mut(&p).unwrap();
+        let cells = std::mem::replace(&mut part.cells, Resident::new(policy)).into_cells();
+        for (agent_id, cell) in cells {
+            let bytes = crate::store::encode_cell(&cell).unwrap().len();
+            part.cells.loaded(agent_id, cell, bytes, now);
+        }
+    }
+
+    /// Evicts every agent of partition `p`, whose policy is [`EAGER`].
+    fn evict_all<A: Agent>(runner: &mut Runner<A, FakeWriter>, p: i32) {
+        runner.passivate(p, &HashSet::new());
+        assert_eq!(runner.parts[&p].cells.len(), 0);
+    }
+
+    fn is_resident<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32, agent: &str) -> bool {
+        runner.parts[&p].cells.contains(&AgentId::from(agent))
+    }
+
+    fn log_of<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32) -> Arc<Mutex<WriterLog>> {
+        Arc::clone(&runner.parts[&p].writer.log)
+    }
+
+    async fn run_batch<A: Agent>(runner: &mut Runner<A, FakeWriter>, batch: Vec<CommandRecord>) {
+        runner.process("t.commands", batch).await.unwrap();
+    }
+
+    /// The cell the store of partition `p` holds for `agent`, and its size.
+    async fn stored_cell<A: Agent>(
+        runner: &Runner<A, FakeWriter>,
+        p: i32,
+        agent: &str,
+    ) -> Option<(AgentCell<A>, usize)> {
+        let agent_id = AgentId::from(agent);
+        runner.parts[&p]
+            .store
+            .run(move |s| s.read_cell::<A>(&agent_id))
+            .await
+            .unwrap()
+    }
+
+    /// The counter value the store of partition `p` holds for `agent`.
+    async fn stored_value(
+        runner: &Runner<Counter, FakeWriter>,
+        p: i32,
+        agent: &str,
+    ) -> Option<i64> {
+        let stored = stored_cell(runner, p, agent).await;
+        stored.map(|(cell, _)| cell.state.value)
+    }
+
+    /// Asserts that the store of partition `p` holds each resident cell as
+    /// it is in memory, and that its size is counted as its row's length.
+    async fn assert_resident_matches_store<A: Agent>(runner: &Runner<A, FakeWriter>, p: i32)
+    where
+        A::State: PartialEq,
+    {
+        let part = &runner.parts[&p];
+        let mut total = 0;
+        for (agent_id, cell, bytes) in part.cells.entries() {
+            let stored = stored_cell(runner, p, agent_id.as_str()).await;
+            let (stored, len) = stored.unwrap_or_else(|| panic!("{agent_id} is not stored"));
+            assert!(stored == *cell, "{agent_id} differs from its stored cell");
+            assert_eq!(bytes, len as u64, "size of {agent_id}");
+            total += bytes;
+        }
+        assert_eq!(part.cells.bytes(), total);
+    }
+
+    /// The metrics recorded since the last call, by name and labels
+    /// (`name{key=value,...}`, sorted). Taking them resets them.
+    fn metrics_taken(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+    ) -> HashMap<String, metrics_util::debugging::DebugValue> {
+        let taken = snapshotter.snapshot().into_vec().into_iter();
+        taken
+            .map(|(key, _, _, value)| {
+                let key = key.key();
+                let mut labels: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                labels.sort();
+                (format!("{}{{{}}}", key.name(), labels.join(",")), value)
+            })
+            .collect()
+    }
+
+    fn count_in(taken: &HashMap<String, metrics_util::debugging::DebugValue>, metric: &str) -> u64 {
+        match taken.get(metric) {
+            None => 0,
+            Some(metrics_util::debugging::DebugValue::Counter(n)) => *n,
+            Some(other) => panic!("{metric} is not a counter: {other:?}"),
+        }
+    }
+
+    const THRASH_TOTAL: &str = "truso_passivation_thrash_total{agent_type=t}";
+    const THRASH_WARNING: &str = "the limit is too small for the workload";
+
+    /// The offset after the last command of partition `p` committed.
+    fn next_command(log: &Mutex<WriterLog>) -> i64 {
+        log.lock().unwrap().committed.last().copied().unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn evicted_agent_is_activated_not_stepped_as_new() {
+        let (mut runner, p, _) = passivating_runner(at_most(1)).await;
+        let b = agents_in(p, 2).pop().unwrap();
+        run_batch(&mut runner, vec![add_to("a", p, 0, 1)]).await;
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        assert!(!is_resident(&runner, p, "a"));
+        run_batch(&mut runner, vec![add_to("a", p, 2, 1)]).await;
+
+        assert_eq!(value(&runner, p), Some(2));
+        assert_eq!(stored_value(&runner, p, "a").await, Some(2));
+        let log = log_of(&runner, p);
+        let seqs: Vec<u64> = (log.lock().unwrap().journal.iter())
+            .filter(|env| env.agent_id == "a")
+            .map(|env| env.seq)
+            .collect();
+        let expected: Vec<u64> = (seqs[0]..).take(seqs.len()).collect();
+        assert_eq!(seqs, expected, "the second step continues the first");
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn every_agent_of_a_batch_is_activated() {
+        let (mut runner, p, _) = passivating_runner(at_most(1)).await;
+        let b = agents_in(p, 2).pop().unwrap();
+        run_batch(&mut runner, vec![add_to("a", p, 0, 1)]).await;
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        assert!(!is_resident(&runner, p, "a"));
+        run_batch(&mut runner, vec![add_to(&b, p, 2, 1), add_to("a", p, 3, 1)]).await;
+
+        assert_eq!(log_of(&runner, p).lock().unwrap().committed, [1, 2, 4]);
+        assert_eq!(stored_value(&runner, p, "a").await, Some(2));
+        assert_eq!(stored_value(&runner, p, &b).await, Some(2));
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    /// What a step was given may not depend on whether its agent was
+    /// resident: `script`, run once with every agent resident and once with
+    /// each evicted between its inputs, journals the same records.
+    fn assert_same_journal(resident: &Mutex<WriterLog>, evicted: &Mutex<WriterLog>) {
+        let (resident, evicted) = (resident.lock().unwrap(), evicted.lock().unwrap());
+        assert!(!resident.records.is_empty());
+        assert_eq!(resident.records, evicted.records);
+        assert_eq!(resident.units, evicted.units);
+        assert!(rejections(&evicted).is_empty() && evicted.dead.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_firing_activates_an_evicted_agent() {
+        let mut logs = Vec::new();
+        for policy in [Passivation::off(), EAGER] {
+            let clock = TestClock::default();
+            let (mut runner, p, sink) = alarm_runner(&clock, FakeWriter::new([]));
+            set_policy(&mut runner, p, policy);
+            run_batch(&mut runner, vec![set(p, 0, 0, "remind", 10)]).await;
+            runner.passivate(p, &HashSet::new());
+            assert_eq!(is_resident(&runner, p, "a"), policy != EAGER);
+            clock.advance(Duration::from_millis(10));
+            runner.fire_due();
+            assert_eq!(sent(&sink).await, [timer_fired(p, "remind", "10")]);
+            let mut rec = with_headers(
+                headers::KIND_TIMER_FIRED,
+                b"",
+                &[(headers::TIMER_ID, b"remind"), (headers::DUE, b"10")],
+            );
+            (rec.partition, rec.offset) = (p, 1);
+            run_batch(&mut runner, vec![rec]).await;
+            let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+            assert_eq!(cell.state, ["fired"]);
+            assert!(cell.timers.is_empty());
+            assert_eq!(runner.timer_wake(), None, "the firing was consumed");
+            assert_resident_matches_store(&runner, p).await;
+            logs.push(log_of(&runner, p));
+        }
+        assert_same_journal(&logs[0], &logs[1]);
+    }
+
+    #[tokio::test]
+    async fn timer_cancelled_after_an_eviction_leaves_no_row_in_the_store() {
+        let config = test_config(
+            Arc::new(TestClock::default()),
+            ToolRegistry::default(),
+            AllowList::Only(Default::default()),
+        );
+        let disk = SharedStore::default();
+        let store = Box::new(disk.clone());
+        let (mut runner, p) = runner_with::<Alarm>(config, FakeWriter::new([]), store);
+        set_policy(&mut runner, p, EAGER);
+        run_batch(&mut runner, vec![set(p, 0, 0, "remind", 5_000)]).await;
+        assert_eq!(disk.scan_prefix(b"t/").unwrap().len(), 1);
+        evict_all(&mut runner, p);
+        let cancel = AlarmCmd::Cancel {
+            id: "remind".into(),
+        };
+        run_batch(&mut runner, vec![alarm(p, 1, 1, &cancel)]).await;
+        assert_eq!(disk.scan_prefix(b"t/").unwrap().len(), 0);
+        assert_eq!(runner.timer_wake(), None);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn call_result_activates_an_evicted_agent() {
+        let output = truso_core::LlmOutput {
+            message: truso_core::Message {
+                role: truso_core::Role::Assistant,
+                content: vec![truso_core::Block::Text {
+                    text: "echo".into(),
+                }],
+            },
+            stop: truso_core::StopReason::EndTurn,
+            usage: truso_core::Usage::default(),
+            model: "fake".into(),
+            latency_ms: 3,
+        };
+        let output = serde_json::to_vec(&output).unwrap();
+        let mut logs = Vec::new();
+        for policy in [Passivation::off(), EAGER] {
+            let (mut runner, p) = runner_of::<echo_llm::EchoLlm>(FakeWriter::new([]), false).await;
+            set_policy(&mut runner, p, policy);
+            let call_id = ask(&mut runner, p).await;
+            runner.passivate(p, &HashSet::new());
+            assert_eq!(is_resident(&runner, p, "a"), policy != EAGER);
+            let mut rec = command("a", p, 1, &output);
+            rec.kind = headers::KIND_LLM_RESULT.into();
+            rec.call_id = Some(call_id);
+            run_batch(&mut runner, vec![rec]).await;
+            let cell = &runner.parts[&p].cells[&AgentId::from("a")];
+            assert_eq!(cell.state.answers, ["echo"]);
+            assert!(cell.pending_calls.is_empty());
+            assert_resident_matches_store(&runner, p).await;
+            logs.push(log_of(&runner, p));
+        }
+        assert_same_journal(&logs[0], &logs[1]);
+    }
+
+    #[tokio::test]
+    async fn agent_reply_activates_an_evicted_asker() {
+        let mut logs = Vec::new();
+        for policy in [Passivation::off(), EAGER] {
+            let (mut runner, p, _) = post_runner(FakeWriter::new([]), false).await;
+            set_policy(&mut runner, p, policy);
+            let question = Mail::Do(vec![asking("ledger", "l-1", "q")]);
+            run_batch(&mut runner, vec![mail(p, 0, &question)]).await;
+            assert_eq!(
+                runner.parts[&p].cells[&AgentId::from("a")].waits.len(),
+                1,
+                "a waits for the reply"
+            );
+            runner.passivate(p, &HashSet::new());
+            assert_eq!(is_resident(&runner, p, "a"), policy != EAGER);
+            let mut reply = with_headers(
+                headers::KIND_AGENT_REPLY,
+                b"\"yes\"",
+                &[
+                    (headers::FROM_TYPE, b"ledger"),
+                    (headers::FROM_ID, b"l-1"),
+                    (headers::ASK_ID, b"a:w1"),
+                    (headers::REPLY_OUTCOME, b"answered"),
+                ],
+            );
+            (reply.partition, reply.offset) = (p, 1);
+            run_batch(&mut runner, vec![reply]).await;
+            assert_eq!(state_of(&runner, p), ["answered \"yes\""]);
+            assert!(runner.parts[&p].cells[&AgentId::from("a")].waits.is_empty());
+            assert_resident_matches_store(&runner, p).await;
+            logs.push(log_of(&runner, p));
+        }
+        assert_same_journal(&logs[0], &logs[1]);
+    }
+
+    #[tokio::test]
+    async fn command_for_an_evicted_erased_agent_is_dead_lettered() {
+        let (mut runner, p, log) = erased_runner().await;
+        set_policy(&mut runner, p, EAGER);
+        evict_all(&mut runner, p);
+        let of_a = kinds_of(&log.lock().unwrap(), "a").len();
+        let b = agents_in(p, 2).pop().unwrap();
+        // With another agent's command, so the batch is not a lone dead letter.
+        run_batch(&mut runner, vec![marked("a", p, 2, 1), add_to(&b, p, 3, 1)]).await;
+        evict_all(&mut runner, p);
+        // A record the source refused, keyed by the agent.
+        let dead = marked("a", p, 4, 1).into_dead(DeadReason::BadHeader);
+        runner.dead_letter("t.commands", dead).await.unwrap();
+        assert_eq!(runner.parts[&p].cells.len(), 0, "evicted after the commit");
+
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.dead_records.len(), 2);
+            for dead in &log.dead_records {
+                assert_erased_dead(dead);
+            }
+            assert_eq!(kinds_of(&log, "a").len(), of_a, "journaled for a");
+            assert!(log.keys_put.iter().filter(|(id, _)| id == "a").count() == 1);
+        }
+        assert!(stored_cell(&runner, p, "a").await.unwrap().0.erased);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn command_for_an_evicted_quarantined_agent_is_dead_lettered() {
+        let (mut runner, p, log) = quarantined_runner(true).await;
+        set_policy(&mut runner, p, EAGER);
+        evict_all(&mut runner, p);
+        let journaled = log.lock().unwrap().journal.len();
+        run_batch(&mut runner, vec![marked("a", p, 1, 1)]).await;
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.dead, [(1, DeadReason::KeyMissing, true)]);
+            assert_key_missing_dead(&log.dead_records[0]);
+            assert_eq!(log.journal.len(), journaled, "journaled for a");
+            assert_eq!(log.keys_put.len(), 1, "a key created");
+        }
+        assert_eq!(stored_value(&runner, p, "a").await, Some(5));
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn evicted_straggler_is_activated_and_snapshotted() {
+        let (mut runner, p, _) = passivating_runner(at_most(1)).await;
+        let (a, b) = (AgentId::from("a"), agents_in(p, 2).pop().unwrap());
+        run_batch(&mut runner, vec![add_to("a", p, 0, 7)]).await;
+        let was_dirty = runner.parts[&p].tracker.dirty(&a).unwrap();
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        assert!(!is_resident(&runner, p, "a"));
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), Some(was_dirty));
+        // From now on a, two units behind the head, is a straggler.
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 100,
+            max_lag: 2,
+        });
+        for offset in 2..5 {
+            run_batch(&mut runner, vec![add_to(&b, p, offset, 1)]).await;
+        }
+        let log = log_of(&runner, p);
+        let record = {
+            let log = log.lock().unwrap();
+            let of_a: Vec<_> = log.snapshots.iter().filter(|(s, _)| s == "a").collect();
+            assert_eq!(of_a.len(), 1, "one snapshot of a");
+            assert!(log.watermarks.iter().any(|w| *w > was_dirty.offset));
+            of_a[0].1.clone()
+        };
+        let snapshotted = open_cell::<Counter>(&a, &record, None).await;
+        assert_eq!(snapshotted.state.value, 7);
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn stragglers_in_extra_units_end_within_the_limit() {
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let (mut runner, p, _) = passivating_runner(at_most(10)).await;
+        let stragglers = seed_stragglers(&mut runner, p, 600);
+        // In the store only, as after their evictions.
+        let part = runner.parts.get_mut(&p).unwrap();
+        let cells = std::mem::replace(&mut part.cells, Resident::new(at_most(10))).into_cells();
+        part.store
+            .run(move |s| s.seed(&cells, &HashSet::new(), None))
+            .await
+            .unwrap();
+        run_batch(&mut runner, vec![add_one(p, 40)]).await;
+
+        let log = log_of(&runner, p);
+        let snapshots = {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [40, 40, 41], "three units");
+            log.snapshots.clone()
+        };
+        let names: Vec<&str> = snapshots.iter().map(|(agent, _)| agent.as_str()).collect();
+        let expected: Vec<&str> = stragglers.iter().map(AgentId::as_str).collect();
+        assert_eq!(names, expected);
+        for (i, (_, record)) in snapshots.iter().enumerate() {
+            let cell = open_cell::<Counter>(&stragglers[i], record, None).await;
+            assert_eq!(cell.state.value, i as i64, "snapshotted as stored");
+        }
+        // The limit holds between the units too: each finds at most 10
+        // resident agents besides its own.
+        let resident: Vec<usize> = (lines.all().iter())
+            .filter(|line| line.contains("agents activated"))
+            .map(|line| line.split("resident=").nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(resident, [256, 10 + 88, 10 + 256]);
+        let part = &runner.parts[&p];
+        assert!(stragglers.iter().all(|s| part.tracker.dirty(s).is_none()));
+        assert!(part.cells.len() <= 10, "{}", part.cells.len());
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn failed_store_write_leaves_the_resident_set_equal_to_the_store() {
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disk = Box::new(Flaky {
+            store: SharedStore::default(),
+            failing: Arc::clone(&failing),
+        });
+        let (mut runner, p, _) = passivating_on(at_most(1), FakeWriter::new([]), disk).await;
+        let b = agents_in(p, 2).pop().unwrap();
+        run_batch(&mut runner, vec![add_to("a", p, 0, 1)]).await;
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let batch = vec![add_to(&b, p, 1, 1), add_to("a", p, 2, 1)];
+        let err = runner.process("t.commands", batch).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::State { .. }), "{err:?}");
+        assert_eq!(next_command(&log_of(&runner, p)), 3, "it committed");
+        assert!(is_resident(&runner, p, "a"));
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        assert_eq!(value(&runner, p), Some(1), "as the store holds it");
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    /// Polls `runner` with nothing queued for a while; `None` if it still
+    /// waits.
+    async fn poll_briefly(runner: &mut Runner<Counter, FakeWriter>) -> Option<Next> {
+        let mut src = Queued(VecDeque::new());
+        let mut batches = Batches::new(BatchOptions::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let polled = runner.poll(&mut src, &mut batches, &mut stop);
+        match tokio::time::timeout(Duration::from_millis(50), polled).await {
+            Ok(next) => Some(next.unwrap().unwrap()),
+            Err(_) => None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_agent_is_evicted_at_its_deadline() {
+        let (mut runner, p, clock) = passivating_runner(Passivation::default()).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        clock.advance(Duration::from_secs(4 * 60 + 59));
+        assert_eq!(poll_briefly(&mut runner).await, None);
+        assert!(is_resident(&runner, p, "a"));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(poll_briefly(&mut runner).await, Some(Next::Wake));
+        assert!(!is_resident(&runner, p, "a"));
+        assert_eq!(poll_briefly(&mut runner).await, None, "nothing to wake for");
+        run_batch(&mut runner, vec![add_one(p, 1)]).await;
+        assert_eq!(value(&runner, p), Some(2));
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    /// A pass keeps the agents of its unit, also those idle by then: their
+    /// deadline is past, and the wake it causes must evict them, or the
+    /// runner would wake forever.
+    #[tokio::test(start_paused = true)]
+    async fn agent_kept_past_its_deadline_does_not_spin_the_runner() {
+        let (mut runner, p, _) = passivating_runner(EAGER).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        assert!(is_resident(&runner, p, "a"), "kept by its own unit");
+        assert_eq!(poll_briefly(&mut runner).await, Some(Next::Wake));
+        assert!(!is_resident(&runner, p, "a"));
+        assert_eq!(poll_briefly(&mut runner).await, None);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn just_committed_agent_stays_unless_the_limit_needs_it() {
+        let (mut runner, p, _) = passivating_runner(at_most(1)).await;
+        let agents = agents_in(p, 3);
+        let batch = |offset: i64, names: &[&String]| -> Vec<CommandRecord> {
+            (offset..)
+                .zip(names)
+                .map(|(offset, agent)| add_to(agent, p, offset, 1))
+                .collect()
+        };
+        run_batch(&mut runner, batch(0, &[&agents[1]])).await;
+        // The agent of the unit stays, the one before it goes.
+        run_batch(&mut runner, batch(1, &[&agents[0]])).await;
+        assert!(is_resident(&runner, p, &agents[0]));
+        assert!(!is_resident(&runner, p, &agents[1]));
+        // Two agents in one unit: the limit takes one of them.
+        run_batch(&mut runner, batch(2, &[&agents[1], &agents[2]])).await;
+        assert!(!is_resident(&runner, p, &agents[0]));
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn limit_below_the_batch_size_still_processes_the_batch() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let (mut runner, p, clock) = passivating_runner(at_most(1)).await;
+        let log = log_of(&runner, p);
+        let agents = agents_in(p, 64);
+        let warnings = || {
+            let lines = lines.all();
+            warned(&lines, THRASH_WARNING)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        let batch = |n: i64| -> Vec<CommandRecord> {
+            (n * 64..)
+                .zip(&agents)
+                .map(|(offset, agent)| add_to(agent, p, offset, 1))
+                .collect()
+        };
+        run_batch(&mut runner, batch(0)).await;
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [64], "one transaction");
+            let inputs = log
+                .journal
+                .iter()
+                .filter(|env| env.kind() == truso_core::Kind::InputReceived);
+            assert_eq!(inputs.count(), 64);
+        }
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        assert_eq!(count_in(&metrics_taken(&snapshotter), THRASH_TOTAL), 0);
+
+        run_batch(&mut runner, batch(1)).await;
+        for agent in &agents {
+            assert_eq!(stored_value(&runner, p, agent).await, Some(2), "{agent}");
+        }
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        assert_eq!(count_in(&metrics_taken(&snapshotter), THRASH_TOTAL), 63);
+        let warned = warnings();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        for field in [
+            "node_id=node-1",
+            "agent_type=t",
+            &format!("partition={p}"),
+            "limit=max_resident",
+        ] {
+            assert!(warned[0].contains(field), "{field}: {}", warned[0]);
+        }
+
+        run_batch(&mut runner, batch(2)).await;
+        assert_eq!(count_in(&metrics_taken(&snapshotter), THRASH_TOTAL), 63);
+        assert_eq!(warnings().len(), 1, "at most one a minute");
+
+        // Evicted a minute before: read back, but no thrash.
+        clock.advance(Duration::from_secs(60));
+        run_batch(&mut runner, batch(3)).await;
+        assert_eq!(count_in(&metrics_taken(&snapshotter), THRASH_TOTAL), 0);
+        assert_eq!(warnings().len(), 1);
+        // And at once again: the minute is over, so this one warns.
+        run_batch(&mut runner, batch(4)).await;
+        assert_eq!(count_in(&metrics_taken(&snapshotter), THRASH_TOTAL), 63);
+        assert_eq!(warnings().len(), 2);
+        for agent in &agents {
+            assert_eq!(stored_value(&runner, p, agent).await, Some(5), "{agent}");
+        }
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn cell_larger_than_its_byte_share_still_works() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let policy = Passivation {
+            max_bytes: Some(10),
+            ..Passivation::off()
+        };
+        let (mut runner, p, _) = passivating_runner(policy).await;
+        for offset in 0..4 {
+            run_batch(&mut runner, vec![add_one(p, offset)]).await;
+            assert_eq!(runner.parts[&p].cells.len(), 0, "over the share");
+        }
+        assert_eq!(stored_value(&runner, p, "a").await, Some(4));
+        let taken = metrics_taken(&snapshotter);
+        let by_bytes = "truso_passivated_total{agent_type=t,reason=bytes}";
+        assert_eq!(count_in(&taken, by_bytes), 4);
+        assert_eq!(count_in(&taken, THRASH_TOTAL), 3);
+        let lines = lines.all();
+        let warned = warned(&lines, THRASH_WARNING);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].contains("limit=max_bytes"), "{}", warned[0]);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn byte_limit_is_split_over_the_owned_partitions() {
+        let (mut probe, p, _) = passivating_runner(Passivation::off()).await;
+        run_batch(&mut probe, vec![add_one(p, 0)]).await;
+        let one = probe.parts[&p].cells.bytes();
+
+        let max = 8 * one;
+        let policy = Passivation {
+            max_bytes: Some(max),
+            ..Passivation::off()
+        };
+        let (mut runner, p, _) = passivating_runner(policy).await;
+        let q = (p + 1) % PARTS;
+        let of_q: Vec<String> = agents_in(q, 11).split_off(1);
+        let batch = |p: i32, offset: i64, agents: &[String]| -> Vec<CommandRecord> {
+            (offset..)
+                .zip(agents)
+                .map(|(offset, agent)| add_to(agent, p, offset, 1))
+                .collect()
+        };
+        let of_p = agents_in(p, 10);
+        run_batch(&mut runner, batch(p, 0, &of_p)).await;
+        assert_eq!(runner.parts[&p].cells.bytes(), max, "the only partition");
+
+        let (mut other, _, _) = passivating_runner(policy).await;
+        let state = other.parts.remove(&p).unwrap();
+        runner.parts.insert(q, state);
+        run_batch(&mut runner, batch(q, 0, &of_q)).await;
+        run_batch(&mut runner, batch(p, 10, &of_p)).await;
+        for partition in [p, q] {
+            let bytes = runner.parts[&partition].cells.bytes();
+            assert_eq!(bytes, max / 2, "partition {partition}");
+            assert_resident_matches_store(&runner, partition).await;
+        }
+    }
+
+    /// The state of partition `p` of `runner` with `store` and nothing in
+    /// it, as an open makes it.
+    fn opened(
+        runner: &Runner<Counter, FakeWriter>,
+        p: i32,
+        store: Box<dyn StateStore>,
+    ) -> PartitionState<Counter, FakeWriter> {
+        let store = PartitionStore::new(store, "t", p, Counter::SCHEMA_VERSION);
+        let store = BlockingStore::new(store);
+        let recovered = Recovered::nothing(cache_policy(&store, &runner.config));
+        let (writer, keys) = (FakeWriter::new([]), AgentKeys::new());
+        PartitionState::from_recovered(writer, store, keys, recovered, &runner.config, p).0
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_never_evicts_and_says_so_once() {
+        const INACTIVE: &str = "passivation is inactive: the state store keeps its data in memory";
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let inactive = || {
+            let lines = lines.all();
+            lines
+                .into_iter()
+                .filter(|line| line.contains(INACTIVE))
+                .collect::<Vec<String>>()
+        };
+        let (mut runner, p) = fake_runner(FakeWriter::new([])).await;
+        // Nothing to say when no passivation was asked for.
+        let state = opened(&runner, p, Box::new(MemoryStore::default()));
+        runner.hold(p, state, Vec::new(), Duration::ZERO);
+        // Nor for a store on disk.
+        runner.config.passivation = at_most(1);
+        let state = opened(&runner, p, Box::new(SharedStore::default()));
+        assert_eq!(state.cells.policy(), at_most(1));
+        runner.hold(p, state, Vec::new(), Duration::ZERO);
+        assert_eq!(inactive(), Vec::<String>::new());
+
+        for partition in [p, (p + 1) % PARTS] {
+            let state = opened(&runner, partition, Box::new(MemoryStore::default()));
+            assert_eq!(state.cells.policy(), Passivation::off());
+            runner.hold(partition, state, Vec::new(), Duration::ZERO);
+        }
+        let agents = agents_in(p, 3);
+        for (offset, agent) in (0..).zip(&agents) {
+            run_batch(&mut runner, vec![add_to(agent, p, offset, 1)]).await;
+        }
+        assert_eq!(runner.parts[&p].cells.len(), 3);
+        let inactive = inactive();
+        assert_eq!(inactive.len(), 1, "{inactive:?}");
+        assert!(inactive[0].starts_with("INFO"), "{}", inactive[0]);
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn restart_on_a_trusted_store_makes_only_the_needed_agents_resident() {
+        use metrics_util::debugging::DebugValue;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (mut runner, p, _) = passivating_runner(at_most(5)).await;
+        // Ten agents in the store: one with a call pending, and one the
+        // journal has a unit of that the store missed.
+        let agents = agents_in(p, 10);
+        let (asked, stepped) = (AgentId::from(agents[3].as_str()), AgentId::from("a"));
+        let mut cells: HashMap<AgentId, AgentCell<Counter>> = (agents.iter())
+            .map(|agent| (AgentId::from(agent.as_str()), AgentCell::default()))
+            .collect();
+        let request = truso_core::LlmRequest::prompt("m", "p", 8);
+        let call = truso_core::CallId::derive(&asked, 2);
+        let asking = cells.get_mut(&asked).unwrap();
+        asking
+            .pending_calls
+            .insert(call, truso_core::PendingCall::Llm(request));
+        runner.parts[&p]
+            .store
+            .run(move |s| {
+                s.seed(&cells, &HashSet::new(), None)?;
+                s.seeded(Some(0))
+            })
+            .await
+            .unwrap();
+        let mut other = passivating_runner(Passivation::off()).await.0;
+        run_batch(&mut other, vec![add_one(p, 0)]).await;
+        let journal = committed(&other, p);
+
+        assert_eq!(takeover(&mut runner, p, &journal).await, 1);
+        let part = &runner.parts[&p];
+        assert_eq!(part.cells.len(), 2);
+        assert!(part.cells.contains(&asked) && part.cells.contains(&stepped));
+        assert_eq!(part.cells[&stepped].state.value, 1);
+        assert_eq!(part.cells.policy(), at_most(5));
+        assert_resident_matches_store(&runner, p).await;
+        let taken = metrics_taken(&snapshotter);
+        for (name, value) in [
+            ("truso_resident_agents{agent_type=t}", 2.0),
+            (
+                "truso_resident_bytes{agent_type=t}",
+                part.cells.bytes() as f64,
+            ),
+        ] {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_partition_takes_its_byte_share_from_those_held() {
+        let (mut probe, p, _) = passivating_runner(Passivation::off()).await;
+        run_batch(&mut probe, vec![add_one(p, 0)]).await;
+        let one = probe.parts[&p].cells.bytes();
+        let max = 8 * one;
+        let policy = Passivation {
+            max_bytes: Some(max),
+            ..Passivation::off()
+        };
+        let full = async || {
+            let (mut runner, p, _) = passivating_runner(policy).await;
+            let batch = (0..).zip(agents_in(p, 10));
+            let batch = batch.map(|(offset, agent)| add_to(&agent, p, offset, 1));
+            run_batch(&mut runner, batch.collect()).await;
+            assert_eq!(runner.parts[&p].cells.bytes(), max, "the only partition");
+            runner
+        };
+        let (mut runner, mut other) = (full().await, full().await);
+        let q = (p + 1) % PARTS;
+        let state = other.parts.remove(&p).unwrap();
+        let fenced = Err(RuntimeError::Storage(StorageError::Fenced));
+        let at = Duration::ZERO;
+        let opened = [
+            (q, (Ok((state, Vec::new())), at)),
+            ((p + 2) % PARTS, (fenced, at)),
+        ];
+        // Without a batch of either: the share is halved at the open.
+        assert_eq!(runner.hold_opened(opened).await.unwrap(), [q]);
+        for partition in [p, q] {
+            let bytes = runner.parts[&partition].cells.bytes();
+            assert_eq!(bytes, max / 2, "partition {partition}");
+            assert_resident_matches_store(&runner, partition).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_runner_counts_no_resident_agent() {
+        use metrics_util::debugging::DebugValue;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (mut runner, p, _) = passivating_runner(Passivation::off()).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        assert_eq!(runner.parts[&p].cells.len(), 1);
+        runner.drop_partitions();
+        // Taken once: taking a gauge resets it.
+        let taken = metrics_taken(&snapshotter);
+        for name in [
+            "truso_resident_agents{agent_type=t}",
+            "truso_resident_bytes{agent_type=t}",
+        ] {
+            assert_eq!(taken[name], DebugValue::Gauge(0.0.into()), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_follow_the_resident_set() {
+        use metrics_util::debugging::DebugValue;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let (mut runner, p, _) = passivating_runner(at_most(1)).await;
+        let b = agents_in(p, 2).pop().unwrap();
+        // Two new agents, the first evicted for the second; then the first
+        // is read back and the second evicted.
+        for (offset, agent) in [(0, "a"), (1, b.as_str()), (2, "a")] {
+            run_batch(&mut runner, vec![add_to(agent, p, offset, 1)]).await;
+        }
+        let gauges = |len: usize, bytes: u64| {
+            [
+                ("truso_resident_agents{agent_type=t}", len as f64),
+                ("truso_resident_bytes{agent_type=t}", bytes as f64),
+            ]
+        };
+        let taken = metrics_taken(&snapshotter);
+        let bytes = runner.parts[&p].cells.bytes();
+        assert!(bytes > 0);
+        for (name, value) in gauges(1, bytes) {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+        let by_count = "truso_passivated_total{agent_type=t,reason=count}";
+        assert_eq!(count_in(&taken, by_count), 2);
+        assert_eq!(count_in(&taken, "truso_activated_total{agent_type=t}"), 1);
+        let DebugValue::Histogram(took) = &taken["truso_activation_seconds{agent_type=t}"] else {
+            panic!("not a histogram");
+        };
+        assert_eq!(took.len(), 1, "only the activation that read a cell");
+        assert!(
+            !taken
+                .keys()
+                .any(|name| name.contains("reason=idle") || name.contains("reason=bytes")),
+            "{:?}",
+            taken.keys()
+        );
+        let lines = lines.all();
+        let passivated: Vec<&String> = (lines.iter())
+            .filter(|l| l.contains("agents passivated"))
+            .collect();
+        assert_eq!(passivated.len(), 2, "one per pass that evicted");
+        let expected = format!(
+            "node_id=node-1 agent_type=t partition={p} idle=0 count=1 bytes=0 resident=1 \
+             resident_bytes={bytes}"
+        );
+        assert!(passivated[1].starts_with("DEBUG"), "{}", passivated[1]);
+        assert!(passivated[1].contains(&expected), "{}", passivated[1]);
+        let activated: Vec<&String> = (lines.iter())
+            .filter(|l| l.contains("agents activated"))
+            .collect();
+        assert_eq!(activated.len(), 1, "one per activation that read a cell");
+        let expected = format!("node_id=node-1 agent_type=t partition={p} activated=1 resident=2");
+        assert!(activated[0].starts_with("DEBUG"), "{}", activated[0]);
+        assert!(activated[0].contains(&expected), "{}", activated[0]);
+
+        // A fence and a release leave nothing of the partition counted.
+        let (mut other, _, _) = passivating_runner(at_most(1)).await;
+        let q = (p + 1) % PARTS;
+        runner.parts.insert(q, other.parts.remove(&p).unwrap());
+        runner.mark_fenced(p).await;
+        let taken = metrics_taken(&snapshotter);
+        for (name, value) in gauges(0, 0) {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+        run_batch(&mut runner, vec![add_to(&agents_in(q, 2)[1], q, 0, 1)]).await;
+        let resident = runner.parts[&q].cells.bytes();
+        let taken = metrics_taken(&snapshotter);
+        for (name, value) in gauges(1, resident) {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+        runner.release(q).await;
+        let taken = metrics_taken(&snapshotter);
+        for (name, value) in gauges(0, 0) {
+            assert_eq!(taken[name], DebugValue::Gauge(value.into()), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_cell_that_does_not_decode_stops_the_runner_before_the_transaction() {
+        let mut disk = SharedStore::default();
+        let writer = FakeWriter::new([]);
+        let store = Box::new(disk.clone());
+        let (mut runner, p, _) = passivating_on(EAGER, writer, store).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        evict_all(&mut runner, p);
+        disk.write(vec![WriteOp::Put {
+            key: b"c/a".to_vec(),
+            value: format!("{{\"state\":\"{MARKER}\"}}").into_bytes(),
+        }])
+        .unwrap();
+        let err = runner
+            .process("t.commands", vec![add_one(p, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::StoredCell { agent, partition, .. }
+                if agent == "a" && *partition == p),
+            "{err:?}"
+        );
+        assert!(!format!("{err} {err:?}").contains(MARKER));
+        assert_eq!(log_of(&runner, p).lock().unwrap().begun, 1);
+        assert!(disk.get(b"m/untrusted").unwrap().is_some());
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    #[tokio::test]
+    async fn agent_that_was_not_activated_is_never_a_new_one() {
+        let (mut runner, p, _) = passivating_runner(EAGER).await;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        evict_all(&mut runner, p);
+        let err = live(&runner.parts[&p], &AgentId::from("a")).err().unwrap();
+        assert!(
+            matches!(&err, RuntimeError::Runner(m)
+                if m == "agent a was not activated before its step"),
+            "{err:?}"
+        );
+        assert_resident_matches_store(&runner, p).await;
+    }
+
+    // ---- Snapshots of idle agents ------------------------------------------
+
+    const IDLE: Duration = Duration::from_secs(5 * 60);
+
+    /// The agents of partition `p` marked for a snapshot, in order.
+    fn wanted(runner: &Runner<Counter, FakeWriter>, p: i32) -> Vec<&str> {
+        let wanted = &runner.parts[&p].snapshot_wanted;
+        wanted.iter().map(AgentId::as_str).collect()
+    }
+
+    /// A runner under the default passivation policy on `writer` and the
+    /// disk returned, whose agent `a` took `Add 7` at offset 0 and is idle
+    /// since: evicted by the next pass.
+    async fn idle_runner(
+        writer: FakeWriter,
+    ) -> (Runner<Counter, FakeWriter>, i32, TestClock, SharedStore) {
+        let disk = SharedStore::default();
+        let store = Box::new(disk.clone());
+        let (mut runner, p, clock) = passivating_on(Passivation::default(), writer, store).await;
+        run_batch(&mut runner, vec![add_to("a", p, 0, 7)]).await;
+        clock.advance(IDLE);
+        (runner, p, clock, disk)
+    }
+
+    /// Makes `n` agents `s000`, `s001`... of partition `p` dirty and evicted
+    /// as idle: agent `si` holds a stored cell of value `i`. Returns them in
+    /// id order.
+    async fn seed_wanted(
+        runner: &mut Runner<Counter, FakeWriter>,
+        p: i32,
+        n: usize,
+    ) -> Vec<AgentId> {
+        let now = runner.config.clock.monotonic();
+        let part = runner.parts.get_mut(&p).unwrap();
+        let (mut cells, mut dirty) = (HashMap::new(), HashMap::new());
+        for i in 0..n {
+            let agent_id = AgentId::from(format!("s{i:03}").as_str());
+            let cell = AgentCell::<Counter> {
+                state: counter::State { value: i as i64 },
+                next_seq: 3,
+                ..AgentCell::default()
+            };
+            let bytes = crate::store::encode_cell(&cell).unwrap().len();
+            part.cells
+                .loaded(agent_id.clone(), cell.clone(), bytes, now);
+            let (offset, count) = (i as i64, 1);
+            dirty.insert(agent_id.clone(), Dirty { offset, count });
+            cells.insert(agent_id, cell);
+        }
+        let mut agents: Vec<AgentId> = cells.keys().cloned().collect();
+        agents.sort();
+        part.store
+            .run(move |s| {
+                s.seed(&cells, &HashSet::new(), None)?;
+                s.seeded(None)
+            })
+            .await
+            .unwrap();
+        part.tracker = Tracker::new(dirty, n as i64, None);
+        part.writer.log.lock().unwrap().next_journal_offset = n as i64;
+        agents
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_evicted_dirty_agent_is_snapshotted_in_the_next_batch_without_activation() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let disk = SharedStore::default();
+        let store = Box::new(disk.clone());
+        let policy = Passivation::default();
+        let (mut runner, p, clock) = passivating_on(policy, FakeWriter::new([]), store).await;
+        let (a, b) = (AgentId::from("a"), agents_in(p, 2).pop().unwrap());
+        for offset in 0..3 {
+            run_batch(&mut runner, vec![add_one(p, offset)]).await;
+        }
+        clock.advance(IDLE);
+        assert_eq!(poll_briefly(&mut runner).await, Some(Next::Wake));
+        assert!(!is_resident(&runner, p, "a"));
+        assert_eq!(wanted(&runner, p), ["a"]);
+        assert!(disk.get(b"d/a").unwrap().is_some());
+
+        run_batch(&mut runner, vec![add_to(&b, p, 3, 1)]).await;
+        let record = {
+            let log = log_of(&runner, p);
+            let log = log.lock().unwrap();
+            assert_eq!(snapshotted(log.units.last().unwrap()), ["a"]);
+            assert_eq!(log.snapshots.len(), 1);
+            log.snapshots[0].1.clone()
+        };
+        let (stored, _) = stored_cell(&runner, p, "a").await.unwrap();
+        assert_eq!(stored.state.value, 3);
+        assert_eq!(open_cell::<Counter>(&a, &record, None).await, stored);
+        assert!(!is_resident(&runner, p, "a"));
+        let taken = metrics_taken(&snapshotter);
+        assert_eq!(count_in(&taken, "truso_activated_total{agent_type=t}"), 0);
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+        assert!(wanted(&runner, p).is_empty());
+        assert_eq!(disk.get(b"d/a").unwrap(), None);
+        assert_resident_matches_store(&runner, p).await;
+        // The agent goes on from its stored cell.
+        run_batch(&mut runner, vec![add_one(p, 4)]).await;
+        assert_eq!(value(&runner, p), Some(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_alone_begins_no_transaction() {
+        let (mut runner, p, _, _) = idle_runner(FakeWriter::new([])).await;
+        assert_eq!(poll_briefly(&mut runner).await, Some(Next::Wake));
+        assert_eq!(poll_briefly(&mut runner).await, None);
+        assert_eq!(wanted(&runner, p), ["a"]);
+        assert_eq!(log_of(&runner, p).lock().unwrap().begun, 1);
+    }
+
+    #[tokio::test]
+    async fn lone_dead_letter_writes_no_wanted_snapshot() {
+        let (mut runner, p, _, _) = idle_runner(FakeWriter::new([])).await;
+        runner.passivate(p, &HashSet::new());
+        let other = (0..)
+            .map(|i| format!("o{i}"))
+            .find(|id| partition_for(id, PARTS) != p)
+            .unwrap();
+        run_batch(&mut runner, vec![add_to(&other, p, 1, 1)]).await;
+        let log = log_of(&runner, p);
+        assert_eq!(log.lock().unwrap().committed, [1, 2]);
+        assert!(log.lock().unwrap().snapshots_put.is_empty());
+        assert_eq!(wanted(&runner, p), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn activated_agent_is_unmarked() {
+        let (mut runner, p, _, _) = idle_runner(FakeWriter::new([])).await;
+        runner.passivate(p, &HashSet::new());
+        assert_eq!(wanted(&runner, p), ["a"]);
+        // A record the source refused, keyed by the agent: it is read back
+        // by a unit that writes no snapshot.
+        let dead = add_one(p, 1).into_dead(DeadReason::BadHeader);
+        runner.dead_letter("t.commands", dead).await.unwrap();
+        assert!(is_resident(&runner, p, "a"));
+        assert!(wanted(&runner, p).is_empty());
+        assert!(log_of(&runner, p).lock().unwrap().snapshots_put.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_evicted_under_a_limit_is_not_marked() {
+        let max_bytes = Passivation {
+            max_bytes: Some(10),
+            ..Passivation::off()
+        };
+        for policy in [at_most(0), max_bytes] {
+            let (mut runner, p, _) = passivating_runner(policy).await;
+            run_batch(&mut runner, vec![add_one(p, 0)]).await;
+            assert!(!is_resident(&runner, p, "a"));
+            let a = AgentId::from("a");
+            assert!(runner.parts[&p].tracker.dirty(&a).is_some());
+            assert!(wanted(&runner, p).is_empty(), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_idle_agent_is_not_marked() {
+        let (mut runner, p, _) = passivating_runner(EAGER).await;
+        runner.config.snapshots = every(1);
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        let a = AgentId::from("a");
+        assert_eq!(runner.parts[&p].tracker.dirty(&a), None);
+        evict_all(&mut runner, p);
+        assert!(wanted(&runner, p).is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_without_snapshots_marks_nothing() {
+        let (mut runner, p, _) = passivating_runner(EAGER).await;
+        runner.config.snapshots = None;
+        run_batch(&mut runner, vec![add_one(p, 0)]).await;
+        evict_all(&mut runner, p);
+        let a = AgentId::from("a");
+        assert!(runner.parts[&p].tracker.dirty(&a).is_some());
+        assert!(wanted(&runner, p).is_empty());
+    }
+
+    #[tokio::test]
+    async fn quarantined_idle_agent_is_not_marked() {
+        let (mut runner, p, _) = quarantined_runner(true).await;
+        set_policy(&mut runner, p, EAGER);
+        evict_all(&mut runner, p);
+        let a = AgentId::from("a");
+        assert!(runner.parts[&p].tracker.dirty(&a).is_some());
+        assert!(wanted(&runner, p).is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_stepped_by_the_next_batch_is_snapshotted_at_most_once() {
+        // 3 records of the first unit and 3 of the second: due at 6 only.
+        for (at, snapshots) in [(6, 1), (100, 0)] {
+            let (mut runner, p, _, _) = idle_runner(FakeWriter::new([])).await;
+            runner.config.snapshots = every(at);
+            runner.passivate(p, &HashSet::new());
+            assert_eq!(wanted(&runner, p), ["a"]);
+            run_batch(&mut runner, vec![add_one(p, 1)]).await;
+            assert!(wanted(&runner, p).is_empty());
+            let log = log_of(&runner, p);
+            let put = log.lock().unwrap().snapshots_put.clone();
+            assert_eq!(put.len(), snapshots, "every {at}");
+            for (_, record) in put {
+                let cell = open_cell::<Counter>(&AgentId::from("a"), &record, None).await;
+                assert_eq!(cell.state.value, 8, "of the cell after the unit");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn at_most_256_forced_and_wanted_snapshots_per_transaction() {
+        // 300 marked and no straggler; then the oldest 100 are stragglers.
+        for forced in [0, 100] {
+            let (mut runner, p, _) = passivating_runner(EAGER).await;
+            let agents = seed_wanted(&mut runner, p, 300 + forced).await;
+            runner.passivate(p, &HashSet::new());
+            assert_eq!(wanted(&runner, p).len(), agents.len());
+            // Dirty from offset i: those below 100 are over max_lag behind.
+            let max_lag = if forced == 0 { 10_000 } else { 300 };
+            runner.config.snapshots = Some(SnapshotPolicy {
+                every: 100,
+                max_lag,
+            });
+            let names: Vec<&str> = agents.iter().map(AgentId::as_str).collect();
+            run_batch(&mut runner, vec![add_one(p, 0)]).await;
+            let log = log_of(&runner, p);
+            assert_eq!(snapshotted(&log.lock().unwrap().units[0]), names[..256]);
+            assert_eq!(wanted(&runner, p), names[256..]);
+            runner.config.snapshots = Some(SnapshotPolicy::default());
+            run_batch(&mut runner, vec![add_one(p, 1)]).await;
+            let log = log.lock().unwrap();
+            assert_eq!(log.committed, [1, 2], "one unit per batch");
+            assert_eq!(snapshotted(&log.units[1]), names[256..]);
+            assert!(wanted(&runner, p).is_empty());
+            for (i, (_, record)) in log.snapshots.iter().enumerate() {
+                let cell = crate::store::decode_cell::<Counter>(&record.payload).unwrap();
+                assert_eq!(cell.state.value, i as i64, "of its own agent");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_and_fenced_units_keep_the_marks() {
+        let fatal = || Err(StorageError::Fatal("down".into()));
+        let large = || Err(StorageError::RecordTooLarge);
+        let a = AgentId::from("a");
+        // A failed unit, and one refused with and without its snapshots,
+        // whose command is then dead-lettered.
+        for (script, dead) in [
+            (vec![Ok(()), fatal()], false),
+            (vec![Ok(()), large(), large()], true),
+        ] {
+            let (mut runner, p, _, disk) = idle_runner(FakeWriter::new(script)).await;
+            let b = agents_in(p, 2).pop().unwrap();
+            runner.passivate(p, &HashSet::new());
+            let processed = runner
+                .process("t.commands", vec![add_to(&b, p, 1, 1)])
+                .await;
+            assert_eq!(processed.is_ok(), dead);
+            let log = log_of(&runner, p);
+            assert!(!log.lock().unwrap().snapshots_put.is_empty(), "tried");
+            assert!(log.lock().unwrap().snapshots.is_empty());
+            assert_eq!(wanted(&runner, p), ["a"]);
+            assert!(runner.parts[&p].tracker.dirty(&a).is_some());
+            assert!(disk.get(b"d/a").unwrap().is_some());
+            run_batch(&mut runner, vec![add_to(&b, p, 2, 1)]).await;
+            assert_eq!(
+                snapshotted(log.lock().unwrap().units.last().unwrap()),
+                ["a"]
+            );
+            assert!(wanted(&runner, p).is_empty());
+        }
+        // A fence drops the partition, marks included: what must not have
+        // changed is the store the next owner may open.
+        let script = [Ok(()), Err(StorageError::Fenced)];
+        let (mut runner, p, _, disk) = idle_runner(FakeWriter::new(script)).await;
+        let b = agents_in(p, 2).pop().unwrap();
+        runner.passivate(p, &HashSet::new());
+        let log = log_of(&runner, p);
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        assert!(!runner.parts.contains_key(&p));
+        assert_eq!(log.lock().unwrap().snapshots_put.len(), 1, "tried");
+        assert!(disk.get(b"d/a").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn idle_snapshot_lets_the_watermark_advance() {
+        let (mut runner, p, _, _) = idle_runner(FakeWriter::new([])).await;
+        // A quarter of max_lag is 1, and a is far from being a straggler.
+        runner.config.snapshots = Some(SnapshotPolicy {
+            every: 100,
+            max_lag: 7,
+        });
+        let b = agents_in(p, 2).pop().unwrap();
+        let head = runner.parts[&p].tracker.head();
+        assert_eq!(runner.parts[&p].tracker.candidate(&HashSet::new()), 0);
+        runner.passivate(p, &HashSet::new());
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        assert_eq!(log_of(&runner, p).lock().unwrap().watermarks, [head]);
+        assert_eq!(stored(&runner, p).await.watermark, Some(head));
+    }
+
+    #[tokio::test]
+    async fn wanted_snapshot_of_an_encrypted_agent_is_sealed() {
+        let (mut runner, p) = encrypted_runner(FakeWriter::new([])).await;
+        set_policy(&mut runner, p, EAGER);
+        let (a, b) = (AgentId::from("a"), agents_in(p, 2).pop().unwrap());
+        run_batch(&mut runner, vec![marked("a", p, 0, 7)]).await;
+        evict_all(&mut runner, p);
+        run_batch(&mut runner, vec![add_to(&b, p, 1, 1)]).await;
+        let log = log_of(&runner, p);
+        let (agent, record) = log.lock().unwrap().snapshots[0].clone();
+        let key = &runner.parts[&p].keys["a"];
+        assert_eq!(agent, "a");
+        assert_eq!(record.key_id.as_deref(), Some(key.id()));
+        assert!(record.encryption.is_some());
+        let (stored, _) = stored_cell(&runner, p, "a").await.unwrap();
+        assert_ne!(record.payload, crate::store::encode_cell(&stored).unwrap());
+        assert_eq!(open_cell::<Counter>(&a, &record, Some(key)).await, stored);
+    }
+
+    #[tokio::test]
+    async fn snapshot_that_does_not_fit_is_unmarked_and_the_agent_stays_dirty() {
+        let a = AgentId::from("a");
+        // Dropped before the unit begins, then refused by storage.
+        let (small, p) = small_records_runner::<Big>(FakeWriter::new([])).await;
+        let (refusing, _, _) = refusing_runner().await;
+        for (mut runner, aborted) in [(small, 0), (refusing, 1)] {
+            set_policy(&mut runner, p, EAGER);
+            let b = agents_in(p, 2).pop().unwrap();
+            run_batch(&mut runner, vec![grow_by(p, 0, 500), grow_by(p, 1, 500)]).await;
+            evict_all(&mut runner, p);
+            assert!(runner.parts[&p].snapshot_wanted.contains(&a));
+            let dirty = runner.parts[&p].tracker.dirty(&a);
+            for offset in [2, 3] {
+                run_batch(&mut runner, vec![grow_of(&b, p, offset, 10)]).await;
+            }
+            let part = &runner.parts[&p];
+            assert!(part.snapshot_wanted.is_empty());
+            assert!(dirty.is_some());
+            assert_eq!(part.tracker.dirty(&a), dirty);
+            let log = part.writer.log.lock().unwrap();
+            assert_eq!(log.committed, [2, 3, 4]);
+            assert_eq!(log.aborted, aborted, "not tried again");
+            assert!(log.snapshots.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_bytes_that_do_not_decode_stop_the_runner_before_the_transaction() {
+        let (mut runner, p, _, mut disk) = idle_runner(FakeWriter::new([])).await;
+        runner.passivate(p, &HashSet::new());
+        disk.write(vec![WriteOp::Put {
+            key: b"c/a".to_vec(),
+            value: format!("{{\"state\":\"{MARKER}\"}}").into_bytes(),
+        }])
+        .unwrap();
+        let b = agents_in(p, 2).pop().unwrap();
+        let err = runner
+            .process("t.commands", vec![add_to(&b, p, 1, 1)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Snapshot { agent, partition, .. }
+                if agent == "a" && *partition == p),
+            "another error"
+        );
+        assert!(!format!("{err} {err:?}").contains(MARKER));
+        assert_eq!(log_of(&runner, p).lock().unwrap().begun, 1);
+        let mark = disk.get(b"m/untrusted").unwrap().expect("a mark");
+        assert!(!holds(&mark), "content in the mark");
+    }
+
+    /// A dirty agent without a stored cell would hold the watermark back
+    /// for good: the runner stops, and the next open rebuilds the store.
+    #[tokio::test]
+    async fn dirty_agent_without_a_stored_cell_stops_the_runner() {
+        // As a straggler of an extra unit, as one of the batch's unit, and
+        // as an agent marked at its eviction.
+        for (others, max_lag) in [(256, 0), (0, 0), (0, 10_000)] {
+            let (mut runner, p, _) = passivating_runner(EAGER).await;
+            let agents = seed_wanted(&mut runner, p, 1 + others).await;
+            runner.config.snapshots = Some(SnapshotPolicy {
+                every: 100,
+                max_lag,
+            });
+            runner.passivate(p, &HashSet::new());
+            let lost = agents[0].clone();
+            let key = format!("c/{lost}").into_bytes();
+            runner.parts[&p]
+                .store
+                .run(move |s| s.write(vec![WriteOp::Delete { key }]))
+                .await
+                .unwrap();
+            let err = runner
+                .process("t.commands", vec![add_one(p, 0)])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, RuntimeError::Runner(m)
+                    if m.contains(&format!("agent {lost} "))),
+                "{err:?}"
+            );
+            assert_eq!(log_of(&runner, p).lock().unwrap().begun, 0);
+            let restored = runner.parts[&p]
+                .store
+                .run(|s| s.restore(0, i64::MAX, &HashSet::new()))
+                .await
+                .unwrap();
+            let wiped = restored.wiped.expect("the store is wiped");
+            assert!(wiped.starts_with("marked untrusted: "), "{wiped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_cell_content_in_passivation_logs() {
+        const SECRET: &str = "SECRET-MARKER";
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let (mut runner, p, _) = post_runner(FakeWriter::new([]), false).await;
+        set_policy(&mut runner, p, at_most(1));
+        let b = agents_in(p, 2).pop().unwrap();
+        for (offset, agent) in [(0, "a"), (1, b.as_str()), (2, "a")] {
+            let mut rec = mail(p, offset, &Mail::Note(SECRET.into()));
+            rec.agent_id = agent.into();
+            run_batch(&mut runner, vec![rec]).await;
+        }
+        assert_eq!(state_of(&runner, p), [SECRET, SECRET]);
+        let all = lines.all();
+        for logged in ["agents passivated", "agents activated", THRASH_WARNING] {
+            assert!(all.iter().any(|l| l.contains(logged)), "{logged}");
+        }
+        for line in &all {
+            assert!(!line.contains(SECRET), "{line}");
+        }
+        assert_resident_matches_store(&runner, p).await;
     }
 }

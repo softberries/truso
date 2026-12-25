@@ -73,8 +73,8 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalRead, KeyRead, NewCommand, OutputMessage, OutputSource, Owner, OwnerMap, Owners,
-    PartitionWriter, SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
+    JournalChunk, JournalRead, KeyRead, NewCommand, OutputMessage, OutputSource, Owner, OwnerMap,
+    Owners, PartitionWriter, SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
@@ -83,7 +83,7 @@ use crate::consumer::CommandConsumer;
 use crate::keys::KafkaKeys;
 use crate::outputs::OutputTail;
 use crate::producer::CommandProducer;
-use crate::reader::JournalReader;
+use crate::reader::{ChunkReader, JournalReader};
 use crate::snapshots::KafkaSnapshots;
 use crate::topics::{ensure_cluster_topic, ensure_topics, find_partitions, partition_count};
 use crate::writer::TxnWriter;
@@ -179,6 +179,7 @@ impl Storage for KafkaStorage {
     fn reader(&self) -> Arc<dyn JournalRead> {
         Arc::new(KafkaReader {
             cfg: self.cfg.clone(),
+            chunks: ChunkReader::new(self.cfg.clone()),
         })
     }
 
@@ -354,6 +355,7 @@ impl CommandSink for CommandProducer {
 /// [`JournalReader`] on one cluster.
 struct KafkaReader {
     cfg: KafkaConfig,
+    chunks: ChunkReader,
 }
 
 impl JournalRead for KafkaReader {
@@ -369,6 +371,18 @@ impl JournalRead for KafkaReader {
             partition,
             from_offset,
         ))
+    }
+
+    /// Continues on the consumer the previous chunk of the partition left,
+    /// if `from_offset` is where that chunk ended.
+    fn read_chunk<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from_offset: i64,
+        max: usize,
+    ) -> BoxFuture<'a, Result<JournalChunk, StorageError>> {
+        Box::pin(self.chunks.read(agent_type, partition, from_offset, max))
     }
 
     fn offsets<'a>(

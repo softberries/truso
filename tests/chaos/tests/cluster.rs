@@ -21,6 +21,12 @@
 //! timeout (default 5,000 ms); the workflows loosen it on runners. Set
 //! `TRUSO_CHAOS_SEED` to replay a run's random choices; the test prints the
 //! seed it used.
+//! `TRUSO_MAX_RESIDENT` runs the test with at most that many agents of a
+//! type in memory per partition, and checks that the nodes evicted agents
+//! and read them back (`common/passivation.rs`). `TRUSO_IDLE_AFTER_MS`
+//! with it also has agents evicted that are not used for that long, and
+//! checks that some were, were snapshotted for it, and that a partition was
+//! opened from those snapshots (`common/eviction_snapshots.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -36,6 +42,8 @@ use common::{
 use counter::{Cmd, Output};
 use counter_values::last_values;
 use env_usize::env_usize;
+use eviction_snapshots::assert_eviction_snapshots;
+use passivation::{assert_passivation_happened, limit_for, node_logs};
 use rng::Rng;
 use settled::is_settled;
 use takeover::takeover_bound;
@@ -49,6 +57,10 @@ mod common;
 mod counter_values;
 #[path = "common/env_usize.rs"]
 mod env_usize;
+#[path = "common/eviction_snapshots.rs"]
+mod eviction_snapshots;
+#[path = "common/passivation.rs"]
+mod passivation;
 mod rng;
 #[path = "common/settled.rs"]
 mod settled;
@@ -73,6 +85,8 @@ const DEFAULT_STORE: &str = "redb";
 /// The stream lasts this long per kill, so that each kill, the takeover after
 /// it and the wait for the cluster to settle fit in its share of the stream.
 const STREAM_PER_KILL: Duration = Duration::from_secs(25);
+/// The stream's length without kills.
+const STREAM_MIN: Duration = Duration::from_secs(10);
 /// Kills happen within this share of the stream (in commands sent).
 const KILL_SHARE: f64 = 0.9;
 /// The sender sends a slice of the stream this often.
@@ -228,6 +242,7 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let takeover_bound = takeover_bound();
     let total = agents * COMMANDS_PER_AGENT;
     let store = store(DEFAULT_STORE);
+    let limit = limit_for(&store, agents);
     let mut rng = Rng::new("three_nodes_ten_thousand_agents_survive_kills");
     let batch = std::env::var("TRUSO_BATCH").unwrap_or_else(|_| "default (64:5)".into());
     eprintln!(
@@ -280,17 +295,21 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let partitions = PARTITIONS.to_string();
     let session_ms = SESSION_TIMEOUT.as_millis().to_string();
     let env = |state_dir: &str| -> Vec<(String, String)> {
-        [
+        let mut env = vec![
             ("TRUSO_PARTITIONS", partitions.as_str()),
             ("TRUSO_COUNTER_NAME", name.as_str()),
             ("TRUSO_ECHO_LLM_NAME", echo.as_str()),
             ("TRUSO_LIVENESS_TIMEOUT_MS", session_ms.as_str()),
             ("TRUSO_STORE", store.as_str()),
             ("TRUSO_STATE_DIR", state_dir),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+        ];
+        if limit.is_some() {
+            // The lines `passivation` reads.
+            env.push(("RUST_LOG", "info,truso_runtime::runner=debug"));
+        }
+        env.into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
     };
     let mut cluster = ProcessCluster::new(Path::new(NODE), fixture().await);
     let spawn = |cluster: &mut ProcessCluster, label: &str| -> Live {
@@ -319,7 +338,8 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
     let sender = {
         let client = Arc::new(CommandClient::new(Arc::clone(&storage), &name));
         let sent = Arc::clone(&sent);
-        let ticks = (STREAM_PER_KILL * kills as u32).as_millis() / SEND_TICK.as_millis();
+        let stream_for = (STREAM_PER_KILL * kills as u32).max(STREAM_MIN);
+        let ticks = stream_for.as_millis() / SEND_TICK.as_millis();
         let per_tick = total.div_ceil(ticks as usize);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SEND_TICK);
@@ -496,6 +516,12 @@ async fn three_nodes_ten_thousand_agents_survive_kills() {
             KILL_SHARE * 100.0,
             rng.seed
         );
+    }
+    // Under a limit, agents were evicted and read back.
+    if let Some(limit) = limit {
+        let logs = node_logs(cluster.log_dir(), NODES);
+        assert_passivation_happened(&logs, &name, limit, agents, rng.seed);
+        assert_eviction_snapshots(&logs, &name, rng.seed);
     }
 }
 
