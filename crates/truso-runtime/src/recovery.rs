@@ -11,7 +11,8 @@ use truso_core::{
     Agent, AgentCell, AgentId, EffectRequest, Envelope, PendingCall, replay_reads_payload,
 };
 use truso_storage::{
-    AgentKeys, JournalRead, SNAPSHOT_FORMAT, SnapshotRead, SnapshotRecord, SnapshotScan,
+    AgentKeys, JournalRead, SNAPSHOT_FORMAT, SnapshotHead, SnapshotRead, SnapshotRecord,
+    SnapshotScan,
 };
 
 use crate::RuntimeError;
@@ -24,7 +25,7 @@ use crate::snapshots::{self, Dirty, OLDEST_SNAPSHOT_FORMAT, Opened};
 use crate::store::{BlockingStore, CATCH_UP_BATCH};
 use crate::timers::Wheel;
 
-/// Most snapshots held at once while the store is seeded from them.
+/// Most snapshots, or heads of them, taken from a scan at once.
 const SEED_PAGE: usize = 256;
 /// Most agents with pending calls made resident at once.
 const PENDING_PAGE: usize = 1_000;
@@ -351,15 +352,16 @@ fn limits() -> ChunkLimits {
 
 /// Recovers a partition whose store holds nothing (it was empty or wiped,
 /// `wiped` saying why) from its snapshots and the journal, `start` and `end`
-/// being the journal's offsets. The snapshots are read one page of
-/// [`SEED_PAGE`] at a time, in the order the scan gives them, up to three times
-/// over; no page is kept:
+/// being the journal's offsets. The snapshots are read with one scan, a page of
+/// [`SEED_PAGE`] at a time, in the order it gives them, their heads once and
+/// the snapshots themselves once, or twice if some are of an older schema
+/// version; no page is kept:
 ///
 /// 1. Reads the watermark. Without it and without snapshots, the whole
 ///    journal is replayed.
 /// 2. Checks the versions of every snapshot that is neither an erased marker
-///    nor names a key its agent does not hold ([`check_versions`], the first
-///    scan): one newer than the node's ([`Agent::SCHEMA_VERSION`],
+///    nor names a key its agent does not hold ([`check_versions`], from the
+///    heads): one newer than the node's ([`Agent::SCHEMA_VERSION`],
 ///    [`SNAPSHOT_FORMAT`]) fails with [`RuntimeError::SnapshotVersion`]; else
 ///    one of a format older than any the node reads (below
 ///    [`OLDEST_SNAPSHOT_FORMAT`]) makes recovery ignore every snapshot and
@@ -368,7 +370,7 @@ fn limits() -> ChunkLimits {
 ///    what its format does not hold.
 /// 3. Unless they are ignored, and if there are any, opens those of the checked
 ///    snapshots that are of an older schema version than the node's, to try
-///    their migration ([`check_migrations`], the second scan). Migration is all
+///    their migration ([`check_migrations`], a pass of its own). Migration is all
 ///    or nothing for the partition: the first snapshot whose state is not
 ///    migrated ([`Opened::Unmigrated`]) stops this pass and makes recovery
 ///    ignore every snapshot and replay the whole journal, as in step 2. A
@@ -386,7 +388,7 @@ fn limits() -> ChunkLimits {
 ///    store before this point.
 /// 5. Opens every snapshot ([`snapshots::open`]), migrating the older ones
 ///    again, and writes the cells to the store page by page
-///    ([`seed_snapshots`], the last scan). An agent whose snapshot names a
+///    ([`seed_snapshots`], the last pass). An agent whose snapshot names a
 ///    key it does not hold gets a hollow cell at the snapshot's `next_seq`
 ///    and is keyless. A migrated cell is not marked dirty and its snapshot
 ///    is not rewritten.
@@ -408,16 +410,18 @@ async fn recover_without_store<A: Agent>(
         store,
         ..
     } = part;
+    let mut scan = part.snapshots.scan(name, partition).await?;
+    let watermark = scan.watermark();
     let Checked {
-        watermark,
         snapshots,
         covered,
         older,
         mut ignored,
-    } = check_versions::<A>(part).await?;
+    } = check_versions::<A>(part, scan.as_mut()).await?;
     let mut unmigrated = false;
     if ignored.is_none() && older {
-        ignored = check_migrations::<A>(part).await?;
+        ignored = check_migrations::<A>(part, scan.as_mut()).await?;
+        scan.rewind();
         unmigrated = ignored.is_some();
     }
     let used = ignored.is_none() && !(snapshots == 0 && watermark.is_none());
@@ -442,9 +446,10 @@ async fn recover_without_store<A: Agent>(
     if used {
         check_end(name, partition, needed, covered, end)?;
         store.run(move |s| s.seed_begin(watermark)).await?;
-        fold.keyless = seed_snapshots::<A>(part).await?;
+        fold.keyless = seed_snapshots::<A>(part, scan.as_mut()).await?;
         fold.bounded = true;
     }
+    drop(scan);
     let mut tail = Tail::new(part, needed);
     let fold = fold_tail(part, &mut tail, fold, limits()).await?;
     if used {
@@ -472,16 +477,15 @@ async fn recover_without_store<A: Agent>(
     complete(part, recovered).await
 }
 
-/// One scan of a partition's snapshots, [`SEED_PAGE`] at a time.
-struct Pages {
-    scan: Box<dyn SnapshotScan>,
+/// The pages of a scan's snapshots left, [`SEED_PAGE`] at a time.
+struct Pages<'a> {
+    scan: &'a mut dyn SnapshotScan,
     ended: bool,
 }
 
-impl Pages {
-    async fn start(part: &Part<'_>) -> Result<Self, RuntimeError> {
-        let scan = part.snapshots.scan(part.name, part.partition).await?;
-        Ok(Pages { scan, ended: false })
+impl<'a> Pages<'a> {
+    fn of(scan: &'a mut dyn SnapshotScan) -> Self {
+        Pages { scan, ended: false }
     }
 
     /// The next page; `None` after the last.
@@ -529,10 +533,8 @@ fn check_end(
     Ok(())
 }
 
-/// What the first scan of the snapshots gives ([`check_versions`]).
+/// What the heads of the snapshots give ([`check_versions`]).
 struct Checked {
-    /// The partition's watermark.
-    watermark: Option<i64>,
     /// How many snapshots there are.
     snapshots: usize,
     /// How many journal records they cover ([`check_end`]).
@@ -543,72 +545,81 @@ struct Checked {
     ignored: Option<String>,
 }
 
-/// Checks the versions of the partition's snapshots against the node's
-/// ([`recover_without_store`], step 2). Erased markers and snapshots that name
-/// a key their agent does not hold are not checked ([`checked`]). Fails if one
-/// is of a newer schema version or format (above [`SNAPSHOT_FORMAT`]). The
-/// snapshots are ignored if one is of a format below [`OLDEST_SNAPSHOT_FORMAT`]
-/// (0, never written). A format from [`OLDEST_SNAPSHOT_FORMAT`] to
-/// [`SNAPSHOT_FORMAT`] is read, and an older schema version is not a reason to
-/// ignore them either: such a snapshot is migrated (step 3).
-async fn check_versions<A: Agent>(part: &Part<'_>) -> Result<Checked, RuntimeError> {
+/// Checks the versions of the snapshots of `scan`, from their heads, against
+/// the node's ([`recover_without_store`], step 2). Erased markers and
+/// snapshots that name a key their agent does not hold are not checked
+/// ([`checked`]). Fails if one is of a newer schema version or format (above
+/// [`SNAPSHOT_FORMAT`]). The snapshots are ignored if one is of a format below
+/// [`OLDEST_SNAPSHOT_FORMAT`] (0, never written). A format from
+/// [`OLDEST_SNAPSHOT_FORMAT`] to [`SNAPSHOT_FORMAT`] is read, and an older
+/// schema version is not a reason to ignore them either: such a snapshot is
+/// migrated (step 3).
+async fn check_versions<A: Agent>(
+    part: &Part<'_>,
+    scan: &mut dyn SnapshotScan,
+) -> Result<Checked, RuntimeError> {
     let (node_schema, node_format) = (A::SCHEMA_VERSION, SNAPSHOT_FORMAT);
-    let mut pages = Pages::start(part).await?;
     let mut found = Checked {
-        watermark: pages.scan.watermark(),
         snapshots: 0,
         covered: 0,
         older: false,
         ignored: None,
     };
-    while let Some(page) = pages.next().await? {
-        for (agent, record) in page {
+    loop {
+        let page = scan.next_heads(SEED_PAGE).await?;
+        let last = page.len() < SEED_PAGE;
+        for (agent, head) in page {
             found.snapshots += 1;
-            let covered = record.next_seq.saturating_sub(1);
+            let covered = head.next_seq.saturating_sub(1);
             found.covered = found.covered.saturating_add(covered);
-            if !checked(part.keys, &agent, &record) {
+            if !checked(part.keys, &agent, &head) {
                 continue;
             }
-            if record.schema_version > node_schema || record.format > node_format {
+            if head.schema_version > node_schema || head.format > node_format {
                 return Err(RuntimeError::SnapshotVersion {
                     agent_type: part.name.to_owned(),
                     partition: part.partition,
                     agent,
-                    found_schema: record.schema_version,
-                    found_format: record.format,
+                    found_schema: head.schema_version,
+                    found_format: head.format,
                     node_schema,
                     node_format,
                 });
             }
-            found.older |= record.schema_version < node_schema;
-            if record.format < OLDEST_SNAPSHOT_FORMAT && found.ignored.is_none() {
+            found.older |= head.schema_version < node_schema;
+            if head.format < OLDEST_SNAPSHOT_FORMAT && found.ignored.is_none() {
                 found.ignored = Some(format!(
                     "snapshot of agent {agent} has format {}, older than format \
                      {OLDEST_SNAPSHOT_FORMAT}, the oldest this node reads",
-                    record.format
+                    head.format
                 ));
             }
         }
+        if last {
+            return Ok(found);
+        }
     }
-    Ok(found)
 }
 
-/// Whether `record`, the snapshot of `agent`, has its versions checked and
-/// its state migrated: it is neither an erased marker nor names a key its
-/// agent does not hold in `keys`.
-fn checked(keys: &AgentKeys, agent: &str, record: &SnapshotRecord) -> bool {
-    !record.erased && !snapshots::key_missing(keys, agent, record)
+/// Whether the snapshot of `agent` whose head is `head` has its versions
+/// checked and its state migrated: it is neither an erased marker nor names a
+/// key its agent does not hold in `keys`.
+fn checked(keys: &AgentKeys, agent: &str, head: &SnapshotHead) -> bool {
+    !head.erased && !snapshots::key_missing(keys, agent, head.key_id.as_deref())
 }
 
-/// Opens each checked snapshot of an older schema version than the node's
-/// and returns why the snapshots are ignored, if the state of one is not
+/// Opens each checked snapshot of `scan` of an older schema version than the
+/// node's and returns why the snapshots are ignored, if the state of one is not
 /// migrated ([`recover_without_store`], step 3). Keeps no cell.
-async fn check_migrations<A: Agent>(part: &Part<'_>) -> Result<Option<String>, RuntimeError> {
-    let mut pages = Pages::start(part).await?;
+async fn check_migrations<A: Agent>(
+    part: &Part<'_>,
+    scan: &mut dyn SnapshotScan,
+) -> Result<Option<String>, RuntimeError> {
+    let mut pages = Pages::of(scan);
     while let Some(page) = pages.next().await? {
         for (agent, record) in page {
             let written = record.schema_version;
-            if !checked(part.keys, &agent, &record) || written >= A::SCHEMA_VERSION {
+            if !checked(part.keys, &agent, &record.head()) || written >= A::SCHEMA_VERSION {
                 continue;
             }
             if let Opened::Unmigrated(why) = open_snapshot::<A>(part, &agent, record).await? {
@@ -642,12 +653,15 @@ async fn open_snapshot<A: Agent>(
     .await
 }
 
-/// Opens every snapshot of the partition and writes the cells to its store, a
-/// page at a time ([`recover_without_store`], step 5). Returns the keyless
-/// agents.
-async fn seed_snapshots<A: Agent>(part: &Part<'_>) -> Result<HashSet<AgentId>, RuntimeError> {
+/// Opens every snapshot of `scan` and writes the cells to the partition's
+/// store, a page at a time ([`recover_without_store`], step 5). Returns the
+/// keyless agents.
+async fn seed_snapshots<A: Agent>(
+    part: &Part<'_>,
+    scan: &mut dyn SnapshotScan,
+) -> Result<HashSet<AgentId>, RuntimeError> {
     let mut keyless = HashSet::new();
-    let mut pages = Pages::start(part).await?;
+    let mut pages = Pages::of(scan);
     while let Some(page) = pages.next().await? {
         let mut cells = Vec::with_capacity(page.len());
         let (mut key_ids, mut hollow) = (HashMap::new(), HashSet::new());
@@ -1810,6 +1824,10 @@ mod tests {
     struct MemSnapshots {
         loaded: PartitionSnapshots,
         scans: AtomicUsize,
+        /// How often the Kafka backend would have read the partition of its
+        /// snapshots topic: once to start a scan, once for each pass over
+        /// the pages.
+        reads: Arc<AtomicUsize>,
         pages: Arc<Mutex<Vec<usize>>>,
     }
 
@@ -1821,6 +1839,7 @@ mod tests {
                     snapshots,
                 },
                 scans: AtomicUsize::new(0),
+                reads: Arc::default(),
                 pages: Arc::default(),
             }
         }
@@ -1831,6 +1850,10 @@ mod tests {
 
         fn scans(&self) -> usize {
             self.scans.load(Ordering::SeqCst)
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
         }
 
         fn pages(&self) -> Vec<usize> {
@@ -1853,33 +1876,65 @@ mod tests {
             _partition: i32,
         ) -> BoxFuture<'a, Result<Box<dyn SnapshotScan>, StorageError>> {
             self.scans.fetch_add(1, Ordering::SeqCst);
-            let scan = MemScan(self.loaded.clone(), Arc::clone(&self.pages));
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let scan = MemScan {
+                loaded: self.loaded.clone(),
+                taken: 0,
+                heads: 0,
+                reads: Arc::clone(&self.reads),
+                pages: Arc::clone(&self.pages),
+            };
             let scan: Box<dyn SnapshotScan> = Box::new(scan);
             Box::pin(async move { Ok(scan) })
         }
     }
 
-    /// A scan of [`MemSnapshots`]: the watermark, and the snapshots not yet
-    /// returned; and where the size of each page asked goes.
-    struct MemScan(PartitionSnapshots, Arc<Mutex<Vec<usize>>>);
+    /// A scan of [`MemSnapshots`], and where it counts.
+    struct MemScan {
+        loaded: PartitionSnapshots,
+        /// How many snapshots the pages returned.
+        taken: usize,
+        /// How many heads were returned.
+        heads: usize,
+        reads: Arc<AtomicUsize>,
+        pages: Arc<Mutex<Vec<usize>>>,
+    }
 
     impl SnapshotScan for MemScan {
         fn watermark(&self) -> Option<i64> {
-            self.0.watermark
+            self.loaded.watermark
         }
 
         fn next_page(
             &mut self,
             max: usize,
         ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>> {
-            self.1.lock().unwrap().push(max);
-            let page = if max == 0 {
-                Err(StorageError::Config("a page of 0 entries".into()))
-            } else {
-                let len = self.0.snapshots.len().min(max);
-                Ok(self.0.snapshots.drain(..len).collect())
-            };
-            Box::pin(async move { page })
+            assert!(max > 0, "a page of 0 entries");
+            self.pages.lock().unwrap().push(max);
+            let left = &self.loaded.snapshots[self.taken..];
+            if self.taken == 0 && !left.is_empty() {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+            }
+            let page: Vec<_> = left.iter().take(max).cloned().collect();
+            self.taken += page.len();
+            Box::pin(async move { Ok(page) })
+        }
+
+        fn next_heads(
+            &mut self,
+            max: usize,
+        ) -> BoxFuture<'_, Result<Vec<(String, SnapshotHead)>, StorageError>> {
+            assert!(max > 0, "a page of 0 entries");
+            let left = &self.loaded.snapshots[self.heads..];
+            let page: Vec<_> = (left.iter().take(max))
+                .map(|(agent, record)| (agent.clone(), record.head()))
+                .collect();
+            self.heads += page.len();
+            Box::pin(async move { Ok(page) })
+        }
+
+        fn rewind(&mut self) {
+            self.taken = 0;
         }
     }
 
@@ -2591,7 +2646,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.wiped.is_some());
-        assert_eq!(snaps.scans(), 4);
+        assert_eq!(snaps.scans(), 2);
         assert!(rec.keyless.is_empty());
         assert_eq!(rec.cells, w.cells);
         assert_eq!(rec.cells, fold::<Counter>(w.plain.clone()).unwrap().cells);
@@ -3627,7 +3682,7 @@ mod tests {
         let again = recover_from::<Counter>(&journal, &snaps, &AgentKeys::new(), &store)
             .await
             .unwrap();
-        assert_eq!(snaps.scans(), 2, "the snapshots were read again");
+        assert_eq!(snaps.scans(), 1, "the snapshots were read again");
         assert!(again.wiped.is_none(), "{:?}", again.wiped);
         assert_eq!((again.replayed, again.from_snapshots), (0, 0));
         assert_eq!(again.cells, w.cells);
@@ -3638,7 +3693,7 @@ mod tests {
         let third = recover_from::<Counter>(&w.reader(), &snaps, &AgentKeys::new(), &store)
             .await
             .unwrap();
-        assert_eq!(snaps.scans(), 2);
+        assert_eq!(snaps.scans(), 1);
         assert_eq!(third.replayed, 6);
         assert_eq!(third.cells, w.cells);
     }
@@ -3664,7 +3719,7 @@ mod tests {
             .await
             .unwrap();
         assert!(again.wiped.is_some());
-        assert_eq!(snaps.scans(), 4);
+        assert_eq!(snaps.scans(), 2);
         assert_eq!(again.cells, w.cells);
     }
 
@@ -3703,7 +3758,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.wiped.is_some());
-        assert_eq!(snaps.scans(), 2);
+        assert_eq!(snaps.scans(), 1);
         assert_eq!(rec.cells, w.cells);
     }
 
@@ -4080,8 +4135,32 @@ mod tests {
             [7, 300, 700].map(nth).into_iter().collect()
         );
         assert_eq!(rec.pending.len(), 2);
-        assert_eq!(snaps.scans(), 2, "one to check, one to seed");
-        assert_eq!(snaps.pages(), [256; 8]);
+        assert_eq!(snaps.scans(), 1);
+        assert_eq!(snaps.pages(), [256; 4], "one pass, to seed");
+    }
+
+    #[tokio::test]
+    async fn recovery_reads_the_snapshots_twice_and_once_more_to_check_migrations() {
+        let mut w = Written::<V1>::new(AgentKeys::new(), None);
+        for n in 0..300 {
+            w.step(nth(n).as_str(), add(1));
+            w.snapshot(nth(n).as_str());
+        }
+        w.watermark = Some(w.next_offset);
+        let keys = AgentKeys::new();
+        let snaps = w.snapshot_read();
+        let rec = recover_from::<V1>(&w.reader(), &snaps, &keys, &store_of::<V1>())
+            .await
+            .unwrap();
+        assert_eq!(rec.from_snapshots, 300);
+        assert_eq!(snaps.reads(), 2, "an index and the snapshots");
+        let snaps = w.snapshot_read();
+        let store = store_of::<V2NoMigrationFor7>();
+        let rec = recover_from::<V2NoMigrationFor7>(&w.reader(), &snaps, &keys, &store)
+            .await
+            .unwrap();
+        assert_eq!((rec.from_snapshots, &rec.ignored), (300, &None));
+        assert_eq!(snaps.reads(), 3, "the migrations are checked first");
     }
 
     #[tokio::test]
@@ -4175,7 +4254,7 @@ mod tests {
         .unwrap();
         let reason = rec.ignored.clone().expect("ignored");
         assert!(reason.contains("agent s0299"), "{reason}");
-        assert_eq!(snaps.scans(), 2, "read to be seeded");
+        assert_eq!(snaps.pages(), [256; 2], "read to be seeded");
         assert_eq!(journal.asked(), [0]);
         assert_eq!((rec.replayed, rec.from_snapshots), (w.journal.len(), 0));
         assert_eq!(rec.cells, replayed_as::<V2NoMigrationFor7>(&w));

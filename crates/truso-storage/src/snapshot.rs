@@ -49,6 +49,22 @@ pub struct SnapshotRecord {
     pub blob: Option<SnapshotBlob>,
 }
 
+/// What a [`SnapshotRecord`] says about itself, without its payload: small
+/// enough to be held for every agent of a partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotHead {
+    /// [`SnapshotRecord::next_seq`].
+    pub next_seq: u64,
+    /// [`SnapshotRecord::schema_version`].
+    pub schema_version: u32,
+    /// [`SnapshotRecord::format`].
+    pub format: u32,
+    /// [`SnapshotRecord::erased`].
+    pub erased: bool,
+    /// [`SnapshotRecord::key_id`].
+    pub key_id: Option<String>,
+}
+
 /// How a snapshot payload is sealed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotSeal {
@@ -110,6 +126,17 @@ struct WireBlob {
 }
 
 impl SnapshotRecord {
+    /// The record without its payload.
+    pub fn head(&self) -> SnapshotHead {
+        SnapshotHead {
+            next_seq: self.next_seq,
+            schema_version: self.schema_version,
+            format: self.format,
+            erased: self.erased,
+            key_id: self.key_id.clone(),
+        }
+    }
+
     /// The marker of an erased agent: no payload, key or encryption, in
     /// [`SNAPSHOT_FORMAT`].
     pub fn erased_marker(next_seq: u64, schema_version: u32) -> SnapshotRecord {
@@ -286,6 +313,19 @@ mod tests {
             SnapshotRecord::encode(&SnapshotRecord::decode(golden).unwrap()),
             golden
         );
+    }
+
+    #[test]
+    fn head_holds_the_fields_of_its_record() {
+        let head = SnapshotHead {
+            next_seq: 42,
+            schema_version: 3,
+            format: SNAPSHOT_FORMAT,
+            erased: false,
+            key_id: Some("k1".into()),
+        };
+        assert_eq!(full().head(), head);
+        assert!(SnapshotRecord::erased_marker(9, 2).head().erased);
     }
 
     #[test]

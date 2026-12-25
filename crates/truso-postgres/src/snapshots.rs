@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use sqlx::Row;
 use truso_storage::{
-    BoxFuture, PartitionSnapshots, SnapshotRead, SnapshotRecord, SnapshotScan, StorageError,
+    BoxFuture, PartitionSnapshots, SnapshotHead, SnapshotRead, SnapshotRecord, SnapshotScan,
+    StorageError,
 };
 
 use crate::Db;
@@ -79,8 +80,8 @@ impl SnapshotRead for PgSnapshots {
                 agent_type: agent_type.to_owned(),
                 partition,
                 watermark,
-                after: None,
-                ended: false,
+                pages: Cursor::default(),
+                heads: Cursor::default(),
             }) as Box<dyn SnapshotScan>)
         })
     }
@@ -92,10 +93,74 @@ struct PgSnapshotScan {
     agent_type: String,
     partition: i32,
     watermark: Option<i64>,
+    /// How far [`SnapshotScan::next_page`] got.
+    pages: Cursor,
+    /// How far [`SnapshotScan::next_heads`] got.
+    heads: Cursor,
+}
+
+/// A place in a scan.
+#[derive(Default)]
+struct Cursor {
     /// The last agent id returned; `None` before the first.
     after: Option<String>,
     /// Whether the last page has been returned.
     ended: bool,
+}
+
+impl PgSnapshotScan {
+    /// The at most `max` snapshots after `from`, each as `keep` makes it, and
+    /// the place after them. One statement, or none after the last page. A
+    /// stored record that does not decode is a [`StorageError::Fatal`] that
+    /// names no bytes.
+    async fn page<T>(
+        &self,
+        from: &Cursor,
+        max: usize,
+        keep: impl Fn(SnapshotRecord) -> T,
+    ) -> Result<(Vec<(String, T)>, Cursor), StorageError> {
+        if max == 0 {
+            return Err(StorageError::Config(
+                "a snapshot page of at most 0 entries".into(),
+            ));
+        }
+        let mut to = Cursor {
+            after: from.after.clone(),
+            ended: true,
+        };
+        if from.ended {
+            return Ok((Vec::new(), to));
+        }
+        let stmts = &self.db.stmts;
+        let limit = i64::try_from(max).unwrap_or(i64::MAX);
+        let query = match &from.after {
+            None => sqlx::query(stmts.select_snapshots_page.sql())
+                .bind(&self.agent_type)
+                .bind(self.partition),
+            Some(after) => sqlx::query(stmts.select_snapshots_page_after.sql())
+                .bind(&self.agent_type)
+                .bind(self.partition)
+                .bind(after),
+        };
+        let rows = query
+            .bind(limit)
+            .fetch_all(&self.db.pool)
+            .await
+            .map_err(sql)?;
+        let page = rows
+            .iter()
+            .map(|row| {
+                let agent_id: String = row.try_get(0).map_err(sql)?;
+                let record: &[u8] = row.try_get(1).map_err(sql)?;
+                Ok((agent_id, keep(SnapshotRecord::decode(record)?)))
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        if let Some((agent_id, _)) = page.last() {
+            to.after = Some(agent_id.clone());
+        }
+        to.ended = page.len() < max;
+        Ok((page, to))
+    }
 }
 
 impl SnapshotScan for PgSnapshotScan {
@@ -103,50 +168,29 @@ impl SnapshotScan for PgSnapshotScan {
         self.watermark
     }
 
-    /// One statement per page. A stored record that does not decode is a
-    /// [`StorageError::Fatal`] that names no bytes.
     fn next_page(
         &mut self,
         max: usize,
     ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>> {
         Box::pin(async move {
-            if max == 0 {
-                return Err(StorageError::Config(
-                    "a snapshot page of at most 0 entries".into(),
-                ));
-            }
-            if self.ended {
-                return Ok(Vec::new());
-            }
-            let stmts = &self.db.stmts;
-            let limit = i64::try_from(max).unwrap_or(i64::MAX);
-            let query = match &self.after {
-                None => sqlx::query(stmts.select_snapshots_page.sql())
-                    .bind(&self.agent_type)
-                    .bind(self.partition),
-                Some(after) => sqlx::query(stmts.select_snapshots_page_after.sql())
-                    .bind(&self.agent_type)
-                    .bind(self.partition)
-                    .bind(after),
-            };
-            let rows = query
-                .bind(limit)
-                .fetch_all(&self.db.pool)
-                .await
-                .map_err(sql)?;
-            let page = rows
-                .iter()
-                .map(|row| {
-                    let agent_id: String = row.try_get(0).map_err(sql)?;
-                    let record: &[u8] = row.try_get(1).map_err(sql)?;
-                    Ok((agent_id, SnapshotRecord::decode(record)?))
-                })
-                .collect::<Result<Vec<_>, StorageError>>()?;
-            if let Some((agent_id, _)) = page.last() {
-                self.after = Some(agent_id.clone());
-            }
-            self.ended = page.len() < max;
+            let (page, to) = self.page(&self.pages, max, |record| record).await?;
+            self.pages = to;
             Ok(page)
         })
+    }
+
+    fn next_heads(
+        &mut self,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Vec<(String, SnapshotHead)>, StorageError>> {
+        Box::pin(async move {
+            let (page, to) = self.page(&self.heads, max, |record| record.head()).await?;
+            self.heads = to;
+            Ok(page)
+        })
+    }
+
+    fn rewind(&mut self) {
+        self.pages = Cursor::default();
     }
 }

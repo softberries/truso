@@ -1296,6 +1296,25 @@ async fn a_cancelled_snapshot_page_loses_nothing() {
     assert_eq!(seqs, (0..AGENTS).collect::<Vec<_>>());
 }
 
+/// A scan rewound while its consumer holds records fetched for the pages
+/// before returns every snapshot once from the first, none left over.
+#[tokio::test]
+async fn a_scan_rewound_in_the_middle_starts_over() {
+    const AGENTS: u64 = 40;
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("scan-rewind"));
+    let storage = storage_with_snapshots(&cfg, &name, AGENTS, 300_000).await;
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+    for taken in [1, 7, 20, 39] {
+        let page = timeout(WAIT, scan.next_page(taken)).await.expect("page");
+        assert_eq!(page.unwrap().len(), taken);
+        scan.rewind();
+    }
+    let page = timeout(WAIT, scan.next_page(1_000)).await.expect("page");
+    let seqs: Vec<u64> = page.unwrap().iter().map(|(_, r)| r.next_seq).collect();
+    assert_eq!(seqs, (0..AGENTS).collect::<Vec<_>>());
+}
+
 /// Snapshots that are gone from the topic when their page is read (as after
 /// the cleaner removed records a writer replaced during the scan) fail the
 /// scan; it never ends as if every agent had been returned.

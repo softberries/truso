@@ -33,7 +33,7 @@ pub use records::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage,
     Owner,
 };
-pub use snapshot::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotRecord, SnapshotSeal};
+pub use snapshot::{SNAPSHOT_FORMAT, SnapshotBlob, SnapshotHead, SnapshotRecord, SnapshotSeal};
 pub use traits::{
     AgentKeys, BoxFuture, CommandSink, CommandSource, JournalChunk, JournalRead, KeyRead,
     OutputSource, OwnerMap, Owners, PartitionSnapshots, PartitionWriter, SnapshotRead,

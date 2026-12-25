@@ -359,13 +359,10 @@ pub(crate) enum Opened<A: Agent> {
     Unmigrated(NotMigrated),
 }
 
-/// Whether `record`, a snapshot of `agent_id`, names a key the agent does
-/// not hold in `keys`: it has no key, or another one.
-pub(crate) fn key_missing(keys: &AgentKeys, agent_id: &str, record: &SnapshotRecord) -> bool {
-    record
-        .key_id
-        .as_ref()
-        .is_some_and(|key_id| keys.get(agent_id).is_none_or(|key| key.id() != key_id))
+/// Whether the key a snapshot of `agent_id` names, `key_id`, is one the agent
+/// does not hold in `keys`: it has no key, or another one.
+pub(crate) fn key_missing(keys: &AgentKeys, agent_id: &str, key_id: Option<&str>) -> bool {
+    key_id.is_some_and(|key_id| keys.get(agent_id).is_none_or(|key| key.id() != key_id))
 }
 
 /// Opens `record`, the snapshot of agent `agent_id` of partition
@@ -403,7 +400,7 @@ pub(crate) async fn open<A: Agent>(
     if record.erased {
         return Ok(Opened::Erased(erased_cell(next_seq)));
     }
-    if key_missing(keys, agent_id.as_str(), &record) {
+    if key_missing(keys, agent_id.as_str(), record.key_id.as_deref()) {
         let key_id = record.key_id.unwrap_or_default();
         return Ok(Opened::KeyMissing { next_seq, key_id });
     }
@@ -1102,11 +1099,7 @@ mod tests {
             0,
             "a blob was fetched"
         );
-        assert!(key_missing(
-            &AgentKeys::new(),
-            "a",
-            &build::<Counter>("t", 2, &a, &counter_cell(), Some(&key)).unwrap()
-        ));
+        assert!(key_missing(&AgentKeys::new(), "a", Some(key.id())));
     }
 
     #[tokio::test]

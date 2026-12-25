@@ -182,6 +182,8 @@ macro_rules! snapshot_conformance_tests {
             scan_skips_aborted_and_fenced_snapshots,
             scan_is_per_partition,
             scan_page_of_one_works_and_zero_is_refused,
+            scan_heads_are_those_of_the_snapshots,
+            rewound_scan_returns_every_snapshot_again,
             two_scans_of_one_partition_agree,
         );
     };
@@ -3391,6 +3393,87 @@ pub async fn scan_page_of_one_works_and_zero_is_refused(make: StorageFactory, na
     assert_eq!(scan.next_page(10).await.unwrap().len(), 7);
     let res = scan.next_page(0).await;
     assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+}
+
+/// The heads of a scan are those of the snapshots its pages return, however
+/// the two are taken in turn; a page of no heads is refused with
+/// [`StorageError::Config`] and moves nothing.
+pub async fn scan_heads_are_those_of_the_snapshots(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..12 {
+        w.put_snapshot(&scan_agent(i), &snap(1, b"first")).unwrap();
+    }
+    w.commit(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..6 {
+        let record = match i {
+            0 => SnapshotRecord::erased_marker(40, 3),
+            i => SnapshotRecord {
+                key_id: Some(format!("key-{i}")),
+                schema_version: 7,
+                ..snap(20 + i, b"second")
+            },
+        };
+        w.put_snapshot(&scan_agent(i), &record).unwrap();
+    }
+    w.commit(0).await.unwrap();
+
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+    let res = scan.next_heads(0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    let (mut heads, mut records) = (Vec::new(), Vec::new());
+    for want in [5, 5, 2, 0] {
+        let page = timeout(WAIT, scan.next_heads(5)).await.expect("heads");
+        let page = page.unwrap();
+        assert_eq!(page.len(), want);
+        heads.extend(page);
+        let page = timeout(WAIT, scan.next_page(5)).await.expect("page");
+        records.extend(page.unwrap());
+    }
+    let records = by_agent(vec![records]);
+    assert_eq!(records.len(), 12);
+    assert_eq!(heads.len(), 12);
+    let heads: BTreeMap<_, _> = heads.into_iter().collect();
+    let want: BTreeMap<_, _> = (records.iter())
+        .map(|(agent_id, record)| (agent_id.clone(), record.head()))
+        .collect();
+    assert_eq!(heads, want);
+}
+
+/// A scan rewound before its first page, in the middle or after its last page
+/// returns every snapshot once from there on, and gives no head again.
+pub async fn rewound_scan_returns_every_snapshot_again(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, SNAPSHOT_PARTITIONS).await;
+    let w = source.open_partition(0).await.unwrap();
+    w.begin().unwrap();
+    for i in 0..12 {
+        w.put_snapshot(&scan_agent(i), &snap(i, b"x")).unwrap();
+    }
+    w.commit(0).await.unwrap();
+
+    let mut scan = storage.snapshots().scan(&name, 0).await.unwrap();
+    assert_eq!(scan.next_heads(100).await.unwrap().len(), 12);
+    // How many pages of 5 are taken before the rewind.
+    for before in [0, 1, 2, 3, 4] {
+        for _ in 0..before {
+            let page = timeout(WAIT, scan.next_page(5)).await.expect("page");
+            page.unwrap();
+        }
+        scan.rewind();
+        let mut pages = Vec::new();
+        for _ in 0..3 {
+            let page = timeout(WAIT, scan.next_page(5)).await.expect("page");
+            pages.push(page.unwrap());
+        }
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [5, 5, 2]);
+        assert_eq!(by_agent(pages).len(), 12, "after {before} pages");
+        scan.rewind();
+    }
+    assert!(scan.next_heads(100).await.unwrap().is_empty());
 }
 
 /// A scan leaves nothing behind that another would see: a second one, of

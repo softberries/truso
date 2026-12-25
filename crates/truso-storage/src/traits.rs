@@ -49,7 +49,7 @@ use truso_crypt::AgentKey;
 
 use crate::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, NewCommand, OutputMessage, Owner,
-    SnapshotRecord, StorageError,
+    SnapshotHead, SnapshotRecord, StorageError,
 };
 
 /// A boxed future that can move between threads.
@@ -615,6 +615,20 @@ pub trait SnapshotScan: Send {
         &mut self,
         max: usize,
     ) -> BoxFuture<'_, Result<Vec<(String, SnapshotRecord)>, StorageError>>;
+
+    /// The next at most `max` heads ([`SnapshotRecord::head`]) of the
+    /// snapshots the pages return, for a caller that looks at every snapshot
+    /// before it reads one. A backend whose start of the scan reads every
+    /// record gives them without reading again. The rules are those of
+    /// [`SnapshotScan::next_page`]; heads and pages advance separately.
+    fn next_heads(
+        &mut self,
+        max: usize,
+    ) -> BoxFuture<'_, Result<Vec<(String, SnapshotHead)>, StorageError>>;
+
+    /// Makes [`SnapshotScan::next_page`] start over from the first page, to
+    /// return every snapshot once more. The heads are not affected.
+    fn rewind(&mut self);
 }
 
 /// Reads the committed snapshots and watermarks, which
