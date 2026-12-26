@@ -23,7 +23,10 @@
 //! A record is sealed only if it carries its encryption marker (a journal
 //! record's `encryption`, a dead letter's `truso-enc` or `truso-dead-enc`
 //! header): a reason of an unmarked record is printed as it is, whatever
-//! its prefix.
+//! its prefix. The reason of an `InputRejected` or `ResultRejected` record
+//! is a fixed runtime code and is not sealed, so it prints with or without
+//! the key; journals written before that hold it sealed (`enc:` prefix),
+//! and it is then opened or hidden like any other.
 //!
 //! Storage is chosen by `--storage` or `TRUSO_STORAGE` (through
 //! `truso-backends`): `kafka`, the default, reached through `--bootstrap` or
@@ -52,8 +55,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_blob::{BlobRef, BlobStore, ObjectBlobStore};
-use truso_core::{Envelope, Kind, Peer};
-use truso_crypt::{Aad, AgentKey, EncHeader, open, open_text};
+use truso_core::{Envelope, Kind, Peer, reason_is_code};
+use truso_crypt::{Aad, AgentKey, EncHeader, is_sealed_text, open, open_text};
 use truso_storage::{
     AgentKeys, DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
 };
@@ -545,8 +548,10 @@ async fn journal(
 /// was altered).
 ///
 /// Only the marker says a record is sealed: a record without `encryption`
-/// is left as it is, whatever its reason's prefix. A payload still in the
-/// blob store is left as it is (its reference is printed).
+/// is left as it is, whatever its reason's prefix. A marked rejection record
+/// may still hold its reason in plaintext ([`is_plain_code`]), which is left
+/// as it is. A payload still in the blob store is left as it is (its
+/// reference is printed).
 fn reveal(keys: &AgentKeys, erased: bool, env: &mut Envelope) -> Option<&'static str> {
     let enc = env.encryption.as_ref()?;
     if erased {
@@ -567,6 +572,7 @@ fn reveal(keys: &AgentKeys, erased: bool, env: &mut Envelope) -> Option<&'static
         };
         let reason = match env.reason.as_deref() {
             None => None,
+            Some(code) if is_plain_code(env.kind(), code) => Some(code.to_owned()),
             Some(sealed) => {
                 let aad = Aad::Reason {
                     agent_id,
@@ -587,6 +593,13 @@ fn reveal(keys: &AgentKeys, erased: bool, env: &mut Envelope) -> Option<&'static
     env.reason = reason;
     env.encryption = None;
     None
+}
+
+/// Whether `reason`, on a journal record of `kind`, is a rejection's fixed
+/// code left in plaintext ([`reason_is_code`]) rather than sealed text, as
+/// journals written before codes stayed plaintext hold it.
+fn is_plain_code(kind: Kind, reason: &str) -> bool {
+    reason_is_code(kind) && !is_sealed_text(reason)
 }
 
 async fn dead(storage: &dyn Storage, name: &str) -> anyhow::Result<()> {
@@ -813,7 +826,8 @@ async fn resolve(blobs: &ObjectBlobStore, env: &mut Envelope) -> anyhow::Result<
 /// `<seq> <Kind> <time> cause=<partition>:<offset> [call=<id>]
 /// [peer=<type>/<id> [ask=<id>] [outcome=<outcome>]] [reason="<reason>"] <payload>`,
 /// with `blob=<hash>:<size>` in place of a payload in the blob store, and
-/// `hidden` ([`reveal`]), if set, in place of the payload and as the reason.
+/// `hidden` ([`reveal`]), if set, in place of the payload and as the reason
+/// (a plaintext rejection code is printed even then, [`is_plain_code`]).
 fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> {
     let cause = env.cause.as_ref().map_or_else(
         || "none".to_owned(),
@@ -826,8 +840,8 @@ fn journal_line(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<String> 
     let peer = env.peer.as_ref().map_or_else(String::new, peer_text);
     let reason = match (env.reason.as_deref(), hidden) {
         (None, _) => String::new(),
-        (Some(_), Some(hidden)) => format!(" reason={hidden}"),
-        (Some(r), None) => format!(" reason={r:?}"),
+        (Some(r), Some(hidden)) if !is_plain_code(env.kind(), r) => format!(" reason={hidden}"),
+        (Some(r), _) => format!(" reason={r:?}"),
     };
     Ok(format!(
         "{} {} {} cause={cause}{call}{peer}{reason} {}",
@@ -863,7 +877,8 @@ fn peer_text(peer: &Peer) -> String {
 /// `peer` (`{"type", "id", "ask", "outcome"}`) and `reason` are null if
 /// absent. A payload in the blob store gives
 /// `"payload": null` and `"blob": {"hash", "size", "media_type"}`; `blob` is
-/// null otherwise. `hidden`, if set, is the payload and the reason.
+/// null otherwise. `hidden`, if set, is the payload and the reason, but for
+/// a plaintext rejection code ([`is_plain_code`]).
 fn journal_json(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<Value> {
     let (payload, blob) = match &env.blob {
         Some(blob) => (
@@ -878,7 +893,10 @@ fn journal_json(env: &Envelope, hidden: Option<&str>) -> anyhow::Result<Value> {
             Value::Null,
         ),
     };
-    let reason = env.reason.as_deref().map(|r| hidden.unwrap_or(r));
+    let reason = env.reason.as_deref().map(|r| match hidden {
+        Some(hidden) if !is_plain_code(env.kind(), r) => hidden,
+        _ => r,
+    });
     Ok(json!({
         "seq": env.seq,
         "kind": kind_name(env.kind()),
@@ -1156,10 +1174,15 @@ mod tests {
     /// A journal record of agent `a` sealed with `key` as the runtime seals
     /// one: the payload with the marker, the reason as sealed text.
     fn sealed(key: &AgentKey, payload: &[u8], reason: Option<&str>) -> Envelope {
+        sealed_as(key, Kind::LlmFailed, payload, reason)
+    }
+
+    /// [`sealed`] for a record of `kind`.
+    fn sealed_as(key: &AgentKey, kind: Kind, payload: &[u8], reason: Option<&str>) -> Envelope {
         let mut env = Envelope {
             agent_id: "a".into(),
             seq: 3,
-            kind: Kind::LlmFailed as i32,
+            kind: kind as i32,
             payload_codec: "json".into(),
             ..Default::default()
         };
@@ -1222,6 +1245,60 @@ mod tests {
         }
         let line = journal_line(&env, None).unwrap();
         assert!(line.contains(" reason=\"enc: not sealed\""), "{line}");
+    }
+
+    /// A record written before rejection codes stayed plaintext: the code is
+    /// sealed like any other reason.
+    #[test]
+    fn old_sealed_rejection_reason_still_opens() {
+        let key = AgentKey::generate().unwrap();
+        for kind in [Kind::InputRejected, Kind::ResultRejected] {
+            for payload in [&b"{\"m\":1}"[..], b""] {
+                let mut env = sealed_as(&key, kind, payload, Some("duplicate_command"));
+                assert!(env.reason.as_deref().unwrap().starts_with("enc:"));
+                assert_eq!(reveal(&keys_of(&key), false, &mut env), None);
+                assert_eq!(env.reason.as_deref(), Some("duplicate_command"));
+                assert_eq!(env.payload, payload);
+                assert!(env.encryption.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reveal_opens_the_payload_beside_a_plaintext_rejection_code() {
+        let key = AgentKey::generate().unwrap();
+        let mut env = sealed_as(&key, Kind::InputRejected, b"{\"m\":1}", None);
+        env.reason = Some("agent".into());
+        assert_eq!(reveal(&keys_of(&key), false, &mut env), None);
+        assert_eq!(env.reason.as_deref(), Some("agent"));
+        assert_eq!(env.payload, b"{\"m\":1}");
+        assert!(env.encryption.is_none());
+    }
+
+    #[test]
+    fn a_rejection_code_prints_beside_the_placeholder() {
+        let key = AgentKey::generate().unwrap();
+        for (erased, hidden) in [(false, ENCRYPTED), (true, ERASED)] {
+            let mut env = sealed_as(&key, Kind::InputRejected, b"detail", None);
+            env.reason = Some("duplicate_command".into());
+            assert_eq!(reveal(&AgentKeys::new(), erased, &mut env), Some(hidden));
+            let line = journal_line(&env, Some(hidden)).unwrap();
+            assert!(
+                line.ends_with(&format!(" reason=\"duplicate_command\" {hidden}")),
+                "{line}"
+            );
+            let v = journal_json(&env, Some(hidden)).unwrap();
+            assert_eq!(
+                (&v["payload"], &v["reason"]),
+                (&json!(hidden), &json!("duplicate_command"))
+            );
+        }
+        // A sealed one, as older journals hold, is hidden.
+        let env = sealed_as(&key, Kind::InputRejected, b"detail", Some("agent"));
+        let line = journal_line(&env, Some(ENCRYPTED)).unwrap();
+        assert!(line.ends_with(" reason=<encrypted> <encrypted>"), "{line}");
+        let v = journal_json(&env, Some(ENCRYPTED)).unwrap();
+        assert_eq!(v["reason"], json!(ENCRYPTED));
     }
 
     #[test]

@@ -27,8 +27,9 @@ message Envelope {
   // Idempotency id of the causing command. Reserved.
   optional string command_id = 11;
   // Set when the record is sealed with its agent's key (M2c): `payload` is
-  // ciphertext and `reason`, if any, sealed text. The only mark of a sealed
-  // record. Absent for plaintext and for an empty payload without a reason.
+  // ciphertext and `reason`, if any, sealed text, except on `InputRejected`
+  // and `ResultRejected` (see `reason`). The only mark of a sealed record.
+  // Absent for plaintext and for an empty payload without a sealed reason.
   optional Encryption encryption = 12;
   // Id of the effect call this record relates to.
   optional string call_id = 13;
@@ -38,6 +39,10 @@ message Envelope {
   // (the provider's error), on `ToolFailed`, `ToolUnknown` and
   // `ToolRejected` (why), and on a `LateResult` that is a failure (the
   // tool's error).
+  // On `InputRejected` and `ResultRejected` it is a fixed runtime code, not
+  // sealed for an encrypted type. Records written before that hold it as
+  // sealed text (`enc:` prefix, which no code has), so a reader of these two
+  // kinds opens sealed text and takes anything else as it is.
   optional string reason = 14;
   // Where the payload is when it was moved to the blob store (decision 038):
   // `payload` is then empty and `payload_codec` still names the codec of the

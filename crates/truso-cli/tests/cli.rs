@@ -914,6 +914,58 @@ async fn journal_prints_encrypted_when_the_key_is_missing_without_erase() {
 }
 
 #[tokio::test]
+async fn journal_prints_rejection_code_of_an_encrypted_type_without_keys() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-code").await;
+    for _ in 0..2 {
+        let out = truso(
+            f,
+            &["send", &name, "acct-1", ADD_MARKED, "--command-id", "c-1"],
+        )
+        .await;
+        assert!(out.status.success(), "send failed: {}", stderr(&out));
+    }
+    timeout(T, async {
+        while !stored(f, &name, "acct-1")
+            .await
+            .iter()
+            .any(|env| env.kind() == Kind::InputRejected)
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the duplicate was not rejected");
+    node.stop().await;
+    let sealed = stored(f, &name, "acct-1").await;
+    let p = partition_for("acct-1", PARTITIONS);
+    change_keys(f.storage().as_ref(), &name, PARTITIONS, p, |w| {
+        w.delete_key("acct-1")
+    })
+    .await;
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[3].starts_with("4 InputRejected "), "{}", lines[3]);
+    assert!(
+        lines[3].ends_with(r#" reason="duplicate_command" <encrypted>"#),
+        "{}",
+        lines[3]
+    );
+    assert!(!printed.contains(MARK), "{printed}");
+    assert_no_ciphertext(&printed, &sealed);
+
+    let out = truso(f, &["journal", &name, "acct-1", "--json"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let last: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().last().unwrap()).unwrap();
+    assert_eq!(last["reason"], "duplicate_command");
+    assert_eq!(last["payload"], "<encrypted>");
+}
+
+#[tokio::test]
 async fn dead_prints_decrypted_or_placeholder() {
     let (f, name, node) = encrypted_counter_node("cli-enc-dead").await;
     let storage = f.storage();
