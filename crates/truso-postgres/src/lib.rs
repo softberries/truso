@@ -66,8 +66,8 @@
 //!   [`truso_storage::Storage::follow_outputs`]) are served by one task that
 //!   polls every 20 ms, with one statement for all followed journal
 //!   partitions and one for all followed outputs partitions, on one pooled
-//!   connection at a time. A failed statement ends every follower it read
-//!   for.
+//!   connection at a time. A failed statement is reported to every follower
+//!   it read for and ends none.
 
 mod config;
 mod error;

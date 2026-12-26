@@ -33,8 +33,9 @@ use crate::{Db, POLL_BATCH};
 /// How often the followed partitions are polled.
 const FOLLOW_POLL: Duration = Duration::from_millis(20);
 
-/// A batch of records of one poll, or the error that ends the follower.
-type Batch<T> = Result<Vec<T>, StorageError>;
+/// A batch of records of one poll with their offsets, or the error that kept
+/// the poll from reading them.
+type Batch<T> = Result<Vec<(i64, T)>, StorageError>;
 
 /// The followers of one storage instance.
 pub(crate) struct Followers {
@@ -54,13 +55,13 @@ struct Slot<T> {
     /// Holds one batch. While it is full the partition is not polled, so a
     /// follower that is not read holds at most two batches of records.
     batches: mpsc::Sender<Batch<T>>,
-    /// Whether the follower was handed an error, its last.
+    /// Whether the follower was handed the error that ends it.
     ended: bool,
 }
 
 /// A new follower's slot.
 enum Followed {
-    Journal(Slot<(i64, Envelope)>),
+    Journal(Slot<Envelope>),
     Outputs(Slot<OutputMessage>),
 }
 
@@ -78,7 +79,7 @@ impl Followers {
         agent_type: &str,
         partition: i32,
         from: FollowFrom,
-    ) -> Result<Follower<(i64, Envelope)>, StorageError> {
+    ) -> Result<Follower<Envelope>, StorageError> {
         let end = &self.db.stmts.select_journal_next;
         let (slot, follower) = self.slot(end, agent_type, partition, from).await?;
         self.start(Followed::Journal(slot));
@@ -115,19 +116,22 @@ impl Followers {
                 ))
             })?;
         let (tx, rx) = mpsc::channel(1);
+        let position = match from {
+            FollowFrom::End => end,
+            // No record has a negative offset.
+            FollowFrom::After(offset) => offset.saturating_add(1).max(0),
+        };
         let slot = Slot {
             agent_type: agent_type.to_owned(),
             partition,
-            next: match from {
-                FollowFrom::End => end,
-                FollowFrom::After(offset) => offset.saturating_add(1),
-            },
+            next: position,
             batches: tx,
             ended: false,
         };
         let follower = Follower {
             batches: rx,
             ready: VecDeque::new(),
+            position,
         };
         Ok((slot, follower))
     }
@@ -168,10 +172,7 @@ impl Followers {
                 &self.db,
                 &stmts.follow_journals,
                 &mut journals,
-                |slot, row| {
-                    let record = journal_from_row(&slot.agent_type, slot.partition, row)?;
-                    Ok((record.0, record))
-                },
+                |slot, row| journal_from_row(&slot.agent_type, slot.partition, row),
             )
             .await;
             poll_slots(&self.db, &stmts.follow_outputs, &mut outputs, |_, row| {
@@ -199,9 +200,10 @@ impl Followers {
 
 /// Reads, in one statement `stmt`, the records past the position of every
 /// slot whose follower has taken its last batch, and hands them over.
-/// Removes the slots of dropped followers and those an error has ended: a
-/// failed statement ends every follower it read for, a record that cannot be
-/// decoded its own, once the records before it are handed over.
+/// Hands the error of a failed statement to every follower it read for; each
+/// is read for again, from the same position, once it has taken it. Removes
+/// the slots of dropped followers and of those that have met a record that
+/// cannot be decoded, once the records before it are handed over.
 async fn poll_slots<T>(
     db: &Db,
     stmt: &Stmt,
@@ -242,7 +244,7 @@ async fn poll_slots<T>(
                     match decode(slot, row) {
                         Ok((offset, record)) => {
                             slot.next = offset + 1;
-                            batch.push(record);
+                            batch.push((offset, record));
                         }
                         Err(e) => failed = Some(e),
                     }
@@ -252,12 +254,13 @@ async fn poll_slots<T>(
                     // first, by the poll after they are taken.
                     slot.hand_over(Ok(batch));
                 } else if let Some(e) = failed {
+                    slot.ended = true;
                     slot.hand_over(Err(e));
                 }
             }
         }
         Err(e) => {
-            for slot in &mut reading {
+            for slot in &reading {
                 slot.hand_over(Err(same(&e)));
             }
         }
@@ -266,10 +269,8 @@ async fn poll_slots<T>(
 }
 
 impl<T> Slot<T> {
-    /// Hands `batch` to the follower, which has room for it. An error is the
-    /// last thing a follower is handed.
-    fn hand_over(&mut self, batch: Batch<T>) {
-        self.ended = batch.is_err();
+    /// Hands `batch` to the follower, which has room for it.
+    fn hand_over(&self, batch: Batch<T>) {
         // Fails only if the follower was dropped meanwhile; the next poll
         // removes the slot.
         let _ = self.batches.try_send(batch);
@@ -295,16 +296,20 @@ fn same(e: &StorageError) -> StorageError {
 
 /// A follower of one partition, of records of type `T`.
 pub(crate) struct Follower<T> {
-    /// What the poll task read; closed once an error has been handed over.
+    /// What the poll task read; closed once a record that cannot be decoded
+    /// has ended the follower.
     batches: mpsc::Receiver<Batch<T>>,
     /// Received and not yet returned.
-    ready: VecDeque<T>,
+    ready: VecDeque<(i64, T)>,
+    /// The offset after the last record returned, or where the follower was
+    /// opened.
+    position: i64,
 }
 
 impl<T> Follower<T> {
     /// [`JournalFollow::next`]. The only await is the channel's, which loses
     /// nothing when dropped.
-    async fn next(&mut self, max: usize) -> Result<Vec<T>, StorageError> {
+    async fn next(&mut self, max: usize) -> Result<Vec<(i64, T)>, StorageError> {
         if max == 0 {
             return Err(StorageError::Config("following at most 0 records".into()));
         }
@@ -315,19 +320,34 @@ impl<T> Follower<T> {
             self.ready.extend(batch?);
         }
         let n = max.min(self.ready.len());
-        Ok(self.ready.drain(..n).collect())
+        let records: Vec<(i64, T)> = self.ready.drain(..n).collect();
+        if let Some((last, _)) = records.last() {
+            self.position = last + 1;
+        }
+        Ok(records)
     }
 }
 
-impl JournalFollow for Follower<(i64, Envelope)> {
+impl JournalFollow for Follower<Envelope> {
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<(i64, Envelope)>, StorageError>> {
         Box::pin(Follower::next(self, max))
+    }
+
+    fn next_offset(&self) -> i64 {
+        self.position
     }
 }
 
 impl OutputFollow for Follower<OutputMessage> {
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<OutputMessage>, StorageError>> {
-        Box::pin(Follower::next(self, max))
+        Box::pin(async move {
+            let records = Follower::next(self, max).await?;
+            Ok(records.into_iter().map(|(_, output)| output).collect())
+        })
+    }
+
+    fn next_offset(&self) -> i64 {
+        self.position
     }
 }
 
@@ -402,7 +422,7 @@ mod tests {
     /// task, which leaves the connection to others between polls, ends with
     /// the last follower and starts again with the next. A follower that is
     /// not read holds up no other and later gets every record, over several
-    /// batches; an error ends the followers it concerns.
+    /// batches.
     #[tokio::test]
     async fn followers_share_one_task_that_ends_with_the_last() {
         const PARTITIONS: i32 = 4;
@@ -472,13 +492,107 @@ mod tests {
         commit(writers[1].as_ref(), 50..=50).await;
         assert_eq!(journal_seqs(again.as_mut(), 1).await, [50]);
 
-        // The statement fails once the pool is closed: the follower gets the
-        // error, then only that it has ended.
+        // Every poll fails once the pool is closed; the task still ends with
+        // the last follower.
         storage.db.pool.close().await;
         for _ in 0..2 {
             let res = tokio::time::timeout(WAIT, again.next(1)).await.unwrap();
             assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
         }
+        drop(again);
         poller_ends(&storage).await;
+    }
+
+    /// The seqs of the next journal records, after at most one error: the
+    /// one that was waiting, unread, when the storage came back.
+    async fn seqs_after_an_error(f: &mut dyn JournalFollow) -> Vec<u64> {
+        for _ in 0..2 {
+            if let Ok(records) = tokio::time::timeout(WAIT, f.next(100)).await.unwrap() {
+                return records.iter().map(|(_, env)| env.seq).collect();
+            }
+        }
+        panic!("the follower failed twice with the storage back");
+    }
+
+    /// A failed poll statement is returned and keeps every follower it read
+    /// for, at its position: they yield the record committed afterwards, as
+    /// does one opened at the position of a follower that had returned
+    /// nothing. A record that cannot be decoded ends its follower.
+    #[tokio::test]
+    async fn failed_statement_keeps_followers_and_an_undecodable_record_ends_one() {
+        let pg = PostgresFixture::start().await;
+        let name = pg.unique_name("follow_fail");
+        let storage = PostgresStorage::connect(PostgresConfig::new(pg.url()))
+            .await
+            .unwrap();
+        storage.ensure(&name, 1).await.unwrap();
+        let source = storage.commands(&name).await.unwrap();
+        while !matches!(source.next().await.unwrap(), ConsumerEvent::Assigned(_)) {}
+        let w = source.open_partition(0).await.unwrap();
+        commit(w.as_ref(), 1..=1).await;
+        let pool = &storage.db.pool;
+        let open = |from| storage.follow_journal(&name, 0, from);
+
+        let mut reading = open(FollowFrom::End).await.unwrap();
+        let mut idle = open(FollowFrom::End).await.unwrap();
+        let mut outputs = storage
+            .follow_outputs(&name, 0, FollowFrom::End)
+            .await
+            .unwrap();
+        let at = reading.next_offset();
+        sqlx::query("ALTER TABLE truso.journal RENAME TO journal_away")
+            .execute(pool)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let res = tokio::time::timeout(WAIT, reading.next(1)).await.unwrap();
+            assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+            assert_eq!(reading.next_offset(), at);
+        }
+        sqlx::query("ALTER TABLE truso.journal_away RENAME TO journal")
+            .execute(pool)
+            .await
+            .unwrap();
+        commit(w.as_ref(), 2..=2).await;
+        assert_eq!(seqs_after_an_error(reading.as_mut()).await, [2]);
+        assert_eq!(seqs_after_an_error(idle.as_mut()).await, [2]);
+        assert_eq!(output_seqs(outputs.as_mut()).await, [2]);
+        let mut reopened = open(FollowFrom::After(at - 1)).await.unwrap();
+        assert_eq!(journal_seqs(reopened.as_mut(), 1).await, [2]);
+
+        commit(w.as_ref(), 3..=4).await;
+        let bad = at + 2;
+        let set =
+            r#"UPDATE truso.journal SET envelope = $1 WHERE agent_type = $2 AND "offset" = $3"#;
+        let good: Vec<u8> = sqlx::query_scalar(
+            r#"SELECT envelope FROM truso.journal WHERE agent_type = $1 AND "offset" = $2"#,
+        )
+        .bind(&name)
+        .bind(bad)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let store = |envelope: Vec<u8>| {
+            sqlx::query(set)
+                .bind(envelope)
+                .bind(&name)
+                .bind(bad)
+                .execute(pool)
+        };
+        store(vec![0xff]).await.unwrap();
+        let mut ended = open(FollowFrom::After(at - 1)).await.unwrap();
+        assert_eq!(journal_seqs(ended.as_mut(), 2).await, [2, 3]);
+        for _ in 0..2 {
+            let res = tokio::time::timeout(WAIT, ended.next(1)).await.unwrap();
+            assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
+            assert_eq!(ended.next_offset(), bad);
+        }
+        store(good).await.unwrap();
+        let res = tokio::time::timeout(WAIT, ended.next(1)).await.unwrap();
+        assert!(res.is_err(), "an ended follower went on: {res:?}");
+        let mut reopened = open(FollowFrom::After(ended.next_offset() - 1))
+            .await
+            .unwrap();
+        assert_eq!(journal_seqs(reopened.as_mut(), 1).await, [4]);
     }
 }

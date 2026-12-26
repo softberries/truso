@@ -697,23 +697,52 @@ pub enum FollowFrom {
     /// It may no longer be stored: the follower then starts at the first
     /// record after it that is. What an offset past the partition's end does
     /// is the backend's own: the follower fails, or waits for that offset.
+    /// A negative offset is before every record: the follower starts at the
+    /// first one stored, or waits for it.
     After(i64),
 }
 
 /// Follows one journal partition's committed records
 /// ([`Storage::follow_journal`]): each once, in offset order, never one that
 /// is not committed.
+///
+/// A follower can always be replaced without a gap or a repetition, also one
+/// that has failed or has returned nothing yet: open another with
+/// [`FollowFrom::After`]`(follower.next_offset() - 1)`. Only records deleted
+/// in the meantime are missing then.
 pub trait JournalFollow: Send {
     /// Waits until at least one record is committed past the follower's
     /// position and returns those available, in offset order, at most `max`.
     ///
     /// Dropping the future before it completes loses nothing: the next call
     /// returns what this one would have. Fails with [`StorageError::Config`]
-    /// if `max` is 0, which changes nothing. Any other error ends the
-    /// follower, and every later call fails: to go on, open another
-    /// [`FollowFrom::After`] the last record returned, which skips and
-    /// repeats nothing that is still stored.
+    /// if `max` is 0, which changes nothing.
+    ///
+    /// Any other error is returned after the records received before it, and
+    /// no error skips or repeats a record:
+    ///
+    /// - A failure to reach or read the storage (a connection lost or
+    ///   refused, a timeout, a failed statement) does not end the follower.
+    ///   Each is returned once, and the next call goes on from the same
+    ///   position. While the storage stays away, calls may fail again and
+    ///   again, so a caller should pause between them. A backend that
+    ///   connects to several servers may report one of them out of reach
+    ///   while the partition can still be followed.
+    /// - An error about a record or the position itself ends the follower: a
+    ///   record that cannot be decoded, a position no longer in the log, a
+    ///   partition gone or no longer permitted, or an error the backend does
+    ///   not know to pass. Every later call fails at once.
+    ///
+    /// A caller need not tell them apart: it may call again and, if that
+    /// fails too, open another follower at [`JournalFollow::next_offset`].
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<(i64, Envelope)>, StorageError>>;
+
+    /// The offset of the next record this follower returns or, as offsets
+    /// need not be dense, one between it and the last record returned. Valid
+    /// from the open, also at [`FollowFrom::End`] with nothing returned, and
+    /// after any error; moved only by the records [`JournalFollow::next`]
+    /// returns. `FollowFrom::After(next_offset() - 1)` goes on exactly here.
+    fn next_offset(&self) -> i64;
 }
 
 /// Follows one partition's committed outputs ([`Storage::follow_outputs`]),
@@ -721,6 +750,10 @@ pub trait JournalFollow: Send {
 pub trait OutputFollow: Send {
     /// As [`JournalFollow::next`], for outputs.
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<OutputMessage>, StorageError>>;
+
+    /// As [`JournalFollow::next_offset`], in the offsets of the outputs
+    /// ([`OutputMessage::offset`]).
+    fn next_offset(&self) -> i64;
 }
 
 /// Follows an agent type's committed outputs.

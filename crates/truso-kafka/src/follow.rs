@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::BorrowedMessage;
-use rdkafka::{Offset, TopicPartitionList};
+use rdkafka::{Message, Offset, TopicPartitionList};
 use truso_core::Envelope;
 use truso_storage::{
     BoxFuture, FollowFrom, JournalFollow, OutputFollow, OutputMessage, StorageError,
@@ -28,8 +28,8 @@ use crate::topics::{TopicSet, topic_partitions};
 /// Timeout of the request for the partition's first and last offset.
 const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Decodes a record of the followed topic.
-type Decode<T> = fn(&BorrowedMessage<'_>) -> Result<T, StorageError>;
+/// Decodes a record of the followed topic, with its offset.
+type Decode<T> = fn(&BorrowedMessage<'_>) -> Result<(i64, T), StorageError>;
 
 /// A follower of one partition, of records decoded as `T`.
 pub(crate) struct Follower<T> {
@@ -38,8 +38,11 @@ pub(crate) struct Follower<T> {
     decode: Decode<T>,
     /// Received and not yet returned: what a call of `next` had when it was
     /// dropped, or when an error came after it.
-    ready: VecDeque<T>,
-    /// The error that ended the follower, returned once `ready` is empty.
+    ready: VecDeque<(i64, T)>,
+    /// The offset after the last record returned, or where the follower was
+    /// opened.
+    position: i64,
+    /// An error received, returned once `ready` is empty.
     error: Option<StorageError>,
 }
 
@@ -49,7 +52,7 @@ pub(crate) async fn follow_journal(
     name: &str,
     partition: i32,
     from: FollowFrom,
-) -> Result<Follower<(i64, Envelope)>, StorageError> {
+) -> Result<Follower<Envelope>, StorageError> {
     let topic = TopicSet::new(name).journal;
     open(cfg, name, topic, partition, from, journal_record).await
 }
@@ -62,7 +65,10 @@ pub(crate) async fn follow_outputs(
     from: FollowFrom,
 ) -> Result<Follower<OutputMessage>, StorageError> {
     let topic = TopicSet::new(name).outputs;
-    open(cfg, name, topic, partition, from, output_message).await
+    open(cfg, name, topic, partition, from, |m| {
+        Ok((m.offset(), output_message(m)?))
+    })
+    .await
 }
 
 /// Opens a follower of `topic` partition `partition`.
@@ -95,7 +101,7 @@ async fn open<T>(
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error");
     let consumer: StreamConsumer = c.create().map_err(kafka)?;
-    let consumer = blocking(move || {
+    let (consumer, position) = blocking(move || {
         let (start, end) = consumer
             .fetch_watermarks(&topic, partition, OFFSETS_TIMEOUT)
             .map_err(kafka)?;
@@ -107,13 +113,14 @@ async fn open<T>(
         tpl.add_partition_offset(&topic, partition, Offset::Offset(position))
             .map_err(kafka)?;
         consumer.assign(&tpl).map_err(kafka)?;
-        Ok(consumer)
+        Ok((consumer, position))
     })
     .await?;
     Ok(Follower {
         consumer: Some(consumer),
         decode,
         ready: VecDeque::new(),
+        position,
         error: None,
     })
 }
@@ -121,11 +128,11 @@ async fn open<T>(
 impl<T> Follower<T> {
     /// [`JournalFollow::next`]. Whatever is received goes to `ready` before
     /// the next await, so dropping the future loses nothing.
-    async fn next(&mut self, max: usize) -> Result<Vec<T>, StorageError> {
+    async fn next(&mut self, max: usize) -> Result<Vec<(i64, T)>, StorageError> {
         if max == 0 {
             return Err(StorageError::Config("following at most 0 records".into()));
         }
-        while self.ready.len() < max {
+        while self.ready.len() < max && self.error.is_none() {
             let Some(consumer) = &self.consumer else {
                 break;
             };
@@ -139,11 +146,17 @@ impl<T> Follower<T> {
                     () = std::future::ready(()) => break,
                 }
             };
-            match decoded(received, self.decode) {
+            let ends = match &received {
+                Ok(_) => true, // If it cannot be decoded.
+                Err(e) => !passes(e),
+            };
+            match received.map_err(kafka).and_then(|m| (self.decode)(&m)) {
                 Ok(record) => self.ready.push_back(record),
                 Err(e) => {
                     self.error = Some(e);
-                    self.consumer = None;
+                    if ends {
+                        self.close();
+                    }
                 }
             }
         }
@@ -153,25 +166,109 @@ impl<T> Follower<T> {
             }));
         }
         let n = max.min(self.ready.len());
-        Ok(self.ready.drain(..n).collect())
+        let records: Vec<(i64, T)> = self.ready.drain(..n).collect();
+        if let Some((last, _)) = records.last() {
+            self.position = last + 1;
+        }
+        Ok(records)
+    }
+
+    /// Closes the consumer, if there is one, off the async executor: that
+    /// waits for the client in steps of 100 ms.
+    fn close(&mut self) {
+        let Some(consumer) = self.consumer.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(consumer))),
+            Err(_) => drop(consumer),
+        }
     }
 }
 
-fn decoded<T>(
-    received: Result<BorrowedMessage<'_>, KafkaError>,
-    decode: Decode<T>,
-) -> Result<T, StorageError> {
-    decode(&received.map_err(kafka)?)
+impl<T> Drop for Follower<T> {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
-impl JournalFollow for Follower<(i64, Envelope)> {
+/// Whether the client gets over `error` by itself and then goes on from the
+/// same position: a server that cannot be reached (reported for any address
+/// the client tries, also while the partition's leader is well) or a request
+/// that failed for now, which the client repeats.
+///
+/// Any other error ends the follower, one not foreseen here included: the
+/// client moves past a batch it cannot read, for one, so going on could skip
+/// records, while a new follower at the same position cannot.
+fn passes(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageConsumption(
+            RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::SSL
+                | RDKafkaErrorCode::OperationTimedOut
+                | RDKafkaErrorCode::RequestTimedOut
+                | RDKafkaErrorCode::NetworkException
+                | RDKafkaErrorCode::LeaderNotAvailable
+                | RDKafkaErrorCode::NotLeaderForPartition
+                | RDKafkaErrorCode::BrokerNotAvailable
+                | RDKafkaErrorCode::ReplicaNotAvailable
+                | RDKafkaErrorCode::CoordinatorLoadInProgress
+                | RDKafkaErrorCode::CoordinatorNotAvailable
+                | RDKafkaErrorCode::NotCoordinator
+        )
+    )
+}
+
+impl JournalFollow for Follower<Envelope> {
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<(i64, Envelope)>, StorageError>> {
         Box::pin(Follower::next(self, max))
+    }
+
+    fn next_offset(&self) -> i64 {
+        self.position
     }
 }
 
 impl OutputFollow for Follower<OutputMessage> {
     fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<OutputMessage>, StorageError>> {
-        Box::pin(Follower::next(self, max))
+        Box::pin(async move {
+            let records = Follower::next(self, max).await?;
+            Ok(records.into_iter().map(|(_, output)| output).collect())
+        })
+    }
+
+    fn next_offset(&self) -> i64 {
+        self.position
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_the_client_gets_over_pass() {
+        use RDKafkaErrorCode as Code;
+        for code in [Code::BrokerTransportFailure, Code::AllBrokersDown] {
+            assert!(passes(&KafkaError::MessageConsumption(code)), "{code:?}");
+            assert!(!passes(&KafkaError::MessageConsumptionFatal(code)));
+        }
+        for code in [
+            Code::AutoOffsetReset,
+            Code::OffsetOutOfRange,
+            Code::BadMessage,
+            Code::BadCompression,
+            Code::TopicAuthorizationFailed,
+            Code::GroupAuthorizationFailed,
+            Code::UnknownTopicOrPartition,
+            Code::UnknownPartition,
+            Code::Fatal,
+            Code::Unknown,
+        ] {
+            assert!(!passes(&KafkaError::MessageConsumption(code)), "{code:?}");
+        }
     }
 }

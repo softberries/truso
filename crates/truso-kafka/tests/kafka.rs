@@ -442,6 +442,97 @@ async fn follower_after_an_offset_no_longer_stored_starts_at_the_first_stored() 
     }
 }
 
+/// A bootstrap server that cannot be reached is reported by `next` now and
+/// then, although the partition's leader is healthy: the follower keeps its
+/// position and goes on.
+#[tokio::test]
+async fn follower_goes_on_after_a_connection_error() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_dead_address"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let storage = KafkaStorage::new(KafkaConfig {
+        // Nothing listens on the ports of the last three.
+        bootstrap_servers: format!(
+            "{},127.0.0.1:1,127.0.0.1:2,127.0.0.1:3",
+            cfg.bootstrap_servers
+        ),
+        ..cfg.clone()
+    });
+
+    // Which address a client tries first is random: open followers until
+    // some have failed.
+    let mut followers = Vec::new();
+    let mut failed = 0;
+    for _ in 0..5 {
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let mut f = storage
+                .follow_journal(&name, 0, FollowFrom::End)
+                .await
+                .unwrap();
+            waiting.spawn(async move {
+                let at = f.next_offset();
+                let failed = match timeout(Duration::from_secs(3), f.next(1)).await {
+                    Ok(Err(StorageError::Fatal(_))) => true,
+                    Ok(other) => panic!("nothing is committed: {other:?}"),
+                    Err(_) => false,
+                };
+                assert_eq!(f.next_offset(), at, "moved by an error");
+                (f, failed)
+            });
+        }
+        for (f, f_failed) in waiting.join_all().await {
+            failed += usize::from(f_failed);
+            followers.push(f);
+        }
+        if failed > 0 {
+            break;
+        }
+    }
+    assert!(failed > 0, "no follower reported a connection error");
+
+    w.begin().unwrap();
+    w.append_journal(&env(7)).unwrap();
+    w.commit(0, &group).await.unwrap();
+    for f in &mut followers {
+        let records = timeout(WAIT, async {
+            loop {
+                match f.next(10).await {
+                    Ok(records) => return records,
+                    Err(e) => assert!(matches!(e, StorageError::Fatal(_)), "{e:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a follower that had failed delivers nothing");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.seq, 7);
+        assert_eq!(f.next_offset(), records[0].0 + 1);
+    }
+}
+
+/// Closing a consumer takes librdkafka about 100 ms, which must not be spent
+/// on the async thread that drops the follower.
+#[tokio::test]
+async fn dropping_a_follower_does_not_block() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_drop"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let storage = KafkaStorage::new(cfg);
+    let mut followers = Vec::new();
+    for _ in 0..5 {
+        let from = FollowFrom::End;
+        followers.push(storage.follow_journal(&name, 0, from).await.unwrap());
+    }
+    let start = std::time::Instant::now();
+    drop(followers);
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(250), "5 drops took {took:?}");
+}
+
 #[tokio::test]
 async fn aborted_records_are_invisible() {
     let k = kafka().await;

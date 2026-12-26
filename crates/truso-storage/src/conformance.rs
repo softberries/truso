@@ -110,6 +110,7 @@ macro_rules! conformance_tests {
             follower_does_not_fence_the_writer_or_take_commands,
             record_committed_right_after_open_is_delivered,
             dropped_next_loses_nothing,
+            follower_reopened_at_its_next_offset_misses_nothing,
             follow_with_max_zero_is_refused,
             follow_of_a_missing_type_or_partition_is_refused,
             outputs_follower_from_the_end_sees_only_later_records,
@@ -118,6 +119,7 @@ macro_rules! conformance_tests {
             outputs_follower_does_not_see_uncommitted_or_aborted_records,
             outputs_follower_record_committed_right_after_open_is_delivered,
             outputs_follower_dropped_next_loses_nothing,
+            outputs_follower_reopened_at_its_next_offset_misses_nothing,
             outputs_follower_with_max_zero_is_refused,
             outputs_follower_of_a_missing_type_or_partition_is_refused,
         );
@@ -2726,6 +2728,13 @@ impl Follower {
         })
     }
 
+    fn next_offset(&self) -> i64 {
+        match self {
+            Follower::Journal(f) => f.next_offset(),
+            Follower::Outputs(f) => f.next_offset(),
+        }
+    }
+
     /// The next records, at least one and at most `max`, or a panic after
     /// [`WAIT`].
     async fn some(&mut self, max: usize) -> Vec<Followable> {
@@ -3139,6 +3148,78 @@ pub async fn dropped_next_loses_nothing(make: StorageFactory, name: String) {
 /// As [`dropped_next_loses_nothing`], for outputs.
 pub async fn outputs_follower_dropped_next_loses_nothing(make: StorageFactory, name: String) {
     dropped_next(make, name, Followed::Outputs).await;
+}
+
+async fn reopened(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let open = |from| what.open(storage.as_ref(), &name, 0, from);
+
+    // On an empty partition, at its end and from its start.
+    let at_end = open(FollowFrom::End).await.next_offset();
+    let mut from_start = open(FollowFrom::After(-1)).await;
+    let start = from_start.next_offset();
+    commit_both(w.as_ref(), 1..=3).await;
+    let stored = what.stored(storage.as_ref(), &name, 0, 3).await;
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        got.extend(from_start.some(100).await);
+    }
+    assert_eq!(got, stored);
+    for from in [at_end - 1, start - 1, -1] {
+        let mut follower = open(FollowFrom::After(from)).await;
+        assert_eq!(follower.some(1).await, stored[..1], "after {from}");
+    }
+
+    // At the end of a partition with records, given up with nothing
+    // returned; the records are committed while no follower is open.
+    let mut follower = open(FollowFrom::End).await;
+    let end = follower.next_offset();
+    assert!(
+        end > stored[2].offset(),
+        "{end} is not past the last record"
+    );
+    let nothing = timeout(Duration::from_millis(50), follower.next(1)).await;
+    assert!(nothing.is_err(), "{nothing:?}");
+    assert_eq!(follower.next_offset(), end, "moved with nothing returned");
+    drop(follower);
+    commit_both(w.as_ref(), 4..=5).await;
+    commit_both(w.as_ref(), 6..=8).await;
+    let stored = what.stored(storage.as_ref(), &name, 0, 8).await;
+
+    // Replaced after each batch, whatever it had received beyond that.
+    let (mut next, mut got) = (end, Vec::new());
+    while got.len() < 5 {
+        let mut follower = open(FollowFrom::After(next - 1)).await;
+        assert!(follower.next_offset() >= next);
+        got.extend(follower.some(2).await);
+        next = follower.next_offset();
+        assert!(next > got[got.len() - 1].offset(), "{next} was returned");
+        if let Some(following) = stored.get(3 + got.len()) {
+            assert!(next <= following.offset(), "{next} skips a record");
+        }
+    }
+    assert_eq!(got, stored[3..]);
+}
+
+/// A follower opened after the [`JournalFollow::next_offset`] of another,
+/// less one, goes on exactly where that one was: one opened at the end that
+/// returned nothing, one that returned some records, one on an empty
+/// partition. After offset -1 is from the first record.
+pub async fn follower_reopened_at_its_next_offset_misses_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    reopened(make, name, Followed::Journal).await;
+}
+
+/// As [`follower_reopened_at_its_next_offset_misses_nothing`], for outputs.
+pub async fn outputs_follower_reopened_at_its_next_offset_misses_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    reopened(make, name, Followed::Outputs).await;
 }
 
 async fn max_zero(make: StorageFactory, name: String, what: Followed) {
