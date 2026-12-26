@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use truso_core::{Agent, Ctx, Decision, Envelope, Input, SchemaError};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, JournalChunk, JournalRead, KeyRead, OutputSource,
-    OwnerMap, SnapshotRead, Storage, StorageError,
+    BoxFuture, CommandSink, CommandSource, FollowFrom, JournalChunk, JournalFollow, JournalRead,
+    KeyRead, OutputFollow, OutputSource, OwnerMap, SnapshotRead, Storage, StorageError,
 };
 
 /// The chunk of at most `max` records a fake journal returns, where
@@ -499,6 +499,24 @@ impl Storage for TypesStorage {
         &'a self,
         _: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn follow_journal<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+        _: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>> {
+        unreachable!("only lookups")
+    }
+
+    fn follow_outputs<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+        _: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>> {
         unreachable!("only lookups")
     }
 

@@ -200,7 +200,7 @@ impl JournalReader {
 }
 
 /// A record of the journal topic with its offset.
-fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageError> {
+pub(crate) fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageError> {
     let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
         StorageError::Fatal(format!("journal {}/{}: {e}", m.partition(), m.offset()))
     })?;

@@ -251,7 +251,7 @@ impl JournalRead for PgReader {
 /// The single `bigint` that `stmt` (`$1` agent type, `$2` partition)
 /// returns for one partition: the offset its next record will get. `None`
 /// if the partition is not set up.
-async fn next_of(
+pub(crate) async fn next_of(
     db: &Db,
     stmt: &Stmt,
     agent_type: &str,
@@ -315,8 +315,8 @@ async fn journal_range(
     Ok(Some(from_offset..end))
 }
 
-/// A row of `SELECT_JOURNAL`: a journal record with its offset.
-fn journal_from_row(
+/// A row of `SELECT_JOURNAL` or `FOLLOW_JOURNALS`: a journal record with its offset.
+pub(crate) fn journal_from_row(
     agent_type: &str,
     partition: i32,
     row: &PgRow,
@@ -523,7 +523,7 @@ fn dead_from_row(source: &str, row: &PgRow) -> Result<DeadRecord, StorageError> 
     })
 }
 
-/// A row of `SELECT_OUTPUTS` or `SELECT_OUTPUTS_AFTER`.
+/// A row of `SELECT_OUTPUTS`, `SELECT_OUTPUTS_AFTER` or `FOLLOW_OUTPUTS`.
 pub(crate) fn output_from_row(row: &PgRow) -> Result<OutputMessage, StorageError> {
     let seq: i64 = row.try_get(3).map_err(sql)?;
     Ok(OutputMessage {

@@ -257,6 +257,11 @@ const SELECT_JOURNAL_BOUNDS: &str = r#"SELECT p.journal_next,
           ORDER BY j."offset" LIMIT 1)
      FROM {s}.partitions p WHERE p.agent_type = $1 AND p.partition = $2"#;
 
+/// The offset of the next journal record of a partition. `$1` agent type,
+/// `$2` partition.
+const SELECT_JOURNAL_NEXT: &str =
+    "SELECT journal_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
+
 /// One page of a partition's commands: those with offsets in `$3..$4`, at
 /// most `$5`. `$1` agent type, `$2` partition.
 const SELECT_COMMANDS: &str = r#"SELECT "offset", key, payload, header_names, header_values, timestamp_ms
@@ -303,6 +308,31 @@ const SELECT_OUTPUTS_AFTER: &str = r#"SELECT o.partition, o."offset", o.agent_id
          ORDER BY "offset" LIMIT $4
      ) AS o
      ORDER BY o.partition, o."offset""#;
+
+/// The journal records at or past the position of each of many followers, at
+/// most `$4` each. `$1` agent types, `$2` partitions, `$3` positions, one
+/// element of each per follower; `slot` is the follower's place in them, from
+/// 1, so two followers of one partition get their own rows.
+const FOLLOW_JOURNALS: &str = r#"SELECT j."offset", j.envelope, f.slot
+     FROM unnest($1::text[], $2::integer[], $3::bigint[])
+          WITH ORDINALITY AS f(agent_type, partition, next, slot)
+     CROSS JOIN LATERAL (
+         SELECT "offset", envelope FROM {s}.journal
+         WHERE agent_type = f.agent_type AND partition = f.partition AND "offset" >= f.next
+         ORDER BY "offset" LIMIT $4
+     ) AS j
+     ORDER BY f.slot, j."offset""#;
+
+/// As [`FOLLOW_JOURNALS`], for outputs.
+const FOLLOW_OUTPUTS: &str = r#"SELECT o.partition, o."offset", o.agent_id, o.seq, o.codec, o.payload, f.slot
+     FROM unnest($1::text[], $2::integer[], $3::bigint[])
+          WITH ORDINALITY AS f(agent_type, partition, next, slot)
+     CROSS JOIN LATERAL (
+         SELECT * FROM {s}.outputs
+         WHERE agent_type = f.agent_type AND partition = f.partition AND "offset" >= f.next
+         ORDER BY "offset" LIMIT $4
+     ) AS o
+     ORDER BY f.slot, o."offset""#;
 
 /// `$1` agent type, `$2` partition count.
 const SELECT_COMMITTED: &str = "SELECT partition, committed FROM {s}.partitions \
@@ -658,6 +688,7 @@ pub(crate) struct Statements {
     pub(crate) send: Stmt,
     pub(crate) select_journal: Stmt,
     pub(crate) select_journal_bounds: Stmt,
+    pub(crate) select_journal_next: Stmt,
     pub(crate) select_commands: Stmt,
     pub(crate) select_commands_next: Stmt,
     pub(crate) select_dead: Stmt,
@@ -665,6 +696,8 @@ pub(crate) struct Statements {
     pub(crate) select_outputs: Stmt,
     pub(crate) select_outputs_next: Stmt,
     pub(crate) select_outputs_after: Stmt,
+    pub(crate) follow_journals: Stmt,
+    pub(crate) follow_outputs: Stmt,
     pub(crate) select_committed: Stmt,
     pub(crate) upsert_owner: Stmt,
     pub(crate) select_owners: Stmt,
@@ -699,6 +732,7 @@ impl Statements {
             send: s(SEND),
             select_journal: s(SELECT_JOURNAL),
             select_journal_bounds: s(SELECT_JOURNAL_BOUNDS),
+            select_journal_next: s(SELECT_JOURNAL_NEXT),
             select_commands: s(SELECT_COMMANDS),
             select_commands_next: s(SELECT_COMMANDS_NEXT),
             select_dead: s(SELECT_DEAD),
@@ -706,6 +740,8 @@ impl Statements {
             select_outputs: s(SELECT_OUTPUTS),
             select_outputs_next: s(SELECT_OUTPUTS_NEXT),
             select_outputs_after: s(SELECT_OUTPUTS_AFTER),
+            follow_journals: s(FOLLOW_JOURNALS),
+            follow_outputs: s(FOLLOW_OUTPUTS),
             select_committed: s(SELECT_COMMITTED),
             upsert_owner: s(UPSERT_OWNER),
             select_owners: s(SELECT_OWNERS),

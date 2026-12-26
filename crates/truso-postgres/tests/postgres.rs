@@ -20,8 +20,8 @@ use truso_postgres::{
     COMMANDS_CHANNEL, OUTPUTS_CHANNEL, POLL_BATCH, PostgresConfig, PostgresStorage,
 };
 use truso_storage::{
-    CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage, Owner,
-    Storage, StorageError, headers, partition_for,
+    CommandSource, ConsumerEvent, DeadReason, DeadRecord, FollowFrom, NewCommand, OutputMessage,
+    Owner, Storage, StorageError, headers, partition_for,
 };
 use truso_testkit::PostgresFixture;
 
@@ -908,6 +908,12 @@ async fn offsets_start_at_the_first_stored_journal_row() {
             other => panic!("chunk from {below} below the start 2: {other:?}"),
         }
     }
+    // A follower opened after a deleted record starts at the first stored.
+    let from = FollowFrom::After(0);
+    let mut follower = s.follow_journal(&name, 1, from).await.unwrap();
+    let records = timeout(WAIT, follower.next(10)).await.unwrap().unwrap();
+    let offsets: Vec<i64> = records.iter().map(|(offset, _)| *offset).collect();
+    assert_eq!(offsets, [2, 3, 4]);
     assert_eq!(offsets_from(2).await.unwrap(), [2, 3, 4]);
     assert_eq!(offsets_from(3).await.unwrap(), [3, 4]);
     delete_below(5).await;

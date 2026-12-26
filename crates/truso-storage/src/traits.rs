@@ -152,6 +152,32 @@ pub trait Storage: Send + Sync + 'static {
         agent_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>>;
 
+    /// Follows the committed journal records of one partition, starting where
+    /// `from` says; [`JournalFollow`] states what is yielded. Joins no group,
+    /// opens no writer, fences nobody and records no position.
+    ///
+    /// Where [`FollowFrom::End`] is, is settled before this returns: a record
+    /// committed after that is yielded, also one appended before.
+    ///
+    /// Fails with [`StorageError::Config`] if the agent type has not been set
+    /// up or has no such partition, or if `agent_type` holds U+0000
+    /// ([`crate::check_agent_type`]).
+    fn follow_journal<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>>;
+
+    /// As [`Storage::follow_journal`], for the committed outputs of one
+    /// partition.
+    fn follow_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>>;
+
     /// Largest record, key, payload and headers together, that can be
     /// stored. An append of a larger record fails with
     /// [`StorageError::RecordTooLarge`], at the append or at the commit; a
@@ -660,6 +686,43 @@ pub trait SnapshotRead: Send + Sync {
     ) -> BoxFuture<'a, Result<Box<dyn SnapshotScan>, StorageError>>;
 }
 
+/// Where a follower starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowFrom {
+    /// After the last record committed when the follower is opened. (On
+    /// Kafka, a record whose commit returned a moment before may still be
+    /// yielded; see the module documentation.)
+    End,
+    /// After the record at this offset, one a follower or a reader returned.
+    /// It may no longer be stored: the follower then starts at the first
+    /// record after it that is. What an offset past the partition's end does
+    /// is the backend's own: the follower fails, or waits for that offset.
+    After(i64),
+}
+
+/// Follows one journal partition's committed records
+/// ([`Storage::follow_journal`]): each once, in offset order, never one that
+/// is not committed.
+pub trait JournalFollow: Send {
+    /// Waits until at least one record is committed past the follower's
+    /// position and returns those available, in offset order, at most `max`.
+    ///
+    /// Dropping the future before it completes loses nothing: the next call
+    /// returns what this one would have. Fails with [`StorageError::Config`]
+    /// if `max` is 0, which changes nothing. Any other error ends the
+    /// follower, and every later call fails: to go on, open another
+    /// [`FollowFrom::After`] the last record returned, which skips and
+    /// repeats nothing that is still stored.
+    fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<(i64, Envelope)>, StorageError>>;
+}
+
+/// Follows one partition's committed outputs ([`Storage::follow_outputs`]),
+/// as [`JournalFollow`] does journal records.
+pub trait OutputFollow: Send {
+    /// As [`JournalFollow::next`], for outputs.
+    fn next(&mut self, max: usize) -> BoxFuture<'_, Result<Vec<OutputMessage>, StorageError>>;
+}
+
 /// Follows an agent type's committed outputs.
 pub trait OutputSource: Send {
     /// Waits for the next committed output. Outputs of one partition come in
@@ -679,6 +742,8 @@ mod tests {
         let keys: Option<Arc<dyn KeyRead>> = None;
         let snapshots: Option<Arc<dyn SnapshotRead>> = None;
         let scan: Option<Box<dyn SnapshotScan>> = None;
+        let journal: Option<Box<dyn JournalFollow>> = None;
+        let outputs: Option<Box<dyn OutputFollow>> = None;
         assert!(
             storage.is_none()
                 && source.is_none()
@@ -686,6 +751,8 @@ mod tests {
                 && keys.is_none()
                 && snapshots.is_none()
                 && scan.is_none()
+                && journal.is_none()
+                && outputs.is_none()
         );
     }
 

@@ -1,7 +1,7 @@
 //! Kafka storage for Truso: [`KafkaStorage`], the implementation of the
 //! `truso-storage` traits, over the clients it is built from: topics,
 //! transactional writer, command consumer, journal reader, command producer,
-//! outputs tail, dead-letter records, the key store and the cluster map of
+//! outputs tail, partition followers, dead-letter records, the key store and the cluster map of
 //! partition owners.
 //!
 //! This is the only crate in the workspace that depends on `rdkafka`; no
@@ -13,6 +13,7 @@ mod config;
 mod consumer;
 mod dead;
 mod error;
+mod follow;
 mod keys;
 mod outputs;
 mod producer;

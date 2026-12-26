@@ -23,8 +23,8 @@ use truso_kafka::{
     KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
 use truso_storage::{
-    CommandRecord, ConsumerEvent, KeyRead, NewCommand, SNAPSHOT_FORMAT, SnapshotRecord, Storage,
-    StorageError, partition_for,
+    CommandRecord, ConsumerEvent, FollowFrom, KeyRead, NewCommand, SNAPSHOT_FORMAT, SnapshotRecord,
+    Storage, StorageError, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -387,6 +387,59 @@ async fn replay_of_a_truncated_journal_is_an_error() {
         matches!(result, Err(StorageError::Fatal(_))),
         "replay from offset 0 below the log start must fail, got {result:?}"
     );
+}
+
+/// A follower opened after an offset below the log's start begins at the
+/// first record still stored; one opened past the log's end fails rather
+/// than start over.
+#[tokio::test]
+async fn follower_after_an_offset_no_longer_stored_starts_at_the_first_stored() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_truncated"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    w.begin().unwrap();
+    for seq in 1..=5 {
+        w.append_journal(&env(seq)).unwrap();
+        let out = OutputRecord {
+            seq,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+    }
+    w.commit(0, &group).await.unwrap();
+    let mut tpl = TopicPartitionList::new();
+    for topic in [&topics.journal, &topics.outputs] {
+        tpl.add_partition_offset(topic, 0, Offset::Offset(3))
+            .unwrap();
+    }
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    for elem in deleted.elements() {
+        elem.error().unwrap();
+    }
+
+    let storage = KafkaStorage::new(cfg);
+    for (after, first) in [(0, 3), (2, 3), (3, 4)] {
+        let from = FollowFrom::After(after);
+        let mut journal = storage.follow_journal(&name, 0, from).await.unwrap();
+        let records = timeout(WAIT, journal.next(1)).await.unwrap().unwrap();
+        assert_eq!(records[0].0, first, "journal after {after}");
+        let mut outputs = storage.follow_outputs(&name, 0, from).await.unwrap();
+        let records = timeout(WAIT, outputs.next(1)).await.unwrap().unwrap();
+        assert_eq!(records[0].offset, first, "outputs after {after}");
+    }
+
+    let from = FollowFrom::After(1_000_000);
+    let mut past = storage.follow_journal(&name, 0, from).await.unwrap();
+    for _ in 0..2 {
+        let res = timeout(WAIT, past.next(1)).await.expect("no hang");
+        assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
+    }
 }
 
 #[tokio::test]
