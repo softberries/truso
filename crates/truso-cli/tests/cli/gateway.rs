@@ -11,6 +11,9 @@ use super::*;
 
 /// The `Idempotency-Key` header.
 const KEY_HEADER: &str = "idempotency-key";
+/// How long a gateway that cannot follow is watched not to get ready: a
+/// healthy one is ready well within it.
+const HELD_NOT_READY: Duration = Duration::from_secs(5);
 
 /// A token made by `truso gateway token`, with the roles `send` and `read`,
 /// and the tokens file that holds its hash.
@@ -397,13 +400,17 @@ async fn readyz_is_503_until_followers_are_open_then_200() {
     let token = Token::new().await;
     let gateway = Gateway::start(f, &name, &token).await;
 
-    let not_ready = |(status, body): (u16, String)| {
+    // It listens before it is ready, so a healthy gateway answers 503 for a
+    // moment too: only one that still does well past a startup is held back.
+    let held = Instant::now() + HELD_NOT_READY;
+    while Instant::now() < held {
+        let (status, body) = http_get(&gateway.addr, "/readyz").await.expect("readyz");
         assert_eq!(status, 503);
         assert!(body.contains(r#""code":"not_ready""#), "readyz body");
-    };
-    not_ready(http_get(&gateway.addr, "/readyz").await.expect("readyz"));
-    let (status, body) = answer(gateway.get("agents/a/outputs")).await;
-    assert_eq!((status, &body["error"]["code"]), (503, &json!("not_ready")));
+        let (status, body) = answer(gateway.get("agents/a/outputs")).await;
+        assert_eq!((status, &body["error"]["code"]), (503, &json!("not_ready")));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // Kafka refuses to create a topic it is still deleting.
     let storage = f.storage();
