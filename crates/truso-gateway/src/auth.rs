@@ -115,6 +115,8 @@ mod tests {
 
     use super::*;
     use crate::config::GatewayConfig;
+    use crate::hub::Hub;
+    use crate::testing::Scripted;
 
     const ALL: [Role; 5] = [
         Role::Send,
@@ -141,18 +143,18 @@ mod tests {
 
     /// A gateway serving `counter` with `tokens`.
     async fn state(tokens: Option<&str>) -> AppState {
-        let storage = truso_backends::from_vars(|key| {
-            (key == "TRUSO_KAFKA_BOOTSTRAP").then(|| "127.0.0.1:1".to_owned())
-        })
-        .await
-        .unwrap();
+        let storage = Scripted::new(1);
+        let config = GatewayConfig {
+            types: vec!["counter".to_owned()],
+            tokens: tokens.map(|t| Tokens::from_toml(t).unwrap()),
+            ..GatewayConfig::default()
+        };
         AppState {
-            storage: Arc::clone(&storage),
-            config: GatewayConfig {
-                types: vec!["counter".to_owned()],
-                tokens: tokens.map(|t| Tokens::from_toml(t).unwrap()),
-                ..GatewayConfig::default()
-            },
+            hub: Hub::start(Arc::clone(&storage) as _, &config)
+                .await
+                .unwrap(),
+            storage,
+            config,
         }
     }
 

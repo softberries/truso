@@ -3,6 +3,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use axum::extract::{Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -11,68 +14,74 @@ use truso_storage::Storage;
 
 use crate::config::GatewayConfig;
 use crate::error::{ApiError, Code, GatewayError};
+use crate::hub::Hub;
 
 /// What every request is handled with.
 pub(crate) struct AppState {
+    #[expect(dead_code, reason = "first reader: Task 6")]
     pub(crate) storage: Arc<dyn Storage>,
     /// `config.types` are the served agent types.
     pub(crate) config: GatewayConfig,
+    pub(crate) hub: Arc<Hub>,
 }
 
 /// Runs the gateway over `storage` until `shutdown` resolves; it then stops
-/// accepting and returns once the open requests are answered. If `shutdown`
-/// resolves before it listens, it returns `Ok` at once.
+/// accepting, ends the open waits and streams, and returns once the open
+/// requests are answered. If `shutdown` resolves before it listens, it
+/// returns `Ok` at once.
+///
+/// It listens before it is ready: `GET /readyz` answers 503 while a partition
+/// of a served type is not followed, and every other route but `GET /healthz`
+/// answers 503 until all of them have been followed once.
 ///
 /// Fails with [`GatewayError::Config`], before listening, if no types are
-/// given, if a type is given twice, if `tokens` is `None` and the listen address is not loopback, or
-/// if a type is not set up in storage; with [`GatewayError::Storage`] if
-/// storage cannot be asked; with [`GatewayError::Io`] if it cannot listen.
+/// given, if a type is given twice, if `tokens` is `None` and the listen
+/// address is not loopback, or if a type is not set up in storage; with
+/// [`GatewayError::Storage`] if storage cannot be asked; with
+/// [`GatewayError::Io`] if it cannot listen.
 pub async fn serve(
     storage: Arc<dyn Storage>,
     config: GatewayConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), GatewayError> {
-    let config_error = |msg: &str| Err(GatewayError::Config(msg.to_owned()));
+    let refuse = |msg: &str| Err(GatewayError::Config(msg.to_owned()));
     if config.types.is_empty() {
-        return config_error("no agent types to serve");
+        return refuse("no agent types to serve");
     }
     let loopback = config.listen.ip().is_loopback();
     if config.tokens.is_none() && !loopback {
-        return config_error("without tokens the gateway listens on a loopback address only");
+        return refuse("without tokens the gateway listens on a loopback address only");
     }
     for (i, agent_type) in config.types.iter().enumerate() {
         if config.types[..i].contains(agent_type) {
-            return config_error(&format!(
+            return refuse(&format!(
                 "agent type `{}` is listed twice",
                 agent_type.escape_debug()
             ));
         }
     }
-    let state = Arc::new(AppState { storage, config });
-    let types_are_set_up = async {
-        for agent_type in &state.config.types {
-            let found = state.storage.find_partitions(agent_type).await;
+    let start_hub = async {
+        for agent_type in &config.types {
+            let found = storage.find_partitions(agent_type).await;
             if found.map_err(GatewayError::Storage)?.is_none() {
-                return config_error(&format!(
+                return Err(GatewayError::Config(format!(
                     "agent type `{}` is not set up in storage",
                     agent_type.escape_debug()
-                ));
+                )));
             }
         }
-        Ok(())
+        Hub::start(Arc::clone(&storage), &config).await
     };
     // Watched from here on: the caller may already have taken the signals
     // over, and storage can be slow to answer.
     let mut shutdown = Box::pin(shutdown);
-    tokio::select! {
+    let hub = tokio::select! {
         biased;
         () = &mut shutdown => return Ok(()),
-        checked = types_are_set_up => checked?,
-    }
-    let listener = TcpListener::bind(state.config.listen)
-        .await
-        .map_err(GatewayError::Io)?;
-    let listen = state.config.listen;
+        started = start_hub => started?,
+    };
+    let listen = config.listen;
+    let listener = TcpListener::bind(listen).await.map_err(GatewayError::Io)?;
     if !loopback {
         tracing::warn!(
             %listen,
@@ -80,6 +89,16 @@ pub async fn serve(
         );
     }
     tracing::info!(%listen, "gateway listening");
+    let state = Arc::new(AppState {
+        storage,
+        config,
+        hub: Arc::clone(&hub),
+    });
+    // The open waits end with the signal: the open requests are waited for.
+    let shutdown = async move {
+        shutdown.await;
+        hub.shutdown().await;
+    };
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
@@ -90,16 +109,35 @@ pub async fn serve(
 /// 404 `not_found`.
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/healthz", get(ok))
-        // Ready as soon as it listens; followers will decide this.
-        .route("/readyz", get(ok))
         .fallback(not_found)
+        // Applies to what is above it only.
+        .layer(from_fn_with_state(Arc::clone(&state), once_ready))
+        .route("/healthz", get(ok))
+        .route("/readyz", get(readyz))
         .method_not_allowed_fallback(not_found)
         .with_state(state)
 }
 
+/// Answers 503 `not_ready` until every served type has been ready once. Later
+/// a request finds out itself whether what it needs is.
+async fn once_ready(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    if state.hub.was_ready() {
+        next.run(request).await
+    } else {
+        ApiError::new(Code::NotReady).into_response()
+    }
+}
+
 async fn ok() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    if state.hub.all_ready() {
+        Ok(ok().await)
+    } else {
+        Err(ApiError::new(Code::NotReady))
+    }
 }
 
 async fn not_found() -> ApiError {
@@ -110,82 +148,13 @@ async fn not_found() -> ApiError {
 mod tests {
     use std::time::Duration;
 
+    use axum::body::Body;
     use tokio::sync::Notify;
     use tokio::time::timeout;
-    use truso_storage::{
-        BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
-        OutputFollow, OutputSource, OwnerMap, SnapshotRead, StorageError,
-    };
+    use tower::ServiceExt;
 
     use super::*;
-
-    /// A storage whose `find_partitions` says it was called and then never
-    /// answers. Nothing else of it is used.
-    struct Silent(Arc<Notify>);
-
-    impl Storage for Silent {
-        fn find_partitions<'a>(
-            &'a self,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<Option<i32>, StorageError>> {
-            Box::pin(async move {
-                self.0.notify_one();
-                std::future::pending().await
-            })
-        }
-        fn ensure<'a>(&'a self, _: &'a str, _: i32) -> BoxFuture<'a, Result<(), StorageError>> {
-            unimplemented!()
-        }
-        fn partition_count<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i32, StorageError>> {
-            unimplemented!()
-        }
-        fn commands<'a>(
-            &'a self,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
-            unimplemented!()
-        }
-        fn command_sink(&self, _: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
-            unimplemented!()
-        }
-        fn reader(&self) -> Arc<dyn JournalRead> {
-            unimplemented!()
-        }
-        fn owners(&self) -> Arc<dyn OwnerMap> {
-            unimplemented!()
-        }
-        fn outputs<'a>(
-            &'a self,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
-            unimplemented!()
-        }
-        fn follow_journal<'a>(
-            &'a self,
-            _: &'a str,
-            _: i32,
-            _: FollowFrom,
-        ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>> {
-            unimplemented!()
-        }
-        fn follow_outputs<'a>(
-            &'a self,
-            _: &'a str,
-            _: i32,
-            _: FollowFrom,
-        ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>> {
-            unimplemented!()
-        }
-        fn max_record_bytes(&self) -> usize {
-            unimplemented!()
-        }
-        fn keys(&self) -> Arc<dyn KeyRead> {
-            unimplemented!()
-        }
-        fn snapshots(&self) -> Arc<dyn SnapshotRead> {
-            unimplemented!()
-        }
-    }
+    use crate::testing::{Scripted, What};
 
     #[tokio::test]
     async fn shutdown_ends_a_type_check_that_never_answers() {
@@ -195,11 +164,62 @@ mod tests {
             ..GatewayConfig::default()
         };
         let stop = Arc::clone(&asked);
-        let served = serve(Arc::new(Silent(asked)), config, async move {
+        let served = serve(Scripted::silent(asked), config, async move {
             stop.notified().await;
         });
         let served = timeout(Duration::from_secs(10), served).await;
         assert!(matches!(served, Ok(Ok(()))), "{served:?}");
+    }
+
+    /// The status and the error code, if any, of `method path`.
+    async fn ask(router: &Router, method: &str, path: &str) -> (u16, String) {
+        let request = Request::builder().method(method).uri(path);
+        let request = request.body(Body::empty()).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1024).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let code = body["error"]["code"].as_str().unwrap_or_default();
+        (status, code.to_owned())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_not_ready_until_every_follower_is_open() {
+        let storage = Scripted::new(2);
+        storage.refuse_open("counter", What::Outputs, 1, true);
+        let config = GatewayConfig {
+            types: vec!["counter".to_owned()],
+            ..GatewayConfig::default()
+        };
+        let hub = Hub::start(Arc::clone(&storage) as _, &config)
+            .await
+            .unwrap();
+        let router = router(Arc::new(AppState {
+            storage: Arc::clone(&storage) as _,
+            config,
+            hub: Arc::clone(&hub),
+        }));
+        let not_ready = (503, "not_ready".to_owned());
+        let not_found = (404, "not_found".to_owned());
+        let ok = (200, String::new());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ask(&router, "GET", "/healthz").await, ok);
+        assert_eq!(ask(&router, "GET", "/readyz").await, not_ready);
+        assert_eq!(ask(&router, "GET", "/v1/nothing").await, not_ready);
+
+        storage.refuse_open("counter", What::Outputs, 1, false);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(ask(&router, "GET", "/readyz").await, ok);
+        assert_eq!(ask(&router, "GET", "/v1/nothing").await, not_found);
+        assert_eq!(ask(&router, "POST", "/healthz").await, not_found);
+
+        // Down again: only what needs the follower is refused.
+        storage.refuse_open("counter", What::Outputs, 1, true);
+        storage.fail_next("counter", What::Outputs, 1, 2);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(ask(&router, "GET", "/readyz").await, not_ready);
+        assert_eq!(ask(&router, "GET", "/healthz").await, ok);
+        assert_eq!(ask(&router, "GET", "/v1/nothing").await, not_found);
     }
 
     #[tokio::test]
@@ -212,15 +232,10 @@ mod tests {
         assert!(msg.contains("`counter`") && msg.contains("twice"), "{msg}");
     }
 
-    /// What `serve` refuses before it asks storage (which is not reachable)
-    /// or listens.
+    /// What `serve` refuses before it asks storage or looks at the shutdown,
+    /// which is there from the start.
     async fn refusal(config: GatewayConfig) -> String {
-        let storage = truso_backends::from_vars(|key| {
-            (key == "TRUSO_KAFKA_BOOTSTRAP").then(|| "127.0.0.1:1".to_owned())
-        })
-        .await
-        .unwrap();
-        match serve(storage, config, std::future::ready(())).await {
+        match serve(Scripted::new(1), config, std::future::ready(())).await {
             Err(GatewayError::Config(msg)) => msg,
             other => panic!("not refused: {other:?}"),
         }

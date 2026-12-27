@@ -1182,7 +1182,17 @@ async fn gateway_serves_healthz_and_stops_on_sigterm() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(health, (200, r#"{"status":"ok"}"#.to_owned()));
-    assert_eq!(http_get(&addr, "/readyz").await.expect("readyz").0, 200);
+    // Ready once it follows every partition.
+    loop {
+        let (status, body) = http_get(&addr, "/readyz").await.expect("readyz");
+        if status == 200 {
+            break;
+        }
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains(r#""code":"not_ready""#), "{body}");
+        assert!(Instant::now() < deadline, "not ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (status, body) = http_get(&addr, "/v1/nothing").await.expect("an answer");
     assert_eq!(status, 404);
     assert!(body.contains(r#""code":"not_found""#), "{body}");

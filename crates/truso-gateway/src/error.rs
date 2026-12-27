@@ -36,8 +36,8 @@ impl fmt::Debug for GatewayError {
 }
 
 /// The `code` of an error response.
-// Never constructed outside tests: all but `Unauthorized`, `Forbidden` and
-// `NotFound`, until the routes of later tasks.
+// Never constructed outside tests: all but `Unauthorized`, `Forbidden`,
+// `NotFound` and `NotReady`, until the routes of later tasks.
 #[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 6"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Code {

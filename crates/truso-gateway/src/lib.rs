@@ -8,7 +8,10 @@
 mod auth;
 mod config;
 mod error;
+mod hub;
 mod server;
+#[cfg(test)]
+mod testing;
 
 pub use auth::{Role, new_token};
 pub use config::{GatewayConfig, Tokens};

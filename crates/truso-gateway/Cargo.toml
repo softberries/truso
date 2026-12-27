@@ -13,16 +13,20 @@ workspace = true
 # Token generation (`rand::fill`), as `truso-crypt` does.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+metrics = "0.25.1"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "net"] }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync", "time"] }
 toml = "1.2.3"
 tracing = "0.1.44"
+truso-core = { version = "0.0.0", path = "../truso-core" }
+truso-crypt = { version = "0.0.0", path = "../truso-crypt" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-# A storage to hand `AppState`; a Kafka one connects to nothing until used.
-truso-backends = { version = "0.0.0", path = "../truso-backends" }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "test-util"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
