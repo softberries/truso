@@ -1,0 +1,177 @@
+//! The error [`crate::serve`] fails with and the error a request is answered
+//! with. Neither ever shows a token, a hash, a payload, an id a client or an
+//! agent chose, or backend error text.
+
+use std::fmt;
+
+use axum::Json;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+use truso_storage::StorageError;
+
+/// Why the gateway did not start, or stopped with a failure.
+#[derive(thiserror::Error)]
+pub enum GatewayError {
+    /// The configuration is invalid; the message says how.
+    #[error("{0}")]
+    Config(String),
+    /// Storage failed. The backend's text is in the value only: neither
+    /// `Display` nor `Debug` prints it, and it is not the error's `source`.
+    #[error("storage error")]
+    Storage(StorageError),
+    /// The server could not listen or accept.
+    #[error("cannot serve")]
+    Io(#[source] std::io::Error),
+}
+
+impl fmt::Debug for GatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GatewayError::Config(msg) => f.debug_tuple("Config").field(msg).finish(),
+            GatewayError::Storage(_) => f.write_str("Storage(..)"),
+            GatewayError::Io(e) => f.debug_tuple("Io").field(e).finish(),
+        }
+    }
+}
+
+/// The `code` of an error response.
+// Never constructed outside tests: all but `Unauthorized`, `Forbidden` and
+// `NotFound`, until the routes of later tasks.
+#[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 6"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Code {
+    BadRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    WaitNotOpen,
+    PayloadTooLarge,
+    Rejected,
+    Overloaded,
+    NotReady,
+    StorageUnavailable,
+    StorageError,
+}
+
+/// Seconds in the `Retry-After` header of an [`Code::Overloaded`] response.
+const RETRY_AFTER_SECONDS: &str = "1";
+
+/// An error response: a status and
+/// `{"error":{"code":"…","message":"…"}}`. The message is fixed per code, so
+/// nothing from a request or a backend can reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    pub(crate) code: Code,
+}
+
+impl ApiError {
+    pub(crate) fn new(code: Code) -> ApiError {
+        ApiError { code }
+    }
+
+    /// The status, the `code` and the `message`.
+    fn parts(self) -> (StatusCode, &'static str, &'static str) {
+        use StatusCode as S;
+        match self.code {
+            Code::BadRequest => (S::BAD_REQUEST, "bad_request", "the request is not valid"),
+            Code::Unauthorized => (
+                S::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid bearer token",
+            ),
+            Code::Forbidden => (
+                S::FORBIDDEN,
+                "forbidden",
+                "the token does not allow this request",
+            ),
+            Code::NotFound => (S::NOT_FOUND, "not_found", "not found"),
+            Code::WaitNotOpen => (S::CONFLICT, "wait_not_open", "the wait is not open"),
+            Code::PayloadTooLarge => (
+                S::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "the request body is too large",
+            ),
+            Code::Rejected => (
+                S::UNPROCESSABLE_ENTITY,
+                "rejected",
+                "the agent rejected the command",
+            ),
+            Code::Overloaded => (
+                S::SERVICE_UNAVAILABLE,
+                "overloaded",
+                "the gateway is at capacity; retry later",
+            ),
+            Code::NotReady => (
+                S::SERVICE_UNAVAILABLE,
+                "not_ready",
+                "the gateway is not ready",
+            ),
+            Code::StorageUnavailable => (
+                S::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "storage is unavailable; retry later",
+            ),
+            Code::StorageError => (S::INTERNAL_SERVER_ERROR, "storage_error", "storage failed"),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = self.parts();
+        let body = Json(json!({"error": {"code": code, "message": message}}));
+        let mut response = (status, body).into_response();
+        if self.code == Code::Overloaded {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(RETRY_AFTER_SECONDS),
+            );
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_code_has_its_status_and_the_fixed_body() {
+        let cases = [
+            (Code::BadRequest, 400, "bad_request"),
+            (Code::Unauthorized, 401, "unauthorized"),
+            (Code::Forbidden, 403, "forbidden"),
+            (Code::NotFound, 404, "not_found"),
+            (Code::WaitNotOpen, 409, "wait_not_open"),
+            (Code::PayloadTooLarge, 413, "payload_too_large"),
+            (Code::Rejected, 422, "rejected"),
+            (Code::Overloaded, 503, "overloaded"),
+            (Code::NotReady, 503, "not_ready"),
+            (Code::StorageUnavailable, 503, "storage_unavailable"),
+            (Code::StorageError, 500, "storage_error"),
+        ];
+        for (code, status, name) in cases {
+            let response = ApiError::new(code).into_response();
+            assert_eq!(response.status().as_u16(), status, "{name}");
+            let retry = response.headers().get(header::RETRY_AFTER);
+            let expected = (code == Code::Overloaded).then_some("1");
+            assert_eq!(retry.map(|v| v.to_str().unwrap()), expected, "{name}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(!message.is_empty());
+            assert_eq!(body, json!({"error": {"code": name, "message": message}}));
+        }
+    }
+
+    #[test]
+    fn storage_error_text_is_not_printed() {
+        let e = GatewayError::Storage(StorageError::Fatal("backend-said-this".into()));
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("backend-said-this"), "{shown}");
+        assert!(std::error::Error::source(&e).is_none());
+    }
+}

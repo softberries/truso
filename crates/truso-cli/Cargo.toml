@@ -24,11 +24,14 @@ truso-blob = { version = "0.0.0", path = "../truso-blob" }
 truso-core = { version = "0.0.0", path = "../truso-core" }
 # Opens sealed journal records and dead letters for printing.
 truso-crypt = { version = "0.0.0", path = "../truso-crypt" }
+truso-gateway = { version = "0.0.0", path = "../truso-gateway" }
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
+# Prints the gateway's log lines.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "net"] }
 truso-runtime = { path = "../truso-runtime" }
 truso-testkit = { path = "../truso-testkit" }

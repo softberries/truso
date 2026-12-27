@@ -1,0 +1,28 @@
+[package]
+name = "truso-gateway"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Truso's HTTP gateway: token auth and routes over a storage backend"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Token generation (`rand::fill`), as `truso-crypt` does.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+truso-storage = { version = "0.0.0", path = "../truso-storage" }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
+# A storage to hand `AppState`; a Kafka one connects to nothing until used.
+truso-backends = { version = "0.0.0", path = "../truso-backends" }

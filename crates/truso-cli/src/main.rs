@@ -15,6 +15,11 @@
 //!   wait; it does not wait.
 //! - `truso regenerate <type> <agent-id> [--generator <name>]` sends an agent
 //!   the command that regenerates its context view; it does not wait.
+//! - `truso gateway --types <a,b> --tokens <file>` serves the HTTP gateway
+//!   (`truso-gateway`) on `--listen` (default `127.0.0.1:8080`) until Ctrl-C
+//!   or SIGTERM; `--insecure-no-auth` in place of `--tokens` turns
+//!   authentication off, on a loopback address only. `truso gateway token`
+//!   prints a new token and the hash the tokens file holds.
 //!
 //! For an encrypted agent type `journal` and `dead` open sealed payloads
 //! and reasons with the agent's key, read from the key store. One that
@@ -44,19 +49,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use truso_blob::{BlobRef, BlobStore, ObjectBlobStore};
 use truso_core::{Envelope, Kind, Peer, reason_is_code};
 use truso_crypt::{Aad, AgentKey, EncHeader, is_sealed_text, open, open_text};
+use truso_gateway::{GatewayConfig, Tokens};
 use truso_storage::{
     AgentKeys, DeadRecord, OutputMessage, Owner, Storage, StorageError, headers, partition_for,
 };
@@ -232,6 +239,36 @@ enum Command {
         /// Agent type.
         r#type: String,
     },
+    /// Serve the HTTP gateway until Ctrl-C or SIGTERM.
+    ///
+    /// Speaks plain HTTP: beyond loopback, put a TLS proxy in front.
+    Gateway(GatewayArgs),
+}
+
+#[derive(Args)]
+struct GatewayArgs {
+    #[command(subcommand)]
+    action: Option<GatewayAction>,
+    /// Address to listen on.
+    #[arg(long, value_name = "ADDR", default_value_t = GatewayConfig::default().listen)]
+    listen: SocketAddr,
+    /// Tokens file (TOML): who may call, with which roles, on which types.
+    #[arg(long, value_name = "FILE")]
+    tokens: Option<PathBuf>,
+    /// Agent types to serve, separated by commas; each must be set up.
+    #[arg(long, value_name = "TYPE", value_delimiter = ',')]
+    types: Vec<String>,
+    /// Serve without authentication: every request may do everything.
+    /// Refused unless `--listen` is a loopback address.
+    #[arg(long, conflicts_with = "tokens")]
+    insecure_no_auth: bool,
+}
+
+#[derive(Subcommand)]
+enum GatewayAction {
+    /// Print a new token and its hash for the tokens file. The token is
+    /// not stored: this is the only time it is shown.
+    Token,
 }
 
 /// A mistake in how the tool was invoked; exits with code 2.
@@ -291,6 +328,10 @@ async fn storage(cli: &Cli) -> anyhow::Result<Arc<dyn Storage>> {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    // `gateway` checks its arguments before anything is opened.
+    if let Command::Gateway(args) = &cli.command {
+        return gateway(&cli, args).await;
+    }
     let blobs = cli.blob_dir.as_deref().map(blob_store).transpose()?;
     let storage = storage(&cli).await?;
     let s = storage.as_ref();
@@ -327,7 +368,78 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             json,
         } => reply(s, &r#type, &agent_id, &wait_id, &json).await,
         Command::Owners { r#type } => owners(s, &r#type).await,
+        Command::Gateway(_) => unreachable!("handled above"),
     }
+}
+
+/// `truso gateway` and `truso gateway token`.
+async fn gateway(cli: &Cli, args: &GatewayArgs) -> anyhow::Result<()> {
+    if let Some(GatewayAction::Token) = args.action {
+        let (token, sha256) = truso_gateway::new_token();
+        writeln!(io::stdout().lock(), "token: {token}\nsha256: {sha256}")?;
+        return Ok(());
+    }
+    let config = gateway_config(args)?;
+    let storage = storage(cli).await?;
+    log_gateway_events();
+    let mut stop = Box::pin(stop_requested());
+    // Poll once, so the signal handlers are installed before the gateway
+    // answers anyone.
+    tokio::select! {
+        biased;
+        r = &mut stop => return r,
+        () = std::future::ready(()) => {}
+    }
+    let shutdown = async move {
+        if let Err(e) = stop.await {
+            eprintln!("truso: {e:#}");
+        }
+    };
+    truso_gateway::serve(storage, config, shutdown)
+        .await
+        .context("gateway")
+}
+
+/// Prints the gateway's own events to stderr, and no other crate's: the
+/// storage backends log backend error text, which the gateway must not.
+fn log_gateway_events() {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
+
+    let ours = Targets::new().with_target("truso_gateway", LevelFilter::INFO);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(io::stderr))
+        .with(ours)
+        .init();
+}
+
+/// The gateway's configuration from its options; a usage error if they do not
+/// make one.
+fn gateway_config(args: &GatewayArgs) -> anyhow::Result<GatewayConfig> {
+    let tokens = match &args.tokens {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| Usage(format!("--tokens {}: {e}", path.display())))?;
+            Some(Tokens::from_toml(&text).map_err(|e| Usage(e.to_string()))?)
+        }
+        None if args.insecure_no_auth => None,
+        None => {
+            return Err(Usage(
+                "give --tokens <file>, or --insecure-no-auth to serve without authentication"
+                    .to_owned(),
+            )
+            .into());
+        }
+    };
+    if args.types.is_empty() {
+        return Err(Usage("give --types <a,b>: the agent types to serve".to_owned()).into());
+    }
+    Ok(GatewayConfig {
+        listen: args.listen,
+        types: args.types.clone(),
+        tokens,
+        ..GatewayConfig::default()
+    })
 }
 
 async fn send(
