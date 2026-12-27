@@ -19,6 +19,7 @@ use truso_storage::{
     BoxFuture, FollowFrom, JournalFollow, OutputFollow, OutputMessage, StorageError,
 };
 
+use crate::closing::CloseOffThread;
 use crate::config::KafkaConfig;
 use crate::error::{blocking, kafka};
 use crate::outputs::output_message;
@@ -34,7 +35,7 @@ type Decode<T> = fn(&BorrowedMessage<'_>) -> Result<(i64, T), StorageError>;
 /// A follower of one partition, of records decoded as `T`.
 pub(crate) struct Follower<T> {
     /// `None` once an error has ended the follower.
-    consumer: Option<StreamConsumer>,
+    consumer: Option<CloseOffThread<StreamConsumer>>,
     decode: Decode<T>,
     /// Received and not yet returned: what a call of `next` had when it was
     /// dropped, or when an error came after it.
@@ -117,7 +118,7 @@ async fn open<T>(
     })
     .await?;
     Ok(Follower {
-        consumer: Some(consumer),
+        consumer: Some(CloseOffThread::new(consumer)),
         decode,
         ready: VecDeque::new(),
         position,
@@ -155,7 +156,7 @@ impl<T> Follower<T> {
                 Err(e) => {
                     self.error = Some(e);
                     if ends {
-                        self.close();
+                        self.consumer = None;
                     }
                 }
             }
@@ -171,24 +172,6 @@ impl<T> Follower<T> {
             self.position = last + 1;
         }
         Ok(records)
-    }
-
-    /// Closes the consumer, if there is one, off the async executor: that
-    /// waits for the client in steps of 100 ms.
-    fn close(&mut self) {
-        let Some(consumer) = self.consumer.take() else {
-            return;
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(consumer))),
-            Err(_) => drop(consumer),
-        }
-    }
-}
-
-impl<T> Drop for Follower<T> {
-    fn drop(&mut self) {
-        self.close();
     }
 }
 

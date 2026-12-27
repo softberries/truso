@@ -8,6 +8,7 @@
 //! `rdkafka` type appears in its public API. The record types and the error
 //! it uses are those of `truso-storage`, which it does not re-export.
 
+mod closing;
 mod cluster;
 mod config;
 mod consumer;

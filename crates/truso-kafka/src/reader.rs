@@ -18,6 +18,7 @@ use truso_storage::{
     parse_dead_cursor, partition_for,
 };
 
+use crate::closing::CloseOffThread;
 use crate::config::KafkaConfig;
 use crate::consumer::command_record;
 use crate::dead::dead_record;
@@ -173,12 +174,13 @@ impl JournalReader {
         let topic = TopicSet::new(name).outputs;
         let partitions = set_up_partitions(cfg, &topic).await?;
         let partition = partition_for(agent_id, partitions);
-        let (mut at, consumer) = open_within(cfg, name, &topic, partition, from).await?;
+        let consumer = CloseOffThread::new(end_consumer(cfg, name)?);
+        let (consumer, mut at, stored) = assign_within(consumer, &topic, partition, from).await?;
         let mut items = Vec::new();
         let mut scanned = 0;
         // Whether the read stopped at one of its bounds, not at the end.
         let mut more = false;
-        if let Some(consumer) = consumer {
+        if stored {
             loop {
                 if items.len() == limit || scanned == max_scan {
                     more = true;
@@ -218,17 +220,18 @@ impl JournalReader {
         let partitions = set_up_partitions(cfg, &topic).await?;
         let mut positions = parse_dead_cursor(cursor, partitions)?;
         let mut items = Vec::new();
+        // One consumer for the call, assigned to each partition in turn.
+        let mut consumer = CloseOffThread::new(end_consumer(cfg, name)?);
         for (partition, position) in (0..partitions).zip(&mut positions) {
             if items.len() == limit {
                 break;
             }
-            let (from, consumer) = open_within(cfg, name, &topic, partition, *position).await?;
+            let (back, from, stored) =
+                assign_within(consumer, &topic, partition, *position).await?;
+            consumer = back;
             *position = from;
-            let Some(consumer) = consumer else {
-                continue;
-            };
-            while items.len() < limit {
-                let Some(m) = next_or_end(&consumer).await? else {
+            while stored && items.len() < limit {
+                let Some(m) = next_or_end_of(&consumer, partition).await? else {
                     break;
                 };
                 items.push(dead_record(&m)?);
@@ -453,18 +456,17 @@ async fn set_up_partitions(cfg: &KafkaConfig, topic: &str) -> Result<i32, Storag
         .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))
 }
 
-/// Where a read of `topic` partition `partition` from offset `from` starts,
-/// with a consumer of [`open_at`] at it, or no consumer if nothing is stored
-/// from there on: the offset is `from`, or the log's start if that is past
-/// it (retention deleted records).
-async fn open_within(
-    cfg: &KafkaConfig,
-    name: &str,
+/// Where a read of `topic` partition `partition` from offset `from` starts:
+/// `from`, or the log's start if that is past it (retention deleted
+/// records). Assigns `consumer` there, in place of what it was assigned,
+/// unless nothing is stored from there on. Returns the consumer, that offset
+/// and whether it was assigned.
+async fn assign_within(
+    consumer: CloseOffThread<EndConsumer>,
     topic: &str,
     partition: i32,
     from: i64,
-) -> Result<(i64, Option<EndConsumer>), StorageError> {
-    let consumer = end_consumer(cfg, name)?;
+) -> Result<(CloseOffThread<EndConsumer>, i64, bool), StorageError> {
     let asked = topic.to_owned();
     let (consumer, start, end) = blocking(move || {
         let (start, end) = consumer
@@ -474,11 +476,27 @@ async fn open_within(
     })
     .await?;
     let from = from.max(start);
-    if from >= end {
-        return Ok((from, None));
+    let stored = from < end;
+    if stored {
+        assign(&consumer, topic, partition, Offset::Offset(from))?;
     }
-    assign(&consumer, topic, partition, Offset::Offset(from))?;
-    Ok((from, Some(consumer)))
+    Ok((consumer, from, stored))
+}
+
+/// As [`next_or_end`], for a consumer assigned to `partition` after another:
+/// whatever it still reports of an earlier one is passed over.
+async fn next_or_end_of(
+    consumer: &EndConsumer,
+    partition: i32,
+) -> Result<Option<BorrowedMessage<'_>>, StorageError> {
+    loop {
+        match consumer.recv().await {
+            Ok(m) if m.partition() == partition => return Ok(Some(m)),
+            Err(KafkaError::PartitionEOF(p)) if p == partition => return Ok(None),
+            Ok(_) | Err(KafkaError::PartitionEOF(_)) => {}
+            Err(e) => return Err(kafka(e)),
+        }
+    }
 }
 
 /// A consumer that reports the end of its partition ([`next_or_end`]).

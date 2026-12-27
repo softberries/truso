@@ -23,8 +23,8 @@ use truso_kafka::{
     KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
 use truso_storage::{
-    CommandRecord, ConsumerEvent, FollowFrom, KeyRead, NewCommand, SNAPSHOT_FORMAT, SnapshotRecord,
-    Storage, StorageError, partition_for,
+    CommandRecord, ConsumerEvent, DeadReason, DeadRecord, FollowFrom, KeyRead, NewCommand,
+    SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -440,6 +440,110 @@ async fn follower_after_an_offset_no_longer_stored_starts_at_the_first_stored() 
         let res = timeout(WAIT, past.next(1)).await.expect("no hang");
         assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
     }
+}
+
+/// A page of an agent's outputs starts at the first record still stored
+/// when retention has deleted what the cursor, or no cursor, points at.
+#[tokio::test]
+async fn outputs_page_below_the_log_start_starts_at_the_first_stored() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("page_truncated"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    w.begin().unwrap();
+    for seq in 1..=5 {
+        let out = OutputRecord {
+            seq,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+    }
+    w.commit(0, &group).await.unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(&topics.outputs, 0, Offset::Offset(3))
+        .unwrap();
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    for elem in deleted.elements() {
+        elem.error().unwrap();
+    }
+
+    for (cursor, first) in [(None, 3), (Some("o0"), 3), (Some("o4"), 4)] {
+        let page = JournalReader::read_agent_outputs(&cfg, &name, "a", cursor, 1, 10);
+        let page = timeout(WAIT, page).await.unwrap().unwrap();
+        assert_eq!(page.items[0].offset, first, "{cursor:?}");
+        assert_eq!(page.next, format!("o{}", first + 1), "{cursor:?}");
+    }
+}
+
+/// Runs `future`, adding to `polled` the time spent inside its `poll`: the
+/// time the async thread was not free for anything else.
+async fn timing_polls<T>(polled: &mut Duration, future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let start = std::time::Instant::now();
+        let result = future.as_mut().poll(cx);
+        *polled += start.elapsed();
+        result
+    })
+    .await
+}
+
+/// As [`dropping_a_follower_does_not_block`], for the consumers of page
+/// reads: of an agent's outputs, on a partition with records and on an empty
+/// one, and of the dead letters of partitions of which most are empty.
+#[tokio::test]
+async fn page_reads_do_not_block() {
+    const PARTITIONS: i32 = 6;
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("page_drop"));
+    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let written = partition_for("a", PARTITIONS);
+    let empty = (0..)
+        .map(|i| format!("b{i}"))
+        .find(|id| partition_for(id, PARTITIONS) != written)
+        .unwrap();
+    for partition in [written, (written + 2) % PARTITIONS] {
+        let w = TxnWriter::new(&cfg, &name, partition).await.unwrap();
+        w.begin().unwrap();
+        let out = OutputRecord {
+            seq: 1,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+        w.append_dead(&DeadRecord {
+            partition,
+            offset: 0,
+            key: None,
+            payload: Vec::new(),
+            headers: Vec::new(),
+            reason: DeadReason::NoKey,
+            truncated: None,
+        })
+        .unwrap();
+        w.commit(0, &group).await.unwrap();
+    }
+
+    let mut polled = Duration::ZERO;
+    for (agent, items) in [("a", 1), (empty.as_str(), 0)] {
+        let read = JournalReader::read_agent_outputs(&cfg, &name, agent, None, 10, 10);
+        let page = timing_polls(&mut polled, read).await.unwrap();
+        assert_eq!(page.items.len(), items, "{agent}");
+    }
+    let read = JournalReader::read_dead_page(&cfg, &name, None, 10);
+    let page = timing_polls(&mut polled, read).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(!page.more);
+    assert!(
+        polled < Duration::from_millis(150),
+        "page reads held the async thread for {polled:?}"
+    );
 }
 
 /// A bootstrap server that cannot be reached is reported by `next` now and
