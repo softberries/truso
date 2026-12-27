@@ -10,6 +10,7 @@ pub mod conformance;
 mod error;
 pub mod headers;
 mod names;
+mod page;
 mod partitioner;
 mod records;
 mod snapshot;
@@ -28,6 +29,9 @@ pub use names::{check_agent_id, check_agent_type, check_header_names};
 pub fn commands_store(agent_type: &str) -> String {
     format!("truso.{agent_type}.commands")
 }
+pub use page::{
+    Page, bad_cursor, check_page_bound, cursor_position, dead_cursor, parse_dead_cursor,
+};
 pub use partitioner::partition_for;
 pub use records::{
     CommandRecord, CommitInfo, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage,

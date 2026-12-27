@@ -48,7 +48,7 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, NewCommand, OutputMessage, Owner,
+    CommandRecord, CommitInfo, ConsumerEvent, DeadRecord, NewCommand, OutputMessage, Owner, Page,
     SnapshotHead, SnapshotRecord, StorageError,
 };
 
@@ -561,6 +561,56 @@ pub trait JournalRead: Send + Sync {
         agent_type: &'a str,
         partition: i32,
     ) -> BoxFuture<'a, Result<Vec<OutputMessage>, StorageError>>;
+
+    /// A page of the committed outputs of agent `agent_id`, in sequence
+    /// order: at most `limit` of them, from the first stored one, or from
+    /// where `cursor`, a [`Page::next`] of this listing made by the same
+    /// backend, left off. Opens no writer.
+    ///
+    /// [`Page::more`] is `false` when the read reached the present end
+    /// without filling `limit`; a later call with [`Page::next`] then
+    /// returns what was committed since.
+    ///
+    /// At most `max_scan` stored records are read per call where the
+    /// backend has no index by agent, so a page may hold fewer than `limit`
+    /// items, also none, with [`Page::more`] set: Kafka walks the agent's
+    /// partition ([`crate::partition_for`]); PostgreSQL reads by its index
+    /// on agent and sequence, and `max_scan` does not bind. An agent's
+    /// outputs must have been appended in sequence order, as the runtime
+    /// appends them.
+    ///
+    /// Fails with [`StorageError::Config`] if `limit` or `max_scan` is 0,
+    /// if the cursor does not parse, if the agent type has not been set up,
+    /// or if `agent_type` or `agent_id` holds U+0000.
+    fn read_agent_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        agent_id: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+        max_scan: usize,
+    ) -> BoxFuture<'a, Result<Page<OutputMessage>, StorageError>>;
+
+    /// A page of the agent type's dead-lettered records, as
+    /// [`JournalRead::read_dead`] returns them and in its order within the
+    /// page: at most `limit` of them, from the first, or from where
+    /// `cursor`, a [`Page::next`] of this listing made by the same backend,
+    /// left off. The cursor holds a position in every partition, so a later
+    /// call returns what was committed since to any of them. Reads at most
+    /// `limit` records and opens no writer.
+    ///
+    /// [`Page::more`] is `false` when the read reached the present end of
+    /// every partition without filling `limit`.
+    ///
+    /// Fails with [`StorageError::Config`] if `limit` is 0, if the cursor
+    /// does not parse, if the agent type has not been set up, or if
+    /// `agent_type` holds U+0000.
+    fn read_dead_page<'a>(
+        &'a self,
+        agent_type: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<DeadRecord>, StorageError>>;
 
     /// The committed command position (the `next_offset` of the last
     /// [`PartitionWriter::commit`]) of commands partitions `0..partitions`,

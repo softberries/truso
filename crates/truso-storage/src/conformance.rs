@@ -122,6 +122,14 @@ macro_rules! conformance_tests {
             outputs_follower_reopened_at_its_next_offset_misses_nothing,
             outputs_follower_with_max_zero_is_refused,
             outputs_follower_of_a_missing_type_or_partition_is_refused,
+            agent_outputs_page_through_equals_the_agents_outputs,
+            agent_outputs_bounded_scan_makes_progress,
+            agent_outputs_cursor_survives_new_outputs,
+            agent_outputs_of_an_unknown_agent_is_empty,
+            bad_cursor_is_refused,
+            dead_page_through_equals_read_dead,
+            dead_page_cursor_survives_new_dead_letters,
+            page_limit_zero_is_refused,
         );
     };
 }
@@ -3274,6 +3282,331 @@ pub async fn outputs_follower_of_a_missing_type_or_partition_is_refused(
     name: String,
 ) {
     missing(make, name, Followed::Outputs).await;
+}
+
+/// The agents whose outputs the paging cases interleave; the first is the
+/// one asked for.
+const PAGED: [&str; 3] = ["paged-a", "paged-b", "paged-c"];
+/// The most calls a paging case makes before it gives up on the end.
+const MAX_PAGES: usize = 2_000;
+
+/// One writer per partition of `name`, which is set up with `partitions`.
+struct Writers {
+    // The writers go first: a writer may keep its source's membership alive.
+    writers: Vec<Box<dyn PartitionWriter>>,
+    _source: Box<dyn CommandSource>,
+}
+
+impl Writers {
+    async fn open(storage: &dyn Storage, name: &str, partitions: i32) -> Writers {
+        let source = joined(storage, name, partitions).await;
+        let mut writers = Vec::new();
+        for p in 0..partitions {
+            writers.push(source.open_partition(p).await.expect("open_partition"));
+        }
+        Writers {
+            writers,
+            _source: source,
+        }
+    }
+
+    /// Commits one unit of work per partition used, holding the outputs
+    /// `(agent, seq)` in order, each on its agent's partition.
+    async fn outputs(&self, outputs: &[(&str, u64)]) {
+        let partitions = i32::try_from(self.writers.len()).expect("partitions");
+        for (p, w) in (0..).zip(&self.writers) {
+            let of_p: Vec<_> = outputs
+                .iter()
+                .filter(|(agent, _)| partition_for(agent, partitions) == p)
+                .collect();
+            if of_p.is_empty() {
+                continue;
+            }
+            w.begin().expect("begin");
+            for (agent, seq) in of_p {
+                w.append_output(agent, &out(*seq, "json"))
+                    .expect("append_output");
+            }
+            w.commit(0).await.expect("commit");
+        }
+    }
+
+    /// Commits `count` dead letters to `partition`, at source offsets from
+    /// `from`.
+    async fn dead(&self, partition: i32, from: i64, count: i64) {
+        let w = &self.writers[usize::try_from(partition).expect("partition")];
+        w.begin().expect("begin");
+        for offset in from..from + count {
+            w.append_dead(&DeadRecord {
+                partition,
+                offset,
+                key: Some(b"a".to_vec()),
+                payload: format!("{partition}-{offset}").into_bytes(),
+                headers: Vec::new(),
+                reason: DeadReason::Misplaced,
+                truncated: None,
+            })
+            .expect("append_dead");
+        }
+        w.commit(0).await.expect("commit");
+    }
+}
+
+/// The outputs `from..from + count` of `asked`, each followed by one of each
+/// other agent of [`PAGED`].
+fn interleaved(from: u64, count: u64) -> Vec<(&'static str, u64)> {
+    (from..from + count)
+        .flat_map(|seq| PAGED.map(|agent| (agent, seq)))
+        .collect()
+}
+
+/// Every output of `agent` as the store holds it, by
+/// [`JournalRead::read_outputs`].
+async fn stored_outputs(
+    reader: &dyn JournalRead,
+    name: &str,
+    partitions: i32,
+    agent: &str,
+) -> Vec<OutputMessage> {
+    let mut outputs = reader
+        .read_outputs(name, partition_for(agent, partitions))
+        .await
+        .expect("read_outputs");
+    outputs.retain(|o| o.agent_id == agent);
+    outputs
+}
+
+/// Reads `agent`'s outputs from `cursor` until there are no more; returns
+/// them with the last cursor.
+async fn outputs_from(
+    reader: &dyn JournalRead,
+    name: &str,
+    agent: &str,
+    mut cursor: Option<String>,
+    limit: usize,
+    max_scan: usize,
+) -> (Vec<OutputMessage>, String) {
+    let mut outputs = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let page = reader
+            .read_agent_outputs(name, agent, cursor.as_deref(), limit, max_scan)
+            .await
+            .expect("read_agent_outputs");
+        assert!(page.items.len() <= limit, "{page:?}");
+        outputs.extend(page.items);
+        if !page.more {
+            return (outputs, page.next);
+        }
+        cursor = Some(page.next);
+    }
+    panic!("no end after {MAX_PAGES} pages");
+}
+
+/// As [`outputs_from`], for dead letters.
+async fn dead_from(
+    reader: &dyn JournalRead,
+    name: &str,
+    mut cursor: Option<String>,
+    limit: usize,
+) -> (Vec<DeadRecord>, String) {
+    let mut dead = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let page = reader
+            .read_dead_page(name, cursor.as_deref(), limit)
+            .await
+            .expect("read_dead_page");
+        assert!(page.items.len() <= limit, "{page:?}");
+        dead.extend(page.items);
+        if !page.more {
+            return (dead, page.next);
+        }
+        cursor = Some(page.next);
+    }
+    panic!("no end after {MAX_PAGES} pages");
+}
+
+/// Pages of one agent's outputs, read until [`Page::more`] is `false`, are
+/// that agent's outputs in order, whatever other agents' lie between.
+pub async fn agent_outputs_page_through_equals_the_agents_outputs(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    for unit in 0..10 {
+        writers.outputs(&interleaved(unit * 25, 25)).await;
+    }
+    let reader = storage.reader();
+    let want = stored_outputs(reader.as_ref(), &name, 1, PAGED[0]).await;
+    assert_eq!(want.len(), 250);
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 100, 10_000).await;
+    assert_eq!(got, want);
+}
+
+/// With a `max_scan` smaller than what lies between an agent's outputs,
+/// repeated calls still end with every one of them.
+pub async fn agent_outputs_bounded_scan_makes_progress(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    let others: Vec<(&str, u64)> = (0..45).map(|seq| (PAGED[1], seq)).collect();
+    for seq in 0..3 {
+        writers.outputs(&others).await;
+        writers.outputs(&[(PAGED[0], seq)]).await;
+    }
+    writers.outputs(&others).await;
+    let reader = storage.reader();
+    let want = stored_outputs(reader.as_ref(), &name, 1, PAGED[0]).await;
+    assert_eq!(want.len(), 3);
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 2, 10).await;
+    assert_eq!(got, want);
+}
+
+/// The cursor of a read that reached the end returns, later, what was
+/// committed since and nothing else; also after a page that filled its limit
+/// exactly at the end. Over three partitions.
+pub async fn agent_outputs_cursor_survives_new_outputs(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    writers.outputs(&interleaved(0, 4)).await;
+    let reader = storage.reader();
+    for agent in PAGED {
+        let want = stored_outputs(reader.as_ref(), &name, 3, agent).await;
+        assert_eq!(want.len(), 4);
+        for limit in [3, 4, 5] {
+            let (got, _) = outputs_from(reader.as_ref(), &name, agent, None, limit, 10_000).await;
+            assert_eq!(got, want, "{agent} in pages of {limit}");
+        }
+    }
+    let (_, next) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 100, 10_000).await;
+    let (none, next) =
+        outputs_from(reader.as_ref(), &name, PAGED[0], Some(next), 100, 10_000).await;
+    assert_eq!(none, []);
+
+    writers.outputs(&interleaved(4, 3)).await;
+    let want = stored_outputs(reader.as_ref(), &name, 3, PAGED[0]).await;
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], Some(next), 100, 10_000).await;
+    assert_eq!(got, want[4..]);
+}
+
+/// An agent with no outputs has an empty listing, on a partition with no
+/// records and on one with other agents'; an agent type that is not set up,
+/// and U+0000 in a name, are refused.
+pub async fn agent_outputs_of_an_unknown_agent_is_empty(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    let reader = storage.reader();
+    for _ in 0..2 {
+        let (got, next) = outputs_from(reader.as_ref(), &name, "nobody", None, 10, 10_000).await;
+        assert_eq!(got, []);
+        let (got, _) = outputs_from(reader.as_ref(), &name, "nobody", Some(next), 10, 10_000).await;
+        assert_eq!(got, []);
+        writers.outputs(&interleaved(0, 2)).await;
+    }
+    let absent = format!("{name}-missing");
+    let nul = format!("{name}\0");
+    for (agent_type, agent) in [(&absent, "a"), (&nul, "a"), (&name, "a\0")] {
+        let res = reader
+            .read_agent_outputs(agent_type, agent, None, 10, 10)
+            .await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+    for agent_type in [&absent, &nul] {
+        let res = reader.read_dead_page(agent_type, None, 10).await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+}
+
+/// A cursor that does not parse, one of the other listing included, is
+/// [`StorageError::Config`], and the error does not repeat it.
+pub async fn bad_cursor_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 2).await;
+    writers.outputs(&interleaved(0, 1)).await;
+    let reader = storage.reader();
+    let (_, outputs) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 10, 10_000).await;
+    let (_, dead) = dead_from(reader.as_ref(), &name, None, 10).await;
+
+    let junk = [
+        "",
+        "0",
+        "nonsense-secret",
+        "o",
+        "s",
+        "d",
+        "o-1",
+        "s-1,-1",
+        "d-1,0",
+    ];
+    for bad in junk.into_iter().chain([dead.as_str()]) {
+        let err = reader
+            .read_agent_outputs(&name, PAGED[0], Some(bad), 10, 10)
+            .await
+            .expect_err("outputs cursor accepted");
+        assert!(matches!(err, StorageError::Config(_)), "{bad:?}: {err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+    for bad in junk.into_iter().chain([outputs.as_str(), "d0", "d0,0,0"]) {
+        let err = reader
+            .read_dead_page(&name, Some(bad), 10)
+            .await
+            .expect_err("dead cursor accepted");
+        assert!(matches!(err, StorageError::Config(_)), "{bad:?}: {err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+}
+
+/// Pages of dead letters, read until [`Page::more`] is `false`, are what
+/// [`JournalRead::read_dead`] returns, over three partitions.
+pub async fn dead_page_through_equals_read_dead(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    for (partition, count) in [(0, 5), (1, 1), (2, 4)] {
+        writers.dead(partition, 0, count).await;
+    }
+    let reader = storage.reader();
+    let want = reader.read_dead(&name).await.expect("read_dead");
+    assert_eq!(want.len(), 10);
+    for limit in [2, 5, 100] {
+        let (got, _) = dead_from(reader.as_ref(), &name, None, limit).await;
+        assert_eq!(got, want, "in pages of {limit}");
+    }
+}
+
+/// A later call with the cursor of a finished listing returns the dead
+/// letters committed since, also those of a partition before the last one
+/// listed.
+pub async fn dead_page_cursor_survives_new_dead_letters(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    let reader = storage.reader();
+    let (none, next) = dead_from(reader.as_ref(), &name, None, 2).await;
+    assert_eq!(none, []);
+    writers.dead(1, 0, 3).await;
+    let (first, next) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    assert_eq!(first, reader.read_dead(&name).await.expect("read_dead"));
+
+    writers.dead(2, 10, 2).await;
+    writers.dead(0, 20, 1).await;
+    let (new, next) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    let at: Vec<_> = new.iter().map(|d| (d.partition, d.offset)).collect();
+    assert_eq!(at, [(0, 20), (2, 10), (2, 11)]);
+    let (none, _) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    assert_eq!(none, []);
+}
+
+/// A `limit` or `max_scan` of 0 is [`StorageError::Config`].
+pub async fn page_limit_zero_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    storage.ensure(&name, 1).await.expect("ensure");
+    let reader = storage.reader();
+    for (limit, max_scan) in [(0, 10), (10, 0)] {
+        let res = reader
+            .read_agent_outputs(&name, "a", None, limit, max_scan)
+            .await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+    let res = reader.read_dead_page(&name, None, 0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
 }
 
 /// A new random agent key.

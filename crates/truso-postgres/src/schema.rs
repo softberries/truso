@@ -293,6 +293,15 @@ const SELECT_OUTPUTS: &str = r#"SELECT partition, "offset", agent_id, seq, codec
      WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 AND "offset" < $4
      ORDER BY "offset" LIMIT $5"#;
 
+/// One page of an agent's outputs, by `outputs_agent_seq`: those after the
+/// output with seq `$4` and offset `$5`, at most `$6`. `$1` agent type, `$2`
+/// partition, `$3` agent id.
+const SELECT_AGENT_OUTPUTS: &str = r#"SELECT partition, "offset", agent_id, seq, codec, payload
+     FROM {s}.outputs
+     WHERE agent_type = $1 AND partition = $2 AND agent_id = $3
+       AND seq >= $4 AND (seq, "offset") > ($4, $5)
+     ORDER BY seq, "offset" LIMIT $6"#;
+
 /// The offset of the next output of a partition. `$1` agent type, `$2`
 /// partition.
 const SELECT_OUTPUTS_NEXT: &str =
@@ -695,6 +704,7 @@ pub(crate) struct Statements {
     pub(crate) select_dead_next: Stmt,
     pub(crate) select_outputs: Stmt,
     pub(crate) select_outputs_next: Stmt,
+    pub(crate) select_agent_outputs: Stmt,
     pub(crate) select_outputs_after: Stmt,
     pub(crate) follow_journals: Stmt,
     pub(crate) follow_outputs: Stmt,
@@ -739,6 +749,7 @@ impl Statements {
             select_dead_next: s(SELECT_DEAD_NEXT),
             select_outputs: s(SELECT_OUTPUTS),
             select_outputs_next: s(SELECT_OUTPUTS_NEXT),
+            select_agent_outputs: s(SELECT_AGENT_OUTPUTS),
             select_outputs_after: s(SELECT_OUTPUTS_AFTER),
             follow_journals: s(FOLLOW_JOURNALS),
             follow_outputs: s(FOLLOW_OUTPUTS),

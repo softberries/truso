@@ -1801,6 +1801,26 @@ mod tests {
             Box::pin(async { Ok(Vec::new()) })
         }
 
+        fn read_agent_outputs<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _agent_id: &'a str,
+            _cursor: Option<&'a str>,
+            _limit: usize,
+            _max_scan: usize,
+        ) -> BoxFuture<'a, Result<truso_storage::Page<OutputMessage>, StorageError>> {
+            unimplemented!("no paged read in this test")
+        }
+
+        fn read_dead_page<'a>(
+            &'a self,
+            _agent_type: &'a str,
+            _cursor: Option<&'a str>,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<truso_storage::Page<DeadRecord>, StorageError>> {
+            unimplemented!("no paged read in this test")
+        }
+
         fn read_outputs<'a>(
             &'a self,
             _agent_type: &'a str,

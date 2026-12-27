@@ -78,7 +78,7 @@ use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
     FollowFrom, JournalChunk, JournalFollow, JournalRead, KeyRead, NewCommand, OutputFollow,
-    OutputMessage, OutputSource, Owner, OwnerMap, Owners, PartitionWriter, SnapshotRead,
+    OutputMessage, OutputSource, Owner, OwnerMap, Owners, Page, PartitionWriter, SnapshotRead,
     SnapshotRecord, Storage, StorageError, check_agent_type,
 };
 
@@ -453,6 +453,30 @@ impl JournalRead for KafkaReader {
     ) -> BoxFuture<'a, Result<Vec<OutputMessage>, StorageError>> {
         Box::pin(JournalReader::read_outputs(
             &self.cfg, agent_type, partition,
+        ))
+    }
+
+    fn read_agent_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        agent_id: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+        max_scan: usize,
+    ) -> BoxFuture<'a, Result<Page<OutputMessage>, StorageError>> {
+        Box::pin(JournalReader::read_agent_outputs(
+            &self.cfg, agent_type, agent_id, cursor, limit, max_scan,
+        ))
+    }
+
+    fn read_dead_page<'a>(
+        &'a self,
+        agent_type: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<DeadRecord>, StorageError>> {
+        Box::pin(JournalReader::read_dead_page(
+            &self.cfg, agent_type, cursor, limit,
         ))
     }
 
