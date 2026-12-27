@@ -1,4 +1,5 @@
-//! A scripted in-memory [`Storage`] whose followers are fed by the test.
+//! A scripted in-memory [`Storage`] whose followers are fed by the test and
+//! which keeps the commands sent to it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use truso_core::{Cause, Envelope, Kind};
 use truso_storage::{
     BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
     OutputFollow, OutputMessage, OutputSource, OwnerMap, SnapshotRead, Storage, StorageError,
+    partition_for,
 };
 
 /// The text of every error [`Scripted`] returns; it must never be shown.
@@ -37,13 +39,35 @@ struct Log {
     opens: Vec<(Instant, FollowFrom)>,
 }
 
+/// A command given to a [`CommandSink`], as its own strings.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sent {
+    pub(crate) agent_id: String,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+/// What becomes of the commands sent.
+#[derive(Default)]
+struct Sends {
+    /// In every type and partition; the index is the offset.
+    stored: Vec<Sent>,
+    /// Sends asked for, those not stored included.
+    asked: usize,
+    /// Sends wait while it is set.
+    held: bool,
+    /// Makes the error every send fails with.
+    error: Option<fn() -> StorageError>,
+}
+
 type Logs = HashMap<(String, What, i32), Log>;
 
 /// Every agent type is set up with the same number of partitions.
 pub(crate) struct Scripted {
     partitions: i32,
     logs: Arc<Mutex<Logs>>,
-    changed: watch::Sender<()>,
+    sends: Arc<Mutex<Sends>>,
+    changed: Arc<watch::Sender<()>>,
     /// If set, `find_partitions` notifies it and never answers.
     silent: Option<Arc<Notify>>,
 }
@@ -53,7 +77,8 @@ impl Scripted {
         Arc::new(Scripted {
             partitions,
             logs: Arc::default(),
-            changed: watch::Sender::new(()),
+            sends: Arc::default(),
+            changed: Arc::default(),
             silent: None,
         })
     }
@@ -62,7 +87,8 @@ impl Scripted {
         Arc::new(Scripted {
             partitions: 1,
             logs: Arc::default(),
-            changed: watch::Sender::new(()),
+            sends: Arc::default(),
+            changed: Arc::default(),
             silent: Some(asked),
         })
     }
@@ -113,6 +139,32 @@ impl Scripted {
 
     pub(crate) fn opens(&self, t: &str, what: What, partition: i32) -> Vec<(Instant, FollowFrom)> {
         self.change(t, what, partition, |log| log.opens.clone())
+    }
+
+    fn change_sends<T>(&self, f: impl FnOnce(&mut Sends) -> T) -> T {
+        let result = f(&mut self.sends.lock().unwrap());
+        self.changed.send_replace(());
+        result
+    }
+
+    /// The commands stored so far.
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        self.change_sends(|sends| sends.stored.clone())
+    }
+
+    /// How many sends were asked for.
+    pub(crate) fn sends_asked(&self) -> usize {
+        self.change_sends(|sends| sends.asked)
+    }
+
+    /// Holds sends back, or lets them go on.
+    pub(crate) fn hold_sends(&self, held: bool) {
+        self.change_sends(|sends| sends.held = held);
+    }
+
+    /// Makes every send fail with what `error` makes.
+    pub(crate) fn fail_sends(&self, error: fn() -> StorageError) {
+        self.change_sends(|sends| sends.error = Some(error));
     }
 
     fn follow(
@@ -201,6 +253,58 @@ impl OutputFollow for Follower {
     }
 }
 
+struct Sink {
+    partitions: i32,
+    sends: Arc<Mutex<Sends>>,
+    changed: Arc<watch::Sender<()>>,
+}
+
+impl CommandSink for Sink {
+    fn send<'a>(
+        &'a self,
+        agent_id: &'a str,
+        payload: &'a [u8],
+        headers: &'a [(&'a str, &'a str)],
+    ) -> BoxFuture<'a, Result<(i32, i64), StorageError>> {
+        let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
+        Box::pin(async move {
+            self.sends.lock().unwrap().asked += 1;
+            let mut changed = self.changed.subscribe();
+            let free = changed.wait_for(|()| !self.sends.lock().unwrap().held);
+            free.await.expect("the sender is in self");
+            let mut sends = self.sends.lock().unwrap();
+            if let Some(error) = sends.error {
+                return Err(error());
+            }
+            sends.stored.push(Sent {
+                agent_id: agent_id.to_owned(),
+                payload: payload.to_vec(),
+                headers: headers.iter().map(owned).collect(),
+            });
+            let offset = sends.stored.len() as i64 - 1;
+            Ok((partition_for(agent_id, self.partitions), offset))
+        })
+    }
+    fn send_to_partition<'a>(
+        &'a self,
+        _: i32,
+        _: &'a str,
+        _: &'a [u8],
+        _: &'a [(&'a str, &'a str)],
+    ) -> BoxFuture<'a, Result<(i32, i64), StorageError>> {
+        unimplemented!()
+    }
+    fn send_raw<'a>(
+        &'a self,
+        _: i32,
+        _: Option<&'a [u8]>,
+        _: &'a [u8],
+        _: &'a [(&'a str, &'a [u8])],
+    ) -> BoxFuture<'a, Result<(i32, i64), StorageError>> {
+        unimplemented!()
+    }
+}
+
 impl Storage for Scripted {
     fn find_partitions<'a>(
         &'a self,
@@ -249,7 +353,11 @@ impl Storage for Scripted {
         unimplemented!()
     }
     fn command_sink(&self, _: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
-        unimplemented!()
+        Ok(Arc::new(Sink {
+            partitions: self.partitions,
+            sends: Arc::clone(&self.sends),
+            changed: Arc::clone(&self.changed),
+        }))
     }
     fn reader(&self) -> Arc<dyn JournalRead> {
         unimplemented!()
@@ -264,7 +372,7 @@ impl Storage for Scripted {
         unimplemented!()
     }
     fn max_record_bytes(&self) -> usize {
-        unimplemented!()
+        10_000
     }
     fn keys(&self) -> Arc<dyn KeyRead> {
         unimplemented!()

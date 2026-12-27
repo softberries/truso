@@ -26,7 +26,7 @@ pub use conversation::{
     Regeneration, Turn, ViewUpdate,
 };
 pub use ctx::Ctx;
-pub use dedupe::MAX_COMMAND_ID_BYTES;
+pub use dedupe::{MAX_COMMAND_ID_BYTES, check_command_id};
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind, Peer};
 pub use ids::{AgentId, CallId, Timestamp, WaitId};
 pub use messages::{

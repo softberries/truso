@@ -23,11 +23,40 @@ pub enum Role {
     Admin,
 }
 
-/// The caller of an authorized request.
+impl Role {
+    pub(crate) const ALL: [Role; 5] = [
+        Role::Send,
+        Role::Read,
+        Role::Reply,
+        Role::Erase,
+        Role::Admin,
+    ];
+
+    /// Its name in the tokens file.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Role::Send => "send",
+            Role::Read => "read",
+            Role::Reply => "reply",
+            Role::Erase => "erase",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// The caller of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Caller {
     /// The name of the token's entry, or `anonymous` with authentication off.
     pub(crate) name: String,
+}
+
+impl Caller {
+    fn of(entry: Option<&TokenEntry>) -> Caller {
+        Caller {
+            name: entry.map_or_else(|| "anonymous".to_owned(), |e| e.name.clone()),
+        }
+    }
 }
 
 /// A new token, `truso_` and 64 lowercase hex characters of 32 random bytes,
@@ -70,25 +99,31 @@ fn find<'a>(tokens: &'a Tokens, token: &str) -> Option<&'a TokenEntry> {
     found
 }
 
+/// The entry of the request's token, `None` with authentication off; else
+/// 401.
+fn entry<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<Option<&'a TokenEntry>, ApiError> {
+    let Some(tokens) = &state.config.tokens else {
+        return Ok(None);
+    };
+    let found = bearer(headers).and_then(|token| find(tokens, token));
+    found.map(Some).ok_or(ApiError::new(Code::Unauthorized))
+}
+
+/// Who the request is from, whatever it may do; else 401.
+pub(crate) fn identify(state: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
+    Ok(Caller::of(entry(state, headers)?))
+}
+
 /// Whether the request may act in `role` on agents of `agent_type`: first
 /// who it is (401), then whether the token covers the type (403), then
 /// whether the type is served (404), then the role (403).
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 6"))]
 pub(crate) fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     role: Role,
     agent_type: &str,
 ) -> Result<Caller, ApiError> {
-    // `None` with authentication off.
-    let entry = match &state.config.tokens {
-        None => None,
-        Some(tokens) => Some(
-            bearer(headers)
-                .and_then(|token| find(tokens, token))
-                .ok_or(ApiError::new(Code::Unauthorized))?,
-        ),
-    };
+    let entry = entry(state, headers)?;
     if let Some(entry) = entry
         && !entry.types.iter().any(|t| t == "*" || t == agent_type)
     {
@@ -102,9 +137,7 @@ pub(crate) fn authorize(
     {
         return Err(ApiError::new(Code::Forbidden));
     }
-    Ok(Caller {
-        name: entry.map_or_else(|| "anonymous".to_owned(), |e| e.name.clone()),
-    })
+    Ok(Caller::of(entry))
 }
 
 #[cfg(test)]
@@ -117,14 +150,6 @@ mod tests {
     use crate::config::GatewayConfig;
     use crate::hub::Hub;
     use crate::testing::Scripted;
-
-    const ALL: [Role; 5] = [
-        Role::Send,
-        Role::Read,
-        Role::Reply,
-        Role::Erase,
-        Role::Admin,
-    ];
 
     /// The lowercase hex SHA-256 of `token`.
     fn hash(token: &str) -> String {
@@ -149,13 +174,9 @@ mod tests {
             tokens: tokens.map(|t| Tokens::from_toml(t).unwrap()),
             ..GatewayConfig::default()
         };
-        AppState {
-            hub: Hub::start(Arc::clone(&storage) as _, &config)
-                .await
-                .unwrap(),
-            storage,
-            config,
-        }
+        let hub = Hub::start(Arc::clone(&storage) as _, &config);
+        let hub = hub.await.unwrap();
+        AppState::new(storage, config, hub).unwrap()
     }
 
     async fn two_tokens() -> AppState {
@@ -225,6 +246,10 @@ mod tests {
                 "{token}"
             );
         }
+        let caller = |token| identify(&state, &bearer(&format!("Bearer {token}")));
+        assert_eq!(caller("other").map_err(|e| e.code), Err(Code::Unauthorized));
+        // Known, whatever it may do.
+        assert_eq!(caller("ops-token").unwrap().name, "ops");
     }
 
     #[tokio::test]
@@ -274,7 +299,7 @@ mod tests {
     async fn star_token_gets_404_for_an_unserved_type() {
         let state = two_tokens().await;
         // Whatever the role: the type is checked first.
-        for role in ALL {
+        for role in Role::ALL {
             assert_eq!(
                 outcome(&state, "ops-token", role, "nothing"),
                 Err(Code::NotFound),
@@ -310,7 +335,7 @@ mod tests {
     #[tokio::test]
     async fn without_tokens_every_request_is_anonymous_with_every_role() {
         let state = state(None).await;
-        for role in ALL {
+        for role in Role::ALL {
             let caller = authorize(&state, &HeaderMap::new(), role, "counter");
             assert_eq!(caller.unwrap().name, "anonymous");
         }

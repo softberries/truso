@@ -591,10 +591,10 @@ impl Hub {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first callers: Tasks 6 and 7"))]
 impl Hub {
     /// Whether every follower of the type is open; false for a type that is
     /// not served.
+    #[cfg(test)]
     pub(crate) fn ready(&self, agent_type: &str) -> bool {
         self.open_type(agent_type).is_ok()
     }
@@ -607,84 +607,13 @@ impl Hub {
         hub.ok_or(WaitError::NotReady)
     }
 
-    fn open_partition(&self, agent_type: &str, partition: i32) -> Result<&Partition, WaitError> {
-        let hub = self.open_type(agent_type)?;
-        let index = usize::try_from(partition).ok();
-        let found = index.and_then(|index| hub.partitions.get(index));
-        found.ok_or(WaitError::NotReady)
-    }
-
-    /// The outcome of the command stored at (`partition`, `offset`) for
-    /// `agent_id`: from the window, or as soon as its record is delivered.
-    ///
-    /// Only what must be waited for counts against the cap. A command decided
-    /// longer ago than the window reaches, or dead-lettered, ends in
-    /// [`WaitError::Timeout`].
-    pub(crate) async fn outcome(
-        &self,
-        agent_type: &str,
-        agent_id: &str,
-        partition: i32,
-        offset: i64,
-        deadline: Instant,
-    ) -> Result<Outcome, WaitError> {
-        let state = &self.open_partition(agent_type, partition)?.journal;
-        let (id, _slot, told) = {
-            let mut journal = lock(state);
-            if journal.stopped {
-                return Err(WaitError::ShuttingDown);
-            }
-            let decided = journal
-                .window
-                .iter()
-                .find(|d| d.cause == (partition, offset) && d.agent_id == agent_id);
-            if let Some(decision) = decided {
-                return Ok(decision.outcome());
-            }
-            let slot = self.waits.take()?;
-            let (tell, told) = oneshot::channel();
-            let waiter = OutcomeWaiter {
-                agent_id: agent_id.to_owned(),
-                partition,
-                tell,
-            };
-            (journal.waiters.add(offset, waiter), slot, told)
-        };
-        let _registered = OnDrop(|| lock(state).waiters.remove(&offset, id));
-        wait(told, deadline).await
-    }
-
-    /// The agent's first output with a sequence number above `after_seq`:
-    /// from the window, or as soon as it is delivered. If the window has
-    /// dropped the first one, the first it still holds.
-    pub(crate) async fn output_after(
-        &self,
-        agent_type: &str,
-        agent_id: &str,
-        partition: i32,
-        after_seq: u64,
-        deadline: Instant,
-    ) -> Result<OutputMessage, WaitError> {
-        let state = &self.open_partition(agent_type, partition)?.outputs;
-        let (id, _slot, told) = {
-            let mut outputs = lock(state);
-            if outputs.stopped {
-                return Err(WaitError::ShuttingDown);
-            }
-            let found = outputs
-                .window
-                .iter()
-                .find(|out| out.seq > after_seq && out.agent_id == agent_id);
-            if let Some(out) = found {
-                return Ok(OutputMessage::clone(out));
-            }
-            let slot = self.waits.take()?;
-            let (tell, told) = oneshot::channel();
-            let waiter = OutputWaiter { after_seq, tell };
-            (outputs.waiters.add(agent_id.to_owned(), waiter), slot, told)
-        };
-        let _registered = OnDrop(|| lock(state).waiters.remove(agent_id, id));
-        wait(told, deadline).await.map(Arc::unwrap_or_clone)
+    /// A place among the open waits, to be taken before the command is sent:
+    /// whatever refuses a wait refuses it here, when nothing is stored yet.
+    /// Dropping it frees the place, used or not.
+    pub(crate) fn reserve(&self, agent_type: &str) -> Result<Waiting, WaitError> {
+        let hub = Arc::clone(self.open_type(agent_type)?);
+        let slot = self.waits.take()?;
+        Ok(Waiting { hub, _slot: slot })
     }
 
     /// Live outputs: of one agent (`Some`), in sequence order, or of the
@@ -694,6 +623,7 @@ impl Hub {
     /// type: if the window holds an output of the agent at or below it, the
     /// stream starts with the later ones in the window; otherwise with
     /// [`StreamItem::Gap`]. No output at or below it is yielded.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 7"))]
     pub(crate) fn subscribe(
         &self,
         agent_type: &str,
@@ -748,6 +678,94 @@ impl Hub {
         stream.registered.push((index, id));
         drop(outputs);
         Ok(stream)
+    }
+}
+
+/// A request's place among the open waits ([`Hub::reserve`]). It waits for
+/// one thing at a time.
+///
+/// Its waits do not ask whether the followers are open: a follower that has
+/// failed since goes on where it stopped, and a wait outlives that.
+pub(crate) struct Waiting {
+    hub: Arc<TypeHub>,
+    _slot: Slot,
+}
+
+impl Waiting {
+    /// `partition` is one storage has just stored a command in. One added
+    /// since the gateway started is not followed.
+    fn partition(&self, partition: i32) -> Result<&Partition, WaitError> {
+        let index = usize::try_from(partition).ok();
+        let found = index.and_then(|index| self.hub.partitions.get(index));
+        found.ok_or(WaitError::NotReady)
+    }
+
+    /// The outcome of the command stored at (`partition`, `offset`) for
+    /// `agent_id`: from the window, or as soon as its record is delivered.
+    ///
+    /// A command decided longer ago than the window reaches, or
+    /// dead-lettered, ends in [`WaitError::Timeout`].
+    pub(crate) async fn outcome(
+        &mut self,
+        agent_id: &str,
+        partition: i32,
+        offset: i64,
+        deadline: Instant,
+    ) -> Result<Outcome, WaitError> {
+        let state = &self.partition(partition)?.journal;
+        let (id, told) = {
+            let mut journal = lock(state);
+            if journal.stopped {
+                return Err(WaitError::ShuttingDown);
+            }
+            let decided = journal
+                .window
+                .iter()
+                .find(|d| d.cause == (partition, offset) && d.agent_id == agent_id);
+            if let Some(decision) = decided {
+                return Ok(decision.outcome());
+            }
+            let (tell, told) = oneshot::channel();
+            let waiter = OutcomeWaiter {
+                agent_id: agent_id.to_owned(),
+                partition,
+                tell,
+            };
+            (journal.waiters.add(offset, waiter), told)
+        };
+        let _registered = OnDrop(|| lock(state).waiters.remove(&offset, id));
+        wait(told, deadline).await
+    }
+
+    /// The agent's first output with a sequence number above `after_seq`:
+    /// from the window, or as soon as it is delivered. If the window has
+    /// dropped the first one, the first it still holds.
+    pub(crate) async fn output_after(
+        &mut self,
+        agent_id: &str,
+        partition: i32,
+        after_seq: u64,
+        deadline: Instant,
+    ) -> Result<OutputMessage, WaitError> {
+        let state = &self.partition(partition)?.outputs;
+        let (id, told) = {
+            let mut outputs = lock(state);
+            if outputs.stopped {
+                return Err(WaitError::ShuttingDown);
+            }
+            let found = outputs
+                .window
+                .iter()
+                .find(|out| out.seq > after_seq && out.agent_id == agent_id);
+            if let Some(out) = found {
+                return Ok(OutputMessage::clone(out));
+            }
+            let (tell, told) = oneshot::channel();
+            let waiter = OutputWaiter { after_seq, tell };
+            (outputs.waiters.add(agent_id.to_owned(), waiter), told)
+        };
+        let _registered = OnDrop(|| lock(state).waiters.remove(agent_id, id));
+        wait(told, deadline).await.map(Arc::unwrap_or_clone)
     }
 }
 
@@ -1057,6 +1075,27 @@ mod tests {
         hub
     }
 
+    /// Reserves and waits for the outcome of agent `a`'s command.
+    async fn outcome(
+        hub: &Hub,
+        partition: i32,
+        offset: i64,
+        deadline: Instant,
+    ) -> Result<Outcome, WaitError> {
+        let mut waiting = hub.reserve(TYPE)?;
+        waiting.outcome("a", partition, offset, deadline).await
+    }
+
+    /// Reserves and waits for agent `a`'s next output in partition 0.
+    async fn output_after(
+        hub: &Hub,
+        after_seq: u64,
+        deadline: Instant,
+    ) -> Result<OutputMessage, WaitError> {
+        let mut waiting = hub.reserve(TYPE)?;
+        waiting.output_after("a", 0, after_seq, deadline).await
+    }
+
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(10)
     }
@@ -1072,7 +1111,7 @@ mod tests {
     /// Waits for the outcome of agent `a`'s command at partition 0, `offset`.
     fn wait(hub: &Arc<Hub>, offset: i64) -> tokio::task::JoinHandle<Result<Outcome, WaitError>> {
         let hub = Arc::clone(hub);
-        tokio::spawn(async move { hub.outcome(TYPE, "a", 0, offset, soon()).await })
+        tokio::spawn(async move { outcome(&hub, 0, offset, soon()).await })
     }
 
     /// The unlabelled values of the metrics. A snapshot takes them back to 0,
@@ -1109,7 +1148,7 @@ mod tests {
         until(|| journal(&hub, 0).window.records.len() == 1).await;
         // A deadline that has passed: nothing is waited for.
         let now = Instant::now();
-        let outcome = hub.outcome(TYPE, "a", 0, 40, now).await;
+        let outcome = outcome(&hub, 0, 40, now).await;
         assert_eq!(outcome, Ok(Outcome::Accepted { seq: 7 }));
         assert_eq!(Instant::now(), now);
     }
@@ -1198,11 +1237,11 @@ mod tests {
             assert_eq!(wait.await.unwrap().as_ref(), Ok(expected));
         }
         for (offset, (_, expected)) in (10..).zip(&cases) {
-            let outcome = hub.outcome(TYPE, "a", 0, offset, soon()).await;
+            let outcome = outcome(&hub, 0, offset, soon()).await;
             assert_eq!(outcome.as_ref(), Ok(expected));
         }
         until(|| journal(&hub, 1).window.records.len() == 1).await;
-        let other = hub.outcome(TYPE, "a", 1, 13, soon()).await;
+        let other = outcome(&hub, 1, 13, soon()).await;
         assert_eq!(other, Err(WaitError::Timeout), "another agent's record");
     }
 
@@ -1217,9 +1256,9 @@ mod tests {
         sleep(Duration::from_secs(61)).await;
         storage.journal(TYPE, 0, record("a", 2, Kind::MessageSent, (0, 10)));
         storage.journal(TYPE, 0, record("a", 3, Kind::InputReceived, (0, 11)));
-        let next = hub.outcome(TYPE, "a", 0, 11, soon()).await;
+        let next = outcome(&hub, 0, 11, soon()).await;
         assert_eq!(next, Ok(Outcome::Accepted { seq: 3 }));
-        let old = hub.outcome(TYPE, "a", 0, 10, soon()).await;
+        let old = outcome(&hub, 0, 10, soon()).await;
         assert_eq!(old, Err(WaitError::Timeout));
     }
 
@@ -1228,10 +1267,10 @@ mod tests {
         let storage = Scripted::new(1);
         let hub = start(&storage, &config()).await;
         let deadline = Instant::now() + Duration::from_secs(3);
-        let outcome = hub.outcome(TYPE, "a", 0, 40, deadline).await;
+        let outcome = outcome(&hub, 0, 40, deadline).await;
         assert_eq!(outcome, Err(WaitError::Timeout));
         assert_eq!(Instant::now(), deadline);
-        let output = hub.output_after(TYPE, "a", 0, 1, deadline).await;
+        let output = output_after(&hub, 1, deadline).await;
         assert_eq!(output.unwrap_err(), WaitError::Timeout);
         assert_eq!(journal(&hub, 0).waiters.len(), 0);
         assert_eq!(outputs(&hub, 0).waiters.len(), 0);
@@ -1251,11 +1290,11 @@ mod tests {
         }
         until(|| outputs(&hub, 0).window.records.len() == 2).await;
         let now = Instant::now;
-        let outcome = async |offset| hub.outcome(TYPE, "a", 0, offset, now()).await;
+        let outcome = async |offset| outcome(&hub, 0, offset, now()).await;
         assert_eq!(outcome(1).await, Err(WaitError::Timeout));
         assert_eq!(outcome(2).await, Ok(Outcome::Accepted { seq: 2 }));
         assert_eq!(outcome(3).await, Ok(Outcome::Accepted { seq: 3 }));
-        let first = hub.output_after(TYPE, "a", 0, 0, now()).await;
+        let first = output_after(&hub, 0, now()).await;
         assert_eq!(first.unwrap().seq, 2);
 
         sleep(config.window_age - Duration::from_secs(1)).await;
@@ -1386,9 +1425,9 @@ mod tests {
         until(|| !hub.ready(TYPE)).await;
         assert!(hub.ready("ledger") && !hub.all_ready() && hub.was_ready());
         assert!(!hub.ready("no-such-type"));
-        let outcome = hub.outcome(TYPE, "a", 0, 1, soon()).await;
+        let outcome = outcome(&hub, 0, 1, soon()).await;
         assert_eq!(outcome, Err(WaitError::NotReady));
-        let output = hub.output_after(TYPE, "a", 0, 1, soon()).await;
+        let output = output_after(&hub, 1, soon()).await;
         assert_eq!(output.unwrap_err(), WaitError::NotReady);
         let stream = hub.subscribe(TYPE, None, None);
         assert_eq!(stream.err(), Some(WaitError::NotReady));
@@ -1416,7 +1455,7 @@ mod tests {
         storage.fail_next(TYPE, What::Outputs, 0, 1);
         storage.output(TYPE, 0, "a", 1);
         let deadline = Instant::now() + Duration::from_millis(150);
-        let out = hub.output_after(TYPE, "a", 0, 0, deadline).await;
+        let out = output_after(&hub, 0, deadline).await;
         assert_eq!(out.map(|out| out.seq), Ok(1));
     }
 
@@ -1500,11 +1539,11 @@ mod tests {
         let first = wait(&hub, 1);
         let second = {
             let hub = Arc::clone(&hub);
-            tokio::spawn(async move { hub.output_after(TYPE, "a", 0, 1, soon()).await })
+            tokio::spawn(async move { output_after(&hub, 1, soon()).await })
         };
         until(|| journal(&hub, 0).waiters.len() + outputs(&hub, 0).waiters.len() == 2).await;
         assert_eq!(metrics.value(OPEN_WAITS), 2.0);
-        let third = hub.outcome(TYPE, "a", 0, 2, soon()).await;
+        let third = outcome(&hub, 0, 2, soon()).await;
         assert_eq!(third, Err(WaitError::Overloaded));
         // A request dropped by its client.
         first.abort();
@@ -1513,7 +1552,7 @@ mod tests {
         assert_eq!(journal(&hub, 0).waiters.len(), 0);
         assert_eq!(outputs(&hub, 0).waiters.len(), 0);
         assert_eq!(metrics.value(OPEN_WAITS), 0.0);
-        let third = hub.outcome(TYPE, "a", 0, 2, soon()).await;
+        let third = outcome(&hub, 0, 2, soon()).await;
         assert_eq!(third, Err(WaitError::Timeout));
 
         let stream = hub.subscribe(TYPE, None, None).unwrap();
@@ -1530,6 +1569,67 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reserved_place_counts_until_dropped_used_or_not() {
+        let recorder = DebuggingRecorder::new();
+        let mut metrics = Metrics(recorder.snapshotter(), HashMap::new());
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let storage = Scripted::new(1);
+        let config = GatewayConfig {
+            max_waits: 1,
+            ..config()
+        };
+        let hub = start(&storage, &config).await;
+        let unused = hub.reserve(TYPE).unwrap();
+        assert_eq!(metrics.value(OPEN_WAITS), 1.0);
+        assert_eq!(hub.reserve(TYPE).err(), Some(WaitError::Overloaded));
+        drop(unused);
+        assert_eq!(metrics.value(OPEN_WAITS), 0.0);
+
+        // One place does for an outcome and then an output.
+        let mut waiting = hub.reserve(TYPE).unwrap();
+        storage.journal(TYPE, 0, record("a", 1, Kind::InputReceived, (0, 1)));
+        storage.output(TYPE, 0, "a", 2);
+        let outcome = waiting.outcome("a", 0, 1, soon()).await;
+        assert_eq!(outcome, Ok(Outcome::Accepted { seq: 1 }));
+        let output = waiting.output_after("a", 0, 1, soon()).await;
+        assert_eq!(output.unwrap().seq, 2);
+        assert_eq!(hub.reserve(TYPE).err(), Some(WaitError::Overloaded));
+        assert_eq!(metrics.value(OPEN_WAITS), 1.0);
+        drop(waiting);
+        assert_eq!(metrics.value(OPEN_WAITS), 0.0);
+        assert!(hub.reserve(TYPE).is_ok());
+        assert_eq!(hub.reserve("no-such-type").err(), Some(WaitError::NotReady));
+    }
+
+    /// The command is stored by then: that a follower failed in between must
+    /// not look like a refusal.
+    #[tokio::test(start_paused = true)]
+    async fn reserved_wait_outlives_a_failed_follower() {
+        let storage = Scripted::new(1);
+        let hub = start(&storage, &config()).await;
+        let mut waiting = hub.reserve(TYPE).unwrap();
+        storage.refuse_open(TYPE, What::Journal, 0, true);
+        storage.fail_next(TYPE, What::Journal, 0, 2);
+        until(|| !hub.ready(TYPE)).await;
+        assert_eq!(hub.reserve(TYPE).err(), Some(WaitError::NotReady));
+        let early = Instant::now() + Duration::from_secs(1);
+        let outcome = waiting.outcome("a", 0, 40, early).await;
+        assert_eq!(outcome, Err(WaitError::Timeout));
+        storage.journal(TYPE, 0, record("a", 7, Kind::InputReceived, (0, 40)));
+        storage.refuse_open(TYPE, What::Journal, 0, false);
+        let outcome = waiting.outcome("a", 0, 40, soon()).await;
+        assert_eq!(outcome, Ok(Outcome::Accepted { seq: 7 }));
+        assert_eq!(journal(&hub, 0).waiters.len(), 0);
+
+        hub.shutdown().await;
+        assert_eq!(hub.reserve(TYPE).err(), Some(WaitError::ShuttingDown));
+        let outcome = waiting.outcome("a", 0, 41, soon()).await;
+        assert_eq!(outcome, Err(WaitError::ShuttingDown));
+        let output = waiting.output_after("a", 0, 7, soon()).await;
+        assert_eq!(output.unwrap_err(), WaitError::ShuttingDown);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn output_after_returns_the_first_later_output_of_that_agent() {
         let storage = Scripted::new(1);
         let hub = start(&storage, &config()).await;
@@ -1538,14 +1638,14 @@ mod tests {
         }
         until(|| outputs(&hub, 0).window.records.len() == 4).await;
         // In the window.
-        let out = hub.output_after(TYPE, "a", 0, 3, Instant::now()).await;
+        let out = output_after(&hub, 3, Instant::now()).await;
         let out = out.unwrap();
         assert_eq!((out.agent_id.as_str(), out.seq), ("a", 6));
         assert_eq!(out.payload, MARKER);
         // Later.
         let waiting = {
             let hub = Arc::clone(&hub);
-            tokio::spawn(async move { hub.output_after(TYPE, "a", 0, 9, soon()).await })
+            tokio::spawn(async move { output_after(&hub, 9, soon()).await })
         };
         until(|| outputs(&hub, 0).waiters.len() == 1).await;
         for (agent, seq) in [("b", 20), ("a", 9), ("a", 12), ("a", 13)] {
@@ -1635,7 +1735,7 @@ mod tests {
         let open = wait(&hub, 40);
         let output = {
             let hub = Arc::clone(&hub);
-            tokio::spawn(async move { hub.output_after(TYPE, "a", 0, 1, soon()).await })
+            tokio::spawn(async move { output_after(&hub, 1, soon()).await })
         };
         let mut stream = hub.subscribe(TYPE, None, None).unwrap();
         until(|| journal(&hub, 0).waiters.len() + outputs(&hub, 0).waiters.len() == 2).await;
@@ -1647,7 +1747,7 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert_eq!(Instant::now(), now);
         assert!(!hub.ready(TYPE) && !hub.all_ready());
-        let later = hub.outcome(TYPE, "a", 0, 41, soon()).await;
+        let later = outcome(&hub, 0, 41, soon()).await;
         assert_eq!(later, Err(WaitError::ShuttingDown));
         let later = hub.subscribe(TYPE, None, None);
         assert_eq!(later.err(), Some(WaitError::ShuttingDown));

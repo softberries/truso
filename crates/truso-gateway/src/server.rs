@@ -1,28 +1,53 @@
 //! The HTTP server: its state, its routes and [`serve`].
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use truso_storage::Storage;
+use truso_storage::{CommandSink, Storage};
 
 use crate::config::GatewayConfig;
 use crate::error::{ApiError, Code, GatewayError};
 use crate::hub::Hub;
+use crate::routes;
 
 /// What every request is handled with.
 pub(crate) struct AppState {
-    #[expect(dead_code, reason = "first reader: Task 6")]
     pub(crate) storage: Arc<dyn Storage>,
     /// `config.types` are the served agent types.
     pub(crate) config: GatewayConfig,
     pub(crate) hub: Arc<Hub>,
+    /// Of every served type; opening one can take a client of its own.
+    pub(crate) sinks: HashMap<String, Arc<dyn CommandSink>>,
+}
+
+impl AppState {
+    /// Fails with [`GatewayError::Storage`] if a type's commands cannot be
+    /// sent.
+    pub(crate) fn new(
+        storage: Arc<dyn Storage>,
+        config: GatewayConfig,
+        hub: Arc<Hub>,
+    ) -> Result<AppState, GatewayError> {
+        let mut sinks = HashMap::new();
+        for agent_type in &config.types {
+            let sink = storage.command_sink(agent_type);
+            sinks.insert(agent_type.clone(), sink.map_err(GatewayError::Storage)?);
+        }
+        Ok(AppState {
+            storage,
+            config,
+            hub,
+            sinks,
+        })
+    }
 }
 
 /// Runs the gateway over `storage` until `shutdown` resolves; it then stops
@@ -81,6 +106,7 @@ pub async fn serve(
         started = start_hub => started?,
     };
     let listen = config.listen;
+    let state = Arc::new(AppState::new(storage, config, Arc::clone(&hub))?);
     let listener = TcpListener::bind(listen).await.map_err(GatewayError::Io)?;
     if !loopback {
         tracing::warn!(
@@ -89,11 +115,6 @@ pub async fn serve(
         );
     }
     tracing::info!(%listen, "gateway listening");
-    let state = Arc::new(AppState {
-        storage,
-        config,
-        hub: Arc::clone(&hub),
-    });
     // The open waits end with the signal: the open requests are waited for.
     let shutdown = async move {
         shutdown.await;
@@ -107,14 +128,19 @@ pub async fn serve(
 
 /// The routes. Anything else, a known path with another method included, is
 /// 404 `not_found`.
-fn router(state: Arc<AppState>) -> Router {
+pub(crate) fn router(state: Arc<AppState>) -> Router {
+    let headroom = state.config.body_headroom_bytes;
+    let max_body = state.storage.max_record_bytes().saturating_sub(headroom);
     Router::new()
+        .merge(routes::v1(&state))
         .fallback(not_found)
         // Applies to what is above it only.
         .layer(from_fn_with_state(Arc::clone(&state), once_ready))
         .route("/healthz", get(ok))
         .route("/readyz", get(readyz))
         .method_not_allowed_fallback(not_found)
+        // A route that reads a body answers one over it with 413.
+        .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
@@ -194,11 +220,8 @@ mod tests {
         let hub = Hub::start(Arc::clone(&storage) as _, &config)
             .await
             .unwrap();
-        let router = router(Arc::new(AppState {
-            storage: Arc::clone(&storage) as _,
-            config,
-            hub: Arc::clone(&hub),
-        }));
+        let state = AppState::new(Arc::clone(&storage) as _, config, hub).unwrap();
+        let router = router(Arc::new(state));
         let not_ready = (503, "not_ready".to_owned());
         let not_found = (404, "not_found".to_owned());
         let ok = (200, String::new());

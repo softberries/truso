@@ -156,15 +156,6 @@ impl Tokens {
 /// The fields of a `[[token]]` table.
 const FIELDS: [&str; 4] = ["name", "sha256", "roles", "types"];
 
-/// Every role, by its name in the file.
-const ROLES: [(&str, Role); 5] = [
-    ("send", Role::Send),
-    ("read", Role::Read),
-    ("reply", Role::Reply),
-    ("erase", Role::Erase),
-    ("admin", Role::Admin),
-];
-
 /// A refusal of the tokens file. `what` quotes no value of the file but an
 /// entry's checked name.
 fn refuse(what: &str) -> GatewayError {
@@ -208,10 +199,9 @@ impl TokenEntry {
             .ok_or_else(|| fail("`roles` must be a non-empty array of role names"))?
             .into_iter()
             .map(|role| {
-                ROLES
-                    .iter()
-                    .find(|(n, _)| *n == role)
-                    .map(|(_, role)| *role)
+                Role::ALL
+                    .into_iter()
+                    .find(|r| r.as_str() == role)
                     .ok_or_else(|| {
                         fail("unknown role; the roles are send, read, reply, erase, admin")
                     })

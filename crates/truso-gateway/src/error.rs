@@ -7,7 +7,7 @@ use std::fmt;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{Value, json};
 use truso_storage::StorageError;
 
 /// Why the gateway did not start, or stopped with a failure.
@@ -36,9 +36,6 @@ impl fmt::Debug for GatewayError {
 }
 
 /// The `code` of an error response.
-// Never constructed outside tests: all but `Unauthorized`, `Forbidden`,
-// `NotFound` and `NotReady`, until the routes of later tasks.
-#[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 6"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Code {
     BadRequest,
@@ -68,6 +65,30 @@ pub(crate) struct ApiError {
 impl ApiError {
     pub(crate) fn new(code: Code) -> ApiError {
         ApiError { code }
+    }
+
+    /// The answer to a storage call that failed. Only a failure the backend
+    /// marks as passing is worth a retry. Whether a send that failed stored
+    /// its command is not known: neither message says that it did not.
+    pub(crate) fn of_storage(e: &StorageError) -> ApiError {
+        ApiError::new(match e {
+            StorageError::RecordTooLarge => Code::PayloadTooLarge,
+            StorageError::Abortable(_) => Code::StorageUnavailable,
+            StorageError::LayoutMismatch { .. }
+            | StorageError::Fenced
+            | StorageError::Fatal(_)
+            | StorageError::Config(_) => Code::StorageError,
+        })
+    }
+
+    pub(crate) fn status(self) -> StatusCode {
+        self.parts().0
+    }
+
+    /// The value of the body's `error` field.
+    pub(crate) fn object(self) -> Value {
+        let (_, code, message) = self.parts();
+        json!({"code": code, "message": message})
     }
 
     /// The status, the `code` and the `message`.
@@ -119,9 +140,8 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code, message) = self.parts();
-        let body = Json(json!({"error": {"code": code, "message": message}}));
-        let mut response = (status, body).into_response();
+        let body = Json(json!({"error": self.object()}));
+        let mut response = (self.status(), body).into_response();
         if self.code == Code::Overloaded {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
@@ -164,6 +184,28 @@ mod tests {
             let message = body["error"]["message"].as_str().unwrap();
             assert!(!message.is_empty());
             assert_eq!(body, json!({"error": {"code": name, "message": message}}));
+        }
+    }
+
+    #[test]
+    fn storage_errors_map_by_variant() {
+        let text = || "backend-said-this".to_owned();
+        let mismatch = StorageError::LayoutMismatch {
+            object: text(),
+            setting: text(),
+            expected: text(),
+            found: text(),
+        };
+        let cases = [
+            (StorageError::RecordTooLarge, Code::PayloadTooLarge),
+            (StorageError::Abortable(text()), Code::StorageUnavailable),
+            (StorageError::Fenced, Code::StorageError),
+            (StorageError::Fatal(text()), Code::StorageError),
+            (StorageError::Config(text()), Code::StorageError),
+            (mismatch, Code::StorageError),
+        ];
+        for (e, code) in cases {
+            assert_eq!(ApiError::of_storage(&e).code, code, "{e:?}");
         }
     }
 
