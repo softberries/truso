@@ -283,10 +283,26 @@ impl std::fmt::Display for Usage {
 
 impl std::error::Error for Usage {}
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli).await {
+    let serves = matches!(cli.command, Command::Gateway(_));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("truso: cannot start: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = runtime.block_on(run(cli));
+    if serves {
+        // Dropping the runtime would wait for blocking storage calls still
+        // running, and a stop signal would then take as long as they do.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {

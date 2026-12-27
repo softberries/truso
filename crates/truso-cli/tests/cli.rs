@@ -1198,3 +1198,33 @@ async fn gateway_serves_healthz_and_stops_on_sigterm() {
         .unwrap();
     assert_eq!(status.code(), Some(0), "{status}");
 }
+
+/// SIGTERM while the gateway still asks an unreachable storage about its
+/// types ends the process: not only once the storage call gives up.
+#[tokio::test]
+async fn gateway_stops_on_sigterm_during_startup() {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_truso"));
+    cmd.args(["gateway", "--listen", "127.0.0.1:0", "--types", "counter"])
+        .arg("--insecure-no-auth");
+    for var in STORAGE_VARS {
+        cmd.env_remove(var);
+    }
+    // Nothing listens on port 1: the question is never answered.
+    cmd.env("TRUSO_KAFKA_BOOTSTRAP", "127.0.0.1:1")
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().expect("spawn truso");
+    // Nothing tells us the signal handlers are installed: give it time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(child.try_wait().unwrap().is_none(), "the gateway exited");
+    let pid = child.id().expect("pid of a running child").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("truso did not stop on SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+}

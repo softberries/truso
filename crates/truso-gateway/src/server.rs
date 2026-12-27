@@ -20,10 +20,11 @@ pub(crate) struct AppState {
 }
 
 /// Runs the gateway over `storage` until `shutdown` resolves; it then stops
-/// accepting and returns once the open requests are answered.
+/// accepting and returns once the open requests are answered. If `shutdown`
+/// resolves before it listens, it returns `Ok` at once.
 ///
 /// Fails with [`GatewayError::Config`], before listening, if no types are
-/// given, if `tokens` is `None` and the listen address is not loopback, or
+/// given, if a type is given twice, if `tokens` is `None` and the listen address is not loopback, or
 /// if a type is not set up in storage; with [`GatewayError::Storage`] if
 /// storage cannot be asked; with [`GatewayError::Io`] if it cannot listen.
 pub async fn serve(
@@ -39,15 +40,34 @@ pub async fn serve(
     if config.tokens.is_none() && !loopback {
         return config_error("without tokens the gateway listens on a loopback address only");
     }
-    let state = Arc::new(AppState { storage, config });
-    for agent_type in &state.config.types {
-        let found = state.storage.find_partitions(agent_type).await;
-        if found.map_err(GatewayError::Storage)?.is_none() {
+    for (i, agent_type) in config.types.iter().enumerate() {
+        if config.types[..i].contains(agent_type) {
             return config_error(&format!(
-                "agent type `{}` is not set up in storage",
+                "agent type `{}` is listed twice",
                 agent_type.escape_debug()
             ));
         }
+    }
+    let state = Arc::new(AppState { storage, config });
+    let types_are_set_up = async {
+        for agent_type in &state.config.types {
+            let found = state.storage.find_partitions(agent_type).await;
+            if found.map_err(GatewayError::Storage)?.is_none() {
+                return config_error(&format!(
+                    "agent type `{}` is not set up in storage",
+                    agent_type.escape_debug()
+                ));
+            }
+        }
+        Ok(())
+    };
+    // Watched from here on: the caller may already have taken the signals
+    // over, and storage can be slow to answer.
+    let mut shutdown = Box::pin(shutdown);
+    tokio::select! {
+        biased;
+        () = &mut shutdown => return Ok(()),
+        checked = types_are_set_up => checked?,
     }
     let listener = TcpListener::bind(state.config.listen)
         .await
@@ -88,7 +108,109 @@ async fn not_found() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+    use truso_storage::{
+        BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
+        OutputFollow, OutputSource, OwnerMap, SnapshotRead, StorageError,
+    };
+
     use super::*;
+
+    /// A storage whose `find_partitions` says it was called and then never
+    /// answers. Nothing else of it is used.
+    struct Silent(Arc<Notify>);
+
+    impl Storage for Silent {
+        fn find_partitions<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<i32>, StorageError>> {
+            Box::pin(async move {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+        fn ensure<'a>(&'a self, _: &'a str, _: i32) -> BoxFuture<'a, Result<(), StorageError>> {
+            unimplemented!()
+        }
+        fn partition_count<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<i32, StorageError>> {
+            unimplemented!()
+        }
+        fn commands<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn CommandSource>, StorageError>> {
+            unimplemented!()
+        }
+        fn command_sink(&self, _: &str) -> Result<Arc<dyn CommandSink>, StorageError> {
+            unimplemented!()
+        }
+        fn reader(&self) -> Arc<dyn JournalRead> {
+            unimplemented!()
+        }
+        fn owners(&self) -> Arc<dyn OwnerMap> {
+            unimplemented!()
+        }
+        fn outputs<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn OutputSource>, StorageError>> {
+            unimplemented!()
+        }
+        fn follow_journal<'a>(
+            &'a self,
+            _: &'a str,
+            _: i32,
+            _: FollowFrom,
+        ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>> {
+            unimplemented!()
+        }
+        fn follow_outputs<'a>(
+            &'a self,
+            _: &'a str,
+            _: i32,
+            _: FollowFrom,
+        ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>> {
+            unimplemented!()
+        }
+        fn max_record_bytes(&self) -> usize {
+            unimplemented!()
+        }
+        fn keys(&self) -> Arc<dyn KeyRead> {
+            unimplemented!()
+        }
+        fn snapshots(&self) -> Arc<dyn SnapshotRead> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_type_check_that_never_answers() {
+        let asked = Arc::new(Notify::new());
+        let config = GatewayConfig {
+            types: vec!["counter".to_owned()],
+            ..GatewayConfig::default()
+        };
+        let stop = Arc::clone(&asked);
+        let served = serve(Arc::new(Silent(asked)), config, async move {
+            stop.notified().await;
+        });
+        let served = timeout(Duration::from_secs(10), served).await;
+        assert!(matches!(served, Ok(Ok(()))), "{served:?}");
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_a_repeated_type() {
+        let config = GatewayConfig {
+            types: ["counter", "ledger", "counter"].map(str::to_owned).to_vec(),
+            ..GatewayConfig::default()
+        };
+        let msg = refusal(config).await;
+        assert!(msg.contains("`counter`") && msg.contains("twice"), "{msg}");
+    }
 
     /// What `serve` refuses before it asks storage (which is not reachable)
     /// or listens.

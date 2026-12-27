@@ -17,12 +17,12 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net"] }
+tokio = { version = "1.54.1", features = ["macros", "net"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 truso-storage = { version = "0.0.0", path = "../truso-storage" }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 # A storage to hand `AppState`; a Kafka one connects to nothing until used.
 truso-backends = { version = "0.0.0", path = "../truso-backends" }

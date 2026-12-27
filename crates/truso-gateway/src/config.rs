@@ -110,7 +110,8 @@ impl Tokens {
     /// ```
     ///
     /// Fails with [`GatewayError::Config`] on an unknown role or field, a
-    /// `sha256` that is not 64 lowercase hex characters, a duplicate `name`,
+    /// `sha256` that is not 64 lowercase hex characters, a duplicate `name` or
+    /// `sha256`,
     /// an empty `roles` or `types`, or a `name` that looks like a token or
     /// its hash. The message names the entry by `name` (by position if the
     /// name is what is wrong) and never quotes a value of the file.
@@ -138,6 +139,13 @@ impl Tokens {
             if entries.iter().any(|e| e.name == entry.name) {
                 let name = entry.name.escape_debug();
                 return Err(refuse(&format!("entry `{name}`: duplicate name")));
+            }
+            // Removing one of two such entries would not revoke the token.
+            if let Some(other) = entries.iter().find(|e| e.digest == entry.digest) {
+                let (first, second) = (other.name.escape_debug(), entry.name.escape_debug());
+                return Err(refuse(&format!(
+                    "entries `{first}` and `{second}`: same sha256"
+                )));
             }
             entries.push(entry);
         }
@@ -307,6 +315,11 @@ mod tests {
             (entry("app", &upper, ok, types), "`app`"),
             (entry("app", &"g".repeat(64), ok, types), "`app`"),
             (format!("{}{}", good("app"), good("app")), "`app`"),
+            // One hash in two entries: deleting one would not revoke it.
+            (
+                format!("{}{}", good("app"), good("other")),
+                "entries `app` and `other`",
+            ),
             (entry("app", HASH, "[]", types), "`app`"),
             (entry("app", HASH, ok, "[]"), "`app`"),
             (format!("{}extra = \"{HASH}\"\n", good("app")), "`app`"),
