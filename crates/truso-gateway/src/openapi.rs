@@ -26,8 +26,9 @@ const COMMAND: &str = "Stores the body as a command to the agent. Role: `send`.\
 const REPLY: &str = "Stores the body as a human's reply to an open wait of the agent. Role: \
     `reply`.\n\n\
     With `wait=processed` or `wait=output`, a reply to a wait that is not open, never was or is \
-    another agent's is 409 `wait_not_open`. So is a repeated reply with the same `Idempotency-Key`, not `duplicate`: the first one has \
-    closed the wait. A reply the agent rejects leaves the wait open.";
+    another agent's is 409 `wait_not_open`. So is a repeated reply with the same \
+    `Idempotency-Key`, not `duplicate`: the first one has closed the wait. A reply the agent \
+    rejects leaves the wait open.";
 
 const ERASE: &str = "Orders the agent's erasure: its key is deleted, and what it encrypted can \
     no longer be read. Role: `erase`.\n\n\
@@ -51,8 +52,10 @@ const OWNERS: &str = "Lists the nodes that last announced to own the agent type'
 
 const STORED: &str = "`stored`: the command is stored. `pending`: it is stored, and the wait \
     ended without a result: at its timeout, or because the gateway stopped or could not follow \
-    the agent. The command is still processed, or has been. `seq` says that it was accepted and \
-    only its output is missing.";
+    the agent. With `seq` the command was accepted, and only an output after it is missing. \
+    Without it, the command may still be processed, may have been, or may have been set aside as \
+    a dead letter, for example because the agent was erased; then no outcome ever comes. \
+    `GET /v1/types/{type}/dead` lists the dead letters.";
 
 const UNSURE: &str = " The command may be stored all the same: retry with the same \
     `Idempotency-Key`.";
@@ -155,8 +158,8 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                      `text/event-stream`, streams the new ones. Role: `read`.\n\n\
                      A stream takes no query parameters. {}\n\n\
                      With `Last-Event-ID` it resumes after that output. If the gateway no longer \
-                     holds what came right after it, the first event is `gap`: outputs may be \
-                     missing, and are found in the list.",
+                     holds what came right after it, the first event is `gap`, with the \
+                     data `{{}}` and no `id`: outputs may be missing, and are found in the list.",
                     stream_text(config, "Its `id` is the output's `seq`."),
                 ),
                 "parameters": joined([agent(), page_too("of a list"), vec![last_event_id()]]),
@@ -339,7 +342,9 @@ fn wait_parameters(config: &GatewayConfig, output: bool) -> Vec<Value> {
         "maximum": u64::try_from(config.max_wait_timeout.as_millis()).unwrap_or(u64::MAX),
         "default": u64::try_from(config.wait_timeout.as_millis()).unwrap_or(u64::MAX),
     });
-    let timeout_text = "How long to wait, in milliseconds, if `wait` is not `stored`.";
+    let timeout_text = "How long to wait, in milliseconds, if `wait` is not `stored`. It does \
+        not cut short reading the body or storing the command: if that is slow, the answer comes \
+        later.";
     vec![
         query("wait", wait, &wait_text),
         query("timeout_ms", timeout, timeout_text),
@@ -396,14 +401,17 @@ fn common_errors() -> Value {
         "401": error(&[Code::Unauthorized], "The token is missing or not known."),
         "403": error(&[Code::Forbidden], "The token lacks the agent type or the role."),
         "404": error(&[Code::NotFound], "The agent type is not served."),
-        "500": error(&[Code::StorageError], "Storage failed."),
     })
 }
 
-/// `unavailable` are the codes of 503.
+/// `unavailable` are the codes of 503. A route that asks storage, which can
+/// be unavailable, has a 500 as well.
 fn read_responses(ok: Value, unavailable: &[Code]) -> Value {
     let mut all = common_errors();
     all["200"] = ok;
+    if unavailable.contains(&Code::StorageUnavailable) {
+        all["500"] = error(&[Code::StorageError], "Storage failed.");
+    }
     all["503"] = error(unavailable, "The request cannot be answered now.");
     all
 }
@@ -497,7 +505,9 @@ fn schemas() -> Value {
         "Rejected": answer("rejected", json!({
             "reason": {
                 "type": "string",
-                "description": "A code of the runtime; `agent` if the agent itself rejected it.",
+                "description": "A code of the runtime; `agent` if the agent rejected it or \
+                    failed on it. `sealed` if the journal holds the code encrypted, which the \
+                    gateway cannot read, and `unknown` if it holds none.",
             },
             "error": object(json!({
                 "code": {"enum": ["rejected", "wait_not_open"]},
@@ -643,7 +653,11 @@ mod tests {
                 "{path}"
             );
 
-            let mut expected = BTreeSet::from(["200", "400", "401", "403", "404", "500", "503"]);
+            let mut expected = BTreeSet::from(["200", "400", "401", "403", "404", "503"]);
+            // The type's stream asks the followers only, never storage.
+            if path != "/v1/types/{type}/outputs" {
+                expected.insert("500");
+            }
             if method == "POST" {
                 expected.extend(["202", "413", "422"]);
             }
@@ -667,6 +681,53 @@ mod tests {
             let expected = "`wait=output` is accepted and treated as `processed`";
             assert!(text.unwrap().contains(expected), "{route}");
         }
+    }
+
+    /// Asserts that the text at `pointer` holds each of `parts`.
+    fn assert_says(document: &Value, pointer: &str, parts: &[&str]) {
+        let text = document.pointer(pointer).and_then(Value::as_str);
+        let text = text.unwrap_or_else(|| panic!("no text at {pointer}"));
+        for part in parts {
+            assert!(text.contains(part), "no {part:?} in {text:?}");
+        }
+    }
+
+    /// A dead-lettered command ends its wait as `pending`, too.
+    #[test]
+    fn pending_is_documented_as_possibly_a_dead_letter() {
+        let document = parsed();
+        for route in ["commands", "waits~1{wait_id}~1reply", "erase", "regenerate"] {
+            let path = format!("~1v1~1types~1{{type}}~1agents~1{{id}}~1{route}");
+            let pointer = format!("/paths/{path}/post/responses/202/description");
+            let parts = [
+                "may still be processed, may have been",
+                "set aside as a dead letter, for example because the agent was erased",
+                "no outcome ever comes",
+                "`GET /v1/types/{type}/dead`",
+            ];
+            assert_says(&document, &pointer, &parts);
+        }
+    }
+
+    #[test]
+    fn timeout_reasons_and_gap_event_are_documented() {
+        let document = parsed();
+        let agent = "/paths/~1v1~1types~1{type}~1agents~1{id}~1";
+        let timeout = format!("{agent}commands/post/parameters/3");
+        assert_eq!(document.pointer(&timeout).unwrap()["name"], "timeout_ms");
+        assert_says(
+            &document,
+            &format!("{timeout}/description"),
+            &["does not cut short reading the body or storing the command"],
+        );
+        let reason = "/components/schemas/Rejected/properties/reason/description";
+        assert_says(&document, reason, &["`agent`", "`sealed`", "`unknown`"]);
+        let outputs = format!("{agent}outputs/get/description");
+        assert_says(
+            &document,
+            &outputs,
+            &["`gap`, with the data `{}` and no `id`"],
+        );
     }
 
     /// Every `$ref` below `value`.
