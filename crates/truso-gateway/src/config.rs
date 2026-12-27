@@ -38,7 +38,8 @@ pub struct GatewayConfig {
     pub max_waits: usize,
     /// Most open streams at once.
     pub max_streams: usize,
-    /// Longest a request may take.
+    /// Longest a request may take that does not wait for a result. How long a
+    /// stream stays open is not limited.
     pub request_timeout: Duration,
     /// Time between heartbeats of a stream.
     pub sse_heartbeat: Duration,

@@ -6,8 +6,10 @@ use axum::Router;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{MatchedPath, Query, RawPathParams, Request, State};
 use axum::http::{Method, Uri};
-use axum::middleware::{Next, from_fn};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodFilter, MethodRouter, on};
+use tokio::time::timeout;
 use tracing::field::{Value, display};
 
 use crate::auth::identify;
@@ -21,13 +23,114 @@ mod stream;
 
 use send::Write;
 
+/// Counter, by `route` and `status`: requests.
+const REQUESTS: &str = "truso_gateway_requests_total";
+/// The `route` of a request to none, whose path is the client's text.
+const NO_ROUTE: &str = "unmatched";
+/// The status, in the log and the metrics, of a request that ended without
+/// an answer.
+const DISCONNECTED: &str = "disconnected";
+
+const AGENT_OUTPUTS: &str = "/v1/types/{type}/agents/{id}/outputs";
+const JOURNAL: &str = "/v1/types/{type}/agents/{id}/journal";
+const TYPE_OUTPUTS: &str = "/v1/types/{type}/outputs";
+const DEAD: &str = "/v1/types/{type}/dead";
+const OWNERS: &str = "/v1/types/{type}/owners";
+
+const ROUTES: [(&str, &str); 9] = [
+    ("POST", Write::Command.route()),
+    ("POST", Write::Reply.route()),
+    ("POST", Write::Erase.route()),
+    ("POST", Write::Regenerate.route()),
+    ("GET", AGENT_OUTPUTS),
+    ("GET", JOURNAL),
+    ("GET", TYPE_OUTPUTS),
+    ("GET", DEAD),
+    ("GET", OWNERS),
+];
+
+/// The method and the path template of every route below `/v1`. The router is
+/// made from it and the OpenAPI document tested against it.
+pub(crate) fn route_table() -> &'static [(&'static str, &'static str)] {
+    &ROUTES
+}
+
+/// What answers an entry of the [`route_table`].
+///
+/// # Panics
+///
+/// If the entry has no handler: the gateway does not start then.
+fn handler(method: &str, path: &str) -> MethodRouter<Arc<AppState>> {
+    let method = match method {
+        "GET" => MethodFilter::GET,
+        "POST" => MethodFilter::POST,
+        _ => panic!("no method filter for {method}"),
+    };
+    if let Some(write) = Write::of(path) {
+        return send::handler(write, method);
+    }
+    match path {
+        AGENT_OUTPUTS => on(method, read::outputs),
+        JOURNAL => on(method, read::journal),
+        TYPE_OUTPUTS => on(method, stream::of_type),
+        DEAD => on(method, read::dead),
+        OWNERS => on(method, read::owners),
+        _ => panic!("no handler for {path}"),
+    }
+}
+
 /// Every route below `/v1`. The router puts [`log_writes`] around them.
-pub(crate) fn v1() -> Router<Arc<AppState>> {
-    Router::new()
-        .merge(send::routes())
-        .merge(read::routes())
-        .merge(stream::routes())
+pub(crate) fn v1(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    let table = route_table().iter();
+    table
+        .fold(Router::new(), |router, (method, path)| {
+            router.route(path, handler(method, path))
+        })
         .layer(from_fn(refuse_truso_headers))
+        .layer(from_fn_with_state(Arc::clone(state), time_out))
+}
+
+/// Answers a request that has no answer in time as if storage had failed: it
+/// is what the request waits for. One that waits for the outcome of its
+/// command has a timeout of its own. A stream is answered once it is open.
+async fn time_out(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    if send::waits(request.uri()) {
+        return next.run(request).await;
+    }
+    let answer = timeout(state.config.request_timeout, next.run(request)).await;
+    answer.unwrap_or_else(|_| ApiError::new(Code::StorageUnavailable).into_response())
+}
+
+/// Counts each request, once.
+pub(crate) async fn count_requests(
+    route: Option<MatchedPath>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut counted = Counted {
+        route: route.map_or_else(|| NO_ROUTE.to_owned(), |route| route.as_str().to_owned()),
+        status: None,
+    };
+    let response = next.run(request).await;
+    counted.status = Some(response.status().as_u16());
+    response
+}
+
+/// A request, counted when this is dropped, as in [`WriteLine`].
+struct Counted {
+    /// The template, never the path.
+    route: String,
+    /// Of the response, if there was one.
+    status: Option<u16>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let route = std::mem::take(&mut self.route);
+        let status = self.status.map(|status| status.to_string());
+        let status = status.unwrap_or_else(|| DISCONNECTED.to_owned());
+        metrics::counter!(REQUESTS, "route" => route, "status" => status).increment(1);
+    }
 }
 
 fn bad_request<E>(_: E) -> ApiError {
@@ -108,7 +211,7 @@ impl Drop for WriteLine {
     fn drop(&mut self) {
         let status: &dyn Value = match &self.status {
             Some(status) => status,
-            None => &display("disconnected"),
+            None => &display(DISCONNECTED),
         };
         tracing::info!(
             token = self.token,
@@ -125,8 +228,11 @@ impl Drop for WriteLine {
 mod tests {
     use std::time::Duration;
 
-    use axum::body::Body;
-    use tokio::time::{sleep, timeout};
+    use axum::body::{Body, Bytes};
+    use axum::http::header;
+    use futures_util::stream::unfold;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use tokio::time::{Instant, sleep, timeout};
     use tower::ServiceExt;
     use truso_storage::StorageError;
 
@@ -286,5 +392,66 @@ mod tests {
             let refused = body.windows(not_ready.len()).any(|part| part == not_ready);
             assert_eq!(refused, status == 503);
         }
+    }
+
+    /// Reading it to its end would never end.
+    #[tokio::test(start_paused = true)]
+    async fn body_over_the_limit_is_refused_before_it_is_read_whole() {
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        for route in ["commands", "waits/w/reply", "erase", "regenerate"] {
+            let endless = unfold((), |()| async {
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(&[b'1'; 100])),
+                    (),
+                ))
+            });
+            let request = Request::post(format!("/v1/types/{TYPE}/agents/a/{route}"));
+            let request = request.header(header::CONTENT_TYPE, "application/json");
+            let request = request.body(Body::from_stream(endless)).unwrap();
+            let answer = timeout(Duration::from_secs(1), router.clone().oneshot(request));
+            let answer = answer.await.expect("it reads on").unwrap();
+            assert_eq!(answer.status().as_u16(), 413, "{route}");
+        }
+        assert_eq!(storage.sends_asked(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_listing_hits_the_request_timeout() {
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        storage.hold_reads(true);
+        let request = Request::get(format!("/v1/types/{TYPE}/agents/a/journal"));
+        let request = request.body(Body::empty()).unwrap();
+        let asked = Instant::now();
+        let answer = timeout(Duration::from_secs(60), router.oneshot(request));
+        let answer = answer.await.expect("no timeout").unwrap();
+        assert_eq!(asked.elapsed().as_secs(), 30);
+        assert_eq!(answer.status().as_u16(), 503);
+        let body = axum::body::to_bytes(answer.into_body(), 1_000).await;
+        let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let expected = ApiError::new(Code::StorageUnavailable).object();
+        assert_eq!(body, serde_json::json!({"error": expected}));
+        assert_eq!((storage.readers_made(), storage.readers_open()), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_whose_client_disconnects_is_counted_as_disconnected() {
+        let recorder = DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        let asked = router.oneshot(erase("?wait=processed"));
+        assert!(timeout(Duration::from_secs(1), asked).await.is_err());
+        let snapshot = recorder.snapshotter().snapshot().into_vec();
+        let mut counted = snapshot
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "truso_gateway_requests_total");
+        let (key, _, _, value) = counted.next().expect("not counted");
+        assert_eq!(value, DebugValue::Counter(1));
+        let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+        let route = "/v1/types/{type}/agents/{id}/erase";
+        assert_eq!(labels, [("route", route), ("status", "disconnected")]);
+        assert!(counted.next().is_none());
     }
 }

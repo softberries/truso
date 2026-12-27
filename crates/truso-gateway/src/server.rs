@@ -1,23 +1,34 @@
 //! The HTTP server: its state, its routes and [`serve`].
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::fmt::Debug;
+use std::future::{Future, IntoFuture};
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::header;
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::Listener;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 use truso_storage::{CommandSink, Storage};
 
 use crate::config::GatewayConfig;
 use crate::error::{ApiError, Code, GatewayError};
 use crate::hub::Hub;
-use crate::routes;
 use crate::stall::NoStall;
+use crate::{openapi, routes};
+
+/// Longest the open requests are waited for once the gateway stops.
+const MAX_SHUTDOWN: Duration = Duration::from_secs(10);
 
 /// What every request is handled with.
 pub(crate) struct AppState {
@@ -53,12 +64,14 @@ impl AppState {
 
 /// Runs the gateway over `storage` until `shutdown` resolves; it then stops
 /// accepting, ends the open waits and streams, and returns once the open
-/// requests are answered. If `shutdown` resolves before it listens, it
+/// requests are answered. After 10 s it cuts the connections still open and
+/// returns `Ok` all the same. If `shutdown` resolves before it listens, it
 /// returns `Ok` at once.
 ///
 /// It listens before it is ready: `GET /readyz` answers 503 while a partition
 /// of a served type is not followed, and every other route but `GET /healthz`
-/// answers 503 until all of them have been followed once.
+/// and `GET /openapi.json` answers 503 until all of them have been followed
+/// once.
 ///
 /// Fails with [`GatewayError::Config`], before listening, if no types are
 /// given, if a type is given twice, if `tokens` is `None` and the listen
@@ -116,15 +129,41 @@ pub async fn serve(
         );
     }
     tracing::info!(%listen, "gateway listening");
-    // The open waits end with the signal: the open requests are waited for.
-    let shutdown = async move {
-        shutdown.await;
-        hub.shutdown().await;
-    };
-    axum::serve(NoStall(listener), router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(GatewayError::Io)
+    let ran = run(listener, router(state), &hub, shutdown).await;
+    ran.map_err(GatewayError::Io)
+}
+
+/// Answers the connections of `listener` until `shutdown` resolves and what
+/// was open then has ended, or [`MAX_SHUTDOWN`] has passed.
+pub(crate) async fn run<L>(
+    listener: L,
+    router: Router,
+    hub: &Hub,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()>
+where
+    L: Listener,
+    L::Addr: Debug,
+{
+    // The connections have tasks of their own: dropping `_open`, on whatever
+    // way out of here, cuts those that are left.
+    let (listener, _open) = NoStall::new(listener);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = axum::serve(listener, router).with_graceful_shutdown(async {
+        let _ = stopped.await;
+    });
+    let mut served = served.into_future();
+    tokio::select! {
+        ended = &mut served => return ended,
+        () = shutdown => {}
+    }
+    let _ = stop.send(());
+    // The open requests are waited for: the waits and streams among them end.
+    let ended = async { tokio::join!(hub.shutdown(), served).1 };
+    timeout(MAX_SHUTDOWN, ended).await.unwrap_or_else(|_| {
+        tracing::warn!("requests still open at shutdown: their connections are cut");
+        Ok(())
+    })
 }
 
 /// The routes. Anything else, a known path with another method included, is
@@ -132,8 +171,10 @@ pub async fn serve(
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     let headroom = state.config.body_headroom_bytes;
     let max_body = state.storage.max_record_bytes().saturating_sub(headroom);
+    let document = Bytes::from(openapi::document(&state.config, max_body).to_string());
+    let document = ([(header::CONTENT_TYPE, "application/json")], document);
     Router::new()
-        .merge(routes::v1())
+        .merge(routes::v1(&state))
         .fallback(not_found)
         // These two apply to what is above them only.
         .layer(from_fn_with_state(Arc::clone(&state), once_ready))
@@ -141,9 +182,12 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .layer(from_fn_with_state(Arc::clone(&state), routes::log_writes))
         .route("/healthz", get(ok))
         .route("/readyz", get(readyz))
+        .route("/openapi.json", get(async move || document.clone()))
         .method_not_allowed_fallback(not_found)
         // A route that reads a body answers one over it with 413.
         .layer(DefaultBodyLimit::max(max_body))
+        // Around everything that answers.
+        .layer(from_fn(routes::count_requests))
         .with_state(state)
 }
 

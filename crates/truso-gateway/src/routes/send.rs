@@ -7,13 +7,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
+use axum::routing::{MethodFilter, MethodRouter, on};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -30,6 +30,9 @@ use crate::server::AppState;
 
 /// The request header with the command id the client chose.
 const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
+
+/// Counter, by `outcome`: how the waits for a stored command ended.
+const WAIT_OUTCOMES: &str = "truso_gateway_wait_outcomes_total";
 
 /// A route of this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +51,7 @@ impl Write {
         Write::Regenerate,
     ];
 
-    pub(super) fn route(self) -> &'static str {
+    pub(super) const fn route(self) -> &'static str {
         match self {
             Write::Command => "/v1/types/{type}/agents/{id}/commands",
             Write::Reply => "/v1/types/{type}/agents/{id}/waits/{wait_id}/reply",
@@ -80,12 +83,23 @@ impl Write {
     }
 }
 
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route(Write::Command.route(), post(command))
-        .route(Write::Reply.route(), post(reply))
-        .route(Write::Erase.route(), post(erase))
-        .route(Write::Regenerate.route(), post(regenerate))
+/// What answers `method` on the route of `write`.
+pub(super) fn handler(write: Write, method: MethodFilter) -> MethodRouter<Arc<AppState>> {
+    match write {
+        Write::Command => on(method, command),
+        Write::Reply => on(method, reply),
+        Write::Erase => on(method, erase),
+        Write::Regenerate => on(method, regenerate),
+    }
+}
+
+/// Whether the request asks to wait for what becomes of its command. One to a
+/// route without waits is refused at once for the parameter.
+pub(super) fn waits(uri: &Uri) -> bool {
+    parameters(uri).is_ok_and(|all| {
+        let mut all = all.iter();
+        all.any(|(name, value)| name == "wait" && value != "stored")
+    })
 }
 
 /// `POST …/commands`: the headers are those of `truso send`, for an octet
@@ -361,6 +375,10 @@ async fn send_and_wait(
     let Some(mut waiting) = waiting else {
         return reply(StatusCode::ACCEPTED, answer("stored", None));
     };
+    let reply = |code, body: Answer<'_>| {
+        metrics::counter!(WAIT_OUTCOMES, "outcome" => body.status).increment(1);
+        reply(code, body)
+    };
     let outcome = waiting.outcome(agent_id, partition, offset, deadline).await;
     let seq = match outcome {
         Ok(Outcome::Accepted { seq }) => seq,
@@ -398,6 +416,7 @@ async fn send_and_wait(
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
     use axum::body::{Body, to_bytes};
     use serde_json::json;
     use tokio::task::JoinHandle;
@@ -506,21 +525,30 @@ mod tests {
         assert_eq!(gw.storage.sends_asked(), 3);
     }
 
+    /// But that storage is unavailable, to a request that does not wait, once
+    /// its time is up. One that waits is not timed before the command is
+    /// stored.
     #[tokio::test(start_paused = true)]
     async fn nothing_is_answered_before_storage_has_the_command() {
         let gw = gateway(GatewayConfig::default()).await;
         gw.storage.hold_sends(true);
-        let waits = ["wait=stored", "wait=processed&timeout_ms=1000"];
-        let answers = waits.map(|query| gw.send(query));
-        until(|| gw.storage.sends_asked() == 2).await;
+        let asked = Instant::now();
+        let stored = ["", "wait=stored&timeout_ms=1000"].map(|query| gw.send(query));
+        let waiting = gw.send("wait=processed&timeout_ms=1000");
+        until(|| gw.storage.sends_asked() == 3).await;
+        for answer in stored {
+            let answer = timeout(Duration::from_secs(60), answer).await;
+            let (status, _, body) = answer.expect("no timeout").unwrap();
+            assert_eq!(asked.elapsed().as_secs(), 30);
+            assert_eq!(status, 503);
+            assert_eq!(body["error"]["code"], "storage_unavailable");
+        }
         sleep(Duration::from_secs(60)).await;
-        assert!(answers.iter().all(|answer| !answer.is_finished()));
+        assert!(!waiting.is_finished());
         assert!(gw.storage.sent().is_empty());
         gw.storage.hold_sends(false);
-        for (answer, expected) in answers.into_iter().zip(["stored", "pending"]) {
-            let (status, _, body) = answer.await.unwrap();
-            assert_eq!((status, &body["status"]), (202, &json!(expected)));
-        }
+        let (status, _, body) = waiting.await.unwrap();
+        assert_eq!((status, &body["status"]), (202, &json!("pending")));
     }
 
     /// The client is gone: neither its place nor its send is left behind.

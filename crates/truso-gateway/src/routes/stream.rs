@@ -7,13 +7,12 @@
 
 use std::sync::Arc;
 
+use axum::Error;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderName, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Error, Router};
 use futures_util::stream::unfold;
 
 use super::{bad_request, parameters, refused};
@@ -25,10 +24,6 @@ use crate::server::AppState;
 
 /// The request header with the id of the last event the client got.
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
-
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/types/{type}/outputs", get(of_type))
-}
 
 /// Whether an `Accept` header names `text/event-stream`; a wildcard does not.
 pub(super) fn accepts_events(headers: &HeaderMap) -> bool {
@@ -67,7 +62,7 @@ pub(super) fn of_agent(
 
 /// `GET /v1/types/{type}/outputs`. It has no event ids, so one to resume
 /// after is refused: ignored, it would look as if nothing had been missed.
-async fn of_type(
+pub(super) async fn of_type(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,

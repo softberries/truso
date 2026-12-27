@@ -7,12 +7,11 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
 use truso_storage::{StorageError, check_agent_id, cursor_position, partition_for};
 
 use super::{bad_request, parameters, stream};
@@ -25,14 +24,6 @@ use crate::server::AppState;
 /// Most journal records read at once. A listing stops as soon as its page is
 /// full, so what is read beyond it is at most one of these.
 const CHUNK: usize = 100;
-
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/v1/types/{type}/agents/{id}/outputs", get(outputs))
-        .route("/v1/types/{type}/agents/{id}/journal", get(journal))
-        .route("/v1/types/{type}/dead", get(dead))
-        .route("/v1/types/{type}/owners", get(owners))
-}
 
 /// The query parameters of a listing.
 #[derive(Debug, PartialEq)]
@@ -76,7 +67,7 @@ fn failed(e: StorageError) -> ApiError {
 
 /// `GET …/agents/{id}/outputs`: a page, or the live outputs if the client
 /// accepts events.
-async fn outputs(
+pub(super) async fn outputs(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     headers: HeaderMap,
@@ -104,7 +95,7 @@ async fn outputs(
 
 /// `GET …/agents/{id}/journal`. The cursor is `j` and the offset in the
 /// agent's partition to read on from.
-async fn journal(
+pub(super) async fn journal(
     State(state): State<Arc<AppState>>,
     path: Result<Path<(String, String)>, PathRejection>,
     headers: HeaderMap,
@@ -163,7 +154,7 @@ async fn journal(
 }
 
 /// `GET …/dead`.
-async fn dead(
+pub(super) async fn dead(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
@@ -184,7 +175,7 @@ async fn dead(
 }
 
 /// `GET …/owners`.
-async fn owners(
+pub(super) async fn owners(
     State(state): State<Arc<AppState>>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
@@ -210,6 +201,7 @@ async fn owners(
 mod tests {
     use std::time::Duration;
 
+    use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::extract::Request;
     use serde_json::Value;
