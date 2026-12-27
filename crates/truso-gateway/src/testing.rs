@@ -2,10 +2,13 @@
 //! which keeps the commands sent to it.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
+use tracing::Dispatch;
+use tracing::subscriber::DefaultGuard;
 use truso_core::{Cause, Envelope, Kind};
 use truso_storage::{
     BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
@@ -405,5 +408,41 @@ pub(crate) fn rejection(agent_id: &str, seq: u64, cause: (i32, i64), reason: &st
     Envelope {
         reason: Some(reason.to_owned()),
         ..record(agent_id, seq, Kind::InputRejected, cause)
+    }
+}
+
+/// Collects what is logged.
+#[derive(Clone, Default)]
+pub(crate) struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    /// Collects what this thread logs from `INFO` up, until the result is
+    /// dropped.
+    pub(crate) fn collect(&self) -> (DefaultGuard, Dispatch) {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        // With a single dispatcher `tracing` asks the current thread's whether
+        // an event is of interest, once: a test running beside this one would
+        // answer "never" for all. With two it asks both.
+        let second = Dispatch::new(tracing_subscriber::registry());
+        (tracing::subscriber::set_default(subscriber), second)
+    }
+
+    /// What was logged so far.
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }

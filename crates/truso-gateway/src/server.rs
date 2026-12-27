@@ -132,10 +132,12 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
     let headroom = state.config.body_headroom_bytes;
     let max_body = state.storage.max_record_bytes().saturating_sub(headroom);
     Router::new()
-        .merge(routes::v1(&state))
+        .merge(routes::v1())
         .fallback(not_found)
-        // Applies to what is above it only.
+        // These two apply to what is above them only.
         .layer(from_fn_with_state(Arc::clone(&state), once_ready))
+        // Around the one above: a write that refuses is logged too.
+        .layer(from_fn_with_state(Arc::clone(&state), routes::log_writes))
         .route("/healthz", get(ok))
         .route("/readyz", get(readyz))
         .method_not_allowed_fallback(not_found)

@@ -1041,13 +1041,12 @@ impl FollowTask {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
 
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::testing::{BACKEND_TEXT, MARKER, Scripted, What, record, rejection};
+    use crate::testing::{BACKEND_TEXT, Logged, MARKER, Scripted, What, record, rejection};
 
     const TYPE: &str = "counter";
 
@@ -1753,44 +1752,20 @@ mod tests {
         assert_eq!(later.err(), Some(WaitError::ShuttingDown));
     }
 
-    /// Collects what is logged.
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Logged {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn failures_are_logged_at_a_bounded_rate_without_backend_text() {
         let logged = Logged::default();
-        let writer = logged.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        // With a single dispatcher `tracing` asks the current thread's whether
-        // an event is of interest, once: a test running beside this one would
-        // answer "never" for all. With two it asks both.
-        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = logged.collect();
         let storage = Scripted::new(1);
         let hub = start(&storage, &config()).await;
         storage.refuse_open(TYPE, What::Journal, 0, true);
         storage.fail_next(TYPE, What::Journal, 0, 2);
         sleep(Duration::from_secs(95)).await;
-        let text = || String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-        let warnings = text().matches("WARN").count();
-        assert_eq!(warnings, 4, "{}", text());
+        let text = logged.text();
+        assert_eq!(text.matches("WARN").count(), 4, "{text}");
         storage.refuse_open(TYPE, What::Journal, 0, false);
         until(|| hub.ready(TYPE)).await;
-        let text = text();
+        let text = logged.text();
         assert_eq!(text.matches("INFO").count(), 1, "{text}");
         assert!(!text.contains(BACKEND_TEXT), "{text}");
         for line in text.lines() {

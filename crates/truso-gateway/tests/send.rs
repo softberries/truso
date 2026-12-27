@@ -3,7 +3,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use truso_core::Kind;
@@ -616,6 +616,11 @@ impl Logged {
             logged
         })
     }
+
+    /// What was logged so far, by every test of this process.
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
 }
 
 impl io::Write for Logged {
@@ -626,6 +631,40 @@ impl io::Write for Logged {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// The client closes its connection while its request waits.
+#[tokio::test]
+async fn request_whose_client_disconnects_logs_one_line() {
+    let logged = Logged::global();
+    let (f, name, gw) = one("gw-gone", Runs::Nothing).await;
+    let stored = async {
+        while commands(f, &name).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let erase = at(&name, "a", &format!("erase?{PROCESSED}"));
+    tokio::select! {
+        answer = gw.post(&erase, "app", &[], "") => panic!("{answer:?}"),
+        () = stored => {}
+    }
+    let of_type = |text: String| -> Vec<String> {
+        let events = text.lines().filter(|line| line.contains(&name));
+        let events = events.filter_map(|line| line.split_once("INFO truso_gateway::routes: "));
+        events.map(|(_, event)| event.to_owned()).collect()
+    };
+    // The gateway still runs: it is the client that ends the wait.
+    let started = Instant::now();
+    while of_type(logged.text()).is_empty() && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let line = format!(
+        "write request token=\"app\" role=\"erase\" agent_type={name:?} \
+         route=\"/v1/types/{{type}}/agents/{{id}}/erase\" status=disconnected"
+    );
+    assert_eq!(of_type(logged.text()), [line.as_str()]);
+    gw.stop().await;
+    assert_eq!(of_type(logged.text()), [line]);
 }
 
 #[tokio::test]
@@ -676,7 +715,7 @@ async fn mutating_requests_log_no_ids_or_payload() {
     assert_eq!(gw.post(&unserved, "log-app", &[], "").await.status, 403);
     gw.stop().await;
 
-    let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    let text = logged.text();
     assert!(!text.contains("secret-"), "an id or a payload was logged");
     let mut after_prefix = text.split("truso_").skip(1);
     let is_token = |rest: &str| rest.bytes().take_while(u8::is_ascii_hexdigit).count() >= 64;

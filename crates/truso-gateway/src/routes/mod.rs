@@ -6,8 +6,9 @@ use axum::Router;
 use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{MatchedPath, RawPathParams, Request, State};
 use axum::http::Method;
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
+use tracing::field::{Value, display};
 
 use crate::auth::identify;
 use crate::error::{ApiError, Code};
@@ -17,13 +18,11 @@ mod send;
 
 use send::Write;
 
-/// Every route below `/v1`.
-pub(crate) fn v1(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+/// Every route below `/v1`. The router puts [`log_writes`] around them.
+pub(crate) fn v1() -> Router<Arc<AppState>> {
     Router::new()
         .merge(send::routes())
         .layer(from_fn(refuse_truso_headers))
-        // Around the layer above: what that refuses is logged too.
-        .layer(from_fn_with_state(Arc::clone(state), log_writes))
 }
 
 /// Answers 400 to a request with a header named `truso-…`, in any case:
@@ -38,34 +37,156 @@ async fn refuse_truso_headers(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Logs each request to a [`Write`] route once it is answered: who asked, in
-/// which role, for which type, where, and the status. Never an id or a
-/// query. `-` stands for the name of an unknown token and for a type that is
-/// not served, which is the client's text.
-async fn log_writes(
+/// Logs each request to a [`Write`] route, once: who asked, in which role,
+/// for which type, where, and the status. Never an id or a query.
+///
+/// It goes around whatever can answer such a request.
+pub(crate) async fn log_writes(
     State(state): State<Arc<AppState>>,
-    route: MatchedPath,
+    route: Option<MatchedPath>,
     params: Result<RawPathParams, RawPathParamsRejection>,
     request: Request,
     next: Next,
 ) -> Response {
-    let write = Write::of(route.as_str()).filter(|_| request.method() == Method::POST);
-    let Some(write) = write else {
+    let write = route.and_then(|route| Write::of(route.as_str()));
+    let Some(write) = write.filter(|_| request.method() == Method::POST) else {
         return next.run(request).await;
     };
     let caller = identify(&state, request.headers());
-    let response = next.run(request).await;
     let agent_type = params.iter().flatten().find(|(name, _)| *name == "type");
     let agent_type = agent_type
         .map(|(_, value)| value)
         .filter(|value| state.config.types.iter().any(|t| t == value));
-    tracing::info!(
-        token = caller.as_ref().map_or("-", |caller| &caller.name),
-        role = write.role().as_str(),
-        agent_type = agent_type.unwrap_or("-"),
-        route = write.route(),
-        status = response.status().as_u16(),
-        "write request"
-    );
+    let mut line = WriteLine {
+        token: caller.map_or_else(|_| "-".to_owned(), |caller| caller.name),
+        write,
+        agent_type: agent_type.unwrap_or("-").to_owned(),
+        status: None,
+    };
+    let response = next.run(request).await;
+    line.status = Some(response.status().as_u16());
     response
+}
+
+/// The log line of a write request, written when it is dropped: a client that
+/// disconnects ends its request without a response, and the command may be
+/// stored by then.
+struct WriteLine {
+    /// The name of the token's entry; `-` for an unknown token.
+    token: String,
+    write: Write,
+    /// `-` for one that is not served, which is the client's text.
+    agent_type: String,
+    /// Of the response, if there was one.
+    status: Option<u16>,
+}
+
+impl Drop for WriteLine {
+    fn drop(&mut self) {
+        let status: &dyn Value = match &self.status {
+            Some(status) => status,
+            None => &display("disconnected"),
+        };
+        tracing::info!(
+            token = self.token,
+            role = self.write.role().as_str(),
+            agent_type = self.agent_type,
+            route = self.write.route(),
+            status,
+            "write request"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use tokio::time::{sleep, timeout};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::{GatewayConfig, Tokens};
+    use crate::hub::Hub;
+    use crate::server::router;
+    use crate::testing::{Logged, Scripted, What};
+
+    const TYPE: &str = "counter";
+
+    /// The part of a line after the token's name.
+    const ERASE: &str =
+        r#"role="erase" agent_type="counter" route="/v1/types/{type}/agents/{id}/erase" status="#;
+
+    /// A gateway whose one token is not known to any request, or, without
+    /// `tokens`, one everybody is `anonymous` to.
+    async fn gateway(storage: &Arc<Scripted>, tokens: bool) -> Router {
+        let file = format!(
+            "[[token]]\nname = \"app\"\nsha256 = \"{}\"\nroles = [\"erase\"]\ntypes = [\"*\"]\n",
+            "0".repeat(64)
+        );
+        let config = GatewayConfig {
+            types: vec![TYPE.to_owned()],
+            tokens: tokens.then(|| Tokens::from_toml(&file).unwrap()),
+            ..GatewayConfig::default()
+        };
+        let hub = Hub::start(Arc::clone(storage) as _, &config);
+        let hub = hub.await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let state = AppState::new(Arc::clone(storage) as _, config, hub);
+        router(Arc::new(state.unwrap()))
+    }
+
+    fn erase(query: &str) -> Request {
+        let request = Request::post(format!("/v1/types/{TYPE}/agents/a/erase{query}"));
+        request.body(Body::empty()).unwrap()
+    }
+
+    /// The events of the write routes, without time and target.
+    fn lines(logged: &Logged) -> Vec<String> {
+        let text = logged.text();
+        let events = text
+            .lines()
+            .filter_map(|line| line.split_once("truso_gateway::routes: "));
+        events.map(|(_, event)| event.to_owned()).collect()
+    }
+
+    /// While its command is stored, and while it waits for the outcome.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_request_logs_one_line() {
+        let logged = Logged::default();
+        let _collecting = logged.collect();
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        for held in [true, false] {
+            storage.hold_sends(held);
+            let asked = router.clone().oneshot(erase("?wait=processed"));
+            let dropped = timeout(Duration::from_secs(1), asked).await;
+            assert!(dropped.is_err(), "it was answered");
+        }
+        assert_eq!(storage.sent().len(), 1);
+        let line = format!(r#"write request token="anonymous" {ERASE}disconnected"#);
+        assert_eq!(lines(&logged), [line.clone(), line]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_refused_before_the_gateway_was_ready_logs_one_line() {
+        let logged = Logged::default();
+        let _collecting = logged.collect();
+        for (tokens, name) in [(false, "anonymous"), (true, "-")] {
+            let storage = Scripted::new(1);
+            storage.refuse_open(TYPE, What::Outputs, 0, true);
+            let router = gateway(&storage, tokens).await;
+            let answer = router.clone().oneshot(erase("")).await.unwrap();
+            assert_eq!(answer.status().as_u16(), 503);
+            assert_eq!(storage.sends_asked(), 0);
+            // Not a write: no line.
+            let other = Request::get("/v1/nothing").body(Body::empty()).unwrap();
+            let other = router.oneshot(other).await.unwrap();
+            assert_eq!(other.status().as_u16(), 503);
+            let line = format!(r#"write request token="{name}" {ERASE}503"#);
+            assert_eq!(lines(&logged).last(), Some(&line));
+        }
+        assert_eq!(lines(&logged).len(), 2);
+    }
 }
