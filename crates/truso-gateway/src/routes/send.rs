@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -20,10 +20,11 @@ use tokio::time::Instant;
 use truso_core::{Codec, JsonCodec, RejectReason, check_command_id};
 use truso_storage::{OutputMessage, check_agent_id, headers};
 
+use super::{bad_request, parameters, refused};
 use crate::auth::{Role, authorize};
 use crate::config::GatewayConfig;
 use crate::error::{ApiError, Code};
-use crate::hub::{Outcome, WaitError};
+use crate::hub::Outcome;
 use crate::json::Output;
 use crate::server::AppState;
 
@@ -85,10 +86,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route(Write::Reply.route(), post(reply))
         .route(Write::Erase.route(), post(erase))
         .route(Write::Regenerate.route(), post(regenerate))
-}
-
-fn bad_request<E>(_: E) -> ApiError {
-    ApiError::new(Code::BadRequest)
 }
 
 /// `POST …/commands`: the headers are those of `truso send`, for an octet
@@ -219,9 +216,8 @@ impl Params {
     /// Fails with `bad_request` on a parameter the route does not have, one
     /// given twice, and a value it may not have.
     fn parse(uri: &Uri, config: &GatewayConfig, write: Write) -> Result<Params, ApiError> {
-        let query: Query<Vec<(String, String)>> = Query::try_from_uri(uri).map_err(bad_request)?;
         let (mut until, mut timeout, mut generator) = (None, None, None);
-        for (name, value) in query.0 {
+        for (name, value) in parameters(uri)? {
             let repeated = match name.as_str() {
                 "wait" => {
                     let known = match value.as_str() {
@@ -347,12 +343,7 @@ async fn send_and_wait(
         Until::Stored => None,
         Until::Processed | Until::Output => Some(state.hub.reserve(&to.agent_type)),
     };
-    let waiting = waiting.transpose().map_err(|e| {
-        ApiError::new(match e {
-            WaitError::Overloaded => Code::Overloaded,
-            WaitError::NotReady | WaitError::ShuttingDown | WaitError::Timeout => Code::NotReady,
-        })
-    })?;
+    let waiting = waiting.transpose().map_err(refused)?;
     let sent = sink.send(agent_id, payload, headers).await;
     let (partition, offset) = sent.map_err(|e| ApiError::of_storage(&e))?;
 

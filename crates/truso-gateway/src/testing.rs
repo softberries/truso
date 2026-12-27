@@ -11,8 +11,9 @@ use tracing::Dispatch;
 use tracing::subscriber::DefaultGuard;
 use truso_core::{Cause, Envelope, Kind};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
-    OutputFollow, OutputMessage, OutputSource, OwnerMap, SnapshotRead, Storage, StorageError,
+    BoxFuture, CommandRecord, CommandSink, CommandSource, DeadRecord, FollowFrom, JournalChunk,
+    JournalFollow, JournalRead, KeyRead, OutputFollow, OutputMessage, OutputSource, Owner,
+    OwnerMap, Owners, Page, SnapshotRead, Storage, StorageError, dead_cursor, parse_dead_cursor,
     partition_for,
 };
 
@@ -63,6 +64,19 @@ struct Sends {
     error: Option<fn() -> StorageError>,
 }
 
+/// What becomes of the reads.
+#[derive(Default)]
+struct Reads {
+    readers_made: usize,
+    readers_open: usize,
+    /// Journal records returned in chunks.
+    records: usize,
+    /// Chunks wait for ever while it is set.
+    held: bool,
+    /// Makes the error every read fails with.
+    error: Option<fn() -> StorageError>,
+}
+
 type Logs = HashMap<(String, What, i32), Log>;
 
 /// Every agent type is set up with the same number of partitions.
@@ -70,6 +84,7 @@ pub(crate) struct Scripted {
     partitions: i32,
     logs: Arc<Mutex<Logs>>,
     sends: Arc<Mutex<Sends>>,
+    reads: Arc<Mutex<Reads>>,
     changed: Arc<watch::Sender<()>>,
     /// If set, `find_partitions` notifies it and never answers.
     silent: Option<Arc<Notify>>,
@@ -81,6 +96,7 @@ impl Scripted {
             partitions,
             logs: Arc::default(),
             sends: Arc::default(),
+            reads: Arc::default(),
             changed: Arc::default(),
             silent: None,
         })
@@ -91,6 +107,7 @@ impl Scripted {
             partitions: 1,
             logs: Arc::default(),
             sends: Arc::default(),
+            reads: Arc::default(),
             changed: Arc::default(),
             silent: Some(asked),
         })
@@ -168,6 +185,30 @@ impl Scripted {
     /// Makes every send fail with what `error` makes.
     pub(crate) fn fail_sends(&self, error: fn() -> StorageError) {
         self.change_sends(|sends| sends.error = Some(error));
+    }
+
+    /// Makes every read fail with what `error` makes.
+    pub(crate) fn fail_reads(&self, error: fn() -> StorageError) {
+        self.reads.lock().unwrap().error = Some(error);
+    }
+
+    /// Makes reads of a journal chunk wait for ever.
+    pub(crate) fn hold_reads(&self, held: bool) {
+        self.reads.lock().unwrap().held = held;
+    }
+
+    pub(crate) fn readers_made(&self) -> usize {
+        self.reads.lock().unwrap().readers_made
+    }
+
+    /// Readers not dropped yet.
+    pub(crate) fn readers_open(&self) -> usize {
+        self.reads.lock().unwrap().readers_open
+    }
+
+    /// Journal records read in chunks.
+    pub(crate) fn records_read(&self) -> usize {
+        self.reads.lock().unwrap().records
     }
 
     fn follow(
@@ -308,6 +349,139 @@ impl CommandSink for Sink {
     }
 }
 
+struct Reader {
+    partitions: i32,
+    logs: Arc<Mutex<Logs>>,
+    reads: Arc<Mutex<Reads>>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.reads.lock().unwrap().readers_open -= 1;
+    }
+}
+
+/// The error reads fail with, if they do.
+fn check_read(reads: &Mutex<Reads>) -> Result<(), StorageError> {
+    let error = reads.lock().unwrap().error;
+    error.map_or(Ok(()), |error| Err(error()))
+}
+
+/// Journals; no outputs and no dead letters.
+impl JournalRead for Reader {
+    fn read_chunk<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from_offset: i64,
+        max: usize,
+    ) -> BoxFuture<'a, Result<JournalChunk, StorageError>> {
+        Box::pin(async move {
+            check_read(&self.reads)?;
+            if self.reads.lock().unwrap().held {
+                std::future::pending::<()>().await;
+            }
+            let logs = self.logs.lock().unwrap();
+            let log = logs.get(&(agent_type.to_owned(), What::Journal, partition));
+            let stored = log.map_or(&[][..], |log| &log.journal);
+            let from = stored.iter().filter(|(offset, _)| *offset >= from_offset);
+            let records: Vec<_> = from.take(max).cloned().collect();
+            self.reads.lock().unwrap().records += records.len();
+            let last = records.last().filter(|_| records.len() == max);
+            let next = last.map(|(offset, _)| offset + 1);
+            Ok(JournalChunk { next, records })
+        })
+    }
+    fn offsets<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+    ) -> BoxFuture<'a, Result<(i64, i64), StorageError>> {
+        Box::pin(async { check_read(&self.reads).map(|()| (0, 0)) })
+    }
+    fn read_agent_outputs<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: usize,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Page<OutputMessage>, StorageError>> {
+        Box::pin(async {
+            check_read(&self.reads)?;
+            Ok(Page {
+                items: Vec::new(),
+                next: "o0".to_owned(),
+                more: false,
+            })
+        })
+    }
+    fn read_dead_page<'a>(
+        &'a self,
+        _: &'a str,
+        cursor: Option<&'a str>,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Page<DeadRecord>, StorageError>> {
+        Box::pin(async move {
+            check_read(&self.reads)?;
+            let positions = parse_dead_cursor(cursor, self.partitions)?;
+            Ok(Page {
+                items: Vec::new(),
+                next: dead_cursor(&positions),
+                more: false,
+            })
+        })
+    }
+    fn read_partition<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Vec<(i64, Envelope)>, StorageError>> {
+        unimplemented!()
+    }
+    fn read_commands<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+    ) -> BoxFuture<'a, Result<Vec<Result<CommandRecord, DeadRecord>>, StorageError>> {
+        unimplemented!()
+    }
+    fn read_dead<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<DeadRecord>, StorageError>> {
+        unimplemented!()
+    }
+    fn read_outputs<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+    ) -> BoxFuture<'a, Result<Vec<OutputMessage>, StorageError>> {
+        unimplemented!()
+    }
+    fn committed_offsets<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+    ) -> BoxFuture<'a, Result<Vec<Option<i64>>, StorageError>> {
+        unimplemented!()
+    }
+}
+
+struct NoOwners(Arc<Mutex<Reads>>);
+
+impl OwnerMap for NoOwners {
+    fn publish<'a>(
+        &'a self,
+        _: &'a str,
+        _: i32,
+        _: &'a Owner,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        unimplemented!()
+    }
+    fn load(&self) -> BoxFuture<'_, Result<Owners, StorageError>> {
+        Box::pin(async { check_read(&self.0).map(|()| Owners::new()) })
+    }
+}
+
 impl Storage for Scripted {
     fn find_partitions<'a>(
         &'a self,
@@ -363,10 +537,17 @@ impl Storage for Scripted {
         }))
     }
     fn reader(&self) -> Arc<dyn JournalRead> {
-        unimplemented!()
+        let mut reads = self.reads.lock().unwrap();
+        reads.readers_made += 1;
+        reads.readers_open += 1;
+        Arc::new(Reader {
+            partitions: self.partitions,
+            logs: Arc::clone(&self.logs),
+            reads: Arc::clone(&self.reads),
+        })
     }
     fn owners(&self) -> Arc<dyn OwnerMap> {
-        unimplemented!()
+        Arc::new(NoOwners(Arc::clone(&self.reads)))
     }
     fn outputs<'a>(
         &'a self,

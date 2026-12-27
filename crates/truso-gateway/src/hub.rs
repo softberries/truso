@@ -570,13 +570,19 @@ impl Hub {
 
     /// Whether every follower of every type is open.
     pub(crate) fn all_ready(&self) -> bool {
-        !self.stopped.load(Ordering::SeqCst) && self.types.values().all(|hub| hub.ready())
+        !self.is_stopped() && self.types.values().all(|hub| hub.ready())
     }
 
     /// Whether every type has been ready once, also if it no longer is.
     pub(crate) fn was_ready(&self) -> bool {
         let mut types = self.types.values();
         types.all(|hub| hub.was_ready.load(Ordering::SeqCst))
+    }
+
+    /// Whether [`Hub::shutdown`] was called. A stream may still hold outputs
+    /// from before it.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     /// Ends the open waits with [`WaitError::ShuttingDown`], the streams and
@@ -600,7 +606,7 @@ impl Hub {
     }
 
     fn open_type(&self, agent_type: &str) -> Result<&Arc<TypeHub>, WaitError> {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.is_stopped() {
             return Err(WaitError::ShuttingDown);
         }
         let hub = self.types.get(agent_type).filter(|hub| hub.ready());
@@ -623,7 +629,6 @@ impl Hub {
     /// type: if the window holds an output of the agent at or below it, the
     /// stream starts with the later ones in the window; otherwise with
     /// [`StreamItem::Gap`]. No output at or below it is yielded.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 7"))]
     pub(crate) fn subscribe(
         &self,
         agent_type: &str,
@@ -795,7 +800,6 @@ pub(crate) struct OutputStream {
 
 impl OutputStream {
     /// The next item; `None` once the stream has ended. Cancel safe.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first caller: Task 7"))]
     pub(crate) async fn next(&mut self) -> Option<StreamItem> {
         if std::mem::take(&mut self.gap) {
             return Some(StreamItem::Gap);

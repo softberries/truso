@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use counter::Counter;
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, RequestBuilder};
 use serde_json::Value;
 use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
@@ -16,7 +16,7 @@ use tokio::time::timeout;
 use truso_core::Envelope;
 use truso_gateway::{GatewayConfig, Tokens, new_token, serve};
 use truso_runtime::{AgentOptions, Node};
-use truso_storage::{CommandRecord, partition_for};
+use truso_storage::partition_for;
 use truso_testkit::StorageFixture;
 
 pub mod agents;
@@ -98,6 +98,17 @@ impl Gw {
     /// node for them and a gateway that serves them to `tokens`, and waits
     /// until the gateway is ready.
     pub async fn start(f: &StorageFixture, types: &[(&str, Runs)], tokens: &[Token<'_>]) -> Gw {
+        Gw::start_with(f, types, tokens, GatewayConfig::default()).await
+    }
+
+    /// As [`Gw::start`], with the settings of `config` but its address, types
+    /// and tokens.
+    pub async fn start_with(
+        f: &StorageFixture,
+        types: &[(&str, Runs)],
+        tokens: &[Token<'_>],
+        config: GatewayConfig,
+    ) -> Gw {
         let storage = f.storage();
         for (name, _) in types {
             storage.ensure(name, PARTITIONS).await.unwrap();
@@ -145,7 +156,7 @@ impl Gw {
             listen,
             types: types.iter().map(|(name, _)| (*name).to_owned()).collect(),
             tokens: Some(Tokens::from_toml(&file).unwrap()),
-            ..GatewayConfig::default()
+            ..config
         };
         let (stop, stopped) = oneshot::channel::<()>();
         stops.push(stop);
@@ -197,6 +208,15 @@ impl Gw {
             .await
     }
 
+    /// A request with the token of entry `token`, not sent yet.
+    pub fn request(&self, method: Method, path: &str, token: &str) -> RequestBuilder {
+        let request = self.client.request(method, format!("{}{path}", self.base));
+        match self.tokens.get(token) {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
     async fn ask(
         &self,
         method: Method,
@@ -205,10 +225,7 @@ impl Gw {
         headers: &[(&str, &[u8])],
         body: Vec<u8>,
     ) -> Answer {
-        let mut request = self.client.request(method, format!("{}{path}", self.base));
-        if let Some(token) = self.tokens.get(token) {
-            request = request.bearer_auth(token);
-        }
+        let mut request = self.request(method, path, token);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -245,15 +262,4 @@ pub async fn journal(f: &StorageFixture, name: &str, agent: &str) -> Vec<Envelop
     records.retain(|env| env.agent_id == agent);
     records.sort_by_key(|env| env.seq);
     records
-}
-
-/// Every command stored for the agent type, in all partitions.
-pub async fn commands(f: &StorageFixture, name: &str) -> Vec<CommandRecord> {
-    let reader = f.storage().reader();
-    let mut all = Vec::new();
-    for p in 0..PARTITIONS {
-        let read = timeout(T, reader.read_commands(name, p)).await;
-        all.extend(read.unwrap().unwrap().into_iter().map(|r| r.unwrap()));
-    }
-    all
 }

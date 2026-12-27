@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use tokio::time::timeout;
 use truso_core::Kind;
-use truso_storage::{headers, partition_for};
+use truso_storage::{CommandRecord, headers, partition_for};
 use truso_testkit::StorageFixture;
 
 mod support;
-use support::{ALL_ROLES, Answer, Gw, PARTITIONS, Runs, Token, commands, fixture, journal};
+use support::{ALL_ROLES, Answer, Gw, PARTITIONS, Runs, T, Token, fixture, journal};
 
 /// An `Add` command for the counter.
 const ADD_2: &str = r#"{"Add":{"amount":2}}"#;
@@ -49,6 +50,17 @@ async fn send(gw: &Gw, name: &str, id: &str, query: &str, key: &str, body: &str)
     }
     let path = at(name, id, &format!("commands?{query}"));
     gw.post(&path, "app", &headers, body).await
+}
+
+/// Every command stored for the agent type, in all partitions.
+async fn commands(f: &StorageFixture, name: &str) -> Vec<CommandRecord> {
+    let reader = f.storage().reader();
+    let mut all = Vec::new();
+    for p in 0..PARTITIONS {
+        let read = timeout(T, reader.read_commands(name, p)).await;
+        all.extend(read.unwrap().unwrap().into_iter().map(|r| r.unwrap()));
+    }
+    all
 }
 
 /// The names of the fields of `answer`, sorted.

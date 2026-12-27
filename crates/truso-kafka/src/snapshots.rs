@@ -24,6 +24,7 @@ use truso_storage::{
     StorageError,
 };
 
+use crate::closing::CloseOffThread;
 use crate::config::KafkaConfig;
 use crate::error::kafka;
 use crate::reader::{EndConsumer, fold_to_end, open_at};
@@ -278,7 +279,7 @@ struct KafkaSnapshotScan {
     /// again once every page is read, after an error and after a rewind. Not
     /// the consumer that read the index: that one is at the partition's end,
     /// and the pages start before it.
-    consumer: Option<EndConsumer>,
+    consumer: Option<CloseOffThread<EndConsumer>>,
     /// The page being read. Kept here, so that a page whose future is
     /// dropped or that fails loses nothing: the next one returns it.
     read: Vec<(String, SnapshotRecord)>,

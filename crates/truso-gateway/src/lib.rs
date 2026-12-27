@@ -3,9 +3,10 @@
 //!
 //! The gateway holds no agent keys and no state of its own. It speaks plain
 //! HTTP: anywhere but loopback it belongs behind a TLS proxy. [`serve`] runs
-//! it: `GET /healthz`, `GET /readyz` and, below
-//! `/v1/types/{type}/agents/{id}`, the routes that send an agent a command, a
-//! human's reply, an erase or a regenerate order.
+//! it: `GET /healthz`, `GET /readyz` and, below `/v1/types/{type}`, the routes
+//! that send an agent a command, a human's reply, an erase or a regenerate
+//! order, and those that list or stream what agents put out and list an
+//! agent's journal, the type's dead letters and its partitions' owners.
 
 mod auth;
 mod config;
@@ -14,6 +15,7 @@ mod hub;
 mod json;
 mod routes;
 mod server;
+mod stall;
 #[cfg(test)]
 mod testing;
 

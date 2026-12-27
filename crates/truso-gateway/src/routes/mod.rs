@@ -4,17 +4,20 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::rejection::RawPathParamsRejection;
-use axum::extract::{MatchedPath, RawPathParams, Request, State};
-use axum::http::Method;
+use axum::extract::{MatchedPath, Query, RawPathParams, Request, State};
+use axum::http::{Method, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use tracing::field::{Value, display};
 
 use crate::auth::identify;
 use crate::error::{ApiError, Code};
+use crate::hub::WaitError;
 use crate::server::AppState;
 
+mod read;
 mod send;
+mod stream;
 
 use send::Write;
 
@@ -22,7 +25,27 @@ use send::Write;
 pub(crate) fn v1() -> Router<Arc<AppState>> {
     Router::new()
         .merge(send::routes())
+        .merge(read::routes())
+        .merge(stream::routes())
         .layer(from_fn(refuse_truso_headers))
+}
+
+fn bad_request<E>(_: E) -> ApiError {
+    ApiError::new(Code::BadRequest)
+}
+
+/// The query parameters, in order, repeated ones included.
+fn parameters(uri: &Uri) -> Result<Vec<(String, String)>, ApiError> {
+    let query = Query::try_from_uri(uri).map_err(bad_request)?;
+    Ok(query.0)
+}
+
+/// The answer to a request the hub gives no wait or stream.
+fn refused(e: WaitError) -> ApiError {
+    ApiError::new(match e {
+        WaitError::Overloaded => Code::Overloaded,
+        WaitError::NotReady | WaitError::ShuttingDown | WaitError::Timeout => Code::NotReady,
+    })
 }
 
 /// Answers 400 to a request with a header named `truso-…`, in any case:
@@ -105,12 +128,13 @@ mod tests {
     use axum::body::Body;
     use tokio::time::{sleep, timeout};
     use tower::ServiceExt;
+    use truso_storage::StorageError;
 
     use super::*;
     use crate::config::{GatewayConfig, Tokens};
     use crate::hub::Hub;
     use crate::server::router;
-    use crate::testing::{Logged, Scripted, What};
+    use crate::testing::{BACKEND_TEXT, Logged, Scripted, What};
 
     const TYPE: &str = "counter";
 
@@ -188,5 +212,79 @@ mod tests {
             assert_eq!(lines(&logged).last(), Some(&line));
         }
         assert_eq!(lines(&logged).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_storage_error_maps_to_its_status_without_backend_text() {
+        type MakeError = fn() -> StorageError;
+        let cases: [(MakeError, u16, &str); 6] = [
+            (
+                || StorageError::Abortable(BACKEND_TEXT.to_owned()),
+                503,
+                "storage_unavailable",
+            ),
+            (|| StorageError::RecordTooLarge, 413, "payload_too_large"),
+            (|| StorageError::Fenced, 500, "storage_error"),
+            (
+                || StorageError::Fatal(BACKEND_TEXT.to_owned()),
+                500,
+                "storage_error",
+            ),
+            (
+                || StorageError::Config(BACKEND_TEXT.to_owned()),
+                500,
+                "storage_error",
+            ),
+            (
+                || StorageError::LayoutMismatch {
+                    object: BACKEND_TEXT.to_owned(),
+                    setting: BACKEND_TEXT.to_owned(),
+                    expected: BACKEND_TEXT.to_owned(),
+                    found: BACKEND_TEXT.to_owned(),
+                },
+                500,
+                "storage_error",
+            ),
+        ];
+        let logged = Logged::default();
+        let _collecting = logged.collect();
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        for (error, status, code) in cases {
+            storage.fail_reads(error);
+            for route in ["agents/a/outputs", "agents/a/journal", "dead", "owners"] {
+                let request = Request::get(format!("/v1/types/{TYPE}/{route}"));
+                let request = request.body(Body::empty()).unwrap();
+                let answer = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(answer.status().as_u16(), status, "{route}");
+                let body = axum::body::to_bytes(answer.into_body(), 1_000).await;
+                let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+                assert!(body.contains(&format!(r#""code":"{code}""#)), "{body}");
+                assert!(!body.contains(BACKEND_TEXT), "{body}");
+            }
+        }
+        assert!(!logged.text().contains(BACKEND_TEXT));
+    }
+
+    /// A page is read from storage: it needs no follower, a stream does.
+    #[tokio::test(start_paused = true)]
+    async fn pages_are_read_while_the_type_is_not_ready_and_streams_refused() {
+        let storage = Scripted::new(1);
+        let router = gateway(&storage, false).await;
+        storage.refuse_open(TYPE, What::Outputs, 0, true);
+        storage.fail_next(TYPE, What::Outputs, 0, 2);
+        sleep(Duration::from_secs(6)).await;
+        for (accept, status) in [("*/*", 200), ("text/event-stream", 503)] {
+            let request = Request::get(format!("/v1/types/{TYPE}/agents/a/outputs"));
+            let request = request.header("accept", accept).body(Body::empty());
+            let answer = router.clone().oneshot(request.unwrap()).await.unwrap();
+            assert_eq!(answer.status().as_u16(), status);
+            let body = axum::body::to_bytes(answer.into_body(), 1_000)
+                .await
+                .unwrap();
+            let not_ready = br#""code":"not_ready""#;
+            let refused = body.windows(not_ready.len()).any(|part| part == not_ready);
+            assert_eq!(refused, status == 503);
+        }
     }
 }

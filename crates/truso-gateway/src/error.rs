@@ -8,7 +8,7 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use truso_storage::StorageError;
+use truso_storage::{StorageError, bad_cursor};
 
 /// Why the gateway did not start, or stopped with a failure.
 #[derive(thiserror::Error)]
@@ -70,10 +70,14 @@ impl ApiError {
     /// The answer to a storage call that failed. Only a failure the backend
     /// marks as passing is worth a retry. Whether a send that failed stored
     /// its command is not known: neither message says that it did not.
+    ///
+    /// A cursor that does not parse is the client's mistake. Only the backend
+    /// can tell, and it says so with the error of [`bad_cursor`].
     pub(crate) fn of_storage(e: &StorageError) -> ApiError {
         ApiError::new(match e {
             StorageError::RecordTooLarge => Code::PayloadTooLarge,
             StorageError::Abortable(_) => Code::StorageUnavailable,
+            StorageError::Config(text) if is_bad_cursor(text) => Code::BadRequest,
             StorageError::LayoutMismatch { .. }
             | StorageError::Fenced
             | StorageError::Fatal(_)
@@ -136,6 +140,11 @@ impl ApiError {
             Code::StorageError => (S::INTERNAL_SERVER_ERROR, "storage_error", "storage failed"),
         }
     }
+}
+
+/// Whether `text` is that of [`bad_cursor`]'s error.
+fn is_bad_cursor(text: &str) -> bool {
+    matches!(bad_cursor(), StorageError::Config(bad) if bad == text)
 }
 
 impl IntoResponse for ApiError {
@@ -203,6 +212,7 @@ mod tests {
             (StorageError::Fatal(text()), Code::StorageError),
             (StorageError::Config(text()), Code::StorageError),
             (mismatch, Code::StorageError),
+            (bad_cursor(), Code::BadRequest),
         ];
         for (e, code) in cases {
             assert_eq!(ApiError::of_storage(&e).code, code, "{e:?}");

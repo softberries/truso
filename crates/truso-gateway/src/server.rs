@@ -17,6 +17,7 @@ use crate::config::GatewayConfig;
 use crate::error::{ApiError, Code, GatewayError};
 use crate::hub::Hub;
 use crate::routes;
+use crate::stall::NoStall;
 
 /// What every request is handled with.
 pub(crate) struct AppState {
@@ -120,7 +121,7 @@ pub async fn serve(
         shutdown.await;
         hub.shutdown().await;
     };
-    axum::serve(listener, router(state))
+    axum::serve(NoStall(listener), router(state))
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(GatewayError::Io)
