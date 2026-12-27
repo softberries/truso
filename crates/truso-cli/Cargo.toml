@@ -31,6 +31,8 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [dev-dependencies]
 counter = { path = "../../examples/counter" }
+# Calls the gateway and reads its event streams.
+reqwest = { version = "0.13.5", default-features = false }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "net"] }
 truso-runtime = { path = "../truso-runtime" }

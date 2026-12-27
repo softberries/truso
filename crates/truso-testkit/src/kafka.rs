@@ -183,6 +183,46 @@ impl KafkaFixture {
         );
     }
 
+    /// Deletes `topic` with the broker's own tool (`kafka-topics.sh`, or
+    /// `rpk` on Redpanda), so that a test can take away a part of an agent
+    /// type's layout. The broker may finish the deletion after this returns.
+    /// Blocks until the tool exits.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec` cannot run or the tool fails.
+    pub fn delete_topic(&self, topic: &str) {
+        let mut cmd = Command::new("docker");
+        cmd.arg("exec");
+        match &self.broker {
+            Broker::Kafka(container) => cmd.args([
+                container.id(),
+                "/opt/kafka/bin/kafka-topics.sh",
+                "--bootstrap-server",
+                INTERNAL_BOOTSTRAP,
+                "--delete",
+                "--topic",
+                topic,
+            ]),
+            Broker::Redpanda => cmd.args([
+                REDPANDA_CONTAINER,
+                "rpk",
+                "topic",
+                "delete",
+                topic,
+                "-X",
+                &format!("brokers={REDPANDA_BOOTSTRAP}"),
+            ]),
+        };
+        let out = cmd.stdin(Stdio::null()).output().expect("run docker exec");
+        assert!(
+            out.status.success(),
+            "delete topic failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// Freezes the broker's processes (`docker pause`): its connections stay
     /// open, but nothing it is sent is answered until [`KafkaFixture::unpause`].
     /// Every client of the broker is affected, so a test that pauses it needs

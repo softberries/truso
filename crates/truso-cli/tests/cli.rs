@@ -15,6 +15,10 @@ use truso_runtime::{AgentOptions, BlobOptions, Node, RuntimeError};
 use truso_storage::{DeadReason, headers, partition_for};
 use truso_testkit::{StorageFixture, change_keys};
 
+/// The gateway end to end, with the helpers of this file.
+#[path = "cli/gateway.rs"]
+mod gateway;
+
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
 async fn fixture() -> &'static StorageFixture {

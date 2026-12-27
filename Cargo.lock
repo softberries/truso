@@ -4427,6 +4427,7 @@ dependencies = [
  "anyhow",
  "clap",
  "counter",
+ "reqwest",
  "serde_json",
  "tempfile",
  "time",
