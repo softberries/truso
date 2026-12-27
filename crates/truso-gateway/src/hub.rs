@@ -940,19 +940,24 @@ impl FollowTask {
         })
     }
 
-    /// Feeds `partition` until `follower` fails twice in a row. One failure
-    /// can be a lost connection, after which the same follower goes on.
+    /// Feeds `partition` until `follower` fails twice in a row: with neither
+    /// records nor a quiet `trim_every` between. One failure can be a lost
+    /// connection, after which the same follower goes on.
     async fn follow(&mut self, follower: &mut Follower, partition: &Partition) {
         let mut failed = false;
         loop {
             let delivered = tokio::select! {
                 delivered = follower.deliver(partition) => delivered,
-                // Nothing comes: let go of what is too old all the same.
+                // Nothing comes, no error either: the follower is well, and
+                // errors far apart must not add up. What is too old is let go
+                // of all the same.
                 () = sleep(self.trim_every) => {
                     match self.kind {
                         Followed::Journal => lock(&partition.journal).window.trim(),
                         Followed::Outputs => lock(&partition.outputs).window.trim(),
                     }
+                    failed = false;
+                    self.backoff.reset();
                     continue;
                 }
             };
@@ -1391,6 +1396,93 @@ mod tests {
         storage.refuse_open(TYPE, What::Outputs, 1, false);
         until(|| hub.all_ready()).await;
         assert!(hub.subscribe(TYPE, None, None).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn errors_apart_on_a_quiet_partition_do_not_add_up() {
+        let storage = Scripted::new(1);
+        let hub = start(&storage, &config()).await;
+        for _ in 0..8 {
+            storage.fail_next(TYPE, What::Outputs, 0, 1);
+            // More than a window age, in steps no pause fits between.
+            for _ in 0..1_220 {
+                sleep(Duration::from_millis(50)).await;
+                assert!(hub.ready(TYPE));
+            }
+            assert_eq!(storage.failures_left(TYPE, What::Outputs, 0), 0);
+        }
+        assert_eq!(storage.opens(TYPE, What::Outputs, 0).len(), 1);
+        // The pause after an error is the first one again.
+        storage.fail_next(TYPE, What::Outputs, 0, 1);
+        storage.output(TYPE, 0, "a", 1);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let out = hub.output_after(TYPE, "a", 0, 0, deadline).await;
+        assert_eq!(out.map(|out| out.seq), Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_resumes_after_what_was_delivered() {
+        let storage = Scripted::new(1);
+        let hub = start(&storage, &config()).await;
+        // At offsets 0 and 2.
+        for i in 1..=2 {
+            storage.journal(TYPE, 0, record("a", i, Kind::InputReceived, (0, i as i64)));
+        }
+        until(|| journal(&hub, 0).window.records.len() == 2).await;
+        let open = wait(&hub, 3);
+        until(|| journal(&hub, 0).waiters.len() == 1).await;
+        storage.refuse_open(TYPE, What::Journal, 0, true);
+        storage.fail_next(TYPE, What::Journal, 0, 2);
+        until(|| !hub.ready(TYPE)).await;
+        for i in 3..=4 {
+            storage.journal(TYPE, 0, record("a", i, Kind::InputReceived, (0, i as i64)));
+        }
+        storage.refuse_open(TYPE, What::Journal, 0, false);
+        assert_eq!(open.await.unwrap(), Ok(Outcome::Accepted { seq: 3 }));
+        until(|| journal(&hub, 0).window.records.len() >= 4).await;
+        // Time for anything delivered again to arrive.
+        sleep(Duration::from_secs(1)).await;
+        let seqs: Vec<u64> = journal(&hub, 0).window.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4]);
+        assert_eq!(journal(&hub, 0).waiters.len(), 0);
+        let opens = storage.opens(TYPE, What::Journal, 0);
+        assert_eq!(opens[0].1, FollowFrom::End);
+        assert!(opens.len() > 1, "{opens:?}");
+        for (_, from) in &opens[1..] {
+            assert_eq!(*from, FollowFrom::After(2));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_goes_on_after_a_follower_is_replaced() {
+        let storage = Scripted::new(1);
+        let hub = start(&storage, &config()).await;
+        let mut stream = hub.subscribe(TYPE, Some("a"), None).unwrap();
+        // At offsets 0 and 2.
+        for i in 1..=2 {
+            storage.output(TYPE, 0, "a", i);
+            assert_eq!(seq(&mut stream).await, i);
+        }
+        storage.refuse_open(TYPE, What::Outputs, 0, true);
+        storage.fail_next(TYPE, What::Outputs, 0, 2);
+        until(|| !hub.ready(TYPE)).await;
+        for i in 3..=4 {
+            storage.output(TYPE, 0, "a", i);
+        }
+        storage.refuse_open(TYPE, What::Outputs, 0, false);
+        for i in 3..=4 {
+            assert_eq!(seq(&mut stream).await, i);
+        }
+        storage.output(TYPE, 0, "a", 5);
+        assert_eq!(seq(&mut stream).await, 5);
+        let more = timeout(Duration::from_secs(1), stream.next()).await;
+        assert!(more.is_err(), "{more:?}");
+        let opens = storage.opens(TYPE, What::Outputs, 0);
+        assert_eq!(opens[0].1, FollowFrom::End);
+        assert!(opens.len() > 1, "{opens:?}");
+        for (_, from) in &opens[1..] {
+            assert_eq!(*from, FollowFrom::After(2));
+        }
     }
 
     #[tokio::test(start_paused = true)]
