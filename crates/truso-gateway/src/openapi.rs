@@ -570,8 +570,9 @@ fn schemas() -> Value {
             },
             "error": schema("RejectionBody"),
         }), &[]),
+        "RejectionCode": {"type": "string", "enum": ["rejected", "wait_not_open"]},
         "RejectionBody": object(json!({
-            "code": {"type": "string", "enum": ["rejected", "wait_not_open"]},
+            "code": schema("RejectionCode"),
             "message": string,
         }), &[]),
         "Output": object(json!({
@@ -1071,6 +1072,7 @@ mod tests {
             "RecordPage",
             "Rejected",
             "RejectionBody",
+            "RejectionCode",
             "Stored",
             "Wait",
         ]);

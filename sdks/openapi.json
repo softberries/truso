@@ -482,11 +482,7 @@
       "RejectionBody": {
         "properties": {
           "code": {
-            "enum": [
-              "rejected",
-              "wait_not_open"
-            ],
-            "type": "string"
+            "$ref": "#/components/schemas/RejectionCode"
           },
           "message": {
             "type": "string"
@@ -497,6 +493,13 @@
           "message"
         ],
         "type": "object"
+      },
+      "RejectionCode": {
+        "enum": [
+          "rejected",
+          "wait_not_open"
+        ],
+        "type": "string"
       },
       "Stored": {
         "properties": {
