@@ -3,7 +3,6 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use reqwest::{Client, Method, RequestBuilder};
@@ -12,27 +11,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use truso_testkit::free_address;
 
 /// Upper bound on any wait for the environment.
 const T: Duration = Duration::from_secs(150);
 
 const ADD_2: &str = r#"{"Add":{"amount":2}}"#;
-
-/// An address free now, outside the range outgoing connections are given
-/// ports from.
-fn free_address() -> SocketAddr {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = (std::process::id() % 20_000) as u16;
-    for _ in 0..20_000 {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 10_000 + (first + n % 20_000) % 20_000;
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        if TcpListener::bind(address).is_ok() {
-            return address;
-        }
-    }
-    panic!("no free port");
-}
 
 /// A running environment, killed when dropped.
 struct Env {
@@ -137,12 +121,16 @@ impl Env {
         body["items"].as_array().unwrap().clone()
     }
 
-    /// Waits for the process to end; its stderr. Nothing more may be on
-    /// stdout.
+    /// Waits at most 30 s for the process to end; its stderr. Nothing more may
+    /// be on stdout.
     async fn end(mut self) -> (ExitStatus, String) {
-        assert_eq!(self.line().await, None);
-        let status = timeout(Duration::from_secs(30), self.child.wait()).await;
-        let status = status.expect("did not exit").unwrap();
+        // Stdout ends with the process, so the bound covers both.
+        let ended = async {
+            assert_eq!(self.line().await, None);
+            self.child.wait().await.unwrap()
+        };
+        let status = timeout(Duration::from_secs(30), ended).await;
+        let status = status.expect("did not exit in time");
         (status, self.stderr.await.unwrap())
     }
 }
