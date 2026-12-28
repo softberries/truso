@@ -178,7 +178,9 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                      A stream takes no query parameters. {}\n\n\
                      With `Last-Event-ID` it resumes after that output. If the gateway no longer \
                      holds what came right after it, the first event is `gap`, with the \
-                     data `{{}}` and no `id`: outputs may be missing, and are found in the list.",
+                     data `{{}}` and no `id`: outputs may be missing, and are found in the list. \
+                     `Last-Event-ID: 0` always gets `gap` first, whether or not the agent has \
+                     outputs, and the stream is live from before the `gap` is sent.",
                     stream_text(config, "Its `id` is the output's `seq`."),
                 ),
                 "parameters": joined([agent(), page_too("of a list"), vec![last_event_id()]]),
@@ -429,7 +431,7 @@ fn error(codes: &[Code], description: &str) -> Value {
     if codes.contains(&Code::Unauthorized) {
         answer["headers"] = json!({"WWW-Authenticate": {
             "description": "The scheme to authenticate with.",
-            "schema": {"const": "Bearer"},
+            "schema": {"type": "string", "const": "Bearer"},
         }});
     }
     answer
@@ -497,7 +499,7 @@ fn object(properties: Value, optional: &[&str]) -> Value {
 /// An answer about a stored command, with the fields of `more`.
 fn answer(status: &str, more: Value, optional: &[&str]) -> Value {
     let mut properties = json!({
-        "status": {"const": status},
+        "status": {"type": "string", "const": status},
         "partition": {"type": "integer", "description": "Where the command is stored."},
         "offset": {"type": "integer"},
     });
@@ -569,7 +571,7 @@ fn schemas() -> Value {
             "error": schema("RejectionBody"),
         }), &[]),
         "RejectionBody": object(json!({
-            "code": {"enum": ["rejected", "wait_not_open"]},
+            "code": {"type": "string", "enum": ["rejected", "wait_not_open"]},
             "message": string,
         }), &[]),
         "Output": object(json!({
@@ -809,7 +811,11 @@ mod tests {
         assert_says(
             &document,
             &outputs,
-            &["`gap`, with the data `{}` and no `id`"],
+            &[
+                "`gap`, with the data `{}` and no `id`",
+                "`Last-Event-ID: 0` always gets `gap` first",
+                "live from before the `gap` is sent",
+            ],
         );
     }
 
@@ -962,15 +968,16 @@ mod tests {
         let document = parsed();
         let is_named = |schema: &Value| {
             let fields = schema.as_object();
-            // `true` and `{}`: a body that is the agent's own.
-            schema == &json!(true)
-                || fields.is_some_and(|f| f.is_empty() || (f.len() == 1 && f.contains_key("$ref")))
+            fields.is_some_and(|f| f.len() == 1 && f.contains_key("$ref"))
         };
+        // `true` and `{}`: a request body that is the agent's own.
+        let is_own = |schema: &Value| schema == &json!(true) || schema == &json!({});
         for (method, path, operation) in operations(&document) {
             if let Some(content) = operation["requestBody"]["content"].as_object() {
                 for (media, body) in content {
                     let schema = &body["schema"];
-                    assert!(is_named(schema), "{method} {path} {media}: {schema}");
+                    let fits = is_named(schema) || is_own(schema);
+                    assert!(fits, "{method} {path} {media}: {schema}");
                 }
             }
             for (status, response) in operation["responses"].as_object().unwrap() {
@@ -983,12 +990,11 @@ mod tests {
         }
     }
 
-    /// Asserts that no schema below `value` is an object with properties.
+    /// Asserts that no schema below `value` has properties.
     fn assert_no_inline_object(value: &Value, at: &str) {
         match value {
             Value::Object(fields) => {
-                let object = fields.get("type") == Some(&json!("object"));
-                assert!(!(object && fields.contains_key("properties")), "{at}");
+                assert!(!fields.contains_key("properties"), "{at}");
                 for (name, value) in fields {
                     assert_no_inline_object(value, &format!("{at}.{name}"));
                 }
@@ -1014,6 +1020,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Asserts that each `enum` and `const` below `value` names its type.
+    fn assert_typed(value: &Value, at: &str) {
+        match value {
+            Value::Object(fields) => {
+                if fields.contains_key("enum") || fields.contains_key("const") {
+                    assert!(fields.contains_key("type"), "{at}");
+                }
+                for (name, value) in fields {
+                    assert_typed(value, &format!("{at}.{name}"));
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|v| assert_typed(v, at)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_enum_and_const_has_a_type() {
+        assert_typed(&parsed(), "");
     }
 
     #[test]

@@ -459,16 +459,49 @@ async fn agent_stream_resumes_after_last_event_id() {
     gw.stop().await;
 }
 
-#[tokio::test]
-async fn agent_stream_reports_a_gap_for_an_old_last_event_id() {
-    let (_, name, gw) = one("gw-gap", Runs::Counter).await;
-    let mut events = Events::open(&gw, &at(&name, "a", "outputs"), Some("0")).await;
-    let gap = Event {
+/// The event that says outputs may be missing.
+fn gap() -> Event {
+    Event {
         name: "gap".to_owned(),
         id: None,
         data: json!({}),
-    };
-    assert_eq!(events.next().await, Some(gap));
+    }
+}
+
+/// The stream of agent `a` of type `name`, resumed from 0.
+async fn from_zero(gw: &Gw, name: &str) -> Events {
+    Events::open(gw, &at(name, "a", "outputs"), Some("0")).await
+}
+
+// Client SDKs rely on the three below to hand over from the list to the stream.
+
+#[tokio::test]
+async fn stream_resumed_from_zero_starts_with_a_gap() {
+    let (_, name, gw) = one("gw-gap", Runs::Counter).await;
+    add(&gw, &name, "a").await;
+    add(&gw, &name, "a").await;
+    let mut events = from_zero(&gw, &name).await;
+    assert_eq!(events.next().await, Some(gap()));
+    drop(events);
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn stream_resumed_from_zero_without_outputs_starts_with_a_gap() {
+    let (_, name, gw) = one("gw-gap-none", Runs::Counter).await;
+    let mut events = from_zero(&gw, &name).await;
+    assert_eq!(events.next().await, Some(gap()));
+    drop(events);
+    gw.stop().await;
+}
+
+#[tokio::test]
+async fn outputs_made_after_a_gap_are_delivered() {
+    let (_, name, gw) = one("gw-gap-live", Runs::Counter).await;
+    add(&gw, &name, "a").await;
+    let mut events = from_zero(&gw, &name).await;
+    assert_eq!(events.next().await, Some(gap()));
+    // The one made before is not sent again.
     let output = add(&gw, &name, "a").await;
     assert_eq!(events.next().await, Some(event_of(&output)));
     drop(events);

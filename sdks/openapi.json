@@ -19,7 +19,8 @@
             "type": "integer"
           },
           "status": {
-            "const": "accepted"
+            "const": "accepted",
+            "type": "string"
           }
         },
         "required": [
@@ -159,7 +160,8 @@
             "type": "integer"
           },
           "status": {
-            "const": "duplicate"
+            "const": "duplicate",
+            "type": "string"
           }
         },
         "required": [
@@ -357,7 +359,8 @@
             "type": "integer"
           },
           "status": {
-            "const": "pending"
+            "const": "pending",
+            "type": "string"
           }
         },
         "required": [
@@ -463,7 +466,8 @@
             "type": "string"
           },
           "status": {
-            "const": "rejected"
+            "const": "rejected",
+            "type": "string"
           }
         },
         "required": [
@@ -481,7 +485,8 @@
             "enum": [
               "rejected",
               "wait_not_open"
-            ]
+            ],
+            "type": "string"
           },
           "message": {
             "type": "string"
@@ -503,7 +508,8 @@
             "type": "integer"
           },
           "status": {
-            "const": "stored"
+            "const": "stored",
+            "type": "string"
           }
         },
         "required": [
@@ -667,7 +673,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -918,7 +925,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -1158,7 +1166,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -1273,7 +1282,7 @@
     },
     "/v1/types/{type}/agents/{id}/outputs": {
       "get": {
-        "description": "Lists the agent's outputs in sequence order, or, if `Accept` names `text/event-stream`, streams the new ones. Role: `read`.\n\nA stream takes no query parameters. Each output is an event `output` with an `Output` as JSON in its `data`. Its `id` is the output's `seq`. A comment is sent every 15000 ms without an event. The stream ends when the gateway stops, and when the client reads too slowly.\n\nWith `Last-Event-ID` it resumes after that output. If the gateway no longer holds what came right after it, the first event is `gap`, with the data `{}` and no `id`: outputs may be missing, and are found in the list.",
+        "description": "Lists the agent's outputs in sequence order, or, if `Accept` names `text/event-stream`, streams the new ones. Role: `read`.\n\nA stream takes no query parameters. Each output is an event `output` with an `Output` as JSON in its `data`. Its `id` is the output's `seq`. A comment is sent every 15000 ms without an event. The stream ends when the gateway stops, and when the client reads too slowly.\n\nWith `Last-Event-ID` it resumes after that output. If the gateway no longer holds what came right after it, the first event is `gap`, with the data `{}` and no `id`: outputs may be missing, and are found in the list. `Last-Event-ID: 0` always gets `gap` first, whether or not the agent has outputs, and the stream is live from before the `gap` is sent.",
         "operationId": "agentOutputs",
         "parameters": [
           {
@@ -1390,7 +1399,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -1620,7 +1630,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -1899,7 +1910,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -2140,7 +2152,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -2327,7 +2340,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }
@@ -2481,7 +2495,8 @@
               "WWW-Authenticate": {
                 "description": "The scheme to authenticate with.",
                 "schema": {
-                  "const": "Bearer"
+                  "const": "Bearer",
+                  "type": "string"
                 }
               }
             }

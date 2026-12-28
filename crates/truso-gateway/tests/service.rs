@@ -12,7 +12,8 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use reqwest::{Method, RequestBuilder};
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
-use truso_testkit::StorageFixture;
+use truso_gateway::openapi_document;
+use truso_testkit::{Backend, StorageFixture};
 
 mod support;
 use support::{ALL_ROLES, Answer, Gw, Runs, T, Token, fixture, journal};
@@ -109,6 +110,19 @@ async fn openapi_needs_no_token() {
         response.unwrap().headers()["content-type"],
         "application/json"
     );
+    gw.stop().await;
+}
+
+/// [`openapi_document`] states the body limit of Kafka's default record size,
+/// which `truso-kafka` keeps to itself.
+#[tokio::test]
+async fn offline_openapi_document_is_that_of_a_default_gateway_on_kafka() {
+    if fixture().await.backend() != Backend::Kafka {
+        return;
+    }
+    let (_, _, gw) = one("gw-openapi-offline", Runs::Nothing).await;
+    let served = gw.get("/openapi.json", "", &[]).await.body;
+    assert_eq!(served, openapi_document());
     gw.stop().await;
 }
 
