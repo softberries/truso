@@ -31,10 +31,10 @@ use crate::RuntimeError;
 /// keys can tell a duplicate from a rejection. Such a reason neither needs
 /// nor causes the marker.
 ///
-/// [`Encryption`] is the only mark of a sealed record: a reader decides
-/// whether payload and reason are sealed from it, never from the reason's
-/// `enc:` prefix (for the kinds of [`reason_is_code`] the prefix also
-/// decides about the reason, see there). So a record with a sealed reason
+/// [`Encryption`] is the only mark of a sealed record: without it nothing is
+/// sealed, whatever a reason's prefix. With it the payload is, and the
+/// reason too, except on the kinds of [`reason_is_code`], where the `enc:`
+/// prefix tells sealed text from a code (see there). So a record with a sealed reason
 /// carries it whatever its payload, and an empty payload is then sealed too
 /// (its tag only), as an outcome's is ([`seal_outcome`]). An empty payload
 /// without a sealed reason stays empty and carries no `encryption`.
@@ -68,7 +68,14 @@ pub(crate) fn encrypt_records(
                 };
                 Some(seal_text(key, &aad, text).map_err(failed)?)
             }
-            _ => None,
+            Some(code) => {
+                debug_assert!(
+                    !is_sealed_text(code),
+                    "a rejection code looks like sealed text"
+                );
+                None
+            }
+            None => None,
         };
         // A sealed reason needs the marker, and the marker names a nonce of
         // a sealed payload: an empty payload is sealed too then.
@@ -589,6 +596,17 @@ mod tests {
             journal[0].encryption.as_ref().unwrap().nonce,
             journal[1].encryption.as_ref().unwrap().nonce
         );
+    }
+
+    /// Every reader would take such a code for sealed text.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a rejection code looks like sealed text")]
+    fn a_code_that_looks_like_sealed_text_is_a_bug() {
+        let key = AgentKey::generate().unwrap();
+        let reason = Some("enc:v1:code");
+        let mut journal = vec![record("a", 1, Kind::ResultRejected, b"", reason)];
+        let _ = encrypt_records(&key, &mut journal);
     }
 
     #[test]
