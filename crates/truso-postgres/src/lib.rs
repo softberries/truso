@@ -476,8 +476,8 @@ mod tests {
     async fn connect_lazy_opens_no_connection_until_used() {
         let storage = PostgresStorage::connect_lazy(unreachable()).expect("no connection yet");
         match storage.partition_count("t").await {
-            Err(StorageError::Fatal(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
-            other => panic!("expected a Fatal error at first use, got {other:?}"),
+            Err(StorageError::Abortable(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
+            other => panic!("expected an Abortable error at first use, got {other:?}"),
         }
         assert!(matches!(
             PostgresStorage::connect(unreachable()).await,

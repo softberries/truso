@@ -77,13 +77,16 @@ pub(crate) fn commit_error(err: sqlx::Error) -> StorageError {
     sql(err)
 }
 
-/// Maps an error of sending a command ([`truso_storage::CommandSink`]).
+/// Maps an error of a statement that sends a command
+/// ([`truso_storage::CommandSink`]) or reads what is stored
+/// ([`truso_storage::JournalRead`], say). Never one of a unit of work: that is
+/// [`commit_error`].
 ///
 /// A database that cannot be reached for now is [`StorageError::Abortable`]:
-/// another send may succeed. Unlike for a commit it does not matter that the
-/// outcome is unknown, since a send is at least once. Every other error is
-/// that of [`sql`].
-pub(crate) fn send_error(err: sqlx::Error) -> StorageError {
+/// another try may succeed. Unlike for a commit it does not matter that the
+/// outcome is unknown, since a send is at least once and a read changes
+/// nothing. Every other error is that of [`sql`].
+pub(crate) fn reach_error(err: sqlx::Error) -> StorageError {
     match &err {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => StorageError::Abortable(err.to_string()),
         sqlx::Error::Database(db) if unreachable(&db.code().unwrap_or_default()) => {
@@ -96,8 +99,8 @@ pub(crate) fn send_error(err: sqlx::Error) -> StorageError {
 /// Whether SQLSTATE `code` says that the server has ended the session or
 /// takes none for now: class `08` (connection exception), `57P01` to `57P03`
 /// (the server shuts down, has crashed or starts up) and `55000` (the
-/// database does not accept connections; the send statement does nothing
-/// that raises it).
+/// database does not accept connections; the statements that send and read
+/// do nothing that raises it).
 fn unreachable(code: &str) -> bool {
     code.starts_with("08") || ["57P01", "57P02", "57P03", "55000"].contains(&code)
 }
@@ -136,13 +139,13 @@ mod tests {
     }
 
     #[test]
-    fn a_send_that_cannot_reach_the_database_is_abortable() {
+    fn a_send_or_read_that_cannot_reach_the_database_is_abortable() {
         let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         for err in [reset.into(), sqlx::Error::PoolTimedOut] {
-            assert!(matches!(send_error(err), StorageError::Abortable(_)));
+            assert!(matches!(reach_error(err), StorageError::Abortable(_)));
         }
         assert!(matches!(
-            send_error(sqlx::Error::PoolClosed),
+            reach_error(sqlx::Error::PoolClosed),
             StorageError::Fatal(_)
         ));
         for code in ["08006", "57P01", "57P02", "57P03", "55000"] {

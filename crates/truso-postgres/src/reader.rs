@@ -21,7 +21,7 @@ use truso_storage::{
     commands_store, cursor_position, dead_cursor, headers, parse_dead_cursor, partition_for,
 };
 
-use crate::error::{corrupt, sql};
+use crate::error::{corrupt, reach_error, sql};
 use crate::schema::{Stmt, partition_count};
 use crate::{Db, POLL_BATCH};
 
@@ -262,7 +262,7 @@ impl JournalRead for PgReader {
                     .bind(i64::try_from(page).unwrap_or(PAGE))
                     .fetch_all(&self.db.pool)
                     .await
-                    .map_err(sql)?;
+                    .map_err(reach_error)?;
                 for row in &rows {
                     let m = output_from_row(row)?;
                     last = (row.try_get(3).map_err(sql)?, m.offset);
@@ -372,7 +372,7 @@ pub(crate) async fn next_of(
         .bind(partition)
         .fetch_optional(&db.pool)
         .await
-        .map_err(sql)?;
+        .map_err(reach_error)?;
     row.map(|row| row.try_get(0).map_err(sql)).transpose()
 }
 
@@ -389,7 +389,7 @@ async fn bounds(
         .bind(partition)
         .fetch_optional(&db.pool)
         .await
-        .map_err(sql)?
+        .map_err(reach_error)?
     else {
         return Ok(None);
     };
@@ -457,7 +457,7 @@ async fn read_page(
         .bind(limit)
         .fetch_all(&db.pool)
         .await
-        .map_err(sql)
+        .map_err(reach_error)
 }
 
 /// The first `limit` records of one partition with offsets in `range`, in

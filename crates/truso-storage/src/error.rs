@@ -24,7 +24,10 @@ pub enum StorageError {
     /// and must not retry.
     #[error("writer fenced by a newer instance")]
     Fenced,
-    /// The open unit of work failed and must be aborted; the writer stays usable.
+    /// From a writer: the open unit of work failed and must be aborted; the
+    /// writer stays usable. From a send or a read: the backend could not be
+    /// reached for now, and another try may succeed. Such a send may have
+    /// stored its command.
     #[error("abortable storage error: {0}")]
     Abortable(String),
     /// Any other failure.

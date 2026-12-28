@@ -12,7 +12,7 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use truso_storage::StorageError;
 
-use crate::error::{not_set_up, sql};
+use crate::error::{not_set_up, reach_error, sql};
 use crate::{COMMANDS_CHANNEL, Db, OUTPUTS_CHANNEL};
 
 /// Longest identifier PostgreSQL keeps whole (`NAMEDATALEN - 1`); a longer
@@ -938,7 +938,7 @@ pub(crate) async fn partition_count(
 ) -> Result<i32, StorageError> {
     select_partitions(pool, stmts, agent_type)
         .await
-        .map_err(sql)?
+        .map_err(reach_error)?
         .ok_or_else(|| not_registered(agent_type))
 }
 

@@ -9,7 +9,7 @@ use truso_storage::{
 };
 
 use crate::Db;
-use crate::error::{send_error, sql};
+use crate::error::{reach_error, sql};
 use crate::schema::{not_registered, select_partitions};
 
 /// Sends one agent type's commands.
@@ -33,7 +33,7 @@ impl PgCommandSink {
     async fn partition_count(&self) -> Result<i32, StorageError> {
         select_partitions(&self.db.pool, &self.db.stmts, &self.agent_type)
             .await
-            .map_err(send_error)?
+            .map_err(reach_error)?
             .ok_or_else(|| not_registered(&self.agent_type))
     }
 
@@ -66,7 +66,7 @@ impl PgCommandSink {
             .bind(values)
             .fetch_optional(&self.db.pool)
             .await
-            .map_err(send_error)?;
+            .map_err(reach_error)?;
         match row {
             Some(row) => Ok((partition, row.try_get(0).map_err(sql)?)),
             None => Err(StorageError::Config(format!(

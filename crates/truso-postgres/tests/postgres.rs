@@ -1633,6 +1633,40 @@ async fn send_to_an_unreachable_database_is_abortable() {
     );
 }
 
+/// So is a read of what is stored: a reader asks again.
+#[tokio::test]
+async fn reads_of_an_unreachable_database_are_abortable() {
+    // Port 1: nothing listens, so the connection is refused.
+    let mut cfg = PostgresConfig::new("postgres://user@127.0.0.1:1/db");
+    cfg.liveness_timeout = Duration::from_millis(500);
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let s = PostgresStorage::connect_lazy(cfg).unwrap();
+    let (reader, owners) = (s.reader(), s.owners());
+    fn failed<T>(read: Result<T, StorageError>) -> Option<StorageError> {
+        read.err()
+    }
+    let failures = timeout(WAIT, async {
+        [
+            ("partitions", failed(s.partition_count("t").await)),
+            ("offsets", failed(reader.offsets("t", 0).await)),
+            ("chunk", failed(reader.read_chunk("t", 0, 0, 1).await)),
+            ("commands", failed(reader.read_commands("t", 0).await)),
+            (
+                "outputs",
+                failed(reader.read_agent_outputs("t", "a", None, 1, 1).await),
+            ),
+            ("dead", failed(reader.read_dead_page("t", None, 1).await)),
+            ("owners", failed(owners.load().await)),
+        ]
+    });
+    for (read, e) in failures.await.unwrap() {
+        assert!(
+            matches!(e, Some(StorageError::Abortable(_))),
+            "{read}: {e:?}"
+        );
+    }
+}
+
 /// A commit whose connection is terminated while the statement runs is
 /// `Fatal` (whether it committed is unknown), not `Abortable`.
 #[tokio::test]

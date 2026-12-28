@@ -6,7 +6,7 @@ use sqlx::Row;
 use truso_storage::{BoxFuture, Owner, OwnerMap, Owners, StorageError};
 
 use crate::Db;
-use crate::error::sql;
+use crate::error::{reach_error, sql};
 
 /// The `owners` table as an [`OwnerMap`].
 pub(crate) struct PgOwners {
@@ -42,7 +42,7 @@ impl OwnerMap for PgOwners {
             let rows = sqlx::query(self.db.stmts.select_owners.sql())
                 .fetch_all(&self.db.pool)
                 .await
-                .map_err(sql)?;
+                .map_err(reach_error)?;
             rows.iter()
                 .map(|row| {
                     let key = (row.try_get(0).map_err(sql)?, row.try_get(1).map_err(sql)?);
