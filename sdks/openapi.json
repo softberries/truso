@@ -1,0 +1,2603 @@
+{
+  "components": {
+    "schemas": {
+      "Accepted": {
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "output": {
+            "$ref": "#/components/schemas/Output",
+            "description": "With `wait=output`, where there can be one."
+          },
+          "partition": {
+            "description": "Where the command is stored.",
+            "type": "integer"
+          },
+          "seq": {
+            "description": "Of the command's first journal record.",
+            "type": "integer"
+          },
+          "status": {
+            "const": "accepted"
+          }
+        },
+        "required": [
+          "offset",
+          "partition",
+          "seq",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Blob": {
+        "properties": {
+          "hash": {
+            "description": "Lowercase hex.",
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hash",
+          "media_type",
+          "size"
+        ],
+        "type": "object"
+      },
+      "Cause": {
+        "description": "Where the command that caused it is stored.",
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "partition",
+          "offset"
+        ],
+        "type": "object"
+      },
+      "CommandDecided": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Accepted"
+          },
+          {
+            "$ref": "#/components/schemas/Duplicate"
+          }
+        ]
+      },
+      "CommandStored": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Stored"
+          },
+          {
+            "$ref": "#/components/schemas/Pending"
+          }
+        ]
+      },
+      "DeadLetter": {
+        "properties": {
+          "key_present": {
+            "type": "boolean"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "type": "integer"
+          },
+          "payload": {
+            "description": "A payload that is JSON, as it was stored."
+          },
+          "payload_base64": {
+            "contentEncoding": "base64",
+            "description": "In place of `payload`: the bytes of any other one.",
+            "type": "string"
+          },
+          "payload_bytes": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The payload's length, if the payload was dropped.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key_present",
+          "offset",
+          "partition",
+          "payload_bytes",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "DeadLetterPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetter"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Whether there may be more to read now. A page may be short of its `limit`, or empty, and there still be more.",
+            "type": "boolean"
+          },
+          "next": {
+            "description": "The `cursor` to read on from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "next",
+          "more"
+        ],
+        "type": "object"
+      },
+      "Duplicate": {
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "description": "Where the command is stored.",
+            "type": "integer"
+          },
+          "status": {
+            "const": "duplicate"
+          }
+        },
+        "required": [
+          "offset",
+          "partition",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Error": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ErrorBody": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorCode": {
+        "enum": [
+          "bad_request",
+          "unauthorized",
+          "forbidden",
+          "not_found",
+          "wait_not_open",
+          "payload_too_large",
+          "rejected",
+          "overloaded",
+          "not_ready",
+          "storage_unavailable",
+          "storage_error"
+        ],
+        "type": "string"
+      },
+      "Gap": {
+        "description": "The `data` of a stream's `gap` event.",
+        "properties": {},
+        "type": "object"
+      },
+      "Output": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "type": "integer"
+          },
+          "payload": {
+            "description": "A payload that is JSON, as it was stored."
+          },
+          "payload_base64": {
+            "contentEncoding": "base64",
+            "description": "In place of `payload`: the bytes of any other one.",
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "codec",
+          "offset",
+          "partition",
+          "seq"
+        ],
+        "type": "object"
+      },
+      "OutputPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Output"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Whether there may be more to read now. A page may be short of its `limit`, or empty, and there still be more.",
+            "type": "boolean"
+          },
+          "next": {
+            "description": "The `cursor` to read on from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "next",
+          "more"
+        ],
+        "type": "object"
+      },
+      "Owner": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "partition": {
+            "type": "integer"
+          },
+          "since": {
+            "description": "Null for a time RFC 3339 cannot express.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "address",
+          "node_id",
+          "partition",
+          "since"
+        ],
+        "type": "object"
+      },
+      "Owners": {
+        "properties": {
+          "owners": {
+            "items": {
+              "$ref": "#/components/schemas/Owner"
+            },
+            "type": "array"
+          },
+          "partitions": {
+            "description": "How many the agent type has.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "owners",
+          "partitions"
+        ],
+        "type": "object"
+      },
+      "Peer": {
+        "properties": {
+          "ask": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type"
+        ],
+        "type": "object"
+      },
+      "Pending": {
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "description": "Where the command is stored.",
+            "type": "integer"
+          },
+          "seq": {
+            "description": "Of the command's first journal record.",
+            "type": "integer"
+          },
+          "status": {
+            "const": "pending"
+          }
+        },
+        "required": [
+          "offset",
+          "partition",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Record": {
+        "properties": {
+          "blob": {
+            "$ref": "#/components/schemas/Blob"
+          },
+          "call": {
+            "type": "string"
+          },
+          "cause": {
+            "$ref": "#/components/schemas/Cause"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "encrypted": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "payload": {
+            "description": "A payload that is JSON, as it was stored."
+          },
+          "payload_base64": {
+            "contentEncoding": "base64",
+            "description": "In place of `payload`: the bytes of any other one.",
+            "type": "string"
+          },
+          "peer": {
+            "$ref": "#/components/schemas/Peer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "time": {
+            "description": "Null for a time RFC 3339 cannot express.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "codec",
+          "encrypted",
+          "kind",
+          "seq",
+          "time"
+        ],
+        "type": "object"
+      },
+      "RecordPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Whether there may be more to read now. A page may be short of its `limit`, or empty, and there still be more.",
+            "type": "boolean"
+          },
+          "next": {
+            "description": "The `cursor` to read on from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "next",
+          "more"
+        ],
+        "type": "object"
+      },
+      "Rejected": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/RejectionBody"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "description": "Where the command is stored.",
+            "type": "integer"
+          },
+          "reason": {
+            "description": "A code of the runtime; `agent` if the agent rejected it or failed on it. `sealed` if the journal holds the code encrypted, which the gateway cannot read, and `unknown` if it holds none.",
+            "type": "string"
+          },
+          "status": {
+            "const": "rejected"
+          }
+        },
+        "required": [
+          "error",
+          "offset",
+          "partition",
+          "reason",
+          "status"
+        ],
+        "type": "object"
+      },
+      "RejectionBody": {
+        "properties": {
+          "code": {
+            "enum": [
+              "rejected",
+              "wait_not_open"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Stored": {
+        "properties": {
+          "offset": {
+            "type": "integer"
+          },
+          "partition": {
+            "description": "Where the command is stored.",
+            "type": "integer"
+          },
+          "status": {
+            "const": "stored"
+          }
+        },
+        "required": [
+          "offset",
+          "partition",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Wait": {
+        "enum": [
+          "stored",
+          "processed",
+          "output"
+        ],
+        "type": "string"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "description": "`Authorization: Bearer <token>`",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Sends commands to Truso agents and reads what they did.\n\nRequests need a bearer token whose entry covers the agent type and has the role named with the operation; a gateway started without authentication takes every request. A query parameter an operation does not name, or one given twice, is 400 `bad_request`, and so is a request header whose name starts with `truso-`. The message of an error is fixed for its code. Until the gateway has followed every partition once, every operation answers 503 `not_ready`.",
+    "title": "Truso gateway",
+    "version": "0.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/types/{type}/agents/{id}/commands": {
+      "post": {
+        "description": "Stores the body as a command to the agent. Role: `send`.\n\n`wait=output` returns the first output after this command was accepted; with several callers on one agent it may answer another caller's command.\n\nWith an `Idempotency-Key`, a repeated command the agent has already accepted is not processed again: a retry that answers `duplicate` carries no output: read the agent's outputs. A rejected command is not remembered: a retry of it is decided on again.",
+        "operationId": "sendCommand",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When to answer. `stored`: once the command is stored, with 202 whatever becomes of it. `processed`: once the agent has decided on it. `output`: and the agent has put out something after it.",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "$ref": "#/components/schemas/Wait",
+              "default": "stored"
+            }
+          },
+          {
+            "description": "How long to wait, in milliseconds, if `wait` is not `stored`. It does not cut short reading the body or storing the command: if that is slow, the answer comes later. Storing is given at most 30000 ms, whatever this is: after that the answer is 503 `storage_unavailable`, and the command may still be stored.",
+            "in": "query",
+            "name": "timeout_ms",
+            "schema": {
+              "default": 30000,
+              "maximum": 120000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The command's id, chosen by the client: 1 to 256 visible ASCII characters or spaces. The agent remembers it for a time once it has accepted the command.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": true
+            },
+            "application/octet-stream": {
+              "schema": {}
+            }
+          },
+          "description": "At most 995904 bytes: the storage backend's record limit less the gateway's headroom. `truso gateway openapi` prints the figure of the smaller default limit, Kafka's. JSON is stored as the agent's command; an octet stream is stored as it is, without a codec.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandDecided"
+                }
+              }
+            },
+            "description": "The agent accepted the command, or had already accepted one with its `Idempotency-Key`."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandStored"
+                }
+              }
+            },
+            "description": "`stored`: the command is stored. `pending`: it is stored, and the wait ended without a result: at its timeout, or because the gateway stopped or could not follow the agent. With `seq` the command was accepted, and only an output after it is missing. Without it, the command may still be processed, may have been, or may have been set aside as a dead letter, for example because the agent was erased; then no outcome ever comes. `GET /v1/types/{type}/dead` lists the dead letters."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "payload_too_large": {
+                    "value": {
+                      "error": {
+                        "code": "payload_too_large",
+                        "message": "the request body is too large"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The body has more than 995904 bytes, or the record is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rejected"
+                }
+              }
+            },
+            "description": "With a wait: it was rejected."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed. The command may be stored all the same: retry with the same `Idempotency-Key`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now. With `storage_unavailable`: The command may be stored all the same: retry with the same `Idempotency-Key`.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Send a command"
+      }
+    },
+    "/v1/types/{type}/agents/{id}/erase": {
+      "post": {
+        "description": "Orders the agent's erasure: its key is deleted, and what it encrypted can no longer be read. Role: `erase`.\n\nIt takes no body and no `Idempotency-Key`. An erased agent puts out nothing more, so `wait=output` is accepted and treated as `processed`.",
+        "operationId": "erase",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When to answer. `stored`: once the command is stored, with 202 whatever becomes of it. `processed`: once the agent has decided on it. `output`: treated as `processed`.",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "$ref": "#/components/schemas/Wait",
+              "default": "stored"
+            }
+          },
+          {
+            "description": "How long to wait, in milliseconds, if `wait` is not `stored`. It does not cut short reading the body or storing the command: if that is slow, the answer comes later. Storing is given at most 30000 ms, whatever this is: after that the answer is 503 `storage_unavailable`, and the command may still be stored.",
+            "in": "query",
+            "name": "timeout_ms",
+            "schema": {
+              "default": 30000,
+              "maximum": 120000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "The agent is erased."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandStored"
+                }
+              }
+            },
+            "description": "`stored`: the command is stored. `pending`: it is stored, and the wait ended without a result: at its timeout, or because the gateway stopped or could not follow the agent. With `seq` the command was accepted, and only an output after it is missing. Without it, the command may still be processed, may have been, or may have been set aside as a dead letter, for example because the agent was erased; then no outcome ever comes. `GET /v1/types/{type}/dead` lists the dead letters."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "payload_too_large": {
+                    "value": {
+                      "error": {
+                        "code": "payload_too_large",
+                        "message": "the request body is too large"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The body has more than 995904 bytes, or the record is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rejected"
+                }
+              }
+            },
+            "description": "With a wait: it was rejected."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed. The order may be stored all the same."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now. With `storage_unavailable`: The order may be stored all the same.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Erase an agent"
+      }
+    },
+    "/v1/types/{type}/agents/{id}/journal": {
+      "get": {
+        "description": "Lists the agent's journal records in sequence order. Role: `read`.\n\nAn encrypted record is listed without its payload. A payload in the blob store is listed by its hash, size and media type.\n\nThe payloads of a page have at most 8 MiB together, unless it has a single record: a page may be short of its `limit` for that. A `cursor` whose records are no longer stored reads on from the first one that is.",
+        "operationId": "agentJournal",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of an earlier page; from the start if not given.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordPage"
+                }
+              }
+            },
+            "description": "A page."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List an agent's journal"
+      }
+    },
+    "/v1/types/{type}/agents/{id}/outputs": {
+      "get": {
+        "description": "Lists the agent's outputs in sequence order, or, if `Accept` names `text/event-stream`, streams the new ones. Role: `read`.\n\nA stream takes no query parameters. Each output is an event `output` with an `Output` as JSON in its `data`. Its `id` is the output's `seq`. A comment is sent every 15000 ms without an event. The stream ends when the gateway stops, and when the client reads too slowly.\n\nWith `Last-Event-ID` it resumes after that output. If the gateway no longer holds what came right after it, the first event is `gap`, with the data `{}` and no `id`: outputs may be missing, and are found in the list.",
+        "operationId": "agentOutputs",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items of a list.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of an earlier page; from the start if not given.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "For a stream: the `id` of the last event the client got.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutputPage"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-sse-events": {
+                  "gap": {
+                    "$ref": "#/components/schemas/Gap"
+                  },
+                  "output": {
+                    "$ref": "#/components/schemas/Output"
+                  }
+                }
+              }
+            },
+            "description": "A page, or the stream."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List or follow an agent's outputs"
+      }
+    },
+    "/v1/types/{type}/agents/{id}/regenerate": {
+      "post": {
+        "description": "Orders a new summary of the agent's conversation. Role: `admin`.\n\nIt takes no body and no `Idempotency-Key`. A regeneration causes no output, so `wait=output` is accepted and treated as `processed`; it does not wait until the summary is made.",
+        "operationId": "regenerate",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When to answer. `stored`: once the command is stored, with 202 whatever becomes of it. `processed`: once the agent has decided on it. `output`: treated as `processed`.",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "$ref": "#/components/schemas/Wait",
+              "default": "stored"
+            }
+          },
+          {
+            "description": "How long to wait, in milliseconds, if `wait` is not `stored`. It does not cut short reading the body or storing the command: if that is slow, the answer comes later. Storing is given at most 30000 ms, whatever this is: after that the answer is 503 `storage_unavailable`, and the command may still be stored.",
+            "in": "query",
+            "name": "timeout_ms",
+            "schema": {
+              "default": 30000,
+              "maximum": 120000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The summariser to use; the agent type's own if not given.",
+            "in": "query",
+            "name": "generator",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "The regeneration has begun."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandStored"
+                }
+              }
+            },
+            "description": "`stored`: the command is stored. `pending`: it is stored, and the wait ended without a result: at its timeout, or because the gateway stopped or could not follow the agent. With `seq` the command was accepted, and only an output after it is missing. Without it, the command may still be processed, may have been, or may have been set aside as a dead letter, for example because the agent was erased; then no outcome ever comes. `GET /v1/types/{type}/dead` lists the dead letters."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "payload_too_large": {
+                    "value": {
+                      "error": {
+                        "code": "payload_too_large",
+                        "message": "the request body is too large"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The body has more than 995904 bytes, or the record is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rejected"
+                }
+              }
+            },
+            "description": "With a wait: it was rejected."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed. The order may be stored all the same."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now. With `storage_unavailable`: The order may be stored all the same.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Regenerate an agent's context view"
+      }
+    },
+    "/v1/types/{type}/agents/{id}/waits/{wait_id}/reply": {
+      "post": {
+        "description": "Stores the body as a human's reply to an open wait of the agent. Role: `reply`.\n\nWith `wait=processed` or `wait=output`, a reply to a wait that is not open, never was or is another agent's is 409 `wait_not_open`. So is a repeated reply with the same `Idempotency-Key`, not `duplicate`: the first one has closed the wait. A reply the agent rejects leaves the wait open.",
+        "operationId": "reply",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The agent, percent-encoded. It may not hold U+0000.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The wait, as the agent named it.",
+            "in": "path",
+            "name": "wait_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When to answer. `stored`: once the command is stored, with 202 whatever becomes of it. `processed`: once the agent has decided on it. `output`: and the agent has put out something after it.",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "$ref": "#/components/schemas/Wait",
+              "default": "stored"
+            }
+          },
+          {
+            "description": "How long to wait, in milliseconds, if `wait` is not `stored`. It does not cut short reading the body or storing the command: if that is slow, the answer comes later. Storing is given at most 30000 ms, whatever this is: after that the answer is 503 `storage_unavailable`, and the command may still be stored.",
+            "in": "query",
+            "name": "timeout_ms",
+            "schema": {
+              "default": 30000,
+              "maximum": 120000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The command's id, chosen by the client: 1 to 256 visible ASCII characters or spaces. The agent remembers it for a time once it has accepted the command.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": true
+            }
+          },
+          "description": "At most 995904 bytes: the storage backend's record limit less the gateway's headroom. `truso gateway openapi` prints the figure of the smaller default limit, Kafka's.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandDecided"
+                }
+              }
+            },
+            "description": "The agent accepted the reply. `duplicate`: the wait is still open, and the agent had already accepted another input with this `Idempotency-Key`."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandStored"
+                }
+              }
+            },
+            "description": "`stored`: the command is stored. `pending`: it is stored, and the wait ended without a result: at its timeout, or because the gateway stopped or could not follow the agent. With `seq` the command was accepted, and only an output after it is missing. Without it, the command may still be processed, may have been, or may have been set aside as a dead letter, for example because the agent was erased; then no outcome ever comes. `GET /v1/types/{type}/dead` lists the dead letters."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rejected"
+                }
+              }
+            },
+            "description": "With a wait: the human wait is not open."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "payload_too_large": {
+                    "value": {
+                      "error": {
+                        "code": "payload_too_large",
+                        "message": "the request body is too large"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The body has more than 995904 bytes, or the record is too large."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Rejected"
+                }
+              }
+            },
+            "description": "With a wait: it was rejected."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed. The command may be stored all the same: retry with the same `Idempotency-Key`."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now. With `storage_unavailable`: The command may be stored all the same: retry with the same `Idempotency-Key`.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Answer an open human wait"
+      }
+    },
+    "/v1/types/{type}/dead": {
+      "get": {
+        "description": "Lists the agent type's dead letters: commands that were set aside instead of processed. Role: `admin`.",
+        "operationId": "deadLetters",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most items.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of an earlier page; from the start if not given.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadLetterPage"
+                }
+              }
+            },
+            "description": "A page."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List dead letters"
+      }
+    },
+    "/v1/types/{type}/outputs": {
+      "get": {
+        "description": "Streams the new outputs of the type's agents, those of one agent in sequence order. Role: `read`.\n\n`Accept` must name `text/event-stream`. It takes no query parameters. Each output is an event `output` with an `Output` as JSON in its `data`. It has no `id`. A comment is sent every 15000 ms without an event. The stream ends when the gateway stops, and when the client reads too slowly. The stream cannot be resumed: a request with `Last-Event-ID` is 400 `bad_request`.",
+        "operationId": "typeOutputs",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-sse-events": {
+                  "output": {
+                    "$ref": "#/components/schemas/Output"
+                  }
+                }
+              }
+            },
+            "description": "The stream."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Follow the outputs of every agent of a type"
+      }
+    },
+    "/v1/types/{type}/owners": {
+      "get": {
+        "description": "Lists the nodes that last announced to own the agent type's partitions. Role: `admin`.",
+        "operationId": "owners",
+        "parameters": [
+          {
+            "description": "The agent type.",
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Owners"
+                }
+              }
+            },
+            "description": "The owners."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "bad_request": {
+                    "value": {
+                      "error": {
+                        "code": "bad_request",
+                        "message": "the request is not valid"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request is not valid."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unauthorized": {
+                    "value": {
+                      "error": {
+                        "code": "unauthorized",
+                        "message": "missing or invalid bearer token"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token is missing or not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "The scheme to authenticate with.",
+                "schema": {
+                  "const": "Bearer"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "error": {
+                        "code": "forbidden",
+                        "message": "the token does not allow this request"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The token lacks the agent type or the role."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_found": {
+                    "value": {
+                      "error": {
+                        "code": "not_found",
+                        "message": "not found"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The agent type is not served."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "storage_error": {
+                    "value": {
+                      "error": {
+                        "code": "storage_error",
+                        "message": "storage failed"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Storage failed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_ready": {
+                    "value": {
+                      "error": {
+                        "code": "not_ready",
+                        "message": "the gateway is not ready"
+                      }
+                    }
+                  },
+                  "overloaded": {
+                    "value": {
+                      "error": {
+                        "code": "overloaded",
+                        "message": "the gateway is at capacity; retry later"
+                      }
+                    }
+                  },
+                  "storage_unavailable": {
+                    "value": {
+                      "error": {
+                        "code": "storage_unavailable",
+                        "message": "storage is unavailable; retry later"
+                      }
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The request cannot be answered now.",
+            "headers": {
+              "Retry-After": {
+                "description": "With `overloaded`: seconds to wait before a retry.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List partition owners"
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ]
+}

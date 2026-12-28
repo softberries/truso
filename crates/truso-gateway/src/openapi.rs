@@ -1,6 +1,7 @@
 //! The OpenAPI document of the routes below `/v1`, written by hand. A test
 //! compares its routes with [`crate::routes::route_table`], others its schemas
-//! with what [`crate::json`] writes.
+//! with what [`crate::json`] writes. Client SDKs name their types after its
+//! components, so every body is one.
 
 use serde_json::{Value, json};
 use truso_core::MAX_COMMAND_ID_BYTES;
@@ -64,6 +65,20 @@ const UNSURE: &str = " The command may be stored all the same: retry with the sa
     `Idempotency-Key`.";
 const UNSURE_CONTROL: &str = " The order may be stored all the same.";
 
+/// `max_record_bytes` of the offline document: Kafka's default, which is the
+/// smaller of the two backends' (PostgreSQL takes 16 MiB).
+const OFFLINE_MAX_RECORD_BYTES: usize = 1_000_000;
+
+/// The document of the HTTP API, the same on every machine: that of a gateway
+/// with [`GatewayConfig::default`] on Kafka with its default record limit. A
+/// running gateway serves its own, with the limits it has, at
+/// `GET /openapi.json`.
+pub fn openapi_document() -> Value {
+    let config = GatewayConfig::default();
+    let max_body = OFFLINE_MAX_RECORD_BYTES.saturating_sub(config.body_headroom_bytes);
+    document(&config, max_body)
+}
+
 /// The document of a gateway with `config` that takes bodies of `max_body`
 /// bytes.
 pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
@@ -86,8 +101,9 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "requestBody": {
                     "required": true,
                     "description": format!(
-                        "At most {max_body} bytes. JSON is stored as the agent's command; an \
-                         octet stream is stored as it is, without a codec."
+                        "{} JSON is stored as the agent's command; an octet stream is stored as \
+                         it is, without a codec.",
+                        body_limit(max_body),
                     ),
                     "content": {
                         "application/json": {"schema": true},
@@ -98,7 +114,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                     max_body,
                     "The agent accepted the command, or had already accepted one with its \
                      `Idempotency-Key`.",
-                    &["Accepted", "Duplicate"],
+                    "CommandDecided",
                     UNSURE,
                     None,
                 ),
@@ -115,14 +131,14 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 ]),
                 "requestBody": {
                     "required": true,
-                    "description": format!("At most {max_body} bytes."),
+                    "description": body_limit(max_body),
                     "content": {"application/json": {"schema": true}},
                 },
                 "responses": write_responses(
                     max_body,
                     "The agent accepted the reply. `duplicate`: the wait is still open, and the \
                      agent had already accepted another input with this `Idempotency-Key`.",
-                    &["Accepted", "Duplicate"],
+                    "CommandDecided",
                     UNSURE,
                     Some("With a wait: the human wait is not open."),
                 ),
@@ -133,7 +149,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "description": ERASE,
                 "parameters": joined([agent(), wait_parameters(config, false)]),
                 "responses": write_responses(
-                    max_body, "The agent is erased.", &["Accepted"], UNSURE_CONTROL, None,
+                    max_body, "The agent is erased.", "Accepted", UNSURE_CONTROL, None,
                 ),
             }},
             "/v1/types/{type}/agents/{id}/regenerate": {"post": {
@@ -150,7 +166,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                     )],
                 ]),
                 "responses": write_responses(
-                    max_body, "The regeneration has begun.", &["Accepted"], UNSURE_CONTROL, None,
+                    max_body, "The regeneration has begun.", "Accepted", UNSURE_CONTROL, None,
                 ),
             }},
             "/v1/types/{type}/agents/{id}/outputs": {"get": {
@@ -170,8 +186,11 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                     json!({
                         "description": "A page, or the stream.",
                         "content": {
-                            "application/json": {"schema": page("Output")},
-                            "text/event-stream": {"schema": {"type": "string"}},
+                            "application/json": {"schema": schema("OutputPage")},
+                            "text/event-stream": {
+                                "schema": {"type": "string"},
+                                "x-sse-events": {"output": schema("Output"), "gap": schema("Gap")},
+                            },
                         },
                     }),
                     &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
@@ -183,7 +202,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "description": JOURNAL,
                 "parameters": joined([agent(), page_too("")]),
                 "responses": read_responses(
-                    ok("A page.", page("Record")),
+                    ok("A page.", schema("RecordPage")),
                     &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
                 ),
             }},
@@ -202,7 +221,10 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "responses": read_responses(
                     json!({
                         "description": "The stream.",
-                        "content": {"text/event-stream": {"schema": {"type": "string"}}},
+                        "content": {"text/event-stream": {
+                            "schema": {"type": "string"},
+                            "x-sse-events": {"output": schema("Output")},
+                        }},
                     }),
                     &[Code::Overloaded, Code::NotReady],
                 ),
@@ -213,7 +235,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "description": DEAD,
                 "parameters": joined([vec![agent_type()], page_too("")]),
                 "responses": read_responses(
-                    ok("A page.", page("DeadLetter")),
+                    ok("A page.", schema("DeadLetterPage")),
                     &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
                 ),
             }},
@@ -262,6 +284,15 @@ fn ok(description: &str, schema: Value) -> Value {
         "description": description,
         "content": {"application/json": {"schema": schema}},
     })
+}
+
+/// What a request body's description says of its size.
+fn body_limit(max_body: usize) -> String {
+    format!(
+        "At most {max_body} bytes: the storage backend's record limit less the gateway's \
+         headroom. `truso gateway openapi` prints the figure of the smaller default limit, \
+         Kafka's."
+    )
 }
 
 /// A page of `item`s.
@@ -324,11 +355,8 @@ fn page_parameters(config: &GatewayConfig, which: &str) -> Vec<Value> {
 
 /// `wait` and `timeout_ms`; `output` is whether there can be one to wait for.
 fn wait_parameters(config: &GatewayConfig, output: bool) -> Vec<Value> {
-    let wait = json!({
-        "type": "string",
-        "enum": ["stored", "processed", "output"],
-        "default": "stored",
-    });
+    let mut wait = schema("Wait");
+    wait["default"] = "stored".into();
     let last = if output {
         "`output`: and the agent has put out something after it."
     } else {
@@ -429,21 +457,18 @@ fn read_responses(ok: Value, unavailable: &[Code]) -> Value {
     all
 }
 
-/// `unsure` is about the command after a 500 or 503, `conflict` about a 409.
+/// `decided_by` is the component of a 200; `unsure` is about the command after
+/// a 500 or 503, `conflict` about a 409.
 fn write_responses(
     max_body: usize,
     decided: &str,
-    statuses: &[&str],
+    decided_by: &str,
     unsure: &str,
     conflict: Option<&str>,
 ) -> Value {
-    let one_of = |names: &[&str]| -> Value {
-        let schemas: Vec<_> = names.iter().map(|name| schema(name)).collect();
-        json!({"oneOf": schemas})
-    };
     let mut all = common_errors();
-    all["200"] = ok(decided, one_of(statuses));
-    all["202"] = ok(STORED, one_of(&["Stored", "Pending"]));
+    all["200"] = ok(decided, schema(decided_by));
+    all["202"] = ok(STORED, schema("CommandStored"));
     if let Some(conflict) = conflict {
         all["409"] = ok(conflict, schema("Rejected"));
     }
@@ -482,6 +507,22 @@ fn answer(status: &str, more: Value, optional: &[&str]) -> Value {
     object(properties, optional)
 }
 
+/// Any one of the components `names`.
+fn one_of(names: &[&str]) -> Value {
+    let schemas: Vec<_> = names.iter().map(|name| schema(name)).collect();
+    json!({"oneOf": schemas})
+}
+
+/// The `code` of every error answer.
+fn error_codes() -> Value {
+    let codes = Code::ALL.iter();
+    let names: Vec<_> = codes
+        .map(|code| ApiError::new(*code).object()["code"].take())
+        .collect();
+    json!({"type": "string", "enum": names})
+}
+
+/// The components: every body, and every object in one.
 fn schemas() -> Value {
     let integer = json!({"type": "integer"});
     let string = json!({"type": "string"});
@@ -502,9 +543,12 @@ fn schemas() -> Value {
     });
     let either = ["payload", "payload_base64"];
     json!({
-        "Error": object(json!({
-            "error": object(json!({"code": string, "message": string}), &[]),
-        }), &[]),
+        "Error": object(json!({"error": schema("ErrorBody")}), &[]),
+        "ErrorBody": object(json!({"code": schema("ErrorCode"), "message": string}), &[]),
+        "ErrorCode": error_codes(),
+        "Wait": {"type": "string", "enum": ["stored", "processed", "output"]},
+        "CommandDecided": one_of(&["Accepted", "Duplicate"]),
+        "CommandStored": one_of(&["Stored", "Pending"]),
         "Stored": answer("stored", json!({}), &[]),
         "Pending": answer("pending", json!({"seq": seq}), &["seq"]),
         "Accepted": answer("accepted", json!({
@@ -522,10 +566,11 @@ fn schemas() -> Value {
                     failed on it. `sealed` if the journal holds the code encrypted, which the \
                     gateway cannot read, and `unknown` if it holds none.",
             },
-            "error": object(json!({
-                "code": {"enum": ["rejected", "wait_not_open"]},
-                "message": string,
-            }), &[]),
+            "error": schema("RejectionBody"),
+        }), &[]),
+        "RejectionBody": object(json!({
+            "code": {"enum": ["rejected", "wait_not_open"]},
+            "message": string,
         }), &[]),
         "Output": object(json!({
             "agent_id": string,
@@ -540,30 +585,38 @@ fn schemas() -> Value {
             "seq": integer,
             "kind": string,
             "time": time,
-            "cause": {
-                "type": "object",
-                "description": "Where the command that caused it is stored.",
-                "required": ["partition", "offset"],
-                "properties": {"partition": integer, "offset": integer},
-            },
+            "cause": schema("Cause"),
             "call": string,
             "reason": string,
-            "peer": object(json!({
-                "type": string,
-                "id": string,
-                "ask": string,
-                "outcome": string,
-            }), &["ask", "outcome"]),
+            "peer": schema("Peer"),
             "encrypted": {"type": "boolean"},
             "codec": string,
             "payload": payload,
             "payload_base64": base64,
-            "blob": object(json!({
-                "hash": {"type": "string", "description": "Lowercase hex."},
-                "size": integer,
-                "media_type": string,
-            }), &[]),
+            "blob": schema("Blob"),
         }), &["cause", "call", "reason", "peer", "payload", "payload_base64", "blob"]),
+        "Cause": {
+            "type": "object",
+            "description": "Where the command that caused it is stored.",
+            "required": ["partition", "offset"],
+            "properties": {"partition": integer, "offset": integer},
+        },
+        "Peer": object(json!({
+            "type": string,
+            "id": string,
+            "ask": string,
+            "outcome": string,
+        }), &["ask", "outcome"]),
+        "Blob": object(json!({
+            "hash": {"type": "string", "description": "Lowercase hex."},
+            "size": integer,
+            "media_type": string,
+        }), &[]),
+        "Gap": {
+            "type": "object",
+            "description": "The `data` of a stream's `gap` event.",
+            "properties": {},
+        },
         "DeadLetter": object(json!({
             "partition": integer,
             "offset": integer,
@@ -579,13 +632,17 @@ fn schemas() -> Value {
         }), &["truncated", "payload", "payload_base64"]),
         "Owners": object(json!({
             "partitions": {"type": "integer", "description": "How many the agent type has."},
-            "owners": {"type": "array", "items": object(json!({
-                "partition": integer,
-                "node_id": string,
-                "address": string,
-                "since": time,
-            }), &[])},
+            "owners": {"type": "array", "items": schema("Owner")},
         }), &[]),
+        "Owner": object(json!({
+            "partition": integer,
+            "node_id": string,
+            "address": string,
+            "since": time,
+        }), &[]),
+        "OutputPage": page("Output"),
+        "RecordPage": page("Record"),
+        "DeadLetterPage": page("DeadLetter"),
     })
 }
 
@@ -853,7 +910,7 @@ mod tests {
         };
         for codec in ["json", "other"] {
             let shown = page_of(json(Output::new(&out(codec))));
-            check(&document, &page("Output"), &shown, "outputs");
+            check(&document, &schema("OutputPage"), &shown, "outputs");
         }
         let bare = Envelope::default();
         let peer = Peer {
@@ -871,7 +928,7 @@ mod tests {
         };
         for env in [&bare, &full] {
             let shown = page_of(json(Record::new(env)));
-            check(&document, &page("Record"), &shown, "journal");
+            check(&document, &schema("RecordPage"), &shown, "journal");
         }
         let dead = DeadRecord {
             partition: 0,
@@ -884,7 +941,7 @@ mod tests {
         };
         for record in [dead.clone(), dead.without_payload()] {
             let shown = page_of(json(Dead::new(&record)));
-            check(&document, &page("DeadLetter"), &shown, "dead");
+            check(&document, &schema("DeadLetterPage"), &shown, "dead");
         }
         let owner = Owner {
             node_id: "n".to_owned(),
@@ -898,5 +955,126 @@ mod tests {
         check(&document, &schema("Owners"), &json(owners), "owners");
         let error = json!({"error": ApiError::new(Code::BadRequest).object()});
         check(&document, &schema("Error"), &error, "error");
+    }
+
+    #[test]
+    fn every_body_schema_is_a_named_component() {
+        let document = parsed();
+        let is_named = |schema: &Value| {
+            let fields = schema.as_object();
+            // `true` and `{}`: a body that is the agent's own.
+            schema == &json!(true)
+                || fields.is_some_and(|f| f.is_empty() || (f.len() == 1 && f.contains_key("$ref")))
+        };
+        for (method, path, operation) in operations(&document) {
+            if let Some(content) = operation["requestBody"]["content"].as_object() {
+                for (media, body) in content {
+                    let schema = &body["schema"];
+                    assert!(is_named(schema), "{method} {path} {media}: {schema}");
+                }
+            }
+            for (status, response) in operation["responses"].as_object().unwrap() {
+                let Some(body) = response["content"].get("application/json") else {
+                    continue;
+                };
+                let schema = &body["schema"];
+                assert!(is_named(schema), "{method} {path} {status}: {schema}");
+            }
+        }
+    }
+
+    /// Asserts that no schema below `value` is an object with properties.
+    fn assert_no_inline_object(value: &Value, at: &str) {
+        match value {
+            Value::Object(fields) => {
+                let object = fields.get("type") == Some(&json!("object"));
+                assert!(!(object && fields.contains_key("properties")), "{at}");
+                for (name, value) in fields {
+                    assert_no_inline_object(value, &format!("{at}.{name}"));
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|v| assert_no_inline_object(v, at)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn components_have_no_inline_objects() {
+        let document = parsed();
+        let schemas = document["components"]["schemas"].as_object().unwrap();
+        for (name, schema) in schemas {
+            // The component itself may be an object; nothing inside it.
+            for (keyword, value) in schema.as_object().unwrap() {
+                if keyword == "properties" {
+                    for (property, value) in value.as_object().unwrap() {
+                        assert_no_inline_object(value, &format!("{name}.{property}"));
+                    }
+                } else {
+                    assert_no_inline_object(value, &format!("{name}.{keyword}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn component_names_are_the_agreed_ones() {
+        let document = parsed();
+        let schemas = document["components"]["schemas"].as_object().unwrap();
+        let names: BTreeSet<_> = schemas.keys().map(String::as_str).collect();
+        let agreed = BTreeSet::from([
+            "Accepted",
+            "Blob",
+            "Cause",
+            "CommandDecided",
+            "CommandStored",
+            "DeadLetter",
+            "DeadLetterPage",
+            "Duplicate",
+            "Error",
+            "ErrorBody",
+            "ErrorCode",
+            "Gap",
+            "Output",
+            "OutputPage",
+            "Owner",
+            "Owners",
+            "Peer",
+            "Pending",
+            "Record",
+            "RecordPage",
+            "Rejected",
+            "RejectionBody",
+            "Stored",
+            "Wait",
+        ]);
+        assert_eq!(names, agreed);
+    }
+
+    #[test]
+    fn error_code_lists_every_code() {
+        let document = parsed();
+        let listed = document["components"]["schemas"]["ErrorCode"]["enum"].as_array();
+        let listed: BTreeSet<_> = listed
+            .unwrap()
+            .iter()
+            .map(|code| code.as_str().unwrap().to_owned())
+            .collect();
+        let codes = Code::ALL.iter();
+        let codes: BTreeSet<_> = codes
+            .map(|code| {
+                let object = ApiError::new(*code).object();
+                object["code"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(listed, codes);
+        assert_eq!(listed.len(), 11);
+    }
+
+    #[test]
+    fn offline_document_is_deterministic() {
+        assert_eq!(openapi_document(), openapi_document());
+        // Kafka's default record limit, less the default headroom.
+        let fixed = document(&GatewayConfig::default(), 995_904);
+        assert_eq!(openapi_document(), fixed);
     }
 }

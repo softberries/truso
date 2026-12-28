@@ -19,7 +19,8 @@
 //!   (`truso-gateway`) on `--listen` (default `127.0.0.1:8080`) until Ctrl-C
 //!   or SIGTERM; `--insecure-no-auth` in place of `--tokens` turns
 //!   authentication off, on a loopback address only. `truso gateway token`
-//!   prints a new token and the hash the tokens file holds.
+//!   prints a new token and the hash the tokens file holds, and `truso gateway
+//!   openapi` the OpenAPI document of the HTTP API; neither opens storage.
 //!
 //! For an encrypted agent type `journal` and `dead` open sealed payloads
 //! and reasons with the agent's key, read from the key store. One that
@@ -269,6 +270,8 @@ enum GatewayAction {
     /// Print a new token and its hash for the tokens file. The token is
     /// not stored: this is the only time it is shown.
     Token,
+    /// Print the OpenAPI document of the HTTP API.
+    Openapi,
 }
 
 /// A mistake in how the tool was invoked; exits with code 2.
@@ -388,11 +391,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-/// `truso gateway` and `truso gateway token`.
+/// `truso gateway`, `truso gateway token` and `truso gateway openapi`.
 async fn gateway(cli: &Cli, args: &GatewayArgs) -> anyhow::Result<()> {
     if let Some(GatewayAction::Token) = args.action {
         let (token, sha256) = truso_gateway::new_token();
         writeln!(io::stdout().lock(), "token: {token}\nsha256: {sha256}")?;
+        return Ok(());
+    }
+    if let Some(GatewayAction::Openapi) = args.action {
+        let document = serde_json::to_string_pretty(&truso_gateway::openapi_document())?;
+        writeln!(io::stdout().lock(), "{document}")?;
         return Ok(());
     }
     let config = gateway_config(args)?;
