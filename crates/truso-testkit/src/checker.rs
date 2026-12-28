@@ -2888,9 +2888,10 @@ mod tests {
 
     // ---- Encryption and erase ----------------------------------------------
 
-    /// Seals `env` with `key` as the runtime writes a record of an
-    /// encrypted agent: a reason as sealed text, and then, or for a
-    /// non-empty payload, the payload with the marker.
+    /// Seals `env` with `key` as a record of an encrypted agent: a reason as
+    /// sealed text, and then, or for a non-empty payload, the payload with
+    /// the marker. The runtime leaves the fixed code of a rejection record in
+    /// plaintext; sealed here too, it is as in journals written before that.
     fn seal_record(key: &AgentKey, env: &mut Envelope) {
         if env.payload.is_empty() && env.reason.is_none() {
             return;

@@ -745,9 +745,9 @@ pub enum FollowFrom {
     /// Kafka, a record whose commit returned a moment before may still be
     /// yielded; see the module documentation.)
     End,
-    /// After the record at this offset, one a follower or a reader returned.
-    /// It may no longer be stored: the follower then starts at the first
-    /// record after it that is. What an offset past the partition's end does
+    /// At the first record stored above this offset, whether or not a record
+    /// is stored, or ever was, at the offset itself: that of a record already
+    /// seen, say, or one below the next to read. What an offset past the partition's end does
     /// is the backend's own: the follower fails, or waits for that offset.
     /// A negative offset is before every record: the follower starts at the
     /// first one stored, or waits for it.
