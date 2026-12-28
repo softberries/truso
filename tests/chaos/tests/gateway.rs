@@ -200,15 +200,21 @@ impl Tally {
         }
     }
 
-    /// Panics if a request was not answered, or with another error than those
-    /// that say "not now".
+    /// Panics if a request was answered with another error than those that
+    /// say "not now".
     fn assert_only_passing_errors(&self, seed: u64) {
-        let passing =
-            |code: &String| ["503 not_ready", "503 storage_unavailable"].contains(&&**code);
+        let passing = ["503 not_ready", "503 overloaded", "503 storage_unavailable"];
         assert!(
-            self.unreachable == 0 && self.refused.keys().all(passing),
+            self.refused.keys().all(|code| passing.contains(&&**code)),
             "an answer that is neither a result nor a passing refusal; seed {seed}: {self:?}"
         );
+    }
+
+    /// As [`Tally::assert_only_passing_errors`], for sends to gateways that
+    /// run all along: panics also if one was not answered.
+    fn assert_all_answered(&self, seed: u64) {
+        self.assert_only_passing_errors(seed);
+        assert_eq!(self.unreachable, 0, "unanswered; seed {seed}: {self:?}");
     }
 }
 
@@ -324,6 +330,18 @@ impl Sender {
         let page: Value = serde_json::from_slice(&page.bytes().await.unwrap()).unwrap();
         let items = page["items"].as_array().expect("items").iter();
         items.map(|out| value_of(out).expect("a value")).collect()
+    }
+
+    /// The status and error code with which `gateway` refuses to answer
+    /// `GET` of `listing`, a path below the agent type.
+    async fn refused_listing(&self, gateway: SocketAddr, listing: &str) -> (u16, String) {
+        let name = &self.name;
+        let url = format!("http://{gateway}/v1/types/{name}/{listing}");
+        let answer = self.client.get(url).send().await.expect("no answer");
+        let status = answer.status().as_u16();
+        let body: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+        let code = body["error"]["code"].as_str().expect("an error code");
+        (status, code.to_owned())
     }
 
     /// The live outputs of `agent` through `gateway`.
@@ -659,6 +677,8 @@ async fn sends_through_gateways_with_retries_are_applied_once() {
         "no increment was sent again after it had been stored; seed {seed}"
     );
     assert!(tally.unreachable > 0, "no send met the stopped gateway");
+    tally.assert_only_passing_errors(seed);
+    while_down.assert_all_answered(seed);
     first.stop().await;
     second.stop().await;
     eprintln!(
@@ -766,7 +786,7 @@ async fn output_wait_survives_a_takeover() {
         tally.add(answers);
     }
     eprintln!("answers: {tally:?}");
-    tally.assert_only_passing_errors(seed);
+    tally.assert_all_answered(seed);
     nodes
         .assert_applied_once(storage.as_ref(), &mut outputs, &model, seed)
         .await;
@@ -804,7 +824,8 @@ async fn gateway_goes_on_after_a_backend_restart() {
     let gateway = Gateway::start(address, &name, &sender.client).await;
     let mut streamed = sender.stream(address, "streamed").await;
     let query = "wait=output&timeout_ms=120000";
-    let (_, value) = sender.deliver("streamed", "s1", query, &mut rng).await;
+    let (sent, value) = sender.deliver("streamed", "s1", query, &mut rng).await;
+    sent.assert_all_answered(seed);
     assert_eq!((value, streamed.next().await), (Some(1), 1));
 
     // Without a node the waits stay open until the backend is back.
@@ -819,9 +840,7 @@ async fn gateway_goes_on_after_a_backend_restart() {
     wait_stored(storage.as_ref(), &name, &held, HELD_WAITS).await;
 
     let refused = f.postgres().map(|pg| pg.refuse_connections());
-    if let Some(kafka) = f.kafka() {
-        kafka.stop_broker();
-    }
+    let stopped = f.kafka().map(|kafka| kafka.stop_broker());
     let away = Instant::now();
     eprintln!("the backend is away");
     // A client goes on sending one increment until it is stored.
@@ -851,10 +870,15 @@ async fn gateway_goes_on_after_a_backend_restart() {
     assert!(!during.is_finished(), "a send was stored in the outage");
     assert!(waits.try_join_next().is_none(), "a wait ended");
     if let Some(refused) = refused {
+        for listing in ["agents/a/journal", "agents/a/outputs", "dead", "owners"] {
+            let answer = sender.refused_listing(address, listing).await;
+            let expected = (503, "storage_unavailable".to_owned());
+            assert_eq!(answer, expected, "{listing} in the outage");
+        }
         refused.restore();
     }
-    if let Some(kafka) = f.kafka() {
-        kafka.start_broker();
+    if let Some(stopped) = stopped {
+        stopped.start();
     }
     eprintln!(
         "the backend is back after {:.1} s",
@@ -867,8 +891,9 @@ async fn gateway_goes_on_after_a_backend_restart() {
     let sent = timeout(T, during).await.expect("no send after the outage");
     let during = sent.expect("the sender failed");
     eprintln!("answers in the outage: {during:?}");
-    during.assert_only_passing_errors(seed);
-    let (_, value) = sender.deliver("streamed", "s2", query, &mut rng).await;
+    during.assert_all_answered(seed);
+    let (sent, value) = sender.deliver("streamed", "s2", query, &mut rng).await;
+    sent.assert_all_answered(seed);
     assert_eq!(value, Some(2), "the output of a send after the outage");
     assert_eq!(streamed.next().await, 2, "the stream goes on");
     while let Some(answer) = waits.join_next().await {

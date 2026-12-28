@@ -1,5 +1,6 @@
 //! A single-broker Kafka (or Redpanda) for integration tests.
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -249,36 +250,39 @@ impl KafkaFixture {
 
     /// Shuts the broker down (SIGTERM), as the first half of a restart, and
     /// waits until its process is gone: its connections are closed and new
-    /// ones fail until [`KafkaFixture::start_broker`]. The container goes on
-    /// (a restarted one gets another host port), and with it the broker's
-    /// data and address. Every client of the broker is affected, so no other
-    /// test may use it meanwhile. Blocks until the broker is gone.
+    /// ones fail until the returned guard starts it again
+    /// ([`StoppedBroker::start`]) or is dropped, so that a test that fails
+    /// meanwhile does not leave it stopped. The container goes on (a
+    /// restarted one gets another host port), and with it the broker's data
+    /// and address. Every client of the broker is affected, so no other test
+    /// may use it meanwhile. Blocks until the broker is gone.
     ///
     /// # Panics
     ///
     /// On Redpanda, if `docker exec` cannot run, or if the broker does not
     /// stop within 60 s.
-    pub fn stop_broker(&self) {
+    pub fn stop_broker(&self) -> StoppedBroker<'_> {
         // The container's own command waits for the broker and would end the
         // container with it: it is stopped first, for good.
-        self.exec_in_kafka(
+        let stopped = self.exec_in_kafka(
             &[],
             "pkill -STOP -P 1 bash && pkill -TERM java || exit 1; \
              for _ in $(seq 600); do \
              pgrep --runstates D,R,S java > /dev/null || exit 0; sleep 0.1; done; exit 1",
         );
+        if let Err(e) = stopped {
+            panic!("{e}");
+        }
+        StoppedBroker {
+            fixture: self,
+            started: false,
+        }
     }
 
-    /// Starts the broker stopped by [`KafkaFixture::stop_broker`] again, on
-    /// the same address and data, and waits until it answers. Blocks until
-    /// then.
-    ///
-    /// # Panics
-    ///
-    /// On Redpanda, if `docker exec` cannot run, or if the broker does not
-    /// answer.
-    pub fn start_broker(&self) {
-        self.exec_in_kafka(&["--detach"], KAFKA_START_SCRIPT);
+    /// Starts the broker stopped by [`KafkaFixture::stop_broker`] again and
+    /// waits until it answers; the error says what failed.
+    fn start_broker(&self) -> Result<(), String> {
+        self.exec_in_kafka(&["--detach"], KAFKA_START_SCRIPT)?;
         self.exec_in_kafka(
             &[],
             &format!(
@@ -286,13 +290,16 @@ impl KafkaFixture {
                  --bootstrap-server {INTERNAL_BOOTSTRAP} --list > /dev/null 2>&1 && exit 0; \
                  sleep 0.5; done; exit 1"
             ),
-        );
+        )
     }
 
-    /// Runs `script` with `bash` in the Kafka container; panics on failure.
-    fn exec_in_kafka(&self, options: &[&str], script: &str) {
+    /// Runs `script` with `bash` in the Kafka container; the error says what
+    /// failed.
+    fn exec_in_kafka(&self, options: &[&str], script: &str) -> Result<(), String> {
         let Broker::Kafka(container) = &self.broker else {
-            panic!("the Redpanda service cannot be restarted: it keeps its data in memory");
+            return Err(
+                "the Redpanda service cannot be restarted: it keeps its data in memory".to_owned(),
+            );
         };
         let out = Command::new("docker")
             .arg("exec")
@@ -300,12 +307,15 @@ impl KafkaFixture {
             .args([container.id(), "bash", "-c", script])
             .stdin(Stdio::null())
             .output()
-            .expect("run docker exec");
-        assert!(
-            out.status.success(),
-            "docker exec in the Kafka container failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+            .map_err(|e| format!("run docker exec: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "docker exec in the Kafka container failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
     }
 
     /// Runs `docker <command> <broker container>`; panics on failure.
@@ -507,6 +517,43 @@ pub(crate) fn remove_after_exit(container_id: &str) {
         .spawn();
     if let Err(e) = spawned {
         eprintln!("testkit: cannot watch container {container_id} for removal: {e}");
+    }
+}
+
+/// A broker shut down by [`KafkaFixture::stop_broker`]; started again by
+/// [`StoppedBroker::start`] or, failing that, when dropped.
+#[must_use = "dropping the guard starts the broker at once"]
+pub struct StoppedBroker<'a> {
+    fixture: &'a KafkaFixture,
+    started: bool,
+}
+
+impl StoppedBroker<'_> {
+    /// Starts the broker again, on the same address and data, and waits
+    /// until it answers. Blocks until then.
+    ///
+    /// # Panics
+    ///
+    /// If `docker exec` cannot run or the broker does not answer; the guard
+    /// then tries again when it is dropped, as the panic unwinds.
+    pub fn start(mut self) {
+        if let Err(e) = self.fixture.start_broker() {
+            panic!("{e}");
+        }
+        self.started = true;
+    }
+}
+
+impl Drop for StoppedBroker<'_> {
+    /// Starts the broker unless [`StoppedBroker::start`] succeeded. A failure
+    /// is written to standard error, not raised: this runs while a failed
+    /// test unwinds.
+    fn drop(&mut self) {
+        if !self.started
+            && let Err(e) = self.fixture.start_broker()
+        {
+            let _ = writeln!(std::io::stderr().lock(), "{e}");
+        }
     }
 }
 
