@@ -414,13 +414,17 @@ async fn idempotency_key_on_erase_or_regenerate_is_400() {
 #[tokio::test]
 async fn client_truso_headers_are_refused_and_nothing_is_stored() {
     let (f, name, gw) = one("gw-headers", Runs::Nothing).await;
-    let routes = ["commands", "waits/w/reply", "erase", "regenerate"];
-    for route in routes {
+    // Each but for the header a request its route takes.
+    let routes = [
+        ("commands", ADD_2),
+        ("waits/w/reply", ADD_2),
+        ("erase", ""),
+        ("regenerate", ""),
+    ];
+    for (route, body) in routes {
         for header in ["truso-control", "Truso-Kind", "truso-command-id", "TRUSO-X"] {
             let headers: [(&str, &[u8]); 2] = [JSON, (header, b"erase")];
-            let answer = gw
-                .post(&at(&name, "a", route), "app", &headers, ADD_2)
-                .await;
+            let answer = gw.post(&at(&name, "a", route), "app", &headers, body).await;
             assert_error(&answer, 400, "bad_request");
         }
     }

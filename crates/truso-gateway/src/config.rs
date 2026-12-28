@@ -38,7 +38,11 @@ pub struct GatewayConfig {
     pub max_waits: usize,
     /// Most open streams at once.
     pub max_streams: usize,
-    /// Longest a request may take that does not wait for a result. How long a
+    /// Most listings (outputs, journal, dead letters, owners) read from
+    /// storage at once. On Kafka each takes a client of its own.
+    pub max_reads: usize,
+    /// Longest a request may take that does not wait for a result, and
+    /// longest storing the command of one that does may take. How long a
     /// stream stays open is not limited.
     pub request_timeout: Duration,
     /// Time between heartbeats of a stream.
@@ -66,6 +70,7 @@ impl Default for GatewayConfig {
             max_scan_records: 10_000,
             max_waits: 10_000,
             max_streams: 1_000,
+            max_reads: 64,
             request_timeout: Duration::from_secs(30),
             sse_heartbeat: Duration::from_secs(15),
             follower_backoff: Duration::from_millis(100),
@@ -369,6 +374,7 @@ mod tests {
         assert_eq!((c.default_limit, c.max_limit), (100, 1_000));
         assert_eq!(c.max_scan_records, 10_000);
         assert_eq!((c.max_waits, c.max_streams), (10_000, 1_000));
+        assert_eq!(c.max_reads, 64);
         assert_eq!(c.request_timeout, Duration::from_secs(30));
         assert_eq!(c.sse_heartbeat, Duration::from_secs(15));
         assert_eq!(c.follower_backoff, Duration::from_millis(100));

@@ -193,7 +193,7 @@ async fn journal_page_through_equals_the_clis_journal() {
                 env.reason.clone().map(Value::from).as_ref()
             );
             assert_eq!(
-                item.get("call_id"),
+                item.get("call"),
                 env.call_id.clone().map(Value::from).as_ref()
             );
             let cause = env.cause.as_ref().unwrap();
@@ -224,6 +224,44 @@ async fn journal_page_through_equals_the_clis_journal() {
     let later = later.body["items"].as_array().unwrap().clone();
     assert_eq!(later.len(), 3, "{later:?}");
     assert_eq!(later[2]["seq"], added["seq"]);
+    gw.stop().await;
+}
+
+/// As after the partition was deleted and set up again, or truncated.
+#[tokio::test]
+async fn journal_cursor_past_the_end_or_below_the_start_is_taken() {
+    let (f, name, gw) = one("gw-far", Runs::Counter).await;
+    for _ in 0..3 {
+        add(&gw, &name, "a").await;
+    }
+    let path = at(&name, "a", "journal");
+    let (all, end) = pages(&gw, &path, 100).await;
+    let far = format!("j{}", end[1..].parse::<i64>().unwrap() + 1_000);
+    for cursor in [far.as_str(), "j9223372036854775807"] {
+        let answer = gw.get(&format!("{path}?cursor={cursor}"), "app", &[]).await;
+        assert_eq!(answer.status, 200, "{answer:?}");
+        let empty = json!({"items": [], "next": cursor, "more": false});
+        assert_eq!(answer.body, empty);
+    }
+
+    // Kafka's journal is only cut by its admin client, which is not here.
+    if let Some(postgres) = f.postgres() {
+        let p = partition_for("a", PARTITIONS);
+        let reader = f.storage().reader();
+        let first = reader.read_partition(&name, p, 0).await.unwrap()[0].0;
+        postgres.psql(
+            r#"DELETE FROM truso.journal
+               WHERE agent_type = :'t' AND partition = :'p' AND "offset" <= :'o'"#,
+            &[
+                ("t", &name),
+                ("p", &p.to_string()),
+                ("o", &first.to_string()),
+            ],
+        );
+        let answer = gw.get(&format!("{path}?cursor=j0"), "app", &[]).await;
+        assert_eq!(answer.status, 200, "{answer:?}");
+        assert_eq!(answer.body["items"], json!(all[1..]));
+    }
     gw.stop().await;
 }
 
@@ -284,7 +322,9 @@ async fn journal_blob_payload_is_returned_as_a_reference() {
     let (items, _) = pages(&gw, &at(&name, "a", "journal"), 10).await;
     let expected = json!([{
         "seq": 1, "kind": "LlmResult", "time": "1970-01-01T00:00:00Z", "encrypted": false,
-        "codec": "json", "blob": {"hash": "ab".repeat(32), "size": 70_000},
+        "codec": "json", "blob": {
+            "hash": "ab".repeat(32), "size": 70_000, "media_type": "application/json",
+        },
     }]);
     assert_eq!(json!(items), expected);
     gw.stop().await;

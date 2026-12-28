@@ -17,7 +17,7 @@ use axum::serve::Listener;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::time::timeout;
 use truso_storage::{CommandSink, Storage};
 
@@ -38,6 +38,8 @@ pub(crate) struct AppState {
     pub(crate) hub: Arc<Hub>,
     /// Of every served type; opening one can take a client of its own.
     pub(crate) sinks: HashMap<String, Arc<dyn CommandSink>>,
+    /// The places of the listings read at once.
+    reads: Semaphore,
 }
 
 impl AppState {
@@ -53,12 +55,21 @@ impl AppState {
             let sink = storage.command_sink(agent_type);
             sinks.insert(agent_type.clone(), sink.map_err(GatewayError::Storage)?);
         }
+        let reads = Semaphore::new(config.max_reads.min(Semaphore::MAX_PERMITS));
         Ok(AppState {
             storage,
             config,
             hub,
             sinks,
+            reads,
         })
+    }
+
+    /// A place among the listings read at once, to be held until storage has
+    /// answered. Fails with `overloaded` if none is free.
+    pub(crate) fn reserve_read(&self) -> Result<SemaphorePermit<'_>, ApiError> {
+        let place = self.reads.try_acquire();
+        place.map_err(|_| ApiError::new(Code::Overloaded))
     }
 }
 

@@ -34,6 +34,8 @@ pub(crate) enum What {
 struct Log {
     journal: Vec<(i64, Envelope)>,
     outputs: Vec<OutputMessage>,
+    /// The first offset still stored.
+    start: i64,
     /// The end offset; offsets are not dense.
     end: i64,
     /// How many of the next `next` calls fail.
@@ -71,7 +73,7 @@ struct Reads {
     readers_open: usize,
     /// Journal records returned in chunks.
     records: usize,
-    /// Chunks wait for ever while it is set.
+    /// Journal reads wait for ever while it is set.
     held: bool,
     /// Makes the error every read fails with.
     error: Option<fn() -> StorageError>,
@@ -125,6 +127,14 @@ impl Scripted {
         self.change(t, What::Journal, partition, |log| {
             log.journal.push((log.end, env));
             log.end += 2;
+        });
+    }
+
+    /// Deletes the journal records below `start`.
+    pub(crate) fn truncate(&self, t: &str, partition: i32, start: i64) {
+        self.change(t, What::Journal, partition, |log| {
+            log.journal.retain(|(offset, _)| *offset >= start);
+            log.start = start;
         });
     }
 
@@ -192,7 +202,7 @@ impl Scripted {
         self.reads.lock().unwrap().error = Some(error);
     }
 
-    /// Makes reads of a journal chunk wait for ever.
+    /// Makes reads of a journal, its offsets included, wait for ever.
     pub(crate) fn hold_reads(&self, held: bool) {
         self.reads.lock().unwrap().held = held;
     }
@@ -367,7 +377,8 @@ fn check_read(reads: &Mutex<Reads>) -> Result<(), StorageError> {
     error.map_or(Ok(()), |error| Err(error()))
 }
 
-/// Journals; no outputs and no dead letters.
+/// Journals; no outputs and no dead letters. As Kafka's, it fails to read
+/// from an offset below the first or above the end.
 impl JournalRead for Reader {
     fn read_chunk<'a>(
         &'a self,
@@ -383,6 +394,10 @@ impl JournalRead for Reader {
             }
             let logs = self.logs.lock().unwrap();
             let log = logs.get(&(agent_type.to_owned(), What::Journal, partition));
+            let (start, end) = log.map_or((0, 0), |log| (log.start, log.end));
+            if !(start..=end).contains(&from_offset) {
+                return Err(StorageError::Fatal(BACKEND_TEXT.to_owned()));
+            }
             let stored = log.map_or(&[][..], |log| &log.journal);
             let from = stored.iter().filter(|(offset, _)| *offset >= from_offset);
             let records: Vec<_> = from.take(max).cloned().collect();
@@ -394,10 +409,18 @@ impl JournalRead for Reader {
     }
     fn offsets<'a>(
         &'a self,
-        _: &'a str,
-        _: i32,
+        agent_type: &'a str,
+        partition: i32,
     ) -> BoxFuture<'a, Result<(i64, i64), StorageError>> {
-        Box::pin(async { check_read(&self.reads).map(|()| (0, 0)) })
+        Box::pin(async move {
+            check_read(&self.reads)?;
+            if self.reads.lock().unwrap().held {
+                std::future::pending::<()>().await;
+            }
+            let logs = self.logs.lock().unwrap();
+            let log = logs.get(&(agent_type.to_owned(), What::Journal, partition));
+            Ok(log.map_or((0, 0), |log| (log.start, log.end)))
+        })
     }
     fn read_agent_outputs<'a>(
         &'a self,

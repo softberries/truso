@@ -16,13 +16,26 @@ pub enum GatewayError {
     /// The configuration is invalid; the message says how.
     #[error("{0}")]
     Config(String),
-    /// Storage failed. The backend's text is in the value only: neither
-    /// `Display` nor `Debug` prints it, and it is not the error's `source`.
-    #[error("storage error")]
+    /// Storage failed. `Display` says in a fixed text what kind of failure it
+    /// is. The backend's text is in the value only: neither `Display` nor
+    /// `Debug` prints it, and it is not the error's `source`.
+    #[error("{}", storage_failure(.0))]
     Storage(StorageError),
     /// The server could not listen or accept.
     #[error("cannot serve")]
     Io(#[source] std::io::Error),
+}
+
+/// The text for a storage error, fixed per kind of failure.
+fn storage_failure(e: &StorageError) -> &'static str {
+    match e {
+        StorageError::Config(_) => "the storage configuration is not valid",
+        StorageError::LayoutMismatch { .. } => "the storage layout is not the one expected",
+        StorageError::Abortable(_) => "storage is unavailable",
+        StorageError::RecordTooLarge | StorageError::Fenced | StorageError::Fatal(_) => {
+            "storage failed"
+        }
+    }
 }
 
 impl fmt::Debug for GatewayError {
@@ -151,11 +164,14 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = Json(json!({"error": self.object()}));
         let mut response = (self.status(), body).into_response();
-        if self.code == Code::Overloaded {
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static(RETRY_AFTER_SECONDS),
-            );
+        let header = match self.code {
+            Code::Unauthorized => Some((header::WWW_AUTHENTICATE, "Bearer")),
+            Code::Overloaded => Some((header::RETRY_AFTER, RETRY_AFTER_SECONDS)),
+            _ => None,
+        };
+        if let Some((name, value)) = header {
+            let value = HeaderValue::from_static(value);
+            response.headers_mut().insert(name, value);
         }
         response
     }
@@ -186,6 +202,9 @@ mod tests {
             let retry = response.headers().get(header::RETRY_AFTER);
             let expected = (code == Code::Overloaded).then_some("1");
             assert_eq!(retry.map(|v| v.to_str().unwrap()), expected, "{name}");
+            let scheme = response.headers().get(header::WWW_AUTHENTICATE);
+            let expected = (code == Code::Unauthorized).then_some("Bearer");
+            assert_eq!(scheme.map(|v| v.to_str().unwrap()), expected, "{name}");
             let body = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
@@ -219,11 +238,30 @@ mod tests {
         }
     }
 
+    /// The category is, for whoever starts the gateway.
     #[test]
     fn storage_error_text_is_not_printed() {
-        let e = GatewayError::Storage(StorageError::Fatal("backend-said-this".into()));
-        let shown = format!("{e} {e:?}");
-        assert!(!shown.contains("backend-said-this"), "{shown}");
-        assert!(std::error::Error::source(&e).is_none());
+        let text = || "backend-said-this".to_owned();
+        let mismatch = StorageError::LayoutMismatch {
+            object: text(),
+            setting: text(),
+            expected: text(),
+            found: text(),
+        };
+        let cases = [
+            (StorageError::Config(text()), "configuration"),
+            (mismatch, "layout"),
+            (StorageError::Abortable(text()), "unavailable"),
+            (StorageError::Fatal(text()), "failed"),
+            (StorageError::Fenced, "failed"),
+            (StorageError::RecordTooLarge, "failed"),
+        ];
+        for (e, category) in cases {
+            let e = GatewayError::Storage(e);
+            assert!(e.to_string().contains(category), "{e}: no {category}");
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains("backend-said-this"), "{shown}");
+            assert!(std::error::Error::source(&e).is_none());
+        }
     }
 }

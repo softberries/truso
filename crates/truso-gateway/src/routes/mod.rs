@@ -92,7 +92,8 @@ pub(crate) fn v1(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 
 /// Answers a request that has no answer in time as if storage had failed: it
 /// is what the request waits for. One that waits for the outcome of its
-/// command has a timeout of its own. A stream is answered once it is open.
+/// command has a timeout of its own, and one for storing it. A stream is
+/// answered once it is open.
 async fn time_out(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     if send::waits(request.uri()) {
         return next.run(request).await;

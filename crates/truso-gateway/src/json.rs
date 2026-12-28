@@ -69,8 +69,8 @@ pub(crate) struct Page<'a, T> {
     pub(crate) more: bool,
 }
 
-/// A journal record. Its command id is never shown: it is the client's
-/// `Idempotency-Key`.
+/// A journal record, its fields named as `truso journal --json` names them.
+/// Its command id is never shown: it is the client's `Idempotency-Key`.
 #[derive(Serialize)]
 pub(crate) struct Record<'a> {
     seq: u64,
@@ -80,7 +80,7 @@ pub(crate) struct Record<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     cause: Option<Position>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    call_id: Option<&'a str>,
+    call: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,7 @@ pub(crate) struct Record<'a> {
     payload: Option<Payload<'a>>,
     /// Of a payload in the blob store.
     #[serde(skip_serializing_if = "Option::is_none")]
-    blob: Option<Blob>,
+    blob: Option<Blob<'a>>,
 }
 
 #[derive(Serialize)]
@@ -115,10 +115,11 @@ struct PeerAgent<'a> {
 
 /// Names a payload in the blob store, which the gateway does not read.
 #[derive(Serialize)]
-struct Blob {
+struct Blob<'a> {
     /// Lowercase hex.
     hash: String,
     size: u64,
+    media_type: &'a str,
 }
 
 impl<'a> Record<'a> {
@@ -137,7 +138,7 @@ impl<'a> Record<'a> {
                 partition: cause.partition,
                 offset: cause.offset,
             }),
-            call_id: env.call_id.as_deref(),
+            call: env.call_id.as_deref(),
             reason: env.reason.as_deref().filter(readable),
             peer: env.peer.as_ref().map(|peer| PeerAgent {
                 agent_type: &peer.agent_type,
@@ -152,6 +153,7 @@ impl<'a> Record<'a> {
             blob: blob.map(|blob| Blob {
                 hash: hex(&blob.hash),
                 size: blob.size,
+                media_type: &blob.media_type,
             }),
         }
     }
@@ -358,11 +360,30 @@ mod tests {
         };
         let expected = json!({
             "seq": 7, "kind": "InputReceived", "time": "2023-11-14T22:13:20.123Z",
-            "cause": {"partition": 2, "offset": 9}, "call_id": "call", "reason": "why",
+            "cause": {"partition": 2, "offset": 9}, "call": "call", "reason": "why",
             "peer": {"type": "clerk", "id": "b", "ask": "ask"},
             "encrypted": false, "codec": "json", "payload": [1],
         });
         assert_eq!(json(Record::new(&env)), expected);
+    }
+
+    #[test]
+    fn payload_in_the_blob_store_is_shown_as_its_reference() {
+        let env = Envelope {
+            blob: Some(BlobRef {
+                hash: vec![0xab, 1],
+                size: 70_000,
+                media_type: "application/json".to_owned(),
+            }),
+            ..Envelope::default()
+        };
+        let blob = json!({"hash": "ab01", "size": 70_000, "media_type": "application/json"});
+        let shown = json(Record::new(&env));
+        assert_eq!(shown["blob"], blob);
+        assert_eq!(
+            (shown.get("payload"), shown.get("payload_base64")),
+            (None, None)
+        );
     }
 
     #[test]

@@ -763,7 +763,10 @@ impl Waiting {
                 .iter()
                 .find(|out| out.seq > after_seq && out.agent_id == agent_id);
             if let Some(out) = found {
-                return Ok(OutputMessage::clone(out));
+                let out = Arc::clone(out);
+                // Copied without the lock: the follower need not wait for it.
+                drop(outputs);
+                return Ok(Arc::unwrap_or_clone(out));
             }
             let (tell, told) = oneshot::channel();
             let waiter = OutputWaiter { after_seq, tell };
@@ -934,8 +937,8 @@ impl FollowTask {
             };
             if from != FollowFrom::End {
                 metrics::counter!(RESTARTS, "agent_type" => hub.agent_type.clone()).increment(1);
-                self.recovered();
             }
+            self.recovered();
             let open = hub.follower_open();
             self.follow(&mut follower, &hub.partitions[self.partition])
                 .await;
@@ -980,6 +983,7 @@ impl FollowTask {
                     }
                     failed = false;
                     self.backoff.reset();
+                    self.recovered();
                     continue;
                 }
             };
@@ -1754,6 +1758,35 @@ mod tests {
         assert_eq!(later, Err(WaitError::ShuttingDown));
         let later = hub.subscribe(TYPE, None, None);
         assert_eq!(later.err(), Some(WaitError::ShuttingDown));
+    }
+
+    /// Also of a follower that never was open, and of one that had nothing to
+    /// deliver since.
+    #[tokio::test(start_paused = true)]
+    async fn recovery_is_logged_after_a_failed_first_open_and_in_a_quiet_partition() {
+        let logged = Logged::default();
+        let _guard = logged.collect();
+        let recoveries = || logged.text().matches("following again").count();
+        let storage = Scripted::new(1);
+        storage.refuse_open(TYPE, What::Journal, 0, true);
+        let hub = Hub::start(Arc::clone(&storage) as _, &config()).await;
+        let hub = hub.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        storage.refuse_open(TYPE, What::Journal, 0, false);
+        until(|| hub.all_ready()).await;
+        assert_eq!(recoveries(), 1, "{}", logged.text());
+
+        // Long enough after the first warning for another.
+        sleep(WARN_EVERY).await;
+        storage.fail_next(TYPE, What::Journal, 0, 1);
+        until(|| storage.failures_left(TYPE, What::Journal, 0) == 0).await;
+        sleep(config().window_age * 3).await;
+        assert_eq!(logged.text().matches("WARN").count(), 2);
+        assert_eq!(recoveries(), 2, "{}", logged.text());
+        assert_eq!(
+            storage.opens(TYPE, What::Journal, 0).last().unwrap().1,
+            FollowFrom::End
+        );
     }
 
     #[tokio::test(start_paused = true)]

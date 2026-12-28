@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use truso_core::{Codec, JsonCodec, RejectReason, check_command_id};
 use truso_storage::{OutputMessage, check_agent_id, headers};
 
@@ -340,6 +340,10 @@ struct Answer<'a> {
 
 /// Stores the command and answers once `query` says. The place among the
 /// open waits is taken first, so a request that may not wait stores nothing.
+///
+/// Storing is given the request timeout, whatever is waited for after it: a
+/// backend that is away must not keep the place. The command may be stored all
+/// the same.
 async fn send_and_wait(
     state: &AppState,
     to: &Target,
@@ -358,7 +362,12 @@ async fn send_and_wait(
         Until::Processed | Until::Output => Some(state.hub.reserve(&to.agent_type)),
     };
     let waiting = waiting.transpose().map_err(refused)?;
-    let sent = sink.send(agent_id, payload, headers).await;
+    let sent = timeout(
+        state.config.request_timeout,
+        sink.send(agent_id, payload, headers),
+    );
+    let sent = sent.await;
+    let sent = sent.map_err(|_| ApiError::new(Code::StorageUnavailable))?;
     let (partition, offset) = sent.map_err(|e| ApiError::of_storage(&e))?;
 
     // Stored: from here on no answer is an error of the gateway's.
@@ -420,7 +429,7 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use serde_json::json;
     use tokio::task::JoinHandle;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::sleep;
     use tower::ServiceExt;
     use truso_core::Kind;
     use truso_storage::{Storage, StorageError};
@@ -525,27 +534,43 @@ mod tests {
         assert_eq!(gw.storage.sends_asked(), 3);
     }
 
-    /// But that storage is unavailable, to a request that does not wait, once
-    /// its time is up. One that waits is not timed before the command is
-    /// stored.
+    /// But that storage is unavailable, once the time to store it is up:
+    /// whatever the request waits for, and however long.
     #[tokio::test(start_paused = true)]
     async fn nothing_is_answered_before_storage_has_the_command() {
-        let gw = gateway(GatewayConfig::default()).await;
+        let gw = gateway(GatewayConfig {
+            max_waits: 2,
+            ..GatewayConfig::default()
+        })
+        .await;
         gw.storage.hold_sends(true);
         let asked = Instant::now();
-        let stored = ["", "wait=stored&timeout_ms=1000"].map(|query| gw.send(query));
-        let waiting = gw.send("wait=processed&timeout_ms=1000");
-        until(|| gw.storage.sends_asked() == 3).await;
-        for answer in stored {
+        let queries = [
+            "",
+            "wait=stored&timeout_ms=1000",
+            "wait=processed&timeout_ms=1000",
+            "wait=output&timeout_ms=120000",
+        ];
+        let answers = queries.map(|query| gw.send(query));
+        until(|| gw.storage.sends_asked() == 4).await;
+        assert!(gw.hub.reserve(TYPE).is_err());
+        for answer in answers {
             let answer = timeout(Duration::from_secs(60), answer).await;
             let (status, _, body) = answer.expect("no timeout").unwrap();
             assert_eq!(asked.elapsed().as_secs(), 30);
             assert_eq!(status, 503);
             assert_eq!(body["error"]["code"], "storage_unavailable");
         }
-        sleep(Duration::from_secs(60)).await;
-        assert!(!waiting.is_finished());
+        // The places of those that waited are free again.
+        let places = [gw.hub.reserve(TYPE), gw.hub.reserve(TYPE)];
+        assert!(places.iter().all(Result::is_ok));
+        drop(places);
         assert!(gw.storage.sent().is_empty());
+
+        // Its own timeout does not cut the store short.
+        let waiting = gw.send("wait=processed&timeout_ms=1000");
+        sleep(Duration::from_secs(20)).await;
+        assert!(!waiting.is_finished());
         gw.storage.hold_sends(false);
         let (status, _, body) = waiting.await.unwrap();
         assert_eq!((status, &body["status"]), (202, &json!("pending")));

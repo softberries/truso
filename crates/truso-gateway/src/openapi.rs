@@ -42,7 +42,10 @@ const REGENERATE: &str = "Orders a new summary of the agent's conversation. Role
 
 const JOURNAL: &str = "Lists the agent's journal records in sequence order. Role: `read`.\n\n\
     An encrypted record is listed without its payload. A payload in the blob store is listed by \
-    its hash and size.";
+    its hash, size and media type.\n\n\
+    The payloads of a page have at most 8 MiB together, unless it has a single record: a page \
+    may be short of its `limit` for that. A `cursor` whose records are no longer stored reads on \
+    from the first one that is.";
 
 const DEAD: &str = "Lists the agent type's dead letters: commands that were set aside instead of \
     processed. Role: `admin`.";
@@ -181,7 +184,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "parameters": joined([agent(), page_too("")]),
                 "responses": read_responses(
                     ok("A page.", page("Record")),
-                    &[Code::NotReady, Code::StorageUnavailable],
+                    &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
                 ),
             }},
             "/v1/types/{type}/outputs": {"get": {
@@ -211,7 +214,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "parameters": joined([vec![agent_type()], page_too("")]),
                 "responses": read_responses(
                     ok("A page.", page("DeadLetter")),
-                    &[Code::NotReady, Code::StorageUnavailable],
+                    &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
                 ),
             }},
             "/v1/types/{type}/owners": {"get": {
@@ -221,7 +224,7 @@ pub(crate) fn document(config: &GatewayConfig, max_body: usize) -> Value {
                 "parameters": [agent_type()],
                 "responses": read_responses(
                     ok("The owners.", schema("Owners")),
-                    &[Code::NotReady, Code::StorageUnavailable],
+                    &[Code::Overloaded, Code::NotReady, Code::StorageUnavailable],
                 ),
             }},
         },
@@ -342,12 +345,16 @@ fn wait_parameters(config: &GatewayConfig, output: bool) -> Vec<Value> {
         "maximum": u64::try_from(config.max_wait_timeout.as_millis()).unwrap_or(u64::MAX),
         "default": u64::try_from(config.wait_timeout.as_millis()).unwrap_or(u64::MAX),
     });
-    let timeout_text = "How long to wait, in milliseconds, if `wait` is not `stored`. It does \
-        not cut short reading the body or storing the command: if that is slow, the answer comes \
-        later.";
+    let timeout_text = format!(
+        "How long to wait, in milliseconds, if `wait` is not `stored`. It does not cut short \
+         reading the body or storing the command: if that is slow, the answer comes later. \
+         Storing is given at most {} ms, whatever this is: after that the answer is 503 \
+         `storage_unavailable`, and the command may still be stored.",
+        config.request_timeout.as_millis()
+    );
     vec![
         query("wait", wait, &wait_text),
-        query("timeout_ms", timeout, timeout_text),
+        query("timeout_ms", timeout, &timeout_text),
     ]
 }
 
@@ -389,6 +396,12 @@ fn error(codes: &[Code], description: &str) -> Value {
         answer["headers"] = json!({"Retry-After": {
             "description": "With `overloaded`: seconds to wait before a retry.",
             "schema": {"type": "integer"},
+        }});
+    }
+    if codes.contains(&Code::Unauthorized) {
+        answer["headers"] = json!({"WWW-Authenticate": {
+            "description": "The scheme to authenticate with.",
+            "schema": {"const": "Bearer"},
         }});
     }
     answer
@@ -533,7 +546,7 @@ fn schemas() -> Value {
                 "required": ["partition", "offset"],
                 "properties": {"partition": integer, "offset": integer},
             },
-            "call_id": string,
+            "call": string,
             "reason": string,
             "peer": object(json!({
                 "type": string,
@@ -548,8 +561,9 @@ fn schemas() -> Value {
             "blob": object(json!({
                 "hash": {"type": "string", "description": "Lowercase hex."},
                 "size": integer,
+                "media_type": string,
             }), &[]),
-        }), &["cause", "call_id", "reason", "peer", "payload", "payload_base64", "blob"]),
+        }), &["cause", "call", "reason", "peer", "payload", "payload_base64", "blob"]),
         "DeadLetter": object(json!({
             "partition": integer,
             "offset": integer,
@@ -669,6 +683,14 @@ mod tests {
             assert_eq!(statuses, expected, "{path}");
             let body = matches!(route, "commands" | "reply");
             assert_eq!(operation["requestBody"].is_object(), body, "{path}");
+
+            // Each has a limit on how many are answered at once.
+            let unavailable = &operation["responses"]["503"];
+            let codes = &unavailable["content"]["application/json"]["examples"];
+            assert!(codes["overloaded"].is_object(), "{path}");
+            assert!(unavailable["headers"]["Retry-After"].is_object(), "{path}");
+            let scheme = &operation["responses"]["401"]["headers"]["WWW-Authenticate"];
+            assert!(scheme.is_object(), "{path}");
         }
     }
 
@@ -718,7 +740,11 @@ mod tests {
         assert_says(
             &document,
             &format!("{timeout}/description"),
-            &["does not cut short reading the body or storing the command"],
+            &[
+                "does not cut short reading the body or storing the command",
+                "Storing is given at most 30000 ms",
+                "503 `storage_unavailable`, and the command may still be stored",
+            ],
         );
         let reason = "/components/schemas/Rejected/properties/reason/description";
         assert_says(&document, reason, &["`agent`", "`sealed`", "`unknown`"]);
