@@ -9,8 +9,8 @@ use truso_storage::{
 };
 
 use crate::Db;
-use crate::error::sql;
-use crate::schema::partition_count;
+use crate::error::{reach_error, sql};
+use crate::schema::{not_registered, select_partitions};
 
 /// Sends one agent type's commands.
 pub(crate) struct PgCommandSink {
@@ -28,6 +28,13 @@ impl PgCommandSink {
             agent_type: agent_type.to_owned(),
             partitions: OnceCell::new(),
         }
+    }
+
+    async fn partition_count(&self) -> Result<i32, StorageError> {
+        select_partitions(&self.db.pool, &self.db.stmts, &self.agent_type)
+            .await
+            .map_err(reach_error)?
+            .ok_or_else(|| not_registered(&self.agent_type))
     }
 
     /// Stores one record in `partition` (the send statement,
@@ -59,7 +66,7 @@ impl PgCommandSink {
             .bind(values)
             .fetch_optional(&self.db.pool)
             .await
-            .map_err(sql)?;
+            .map_err(reach_error)?;
         match row {
             Some(row) => Ok((partition, row.try_get(0).map_err(sql)?)),
             None => Err(StorageError::Config(format!(
@@ -103,9 +110,7 @@ impl CommandSink for PgCommandSink {
             }
             let partitions = *self
                 .partitions
-                .get_or_try_init(|| {
-                    partition_count(&self.db.pool, &self.db.stmts, &self.agent_type)
-                })
+                .get_or_try_init(|| self.partition_count())
                 .await?;
             let partition = partition_for(agent_id, partitions);
             self.store_keyed(partition, agent_id, payload, headers)

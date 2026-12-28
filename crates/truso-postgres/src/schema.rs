@@ -12,7 +12,7 @@ use std::time::Duration;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use truso_storage::StorageError;
 
-use crate::error::{not_set_up, sql};
+use crate::error::{not_set_up, reach_error, sql};
 use crate::{COMMANDS_CHANNEL, Db, OUTPUTS_CHANNEL};
 
 /// Longest identifier PostgreSQL keeps whole (`NAMEDATALEN - 1`); a longer
@@ -257,6 +257,11 @@ const SELECT_JOURNAL_BOUNDS: &str = r#"SELECT p.journal_next,
           ORDER BY j."offset" LIMIT 1)
      FROM {s}.partitions p WHERE p.agent_type = $1 AND p.partition = $2"#;
 
+/// The offset of the next journal record of a partition. `$1` agent type,
+/// `$2` partition.
+const SELECT_JOURNAL_NEXT: &str =
+    "SELECT journal_next FROM {s}.partitions WHERE agent_type = $1 AND partition = $2";
+
 /// One page of a partition's commands: those with offsets in `$3..$4`, at
 /// most `$5`. `$1` agent type, `$2` partition.
 const SELECT_COMMANDS: &str = r#"SELECT "offset", key, payload, header_names, header_values, timestamp_ms
@@ -288,6 +293,15 @@ const SELECT_OUTPUTS: &str = r#"SELECT partition, "offset", agent_id, seq, codec
      WHERE agent_type = $1 AND partition = $2 AND "offset" >= $3 AND "offset" < $4
      ORDER BY "offset" LIMIT $5"#;
 
+/// One page of an agent's outputs, by `outputs_agent_seq`: those after the
+/// output with seq `$4` and offset `$5`, at most `$6`. `$1` agent type, `$2`
+/// partition, `$3` agent id.
+const SELECT_AGENT_OUTPUTS: &str = r#"SELECT partition, "offset", agent_id, seq, codec, payload
+     FROM {s}.outputs
+     WHERE agent_type = $1 AND partition = $2 AND agent_id = $3
+       AND seq >= $4 AND (seq, "offset") > ($4, $5)
+     ORDER BY seq, "offset" LIMIT $6"#;
+
 /// The offset of the next output of a partition. `$1` agent type, `$2`
 /// partition.
 const SELECT_OUTPUTS_NEXT: &str =
@@ -303,6 +317,31 @@ const SELECT_OUTPUTS_AFTER: &str = r#"SELECT o.partition, o."offset", o.agent_id
          ORDER BY "offset" LIMIT $4
      ) AS o
      ORDER BY o.partition, o."offset""#;
+
+/// The journal records at or past the position of each of many followers, at
+/// most `$4` each. `$1` agent types, `$2` partitions, `$3` positions, one
+/// element of each per follower; `slot` is the follower's place in them, from
+/// 1, so two followers of one partition get their own rows.
+const FOLLOW_JOURNALS: &str = r#"SELECT j."offset", j.envelope, f.slot
+     FROM unnest($1::text[], $2::integer[], $3::bigint[])
+          WITH ORDINALITY AS f(agent_type, partition, next, slot)
+     CROSS JOIN LATERAL (
+         SELECT "offset", envelope FROM {s}.journal
+         WHERE agent_type = f.agent_type AND partition = f.partition AND "offset" >= f.next
+         ORDER BY "offset" LIMIT $4
+     ) AS j
+     ORDER BY f.slot, j."offset""#;
+
+/// As [`FOLLOW_JOURNALS`], for outputs.
+const FOLLOW_OUTPUTS: &str = r#"SELECT o.partition, o."offset", o.agent_id, o.seq, o.codec, o.payload, f.slot
+     FROM unnest($1::text[], $2::integer[], $3::bigint[])
+          WITH ORDINALITY AS f(agent_type, partition, next, slot)
+     CROSS JOIN LATERAL (
+         SELECT * FROM {s}.outputs
+         WHERE agent_type = f.agent_type AND partition = f.partition AND "offset" >= f.next
+         ORDER BY "offset" LIMIT $4
+     ) AS o
+     ORDER BY f.slot, o."offset""#;
 
 /// `$1` agent type, `$2` partition count.
 const SELECT_COMMITTED: &str = "SELECT partition, committed FROM {s}.partitions \
@@ -658,13 +697,17 @@ pub(crate) struct Statements {
     pub(crate) send: Stmt,
     pub(crate) select_journal: Stmt,
     pub(crate) select_journal_bounds: Stmt,
+    pub(crate) select_journal_next: Stmt,
     pub(crate) select_commands: Stmt,
     pub(crate) select_commands_next: Stmt,
     pub(crate) select_dead: Stmt,
     pub(crate) select_dead_next: Stmt,
     pub(crate) select_outputs: Stmt,
     pub(crate) select_outputs_next: Stmt,
+    pub(crate) select_agent_outputs: Stmt,
     pub(crate) select_outputs_after: Stmt,
+    pub(crate) follow_journals: Stmt,
+    pub(crate) follow_outputs: Stmt,
     pub(crate) select_committed: Stmt,
     pub(crate) upsert_owner: Stmt,
     pub(crate) select_owners: Stmt,
@@ -699,13 +742,17 @@ impl Statements {
             send: s(SEND),
             select_journal: s(SELECT_JOURNAL),
             select_journal_bounds: s(SELECT_JOURNAL_BOUNDS),
+            select_journal_next: s(SELECT_JOURNAL_NEXT),
             select_commands: s(SELECT_COMMANDS),
             select_commands_next: s(SELECT_COMMANDS_NEXT),
             select_dead: s(SELECT_DEAD),
             select_dead_next: s(SELECT_DEAD_NEXT),
             select_outputs: s(SELECT_OUTPUTS),
             select_outputs_next: s(SELECT_OUTPUTS_NEXT),
+            select_agent_outputs: s(SELECT_AGENT_OUTPUTS),
             select_outputs_after: s(SELECT_OUTPUTS_AFTER),
+            follow_journals: s(FOLLOW_JOURNALS),
+            follow_outputs: s(FOLLOW_OUTPUTS),
             select_committed: s(SELECT_COMMITTED),
             upsert_owner: s(UPSERT_OWNER),
             select_owners: s(SELECT_OWNERS),
@@ -891,8 +938,13 @@ pub(crate) async fn partition_count(
 ) -> Result<i32, StorageError> {
     select_partitions(pool, stmts, agent_type)
         .await
-        .map_err(sql)?
-        .ok_or_else(|| StorageError::Config(format!("agent type {agent_type} is not set up")))
+        .map_err(reach_error)?
+        .ok_or_else(|| not_registered(agent_type))
+}
+
+/// The error for an `agent_type` that has not been set up.
+pub(crate) fn not_registered(agent_type: &str) -> StorageError {
+    StorageError::Config(format!("agent type {agent_type} is not set up"))
 }
 
 /// As [`partition_count`], but `None` if `agent_type` has not been set up,
@@ -909,7 +961,7 @@ pub(crate) async fn find_partitions(
 }
 
 /// The stored partition count of `agent_type`, if it is registered.
-async fn select_partitions(
+pub(crate) async fn select_partitions(
     pool: &PgPool,
     stmts: &Statements,
     agent_type: &str,

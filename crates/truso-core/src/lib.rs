@@ -26,7 +26,7 @@ pub use conversation::{
     Regeneration, Turn, ViewUpdate,
 };
 pub use ctx::Ctx;
-pub use dedupe::MAX_COMMAND_ID_BYTES;
+pub use dedupe::{MAX_COMMAND_ID_BYTES, check_command_id};
 pub use envelope::{Cause, Encryption, Envelope, EnvelopeError, Kind, Peer};
 pub use ids::{AgentId, CallId, Timestamp, WaitId};
 pub use messages::{
@@ -37,8 +37,8 @@ pub use messages::{
 pub use schema::{NotMigrated, SchemaError, migrated_state};
 pub use step::{
     AgentCell, EffectRequest, Incoming, IncomingKind, MAX_TOOL_RETRIES, OutputRecord, PendingCall,
-    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, refuse, replay_reads_payload,
-    skip_journal, step, step_with,
+    RejectReason, ReplayError, StepOutput, TEXT_CODEC, apply_journal, reason_is_code, refuse,
+    replay_reads_payload, skip_journal, step, step_with,
 };
 pub use summariser::{
     ConversationPolicy, DEFAULT_KEEP_RECENT, RollingSummariser, Summariser, render_summary,

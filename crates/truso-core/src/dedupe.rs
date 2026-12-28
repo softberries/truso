@@ -28,6 +28,14 @@ pub(crate) fn check_id(id: &str) -> Result<(), Refused> {
     Err((RejectReason::CommandIdInvalid, detail))
 }
 
+/// Checks a command id before it is sent, as an agent's step checks it on
+/// arrival (an invalid one is journaled there as rejected,
+/// `command_id_invalid`): 1 to [`MAX_COMMAND_ID_BYTES`] bytes, no control
+/// character. The error says what is wrong and does not name the id.
+pub fn check_command_id(id: &str) -> Result<(), String> {
+    check_id(id).map_err(|(_, detail)| detail)
+}
+
 /// Whether `seen` holds `id` and its window is still open at `at`. An `at`
 /// before the remembered arrival is inside the window.
 pub(crate) fn is_duplicate(
@@ -68,4 +76,21 @@ pub(crate) fn remember(
 fn in_window(arrival: Timestamp, at: Timestamp, window: Duration) -> bool {
     let window = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
     arrival.as_millis().saturating_add(window) > at.as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_command_id_takes_the_ids_a_step_takes() {
+        let longest = "k".repeat(MAX_COMMAND_ID_BYTES);
+        for good in ["a", "order 7", "za\u{17c}", longest.as_str()] {
+            assert_eq!(check_command_id(good), Ok(()));
+        }
+        for bad in ["", "secret\n", "secret\0", &format!("{longest}k")] {
+            let detail = check_command_id(bad).unwrap_err();
+            assert!(!detail.contains("secret"), "{detail}");
+        }
+    }
 }

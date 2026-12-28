@@ -61,9 +61,17 @@
 //!   since only the writer of the latest epoch can.
 //! - Command sources poll the assigned partitions' commands from per-
 //!   partition cursors and are woken early by [`COMMANDS_CHANNEL`].
+//! - The followers of one storage instance
+//!   ([`truso_storage::Storage::follow_journal`],
+//!   [`truso_storage::Storage::follow_outputs`]) are served by one task that
+//!   polls every 20 ms, with one statement for all followed journal
+//!   partitions and one for all followed outputs partitions, on one pooled
+//!   connection at a time. A failed statement is reported to every follower
+//!   it read for and ends none.
 
 mod config;
 mod error;
+mod follow;
 mod keys;
 mod listen;
 mod members;
@@ -82,13 +90,14 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use truso_storage::{
-    BoxFuture, CommandSink, CommandSource, JournalRead, KeyRead, OutputSource, OwnerMap,
-    SnapshotRead, Storage, StorageError, check_agent_type,
+    BoxFuture, CommandSink, CommandSource, FollowFrom, JournalFollow, JournalRead, KeyRead,
+    OutputFollow, OutputSource, OwnerMap, SnapshotRead, Storage, StorageError, check_agent_type,
 };
 
 pub use config::PostgresConfig;
 
 use crate::error::sql;
+use crate::follow::Followers;
 use crate::keys::PgKeys;
 use crate::outputs::PgOutputSource;
 use crate::owners::PgOwners;
@@ -152,6 +161,7 @@ pub(crate) struct Db {
 /// Storage on a PostgreSQL database, in one schema.
 pub struct PostgresStorage {
     db: Arc<Db>,
+    followers: Arc<Followers>,
 }
 
 impl PostgresStorage {
@@ -204,16 +214,18 @@ impl PostgresStorage {
 
     /// The storage of `pool` and the schema's `stmts`, configured by `cfg`.
     fn with_pool(pool: PgPool, stmts: Statements, cfg: &PostgresConfig) -> PostgresStorage {
+        let db = Arc::new(Db {
+            pool,
+            stmts,
+            max_record_bytes: cfg.max_record_bytes,
+            liveness_timeout: cfg.liveness_timeout,
+            heartbeat_interval: cfg.heartbeat_interval,
+            max_poll_gap: cfg.max_poll_gap,
+            poll_interval: cfg.poll_interval,
+        });
         PostgresStorage {
-            db: Arc::new(Db {
-                pool,
-                stmts,
-                max_record_bytes: cfg.max_record_bytes,
-                liveness_timeout: cfg.liveness_timeout,
-                heartbeat_interval: cfg.heartbeat_interval,
-                max_poll_gap: cfg.max_poll_gap,
-                poll_interval: cfg.poll_interval,
-            }),
+            followers: Arc::new(Followers::new(Arc::clone(&db))),
+            db,
         }
     }
 }
@@ -398,6 +410,36 @@ impl Storage for PostgresStorage {
         })
     }
 
+    /// Served by the instance's one poll task, which runs on the Tokio
+    /// runtime of the call that started it. An offset past the partition's
+    /// end is waited for.
+    fn follow_journal<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            let follower = self.followers.journal(agent_type, partition, from).await?;
+            Ok(Box::new(follower) as Box<dyn JournalFollow>)
+        })
+    }
+
+    /// As [`Storage::follow_journal`] here.
+    fn follow_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            let follower = self.followers.outputs(agent_type, partition, from).await?;
+            Ok(Box::new(follower) as Box<dyn OutputFollow>)
+        })
+    }
+
     /// [`PostgresConfig::max_record_bytes`].
     fn max_record_bytes(&self) -> usize {
         self.db.max_record_bytes
@@ -434,8 +476,8 @@ mod tests {
     async fn connect_lazy_opens_no_connection_until_used() {
         let storage = PostgresStorage::connect_lazy(unreachable()).expect("no connection yet");
         match storage.partition_count("t").await {
-            Err(StorageError::Fatal(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
-            other => panic!("expected a Fatal error at first use, got {other:?}"),
+            Err(StorageError::Abortable(msg)) => assert!(!msg.contains("hunter2"), "{msg}"),
+            other => panic!("expected an Abortable error at first use, got {other:?}"),
         }
         assert!(matches!(
             PostgresStorage::connect(unreachable()).await,

@@ -60,6 +60,10 @@
 //!   nothing stored after the record either: a sender stopped in the middle
 //!   of a unit holds the partition back until its partition is opened by a
 //!   new writer or the broker's transaction timeout aborts it.
+//! - A follower ([`Storage::follow_journal`], [`Storage::follow_outputs`])
+//!   is a `read_committed` consumer assigned to its partition. Its end is
+//!   the last stable offset, so a record whose commit returned before the
+//!   follower was opened, but whose marker was not yet written, is yielded.
 //! - Agent keys are records of the compacted keys topic, written in the
 //!   partition's transaction ([`crate::KafkaKeys`] reads them). Kafka
 //!   cannot rewrite a record, so [`PartitionWriter::erase_commands`] does
@@ -73,13 +77,15 @@ use truso_core::{Envelope, OutputRecord};
 use truso_crypt::AgentKey;
 use truso_storage::{
     BoxFuture, CommandRecord, CommandSink, CommandSource, CommitInfo, ConsumerEvent, DeadRecord,
-    JournalChunk, JournalRead, KeyRead, NewCommand, OutputMessage, OutputSource, Owner, OwnerMap,
-    Owners, PartitionWriter, SnapshotRead, SnapshotRecord, Storage, StorageError, check_agent_type,
+    FollowFrom, JournalChunk, JournalFollow, JournalRead, KeyRead, NewCommand, OutputFollow,
+    OutputMessage, OutputSource, Owner, OwnerMap, Owners, Page, PartitionWriter, SnapshotRead,
+    SnapshotRecord, Storage, StorageError, check_agent_type,
 };
 
 use crate::cluster::{ClusterMap, ClusterPublisher};
 use crate::config::KafkaConfig;
 use crate::consumer::CommandConsumer;
+use crate::follow::{follow_journal, follow_outputs};
 use crate::keys::KafkaKeys;
 use crate::outputs::OutputTail;
 use crate::producer::CommandProducer;
@@ -195,6 +201,36 @@ impl Storage for KafkaStorage {
             check_agent_type(agent_type)?;
             let tail = OutputTail::new(&self.cfg, agent_type).await?;
             Ok(Box::new(tail) as Box<dyn OutputSource>)
+        })
+    }
+
+    /// A consumer of its own, assigned to the partition. The end is the last
+    /// stable offset. An offset past the partition's end fails the follower's
+    /// first `next`, and so does a position the log's start has moved past.
+    fn follow_journal<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn JournalFollow>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            let follower = follow_journal(&self.cfg, agent_type, partition, from).await?;
+            Ok(Box::new(follower) as Box<dyn JournalFollow>)
+        })
+    }
+
+    /// As [`Storage::follow_journal`] here, on the outputs topic.
+    fn follow_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> BoxFuture<'a, Result<Box<dyn OutputFollow>, StorageError>> {
+        Box::pin(async move {
+            check_agent_type(agent_type)?;
+            let follower = follow_outputs(&self.cfg, agent_type, partition, from).await?;
+            Ok(Box::new(follower) as Box<dyn OutputFollow>)
         })
     }
 
@@ -417,6 +453,30 @@ impl JournalRead for KafkaReader {
     ) -> BoxFuture<'a, Result<Vec<OutputMessage>, StorageError>> {
         Box::pin(JournalReader::read_outputs(
             &self.cfg, agent_type, partition,
+        ))
+    }
+
+    fn read_agent_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        agent_id: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+        max_scan: usize,
+    ) -> BoxFuture<'a, Result<Page<OutputMessage>, StorageError>> {
+        Box::pin(JournalReader::read_agent_outputs(
+            &self.cfg, agent_type, agent_id, cursor, limit, max_scan,
+        ))
+    }
+
+    fn read_dead_page<'a>(
+        &'a self,
+        agent_type: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<DeadRecord>, StorageError>> {
+        Box::pin(JournalReader::read_dead_page(
+            &self.cfg, agent_type, cursor, limit,
         ))
     }
 

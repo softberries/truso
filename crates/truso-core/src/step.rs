@@ -437,6 +437,22 @@ impl RejectReason {
     }
 }
 
+/// Whether the `reason` of a journal record of `kind` is a fixed runtime
+/// code, never agent text: true for [`Kind::InputRejected`]
+/// ([`RejectReason::as_str`]) and [`Kind::ResultRejected`] (`unknown_call`,
+/// `kind_mismatch`) only. What an agent wrote when it rejected is in the
+/// record's payload.
+///
+/// Such a reason is not sealed for an encrypted type, so that a reader
+/// without keys can read it. Journals written before that hold it as sealed
+/// text: a reader of these two kinds opens a reason that is sealed text
+/// (`enc:` prefix) and takes any other as it is. That is safe only because no
+/// fixed code starts with that prefix; a new code must not either. For every
+/// other kind the record's `encryption` marker stays the only sign.
+pub fn reason_is_code(kind: Kind) -> bool {
+    matches!(kind, Kind::InputRejected | Kind::ResultRejected)
+}
+
 /// One record read from the commands topic, decoded from its Kafka headers.
 #[derive(Clone, PartialEq)]
 pub struct Incoming {

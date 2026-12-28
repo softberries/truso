@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use truso_storage::{StorageError, check_agent_id, check_header_names};
@@ -131,8 +132,33 @@ impl CommandProducer {
             .producer
             .send(record, QUEUE_TIMEOUT)
             .await
-            .map_err(|(e, _)| kafka(e))?;
+            .map_err(|(e, _)| send_error(e))?;
         Ok((delivery.partition, delivery.offset))
+    }
+}
+
+/// Maps an error of sending a command.
+///
+/// Brokers that cannot be reached, or cannot take the record, for now are
+/// [`StorageError::Abortable`]: another send may succeed. It does not matter
+/// that the record may be stored all the same, since a send is at least once.
+/// Every other error is that of [`kafka`].
+fn send_error(err: KafkaError) -> StorageError {
+    use RDKafkaErrorCode as Code;
+    match &err {
+        KafkaError::MessageProduction(
+            Code::QueueFull
+            | Code::MessageTimedOut
+            | Code::AllBrokersDown
+            | Code::BrokerTransportFailure
+            | Code::NetworkException
+            | Code::RequestTimedOut
+            | Code::LeaderNotAvailable
+            | Code::NotLeaderForPartition
+            | Code::NotEnoughReplicas
+            | Code::NotEnoughReplicasAfterAppend,
+        ) => StorageError::Abortable(err.to_string()),
+        _ => kafka(err),
     }
 }
 
@@ -146,6 +172,45 @@ fn record_size(key: Option<&[u8]>, payload: &[u8], headers: &[(&str, &[u8])]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_send_that_cannot_reach_the_brokers_is_abortable() {
+        use RDKafkaErrorCode as Code;
+        for code in [
+            Code::QueueFull,
+            Code::MessageTimedOut,
+            Code::AllBrokersDown,
+            Code::BrokerTransportFailure,
+            Code::NetworkException,
+            Code::RequestTimedOut,
+            Code::LeaderNotAvailable,
+            Code::NotLeaderForPartition,
+            Code::NotEnoughReplicas,
+            Code::NotEnoughReplicasAfterAppend,
+        ] {
+            let sent = send_error(KafkaError::MessageProduction(code));
+            assert!(matches!(sent, StorageError::Abortable(_)), "{code:?}");
+            // Elsewhere the same code is no reason to try again.
+            let other = send_error(KafkaError::Global(code));
+            assert!(matches!(other, StorageError::Fatal(_)), "{code:?}");
+            let shared = kafka(KafkaError::MessageProduction(code));
+            assert!(matches!(shared, StorageError::Fatal(_)), "{code:?}");
+        }
+        for code in [
+            Code::TopicAuthorizationFailed,
+            Code::UnknownTopicOrPartition,
+            Code::InvalidMessage,
+            Code::Fatal,
+            Code::Unknown,
+        ] {
+            let sent = send_error(KafkaError::MessageProduction(code));
+            assert!(matches!(sent, StorageError::Fatal(_)), "{code:?}");
+        }
+        let large = send_error(KafkaError::MessageProduction(Code::MessageSizeTooLarge));
+        assert!(matches!(large, StorageError::RecordTooLarge));
+        let fenced = send_error(KafkaError::MessageProduction(Code::Fenced));
+        assert!(matches!(fenced, StorageError::Fenced));
+    }
 
     #[test]
     fn record_size_counts_key_payload_and_headers() {

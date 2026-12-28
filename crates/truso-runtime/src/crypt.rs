@@ -3,7 +3,8 @@
 //!
 //! For an encrypted agent type the runner seals, after `step` and the fold
 //! into live state and before blob offload, every non-empty payload and
-//! every reason of the records it appends ([`encrypt_records`]). Recovery
+//! every reason of the records it appends, except the fixed codes of
+//! rejection records ([`encrypt_records`]). Recovery
 //! opens the payloads replay reads after resolving their blobs
 //! ([`decrypt_record`]). The executors seal an outcome before offload and
 //! send ([`seal_outcome`]); the runner opens it before `step`
@@ -13,7 +14,7 @@
 
 use std::fmt;
 
-use truso_core::{AgentId, CallId, Encryption, Envelope};
+use truso_core::{AgentId, CallId, Encryption, Envelope, reason_is_code};
 use truso_crypt::{
     ALGORITHM, Aad, AgentKey, CryptError, EncHeader, is_sealed_text, open, open_text, seal,
     seal_text,
@@ -25,14 +26,18 @@ use crate::RuntimeError;
 /// Seals each record of `journal` with `key`: a non-empty payload becomes
 /// ciphertext bound to the record's agent, seq and kind ([`Aad::Journal`])
 /// and the record carries [`Encryption`]; a reason becomes sealed text
-/// ([`Aad::Reason`]).
+/// ([`Aad::Reason`]), except the fixed code of a rejection record
+/// ([`reason_is_code`]), which is left as it is, so that a reader without
+/// keys can tell a duplicate from a rejection. Such a reason neither needs
+/// nor causes the marker.
 ///
-/// [`Encryption`] is the only mark of a sealed record: a reader decides
-/// whether payload and reason are sealed from it, never from the reason's
-/// `enc:` prefix. So a record with a reason carries it whatever its
-/// payload, and an empty payload is then sealed too (its tag only), as an
-/// outcome's is ([`seal_outcome`]). An empty payload without a reason stays
-/// empty and carries no `encryption`.
+/// [`Encryption`] is the only mark of a sealed record: without it nothing is
+/// sealed, whatever a reason's prefix. With it the payload is, and the
+/// reason too, except on the kinds of [`reason_is_code`], where the `enc:`
+/// prefix tells sealed text from a code (see there). So a record with a sealed reason
+/// carries it whatever its payload, and an empty payload is then sealed too
+/// (its tag only), as an outcome's is ([`seal_outcome`]). An empty payload
+/// without a sealed reason stays empty and carries no `encryption`.
 ///
 /// A record that already carries `encryption` or a blob reference is
 /// refused with [`RuntimeError::Runner`]: sealing comes before offload, once.
@@ -54,8 +59,8 @@ pub(crate) fn encrypt_records(
             ))
         };
         let (agent_id, seq, kind) = (env.agent_id.as_str(), env.seq, env.kind);
-        let reason = match &env.reason {
-            Some(text) => {
+        let sealed_reason = match &env.reason {
+            Some(text) if !reason_is_code(env.kind()) => {
                 let aad = Aad::Reason {
                     agent_id,
                     seq,
@@ -63,11 +68,18 @@ pub(crate) fn encrypt_records(
                 };
                 Some(seal_text(key, &aad, text).map_err(failed)?)
             }
+            Some(code) => {
+                debug_assert!(
+                    !is_sealed_text(code),
+                    "a rejection code looks like sealed text"
+                );
+                None
+            }
             None => None,
         };
         // A sealed reason needs the marker, and the marker names a nonce of
         // a sealed payload: an empty payload is sealed too then.
-        let sealed = if env.payload.is_empty() && reason.is_none() {
+        let sealed = if env.payload.is_empty() && sealed_reason.is_none() {
             None
         } else {
             let aad = Aad::Journal {
@@ -77,7 +89,9 @@ pub(crate) fn encrypt_records(
             };
             Some(seal(key, &aad, &env.payload).map_err(failed)?)
         };
-        env.reason = reason;
+        if sealed_reason.is_some() {
+            env.reason = sealed_reason;
+        }
         if let Some(sealed) = sealed {
             env.payload = sealed.ciphertext;
             env.encryption = Some(Encryption {
@@ -106,8 +120,8 @@ pub(crate) enum Opened {
 /// ([`encrypt_records`]). If the agent has no key, or a
 /// key with another id than the record names, the record is left as it is
 /// and [`Opened::KeyMissing`] returned. Otherwise the payload is replaced by
-/// its plaintext and `encryption` cleared; the reason stays sealed (replay
-/// does not read it).
+/// its plaintext and `encryption` cleared; the reason is left as it is,
+/// sealed or not (replay does not read it).
 ///
 /// A record that names the agent's key and does not open (altered, moved to
 /// another agent, seq or kind, or another algorithm) is
@@ -426,7 +440,7 @@ pub(crate) mod captured {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use truso_core::Kind;
+    use truso_core::{Kind, RejectReason};
     use truso_crypt::{ALGORITHM, NONCE_BYTES, TEXT_PREFIX};
 
     /// A command of agent `a` for call `a:2` with `payload`, `reason` (also
@@ -560,13 +574,7 @@ mod tests {
         let key = AgentKey::generate().unwrap();
         let mut journal = vec![
             record("a", 1, Kind::InputReceived, b"{\"marker\":1}", None),
-            record(
-                "a",
-                2,
-                Kind::InputRejected,
-                b"marker",
-                Some("marker reason"),
-            ),
+            record("a", 2, Kind::LlmFailed, b"marker", Some("marker reason")),
         ];
         encrypt_records(&key, &mut journal).unwrap();
         for env in &journal {
@@ -588,6 +596,17 @@ mod tests {
             journal[0].encryption.as_ref().unwrap().nonce,
             journal[1].encryption.as_ref().unwrap().nonce
         );
+    }
+
+    /// Every reader would take such a code for sealed text.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a rejection code looks like sealed text")]
+    fn a_code_that_looks_like_sealed_text_is_a_bug() {
+        let key = AgentKey::generate().unwrap();
+        let reason = Some("enc:v1:code");
+        let mut journal = vec![record("a", 1, Kind::ResultRejected, b"", reason)];
+        let _ = encrypt_records(&key, &mut journal);
     }
 
     #[test]
@@ -664,6 +683,117 @@ mod tests {
             let opened = decrypt_record(&keys_of("a", &key), sealed).unwrap();
             assert_eq!(opened, Opened::Decrypted);
             assert_eq!(sealed, plain);
+        }
+    }
+
+    /// Asserts that `env`'s payload opens to `plain`.
+    fn assert_payload_opens(key: &AgentKey, env: &mut Envelope, plain: &[u8]) {
+        assert_ne!(env.payload, plain);
+        assert!(env.encryption.is_some(), "no marker");
+        let opened = decrypt_record(&keys_of("a", key), env).unwrap();
+        assert_eq!(opened, Opened::Decrypted);
+        assert_eq!(env.payload, plain);
+    }
+
+    #[test]
+    fn rejection_reason_code_is_not_sealed() {
+        let key = AgentKey::generate().unwrap();
+        let reason = Some("duplicate_command");
+        let mut journal = vec![record("a", 1, Kind::InputRejected, b"detail", reason)];
+        encrypt_records(&key, &mut journal).unwrap();
+        assert_eq!(journal[0].reason.as_deref(), reason);
+        assert_payload_opens(&key, &mut journal[0], b"detail");
+    }
+
+    #[test]
+    fn rejection_with_empty_payload_carries_no_marker() {
+        let key = AgentKey::generate().unwrap();
+        let mut journal = vec![record("a", 1, Kind::InputRejected, b"", Some("agent"))];
+        encrypt_records(&key, &mut journal).unwrap();
+        assert_eq!(journal[0].reason.as_deref(), Some("agent"));
+        assert!(journal[0].payload.is_empty());
+        assert!(journal[0].encryption.is_none());
+    }
+
+    #[test]
+    fn result_rejected_reason_code_is_not_sealed() {
+        let key = AgentKey::generate().unwrap();
+        let reason = Some("unknown_call");
+        let mut journal = vec![record("a", 1, Kind::ResultRejected, b"result", reason)];
+        encrypt_records(&key, &mut journal).unwrap();
+        assert_eq!(journal[0].reason.as_deref(), reason);
+        assert_payload_opens(&key, &mut journal[0], b"result");
+    }
+
+    #[test]
+    fn agent_rejection_detail_stays_sealed() {
+        let key = AgentKey::generate().unwrap();
+        let detail = b"MARKER-agent-text";
+        let mut journal = vec![record("a", 1, Kind::InputRejected, detail, Some("agent"))];
+        encrypt_records(&key, &mut journal).unwrap();
+        let bytes = journal[0].encode_to_vec();
+        assert!(!bytes.windows(6).any(|w| w == b"MARKER"));
+        assert_payload_opens(&key, &mut journal[0], detail);
+    }
+
+    #[test]
+    fn reason_of_other_kinds_is_still_sealed() {
+        let key = AgentKey::generate().unwrap();
+        for kind in [
+            Kind::LlmFailed,
+            Kind::ToolFailed,
+            Kind::ToolUnknown,
+            Kind::ToolRejected,
+            Kind::LateResult,
+        ] {
+            // Even a text that is a fixed code on a rejection.
+            let mut journal = vec![record("a", 1, kind, b"", Some("duplicate_command"))];
+            encrypt_records(&key, &mut journal).unwrap();
+            let reason = journal[0].reason.as_deref().unwrap();
+            assert!(is_sealed_text(reason), "{kind:?}: {reason}");
+            assert_eq!(open_reason(&key, &journal[0]), "duplicate_command");
+        }
+    }
+
+    /// The variant after `reason`, in declaration order. No wildcard: a new
+    /// variant does not compile until it is added here.
+    fn next_reason(reason: RejectReason) -> Option<RejectReason> {
+        use RejectReason::*;
+        Some(match reason {
+            UnknownCodec => UnknownKind,
+            UnknownKind => DecodeFailed,
+            DecodeFailed => Agent,
+            Agent => NotEncrypted,
+            NotEncrypted => ConversationCallPending,
+            ConversationCallPending => NoView,
+            NoView => UnknownGenerator,
+            UnknownGenerator => CompactionRunning,
+            CompactionRunning => TimerNotPending,
+            TimerNotPending => TimerIdInvalid,
+            TimerIdInvalid => TooManyTimers,
+            TooManyTimers => DelayTooLong,
+            DelayTooLong => WaitNotOpen,
+            WaitNotOpen => TooManyWaits,
+            TooManyWaits => DuplicateCommand,
+            DuplicateCommand => CommandIdInvalid,
+            CommandIdInvalid => UnknownTarget,
+            UnknownTarget => TargetInvalid,
+            TargetInvalid => MessageTooLarge,
+            MessageTooLarge => TooManyMessages,
+            TooManyMessages => return None,
+        })
+    }
+
+    #[test]
+    fn no_fixed_reason_code_looks_sealed() {
+        let mut codes: Vec<&str> =
+            std::iter::successors(Some(RejectReason::UnknownCodec), |r| next_reason(*r))
+                .map(RejectReason::as_str)
+                .collect();
+        // The codes of `ResultRejected`, which `step`'s tests pin.
+        codes.extend(["unknown_call", "kind_mismatch"]);
+        for code in codes {
+            assert!(!is_sealed_text(code), "{code}");
         }
     }
 

@@ -23,8 +23,8 @@ use truso_kafka::{
     KafkaKeys, KafkaStorage, OutputTail, TopicSet, TxnWriter, ensure_topics,
 };
 use truso_storage::{
-    CommandRecord, ConsumerEvent, KeyRead, NewCommand, SNAPSHOT_FORMAT, SnapshotRecord, Storage,
-    StorageError, partition_for,
+    CommandRecord, ConsumerEvent, DeadReason, DeadRecord, FollowFrom, KeyRead, NewCommand,
+    SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError, partition_for,
 };
 use truso_testkit::KafkaFixture;
 
@@ -387,6 +387,254 @@ async fn replay_of_a_truncated_journal_is_an_error() {
         matches!(result, Err(StorageError::Fatal(_))),
         "replay from offset 0 below the log start must fail, got {result:?}"
     );
+}
+
+/// A follower opened after an offset below the log's start begins at the
+/// first record still stored; one opened past the log's end fails rather
+/// than start over.
+#[tokio::test]
+async fn follower_after_an_offset_no_longer_stored_starts_at_the_first_stored() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_truncated"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    w.begin().unwrap();
+    for seq in 1..=5 {
+        w.append_journal(&env(seq)).unwrap();
+        let out = OutputRecord {
+            seq,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+    }
+    w.commit(0, &group).await.unwrap();
+    let mut tpl = TopicPartitionList::new();
+    for topic in [&topics.journal, &topics.outputs] {
+        tpl.add_partition_offset(topic, 0, Offset::Offset(3))
+            .unwrap();
+    }
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    for elem in deleted.elements() {
+        elem.error().unwrap();
+    }
+
+    let storage = KafkaStorage::new(cfg);
+    for (after, first) in [(0, 3), (2, 3), (3, 4)] {
+        let from = FollowFrom::After(after);
+        let mut journal = storage.follow_journal(&name, 0, from).await.unwrap();
+        let records = timeout(WAIT, journal.next(1)).await.unwrap().unwrap();
+        assert_eq!(records[0].0, first, "journal after {after}");
+        let mut outputs = storage.follow_outputs(&name, 0, from).await.unwrap();
+        let records = timeout(WAIT, outputs.next(1)).await.unwrap().unwrap();
+        assert_eq!(records[0].offset, first, "outputs after {after}");
+    }
+
+    let from = FollowFrom::After(1_000_000);
+    let mut past = storage.follow_journal(&name, 0, from).await.unwrap();
+    for _ in 0..2 {
+        let res = timeout(WAIT, past.next(1)).await.expect("no hang");
+        assert!(matches!(res, Err(StorageError::Fatal(_))), "{res:?}");
+    }
+}
+
+/// A page of an agent's outputs starts at the first record still stored
+/// when retention has deleted what the cursor, or no cursor, points at.
+#[tokio::test]
+async fn outputs_page_below_the_log_start_starts_at_the_first_stored() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("page_truncated"));
+    let topics = ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    w.begin().unwrap();
+    for seq in 1..=5 {
+        let out = OutputRecord {
+            seq,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+    }
+    w.commit(0, &group).await.unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(&topics.outputs, 0, Offset::Offset(3))
+        .unwrap();
+    let deleted = admin(&cfg)
+        .delete_records(&tpl, &AdminOptions::new())
+        .await
+        .unwrap();
+    for elem in deleted.elements() {
+        elem.error().unwrap();
+    }
+
+    for (cursor, first) in [(None, 3), (Some("o0"), 3), (Some("o4"), 4)] {
+        let page = JournalReader::read_agent_outputs(&cfg, &name, "a", cursor, 1, 10);
+        let page = timeout(WAIT, page).await.unwrap().unwrap();
+        assert_eq!(page.items[0].offset, first, "{cursor:?}");
+        assert_eq!(page.next, format!("o{}", first + 1), "{cursor:?}");
+    }
+}
+
+/// Runs `future`, adding to `polled` the time spent inside its `poll`: the
+/// time the async thread was not free for anything else.
+async fn timing_polls<T>(polled: &mut Duration, future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let start = std::time::Instant::now();
+        let result = future.as_mut().poll(cx);
+        *polled += start.elapsed();
+        result
+    })
+    .await
+}
+
+/// As [`dropping_a_follower_does_not_block`], for the consumers of page
+/// reads: of an agent's outputs, on a partition with records and on an empty
+/// one, and of the dead letters of partitions of which most are empty.
+#[tokio::test]
+async fn page_reads_do_not_block() {
+    const PARTITIONS: i32 = 6;
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("page_drop"));
+    ensure_topics(&cfg, &name, PARTITIONS).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let written = partition_for("a", PARTITIONS);
+    let empty = (0..)
+        .map(|i| format!("b{i}"))
+        .find(|id| partition_for(id, PARTITIONS) != written)
+        .unwrap();
+    for partition in [written, (written + 2) % PARTITIONS] {
+        let w = TxnWriter::new(&cfg, &name, partition).await.unwrap();
+        w.begin().unwrap();
+        let out = OutputRecord {
+            seq: 1,
+            payload: b"{}".to_vec(),
+            codec: "json".into(),
+        };
+        w.append_output("a", &out).unwrap();
+        w.append_dead(&DeadRecord {
+            partition,
+            offset: 0,
+            key: None,
+            payload: Vec::new(),
+            headers: Vec::new(),
+            reason: DeadReason::NoKey,
+            truncated: None,
+        })
+        .unwrap();
+        w.commit(0, &group).await.unwrap();
+    }
+
+    let mut polled = Duration::ZERO;
+    for (agent, items) in [("a", 1), (empty.as_str(), 0)] {
+        let read = JournalReader::read_agent_outputs(&cfg, &name, agent, None, 10, 10);
+        let page = timing_polls(&mut polled, read).await.unwrap();
+        assert_eq!(page.items.len(), items, "{agent}");
+    }
+    let read = JournalReader::read_dead_page(&cfg, &name, None, 10);
+    let page = timing_polls(&mut polled, read).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(!page.more);
+    assert!(
+        polled < Duration::from_millis(150),
+        "page reads held the async thread for {polled:?}"
+    );
+}
+
+/// A bootstrap server that cannot be reached is reported by `next` now and
+/// then, although the partition's leader is healthy: the follower keeps its
+/// position and goes on.
+#[tokio::test]
+async fn follower_goes_on_after_a_connection_error() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_dead_address"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let group = group_of(&cfg, &name).await;
+    let w = TxnWriter::new(&cfg, &name, 0).await.unwrap();
+    let storage = KafkaStorage::new(KafkaConfig {
+        // Nothing listens on the ports of the last three.
+        bootstrap_servers: format!(
+            "{},127.0.0.1:1,127.0.0.1:2,127.0.0.1:3",
+            cfg.bootstrap_servers
+        ),
+        ..cfg.clone()
+    });
+
+    // Which address a client tries first is random: open followers until
+    // some have failed.
+    let mut followers = Vec::new();
+    let mut failed = 0;
+    for _ in 0..5 {
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let mut f = storage
+                .follow_journal(&name, 0, FollowFrom::End)
+                .await
+                .unwrap();
+            waiting.spawn(async move {
+                let at = f.next_offset();
+                let failed = match timeout(Duration::from_secs(3), f.next(1)).await {
+                    Ok(Err(StorageError::Fatal(_))) => true,
+                    Ok(other) => panic!("nothing is committed: {other:?}"),
+                    Err(_) => false,
+                };
+                assert_eq!(f.next_offset(), at, "moved by an error");
+                (f, failed)
+            });
+        }
+        for (f, f_failed) in waiting.join_all().await {
+            failed += usize::from(f_failed);
+            followers.push(f);
+        }
+        if failed > 0 {
+            break;
+        }
+    }
+    assert!(failed > 0, "no follower reported a connection error");
+
+    w.begin().unwrap();
+    w.append_journal(&env(7)).unwrap();
+    w.commit(0, &group).await.unwrap();
+    for f in &mut followers {
+        let records = timeout(WAIT, async {
+            loop {
+                match f.next(10).await {
+                    Ok(records) => return records,
+                    Err(e) => assert!(matches!(e, StorageError::Fatal(_)), "{e:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a follower that had failed delivers nothing");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.seq, 7);
+        assert_eq!(f.next_offset(), records[0].0 + 1);
+    }
+}
+
+/// Closing a consumer takes librdkafka about 100 ms, which must not be spent
+/// on the async thread that drops the follower.
+#[tokio::test]
+async fn dropping_a_follower_does_not_block() {
+    let k = kafka().await;
+    let (cfg, name) = (k.config(), k.unique_name("follow_drop"));
+    ensure_topics(&cfg, &name, 1).await.unwrap();
+    let storage = KafkaStorage::new(cfg);
+    let mut followers = Vec::new();
+    for _ in 0..5 {
+        let from = FollowFrom::End;
+        followers.push(storage.follow_journal(&name, 0, from).await.unwrap());
+    }
+    let start = std::time::Instant::now();
+    drop(followers);
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(250), "5 drops took {took:?}");
 }
 
 #[tokio::test]

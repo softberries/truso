@@ -17,10 +17,11 @@ use sqlx::postgres::PgRow;
 use truso_core::Envelope;
 use truso_storage::{
     BoxFuture, CommandRecord, DeadReason, DeadRecord, JournalChunk, JournalRead, OutputMessage,
-    StorageError, commands_store, headers,
+    Page, StorageError, bad_cursor, check_agent_id, check_agent_type, check_page_bound,
+    commands_store, cursor_position, dead_cursor, headers, parse_dead_cursor, partition_for,
 };
 
-use crate::error::{corrupt, sql};
+use crate::error::{corrupt, reach_error, sql};
 use crate::schema::{Stmt, partition_count};
 use crate::{Db, POLL_BATCH};
 
@@ -55,6 +56,7 @@ impl JournalRead for PgReader {
                 agent_type,
                 partition,
                 range,
+                usize::MAX,
                 |row| {
                     let record = journal_from_row(agent_type, partition, row)?;
                     Ok((record.0, record))
@@ -148,6 +150,7 @@ impl JournalRead for PgReader {
                 agent_type,
                 partition,
                 0..end,
+                usize::MAX,
                 |row| {
                     Ok((
                         row.try_get(0).map_err(sql)?,
@@ -185,6 +188,7 @@ impl JournalRead for PgReader {
                     agent_type,
                     partition,
                     0..end,
+                    usize::MAX,
                     |row| Ok((row.try_get(8).map_err(sql)?, dead_from_row(&source, row)?)),
                 )
                 .await?;
@@ -212,12 +216,118 @@ impl JournalRead for PgReader {
                 agent_type,
                 partition,
                 0..end,
+                usize::MAX,
                 |row| {
                     let m = output_from_row(row)?;
                     Ok((m.offset, m))
                 },
             )
             .await
+        })
+    }
+
+    /// Reads by the index on agent and sequence, from the cursor's seq and
+    /// offset, on the agent's partition; `max_scan` does not bind, as no
+    /// other agent's row is read.
+    fn read_agent_outputs<'a>(
+        &'a self,
+        agent_type: &'a str,
+        agent_id: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+        max_scan: usize,
+    ) -> BoxFuture<'a, Result<Page<OutputMessage>, StorageError>> {
+        Box::pin(async move {
+            check_page_bound("limit", limit)?;
+            check_page_bound("max_scan", max_scan)?;
+            check_agent_type(agent_type)?;
+            check_agent_id(agent_id)?;
+            // Below every stored output's seq and offset.
+            let mut last = match cursor {
+                None => (-1, -1),
+                Some(cursor) => parse_output_cursor(cursor)?,
+            };
+            let stmts = &self.db.stmts;
+            let partitions = partition_count(&self.db.pool, stmts, agent_type).await?;
+            let partition = partition_for(agent_id, partitions);
+            let mut items = Vec::new();
+            while items.len() < limit {
+                let page = POLL_BATCH.min(limit - items.len());
+                let rows = sqlx::query(stmts.select_agent_outputs.sql())
+                    .bind(agent_type)
+                    .bind(partition)
+                    .bind(agent_id)
+                    .bind(last.0)
+                    .bind(last.1)
+                    .bind(i64::try_from(page).unwrap_or(PAGE))
+                    .fetch_all(&self.db.pool)
+                    .await
+                    .map_err(reach_error)?;
+                for row in &rows {
+                    let m = output_from_row(row)?;
+                    last = (row.try_get(3).map_err(sql)?, m.offset);
+                    items.push(m);
+                }
+                if rows.len() < page {
+                    break;
+                }
+            }
+            Ok(Page {
+                more: items.len() == limit,
+                next: output_cursor(last),
+                items,
+            })
+        })
+    }
+
+    /// Reads each partition from the cursor's dead offset, in statements of
+    /// at most [`POLL_BATCH`] rows, until the page is full.
+    fn read_dead_page<'a>(
+        &'a self,
+        agent_type: &'a str,
+        cursor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Page<DeadRecord>, StorageError>> {
+        Box::pin(async move {
+            check_page_bound("limit", limit)?;
+            check_agent_type(agent_type)?;
+            let stmts = &self.db.stmts;
+            let partitions = partition_count(&self.db.pool, stmts, agent_type).await?;
+            let mut positions = parse_dead_cursor(cursor, partitions)?;
+            let source = commands_store(agent_type);
+            let mut items = Vec::new();
+            for (partition, position) in (0..partitions).zip(&mut positions) {
+                if items.len() == limit {
+                    break;
+                }
+                let Some(end) =
+                    next_of(&self.db, &stmts.select_dead_next, agent_type, partition).await?
+                else {
+                    continue;
+                };
+                let records = read_range(
+                    &self.db,
+                    &stmts.select_dead,
+                    agent_type,
+                    partition,
+                    *position..end,
+                    limit - items.len(),
+                    |row| {
+                        let offset: i64 = row.try_get(8).map_err(sql)?;
+                        Ok((offset, (offset, dead_from_row(&source, row)?)))
+                    },
+                )
+                .await?;
+                for (offset, record) in records {
+                    *position = offset + 1;
+                    items.push(record);
+                }
+            }
+            Ok(Page {
+                more: items.len() == limit,
+                next: dead_cursor(&positions),
+                items,
+            })
         })
     }
 
@@ -251,7 +361,7 @@ impl JournalRead for PgReader {
 /// The single `bigint` that `stmt` (`$1` agent type, `$2` partition)
 /// returns for one partition: the offset its next record will get. `None`
 /// if the partition is not set up.
-async fn next_of(
+pub(crate) async fn next_of(
     db: &Db,
     stmt: &Stmt,
     agent_type: &str,
@@ -262,7 +372,7 @@ async fn next_of(
         .bind(partition)
         .fetch_optional(&db.pool)
         .await
-        .map_err(sql)?;
+        .map_err(reach_error)?;
     row.map(|row| row.try_get(0).map_err(sql)).transpose()
 }
 
@@ -279,7 +389,7 @@ async fn bounds(
         .bind(partition)
         .fetch_optional(&db.pool)
         .await
-        .map_err(sql)?
+        .map_err(reach_error)?
     else {
         return Ok(None);
     };
@@ -315,8 +425,8 @@ async fn journal_range(
     Ok(Some(from_offset..end))
 }
 
-/// A row of `SELECT_JOURNAL`: a journal record with its offset.
-fn journal_from_row(
+/// A row of `SELECT_JOURNAL` or `FOLLOW_JOURNALS`: a journal record with its offset.
+pub(crate) fn journal_from_row(
     agent_type: &str,
     partition: i32,
     row: &PgRow,
@@ -347,13 +457,13 @@ async fn read_page(
         .bind(limit)
         .fetch_all(&db.pool)
         .await
-        .map_err(sql)
+        .map_err(reach_error)
 }
 
-/// The records of one partition with offsets in `range`, in offset order,
-/// read by `stmt` (`$1` agent type, `$2` partition, `$3`..`$4` the offsets,
-/// `$5` the most rows) in pages of at most [`POLL_BATCH`] rows, one
-/// statement per page. `decode` returns a row's offset and its record.
+/// The first `limit` records of one partition with offsets in `range`, in
+/// offset order, read by `stmt` (`$1` agent type, `$2` partition, `$3`..`$4`
+/// the offsets, `$5` the most rows) in pages of at most [`POLL_BATCH`] rows,
+/// one statement per page. `decode` returns a row's offset and its record.
 ///
 /// Every record below a counter read beforehand (`range.end`) was
 /// committed by the statement that moved the counter past it, so each page
@@ -365,18 +475,28 @@ async fn read_range<T>(
     agent_type: &str,
     partition: i32,
     range: Range<i64>,
+    limit: usize,
     decode: impl Fn(&PgRow) -> Result<(i64, T), StorageError>,
 ) -> Result<Vec<T>, StorageError> {
     let mut records = Vec::new();
     let mut next = range.start;
-    while next < range.end {
-        let rows = read_page(db, stmt, agent_type, partition, next..range.end, PAGE).await?;
+    while next < range.end && records.len() < limit {
+        let page = POLL_BATCH.min(limit - records.len());
+        let rows = read_page(
+            db,
+            stmt,
+            agent_type,
+            partition,
+            next..range.end,
+            i64::try_from(page).unwrap_or(PAGE),
+        )
+        .await?;
         for row in &rows {
             let (offset, record) = decode(row)?;
             next = offset + 1;
             records.push(record);
         }
-        if rows.len() < POLL_BATCH {
+        if rows.len() < page {
             break;
         }
     }
@@ -523,7 +643,7 @@ fn dead_from_row(source: &str, row: &PgRow) -> Result<DeadRecord, StorageError> 
     })
 }
 
-/// A row of `SELECT_OUTPUTS` or `SELECT_OUTPUTS_AFTER`.
+/// A row of `SELECT_OUTPUTS`, `SELECT_OUTPUTS_AFTER` or `FOLLOW_OUTPUTS`.
 pub(crate) fn output_from_row(row: &PgRow) -> Result<OutputMessage, StorageError> {
     let seq: i64 = row.try_get(3).map_err(sql)?;
     Ok(OutputMessage {
@@ -534,4 +654,24 @@ pub(crate) fn output_from_row(row: &PgRow) -> Result<OutputMessage, StorageError
         codec: row.try_get(4).map_err(sql)?,
         payload: row.try_get(5).map_err(sql)?,
     })
+}
+
+/// The cursor of an agent's outputs: the seq and offset of the last one
+/// returned.
+fn output_cursor((seq, offset): (i64, i64)) -> String {
+    if offset < 0 {
+        // Nothing returned yet: below every output.
+        return "s-".into();
+    }
+    format!("s{seq},{offset}")
+}
+
+/// The seq and offset of an [`output_cursor`].
+fn parse_output_cursor(cursor: &str) -> Result<(i64, i64), StorageError> {
+    let position = cursor.strip_prefix('s').ok_or_else(bad_cursor)?;
+    if position == "-" {
+        return Ok((-1, -1));
+    }
+    let (seq, offset) = position.split_once(',').ok_or_else(bad_cursor)?;
+    Ok((cursor_position(seq)?, cursor_position(offset)?))
 }

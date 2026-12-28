@@ -20,8 +20,8 @@ use truso_postgres::{
     COMMANDS_CHANNEL, OUTPUTS_CHANNEL, POLL_BATCH, PostgresConfig, PostgresStorage,
 };
 use truso_storage::{
-    CommandSource, ConsumerEvent, DeadReason, DeadRecord, NewCommand, OutputMessage, Owner,
-    Storage, StorageError, headers, partition_for,
+    CommandSource, ConsumerEvent, DeadReason, DeadRecord, FollowFrom, NewCommand, OutputMessage,
+    Owner, Storage, StorageError, headers, partition_for,
 };
 use truso_testkit::PostgresFixture;
 
@@ -908,6 +908,12 @@ async fn offsets_start_at_the_first_stored_journal_row() {
             other => panic!("chunk from {below} below the start 2: {other:?}"),
         }
     }
+    // A follower opened after a deleted record starts at the first stored.
+    let from = FollowFrom::After(0);
+    let mut follower = s.follow_journal(&name, 1, from).await.unwrap();
+    let records = timeout(WAIT, follower.next(10)).await.unwrap().unwrap();
+    let offsets: Vec<i64> = records.iter().map(|(offset, _)| *offset).collect();
+    assert_eq!(offsets, [2, 3, 4]);
     assert_eq!(offsets_from(2).await.unwrap(), [2, 3, 4]);
     assert_eq!(offsets_from(3).await.unwrap(), [3, 4]);
     delete_below(5).await;
@@ -1599,6 +1605,66 @@ async fn statements_run_at_read_committed_whatever_the_role_default() {
     sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
     let res = timeout(WAIT, send).await.unwrap().unwrap();
     assert!(matches!(res, Ok((0, 1))), "{res:?}");
+}
+
+/// A send that cannot reach the database is `Abortable`: worth a retry, as
+/// the sink stays usable. The first send of a sink included, which reads the
+/// partition count.
+#[tokio::test]
+async fn send_to_an_unreachable_database_is_abortable() {
+    // Port 1: nothing listens, so the connection is refused.
+    let mut cfg = PostgresConfig::new("postgres://user@127.0.0.1:1/db");
+    cfg.liveness_timeout = Duration::from_millis(500);
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let sink = PostgresStorage::connect_lazy(cfg)
+        .unwrap()
+        .command_sink("nowhere")
+        .unwrap();
+    let first = timeout(WAIT, sink.send("a", b"1", &[])).await.unwrap();
+    assert!(
+        matches!(first, Err(StorageError::Abortable(_))),
+        "{first:?}"
+    );
+    let placed = sink.send_to_partition(0, "a", b"1", &[]);
+    let placed = timeout(WAIT, placed).await.unwrap();
+    assert!(
+        matches!(placed, Err(StorageError::Abortable(_))),
+        "{placed:?}"
+    );
+}
+
+/// So is a read of what is stored: a reader asks again.
+#[tokio::test]
+async fn reads_of_an_unreachable_database_are_abortable() {
+    // Port 1: nothing listens, so the connection is refused.
+    let mut cfg = PostgresConfig::new("postgres://user@127.0.0.1:1/db");
+    cfg.liveness_timeout = Duration::from_millis(500);
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let s = PostgresStorage::connect_lazy(cfg).unwrap();
+    let (reader, owners) = (s.reader(), s.owners());
+    fn failed<T>(read: Result<T, StorageError>) -> Option<StorageError> {
+        read.err()
+    }
+    let failures = timeout(WAIT, async {
+        [
+            ("partitions", failed(s.partition_count("t").await)),
+            ("offsets", failed(reader.offsets("t", 0).await)),
+            ("chunk", failed(reader.read_chunk("t", 0, 0, 1).await)),
+            ("commands", failed(reader.read_commands("t", 0).await)),
+            (
+                "outputs",
+                failed(reader.read_agent_outputs("t", "a", None, 1, 1).await),
+            ),
+            ("dead", failed(reader.read_dead_page("t", None, 1).await)),
+            ("owners", failed(owners.load().await)),
+        ]
+    });
+    for (read, e) in failures.await.unwrap() {
+        assert!(
+            matches!(e, Some(StorageError::Abortable(_))),
+            "{read}: {e:?}"
+        );
+    }
 }
 
 /// A commit whose connection is terminated while the statement runs is

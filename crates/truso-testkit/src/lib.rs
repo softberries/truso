@@ -28,7 +28,7 @@ pub use fixture::{Backend, StorageFixture, skip_unless};
 pub use golden::{GoldenError, GoldenFixture};
 pub use harness::AgentHarness;
 pub use http_script::{RecordedRequest, Reply, ScriptedServer};
-pub use kafka::KafkaFixture;
+pub use kafka::{KafkaFixture, StoppedBroker};
 pub use keys::change_keys;
 pub use mcp_server::{
     META_AGENT_ID, META_CALL_ID, META_IDEMPOTENCY_KEY, McpBehaviour, McpRequest, McpTestServer,

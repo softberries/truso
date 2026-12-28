@@ -12,8 +12,13 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::BorrowedMessage;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use truso_core::Envelope;
-use truso_storage::{CommandRecord, DeadRecord, JournalChunk, OutputMessage, StorageError};
+use truso_storage::{
+    CommandRecord, DeadRecord, JournalChunk, OutputMessage, Page, StorageError, bad_cursor,
+    check_agent_id, check_agent_type, check_page_bound, cursor_position, dead_cursor,
+    parse_dead_cursor, partition_for,
+};
 
+use crate::closing::CloseOffThread;
 use crate::config::KafkaConfig;
 use crate::consumer::command_record;
 use crate::dead::dead_record;
@@ -30,7 +35,7 @@ const OFFSETS_TIMEOUT: Duration = Duration::from_secs(30);
 /// price is that a consumer kept at the end of its partition (the one a
 /// [`ChunkReader`] keeps between chunks, the one a snapshot scan keeps
 /// between pages) fetches up to 100 times a second until it is dropped. Both
-/// live no longer than the recovery that opened them.
+/// live no longer than the recovery, or the journal listing, that opened them.
 const END_FETCH_WAIT_MS: &str = "10";
 /// Pause before asking again for committed offsets while the group's
 /// coordinator is not ready.
@@ -145,6 +150,101 @@ impl JournalReader {
         .await
     }
 
+    /// A page of the outputs of agent `agent_id`, as
+    /// [`truso_storage::JournalRead::read_agent_outputs`] states it: walks
+    /// the agent's outputs partition from the cursor's offset (from the
+    /// first record still stored without one, or if retention has passed the
+    /// cursor), reading at most `max_scan` records.
+    pub async fn read_agent_outputs(
+        cfg: &KafkaConfig,
+        name: &str,
+        agent_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        max_scan: usize,
+    ) -> Result<Page<OutputMessage>, StorageError> {
+        check_page_bound("limit", limit)?;
+        check_page_bound("max_scan", max_scan)?;
+        check_agent_type(name)?;
+        check_agent_id(agent_id)?;
+        let from = match cursor {
+            None => 0,
+            Some(cursor) => cursor_position(cursor.strip_prefix('o').ok_or_else(bad_cursor)?)?,
+        };
+        let topic = TopicSet::new(name).outputs;
+        let partitions = set_up_partitions(cfg, &topic).await?;
+        let partition = partition_for(agent_id, partitions);
+        let consumer = end_consumer(cfg, name)?;
+        let (consumer, mut at, stored) = assign_within(consumer, &topic, partition, from).await?;
+        let mut items = Vec::new();
+        let mut scanned = 0;
+        // Whether the read stopped at one of its bounds, not at the end.
+        let mut more = false;
+        if stored {
+            loop {
+                if items.len() == limit || scanned == max_scan {
+                    more = true;
+                    break;
+                }
+                let Some(m) = next_or_end(&consumer).await? else {
+                    break;
+                };
+                scanned += 1;
+                // Other agents' records are skipped without decoding them.
+                if m.key() == Some(agent_id.as_bytes()) {
+                    items.push(output_message(&m)?);
+                }
+                at = m.offset() + 1;
+            }
+        }
+        Ok(Page {
+            items,
+            next: format!("o{at}"),
+            more,
+        })
+    }
+
+    /// A page of the dead-letter records, as
+    /// [`truso_storage::JournalRead::read_dead_page`] states it: reads the
+    /// partitions of `truso.<name>.dead` from the cursor's offsets, at most
+    /// `limit` records.
+    pub async fn read_dead_page(
+        cfg: &KafkaConfig,
+        name: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<Page<DeadRecord>, StorageError> {
+        check_page_bound("limit", limit)?;
+        check_agent_type(name)?;
+        let topic = TopicSet::new(name).dead;
+        let partitions = set_up_partitions(cfg, &topic).await?;
+        let mut positions = parse_dead_cursor(cursor, partitions)?;
+        let mut items = Vec::new();
+        // One consumer for the call, assigned to each partition in turn.
+        let mut consumer = end_consumer(cfg, name)?;
+        for (partition, position) in (0..partitions).zip(&mut positions) {
+            if items.len() == limit {
+                break;
+            }
+            let (back, from, stored) =
+                assign_within(consumer, &topic, partition, *position).await?;
+            consumer = back;
+            *position = from;
+            while stored && items.len() < limit {
+                let Some(m) = next_or_end_of(&consumer, partition).await? else {
+                    break;
+                };
+                items.push(dead_record(&m)?);
+                *position = m.offset() + 1;
+            }
+        }
+        Ok(Page {
+            more: items.len() == limit,
+            next: dead_cursor(&positions),
+            items,
+        })
+    }
+
     /// The committed offset (the next offset to consume) of consumer group
     /// `truso.<name>` for commands partitions `0..partitions`, indexed by
     /// partition; `None` where nothing is committed.
@@ -200,7 +300,7 @@ impl JournalReader {
 }
 
 /// A record of the journal topic with its offset.
-fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageError> {
+pub(crate) fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageError> {
     let env = Envelope::decode_from(m.payload().unwrap_or_default()).map_err(|e| {
         StorageError::Fatal(format!("journal {}/{}: {e}", m.partition(), m.offset()))
     })?;
@@ -214,7 +314,8 @@ fn journal_record(m: &BorrowedMessage<'_>) -> Result<(i64, Envelope), StorageErr
 /// chunks does not connect and fetch anew for each. A consumer is kept only
 /// while its partition's end has not been reached; it is dropped at the end
 /// and on an error, and one left by a read that was given up stays until the
-/// partition is read again or the reader is dropped.
+/// partition is read again or the reader is dropped. All are closed off the
+/// async threads.
 pub(crate) struct ChunkReader {
     cfg: KafkaConfig,
     /// At most one consumer per (agent type, partition). A chunk being read
@@ -224,7 +325,7 @@ pub(crate) struct ChunkReader {
 
 /// A consumer that has delivered every record below `at` and none from it on.
 struct Standing {
-    consumer: EndConsumer,
+    consumer: CloseOffThread<EndConsumer>,
     at: i64,
 }
 
@@ -254,7 +355,7 @@ impl ChunkReader {
         let topic = TopicSet::new(name).journal;
         let key = (name.to_owned(), partition);
         let open = |at: i64| open_at(&self.cfg, name, &topic, partition, Offset::Offset(at));
-        // Consumers are dropped outside the lock: closing one takes a while.
+        // Consumers are dropped outside the lock, which is held for the map only.
         let kept = self.lock().remove(&key);
         let kept = kept.filter(|standing| standing.at == from_offset);
         // Whether the consumer was opened by an earlier call.
@@ -348,6 +449,57 @@ pub(crate) async fn fold_to_end<S>(
     Ok(acc)
 }
 
+/// The partition count of `topic`; [`StorageError::Config`] if it does not
+/// exist.
+async fn set_up_partitions(cfg: &KafkaConfig, topic: &str) -> Result<i32, StorageError> {
+    topic_partitions(cfg, topic)
+        .await?
+        .ok_or_else(|| StorageError::Config(format!("topic {topic} does not exist")))
+}
+
+/// Where a read of `topic` partition `partition` from offset `from` starts:
+/// `from`, or the log's start if that is past it (retention deleted
+/// records). Assigns `consumer` there, in place of what it was assigned,
+/// unless nothing is stored from there on. Returns the consumer, that offset
+/// and whether it was assigned.
+async fn assign_within(
+    consumer: CloseOffThread<EndConsumer>,
+    topic: &str,
+    partition: i32,
+    from: i64,
+) -> Result<(CloseOffThread<EndConsumer>, i64, bool), StorageError> {
+    let asked = topic.to_owned();
+    let (consumer, start, end) = blocking(move || {
+        let (start, end) = consumer
+            .fetch_watermarks(&asked, partition, OFFSETS_TIMEOUT)
+            .map_err(kafka)?;
+        Ok((consumer, start, end))
+    })
+    .await?;
+    let from = from.max(start);
+    let stored = from < end;
+    if stored {
+        assign(&consumer, topic, partition, Offset::Offset(from))?;
+    }
+    Ok((consumer, from, stored))
+}
+
+/// As [`next_or_end`], for a consumer assigned to `partition` after another:
+/// whatever it still reports of an earlier one is passed over.
+async fn next_or_end_of(
+    consumer: &EndConsumer,
+    partition: i32,
+) -> Result<Option<BorrowedMessage<'_>>, StorageError> {
+    loop {
+        match consumer.recv().await {
+            Ok(m) if m.partition() == partition => return Ok(Some(m)),
+            Err(KafkaError::PartitionEOF(p)) if p == partition => return Ok(None),
+            Ok(_) | Err(KafkaError::PartitionEOF(_)) => {}
+            Err(e) => return Err(kafka(e)),
+        }
+    }
+}
+
 /// A consumer that reports the end of its partition ([`next_or_end`]).
 pub(crate) type EndConsumer = StreamConsumer<EndIsNotAnError>;
 
@@ -364,7 +516,7 @@ pub(crate) fn open_at(
     topic: &str,
     partition: i32,
     from: Offset,
-) -> Result<EndConsumer, StorageError> {
+) -> Result<CloseOffThread<EndConsumer>, StorageError> {
     let consumer = end_consumer(cfg, name)?;
     assign(&consumer, topic, partition, from)?;
     Ok(consumer)
@@ -384,7 +536,7 @@ pub(crate) async fn open_at_start(
     name: &str,
     topic: &str,
     partition: i32,
-) -> Result<EndConsumer, StorageError> {
+) -> Result<CloseOffThread<EndConsumer>, StorageError> {
     let consumer = end_consumer(cfg, name)?;
     let asked = topic.to_owned();
     let (consumer, start) = blocking(move || {
@@ -400,7 +552,10 @@ pub(crate) async fn open_at_start(
 }
 
 /// A read-to-end consumer of agent type `name`, not yet assigned.
-fn end_consumer(cfg: &KafkaConfig, name: &str) -> Result<EndConsumer, StorageError> {
+fn end_consumer(
+    cfg: &KafkaConfig,
+    name: &str,
+) -> Result<CloseOffThread<EndConsumer>, StorageError> {
     let mut c = cfg.client_config();
     // librdkafka needs a group id to assign partitions; this one never joins
     // a group and never commits offsets.
@@ -414,7 +569,8 @@ fn end_consumer(cfg: &KafkaConfig, name: &str) -> Result<EndConsumer, StorageErr
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error")
         .set("fetch.wait.max.ms", END_FETCH_WAIT_MS);
-    c.create_with_context(EndIsNotAnError).map_err(kafka)
+    let consumer = c.create_with_context(EndIsNotAnError).map_err(kafka)?;
+    Ok(CloseOffThread::new(consumer))
 }
 
 /// Starts `consumer` at `from` of `topic` partition `partition`.
@@ -581,5 +737,92 @@ mod tests {
         let res = reader.read(&name, 0, 1_000_000, 2).await;
         assert!(res.is_err(), "{res:?}");
         assert!(standing(&reader).is_none(), "kept after an error");
+    }
+
+    /// A journal listing reads with a reader of its own and drops it when it
+    /// ends: the consumer kept between chunks goes with it, closed on another
+    /// thread than the one that drops the reader.
+    #[tokio::test]
+    async fn journal_listing_leaves_no_standing_consumer() {
+        let kafka = truso_testkit::KafkaFixture::start().await;
+        let cfg = KafkaConfig {
+            bootstrap_servers: kafka.config().bootstrap_servers,
+            overrides: Vec::new(),
+        };
+        let name = kafka.unique_name("listing");
+        let storage = crate::KafkaStorage::new(cfg.clone());
+        storage.ensure(&name, 1).await.unwrap();
+        let source = storage.commands(&name).await.unwrap();
+        let assigned = source.next().await.unwrap();
+        assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+        let writer = source.open_partition(0).await.unwrap();
+        writer.begin().unwrap();
+        for seq in 0..4 {
+            let env = Envelope {
+                seq,
+                ..Default::default()
+            };
+            writer.append_journal(&env).unwrap();
+        }
+        writer.commit(0).await.unwrap();
+
+        let reader = ChunkReader::new(cfg);
+        reader.read(&name, 0, 0, 2).await.unwrap();
+        let (kept, _) = standing(&reader).expect("kept after a full chunk");
+        let kept = {
+            let weak = Arc::downgrade(&kept);
+            drop(kept);
+            weak
+        };
+        drop(reader);
+        // This test has one async thread: had it closed the consumer, the
+        // consumer would be gone by now.
+        assert!(kept.upgrade().is_some(), "closed on the async thread");
+        let gone = async {
+            while kept.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(30), gone).await;
+        assert!(gone.is_ok(), "the consumer is still there");
+    }
+
+    /// A page reads at most `max_scan` records: among only other agents'
+    /// outputs it comes back empty, with more to read and a cursor past what
+    /// it read.
+    #[tokio::test]
+    async fn an_agent_outputs_page_stops_at_max_scan() {
+        let kafka = truso_testkit::KafkaFixture::start().await;
+        let cfg = KafkaConfig {
+            bootstrap_servers: kafka.config().bootstrap_servers,
+            overrides: Vec::new(),
+        };
+        let name = kafka.unique_name("scan");
+        let storage = crate::KafkaStorage::new(cfg.clone());
+        storage.ensure(&name, 1).await.unwrap();
+        let source = storage.commands(&name).await.unwrap();
+        let assigned = source.next().await.unwrap();
+        assert_eq!(assigned, ConsumerEvent::Assigned(vec![0]));
+        let writer = source.open_partition(0).await.unwrap();
+        writer.begin().unwrap();
+        for seq in 0..6 {
+            let out = truso_core::OutputRecord {
+                seq,
+                payload: Vec::new(),
+                codec: "json".into(),
+            };
+            writer.append_output("other", &out).unwrap();
+        }
+        writer.commit(0).await.unwrap();
+
+        let page = JournalReader::read_agent_outputs(&cfg, &name, "asked", None, 10, 4)
+            .await
+            .unwrap();
+        assert!(page.items.is_empty() && page.more, "{page:?}");
+        assert_eq!(page.next, "o4");
+        let page = JournalReader::read_agent_outputs(&cfg, &name, "asked", Some(&page.next), 10, 4)
+            .await
+            .unwrap();
+        assert!(page.items.is_empty() && !page.more, "{page:?}");
     }
 }

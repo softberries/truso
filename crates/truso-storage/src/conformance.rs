@@ -19,9 +19,10 @@ use truso_core::{Envelope, Kind, OutputRecord};
 use truso_crypt::AgentKey;
 
 use crate::{
-    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, JournalChunk,
-    JournalRead, NewCommand, OutputMessage, Owner, PartitionSnapshots, PartitionWriter,
-    SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError, StorageFactory, headers, partition_for,
+    AgentKeys, CommandRecord, CommandSource, ConsumerEvent, DeadReason, DeadRecord, FollowFrom,
+    JournalChunk, JournalFollow, JournalRead, NewCommand, OutputFollow, OutputMessage, Owner,
+    PartitionSnapshots, PartitionWriter, SNAPSHOT_FORMAT, SnapshotRecord, Storage, StorageError,
+    StorageFactory, headers, partition_for,
 };
 
 /// Expands to one `#[tokio::test]` per conformance case, each running the
@@ -102,6 +103,33 @@ macro_rules! conformance_tests {
             append_command_refuses_nul_in_names,
             command_to_a_negative_partition_fails_the_unit,
             find_partitions_tells_a_missing_type_from_a_set_up_one,
+            journal_follower_from_the_end_sees_only_later_records,
+            journal_follower_sees_records_in_offset_order_once,
+            follower_resumed_after_an_offset_skips_and_repeats_nothing,
+            follower_does_not_see_uncommitted_or_aborted_records,
+            follower_does_not_fence_the_writer_or_take_commands,
+            record_committed_right_after_open_is_delivered,
+            dropped_next_loses_nothing,
+            follower_reopened_at_its_next_offset_misses_nothing,
+            follow_with_max_zero_is_refused,
+            follow_of_a_missing_type_or_partition_is_refused,
+            outputs_follower_from_the_end_sees_only_later_records,
+            outputs_follower_sees_records_in_offset_order_once,
+            outputs_follower_resumed_after_an_offset_skips_and_repeats_nothing,
+            outputs_follower_does_not_see_uncommitted_or_aborted_records,
+            outputs_follower_record_committed_right_after_open_is_delivered,
+            outputs_follower_dropped_next_loses_nothing,
+            outputs_follower_reopened_at_its_next_offset_misses_nothing,
+            outputs_follower_with_max_zero_is_refused,
+            outputs_follower_of_a_missing_type_or_partition_is_refused,
+            agent_outputs_page_through_equals_the_agents_outputs,
+            agent_outputs_bounded_scan_makes_progress,
+            agent_outputs_cursor_survives_new_outputs,
+            agent_outputs_of_an_unknown_agent_is_empty,
+            bad_cursor_is_refused,
+            dead_page_through_equals_read_dead,
+            dead_page_cursor_survives_new_dead_letters,
+            page_limit_zero_is_refused,
         );
     };
 }
@@ -2654,6 +2682,932 @@ pub async fn find_partitions_tells_a_missing_type_from_a_set_up_one(
 
 /// Partitions of the agent types of the key cases.
 const KEY_PARTITIONS: i32 = 2;
+
+/// What a follower case follows.
+#[derive(Clone, Copy, Debug)]
+enum Followed {
+    Journal,
+    Outputs,
+}
+
+/// A record a follower or a reader returned, whole.
+#[derive(Clone, Debug, PartialEq)]
+enum Followable {
+    Journal(i64, Box<Envelope>),
+    Output(OutputMessage),
+}
+
+impl Followable {
+    fn offset(&self) -> i64 {
+        match self {
+            Followable::Journal(offset, _) => *offset,
+            Followable::Output(m) => m.offset,
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        match self {
+            Followable::Journal(_, env) => env.seq,
+            Followable::Output(m) => m.seq,
+        }
+    }
+}
+
+/// An open follower of either kind.
+enum Follower {
+    Journal(Box<dyn JournalFollow>),
+    Outputs(Box<dyn OutputFollow>),
+}
+
+impl Follower {
+    async fn next(&mut self, max: usize) -> Result<Vec<Followable>, StorageError> {
+        Ok(match self {
+            Follower::Journal(f) => {
+                let records = f.next(max).await?;
+                records
+                    .into_iter()
+                    .map(|(offset, env)| Followable::Journal(offset, Box::new(env)))
+                    .collect()
+            }
+            Follower::Outputs(f) => {
+                let records = f.next(max).await?;
+                records.into_iter().map(Followable::Output).collect()
+            }
+        })
+    }
+
+    fn next_offset(&self) -> i64 {
+        match self {
+            Follower::Journal(f) => f.next_offset(),
+            Follower::Outputs(f) => f.next_offset(),
+        }
+    }
+
+    /// The next records, at least one and at most `max`, or a panic after
+    /// [`WAIT`].
+    async fn some(&mut self, max: usize) -> Vec<Followable> {
+        let records = timeout(WAIT, self.next(max))
+            .await
+            .expect("nothing followed within timeout")
+            .expect("next of a follower");
+        assert!(
+            (1..=max).contains(&records.len()),
+            "{} records for a max of {max}",
+            records.len()
+        );
+        records
+    }
+
+    /// Panics if anything is delivered within [`QUIET`].
+    async fn assert_quiet(&mut self) {
+        if let Ok(more) = timeout(QUIET, self.next(100)).await {
+            panic!("delivered what it must not: {more:?}");
+        }
+    }
+}
+
+impl Followed {
+    async fn try_open(
+        self,
+        storage: &dyn Storage,
+        name: &str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> Result<Follower, StorageError> {
+        Ok(match self {
+            Followed::Journal => {
+                Follower::Journal(storage.follow_journal(name, partition, from).await?)
+            }
+            Followed::Outputs => {
+                Follower::Outputs(storage.follow_outputs(name, partition, from).await?)
+            }
+        })
+    }
+
+    async fn open(
+        self,
+        storage: &dyn Storage,
+        name: &str,
+        partition: i32,
+        from: FollowFrom,
+    ) -> Follower {
+        self.try_open(storage, name, partition, from)
+            .await
+            .expect("open a follower")
+    }
+
+    /// Every record of the partition, as the reader returns them, once they
+    /// are `count`: a read right after a commit may miss it for a moment on
+    /// Kafka (see the traits' module documentation).
+    async fn stored(
+        self,
+        storage: &dyn Storage,
+        name: &str,
+        partition: i32,
+        count: usize,
+    ) -> Vec<Followable> {
+        let reader = storage.reader();
+        timeout(WAIT, async {
+            loop {
+                let records: Vec<_> = match self {
+                    Followed::Journal => {
+                        let records = reader.read_partition(name, partition, 0).await.unwrap();
+                        records
+                            .into_iter()
+                            .map(|(offset, env)| Followable::Journal(offset, Box::new(env)))
+                            .collect()
+                    }
+                    Followed::Outputs => {
+                        let records = reader.read_outputs(name, partition).await.unwrap();
+                        records.into_iter().map(Followable::Output).collect()
+                    }
+                };
+                assert!(records.len() <= count, "more than {count} stored");
+                if records.len() == count {
+                    return records;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("records not stored within timeout")
+    }
+}
+
+/// Begins a unit of work holding a journal record and an output for each of
+/// `seqs`.
+fn begin_both(w: &dyn PartitionWriter, seqs: impl IntoIterator<Item = u64>) {
+    w.begin().expect("begin");
+    for seq in seqs {
+        w.append_journal(&env(seq)).expect("append_journal");
+        w.append_output(AGENT, &out(seq, "json"))
+            .expect("append_output");
+    }
+}
+
+/// Commits one unit of work of [`begin_both`].
+async fn commit_both(w: &dyn PartitionWriter, seqs: impl IntoIterator<Item = u64>) {
+    begin_both(w, seqs);
+    w.commit(0).await.expect("commit");
+}
+
+/// Pause between the units of [`commit_in_mixed_units`]: long enough that a
+/// follower that polls (PostgreSQL's, every 20 ms) reads them in several
+/// batches, not all in one.
+const UNIT_PAUSE: Duration = Duration::from_millis(8);
+
+/// Commits records `1..=count` in units of mixed sizes, with an aborted unit
+/// after every third.
+async fn commit_in_mixed_units(w: &dyn PartitionWriter, count: u64) {
+    let mut first = 1;
+    for (i, size) in [1, 7, 2, 30, 1, 13].into_iter().cycle().enumerate() {
+        if first > count {
+            return;
+        }
+        let last = count.min(first + size - 1);
+        commit_both(w, first..=last).await;
+        first = last + 1;
+        if i % 3 == 2 {
+            begin_both(w, [9_000]);
+            w.abort().await.expect("abort");
+        }
+        sleep(UNIT_PAUSE).await;
+    }
+}
+
+/// The seqs of followed records.
+fn followed_seqs(records: &[Followable]) -> Vec<u64> {
+    records.iter().map(Followable::seq).collect()
+}
+
+async fn from_the_end(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 2).await;
+    let w = source.open_partition(1).await.unwrap();
+    let other = source.open_partition(0).await.unwrap();
+    commit_both(w.as_ref(), 1..=3).await;
+    what.stored(storage.as_ref(), &name, 1, 3).await;
+
+    let mut follower = what.open(storage.as_ref(), &name, 1, FollowFrom::End).await;
+    follower.assert_quiet().await;
+    commit_both(other.as_ref(), [100]).await;
+    commit_both(w.as_ref(), 4..=5).await;
+    commit_both(w.as_ref(), [6]).await;
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        got.extend(follower.some(100).await);
+    }
+    assert_eq!(followed_seqs(&got), [4, 5, 6]);
+    follower.assert_quiet().await;
+    let stored = what.stored(storage.as_ref(), &name, 1, 6).await;
+    assert_eq!(got, stored[3..]);
+}
+
+/// A follower opened at the end of a journal partition yields the records
+/// committed afterwards, whole, and neither the earlier ones nor those of
+/// another partition.
+pub async fn journal_follower_from_the_end_sees_only_later_records(
+    make: StorageFactory,
+    name: String,
+) {
+    from_the_end(make, name, Followed::Journal).await;
+}
+
+/// As [`journal_follower_from_the_end_sees_only_later_records`], for outputs.
+pub async fn outputs_follower_from_the_end_sees_only_later_records(
+    make: StorageFactory,
+    name: String,
+) {
+    from_the_end(make, name, Followed::Outputs).await;
+}
+
+async fn in_order_once(make: StorageFactory, name: String, what: Followed) {
+    const RECORDS: usize = 200;
+    let (a, b) = (make().await, make().await);
+    let source = joined(a.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut follower = what.open(b.as_ref(), &name, 0, FollowFrom::End).await;
+
+    let write = commit_in_mixed_units(w.as_ref(), RECORDS as u64);
+    let follow = async {
+        let mut got = Vec::new();
+        for max in [1, 3, 64].into_iter().cycle() {
+            got.extend(follower.some(max).await);
+            if got.len() >= RECORDS {
+                break;
+            }
+        }
+        got
+    };
+    let ((), got) = tokio::join!(write, follow);
+    assert_eq!(got, what.stored(a.as_ref(), &name, 0, RECORDS).await);
+    assert!(followed_seqs(&got).into_iter().eq(1..=RECORDS as u64));
+    follower.assert_quiet().await;
+}
+
+/// A follower running while 200 journal records are committed in units of
+/// mixed sizes, aborted units between them, yields what
+/// [`JournalRead::read_partition`] returns: each record once, in order.
+pub async fn journal_follower_sees_records_in_offset_order_once(
+    make: StorageFactory,
+    name: String,
+) {
+    in_order_once(make, name, Followed::Journal).await;
+}
+
+/// As [`journal_follower_sees_records_in_offset_order_once`], for outputs.
+pub async fn outputs_follower_sees_records_in_offset_order_once(
+    make: StorageFactory,
+    name: String,
+) {
+    in_order_once(make, name, Followed::Outputs).await;
+}
+
+async fn resumed(make: StorageFactory, name: String, what: Followed) {
+    const RECORDS: usize = 60;
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+    commit_in_mixed_units(w.as_ref(), RECORDS as u64).await;
+
+    // Each follower is dropped after one batch, whatever it had fetched
+    // beyond that; the next starts after the last record returned.
+    let mut got = Vec::new();
+    while got.len() < RECORDS {
+        got.extend(follower.some(7).await);
+        drop(follower);
+        let last = got.last().map(Followable::offset).unwrap();
+        follower = what
+            .open(storage.as_ref(), &name, 0, FollowFrom::After(last))
+            .await;
+    }
+    assert_eq!(got, what.stored(storage.as_ref(), &name, 0, RECORDS).await);
+    // The last one was opened after the last record.
+    follower.assert_quiet().await;
+    commit_both(w.as_ref(), [1_000]).await;
+    assert_eq!(followed_seqs(&follower.some(7).await), [1_000]);
+}
+
+/// A follower dropped after some journal records and opened again after the
+/// last of them continues with the next: together they yield the partition,
+/// no record missing and none twice.
+pub async fn follower_resumed_after_an_offset_skips_and_repeats_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    resumed(make, name, Followed::Journal).await;
+}
+
+/// As [`follower_resumed_after_an_offset_skips_and_repeats_nothing`], for
+/// outputs.
+pub async fn outputs_follower_resumed_after_an_offset_skips_and_repeats_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    resumed(make, name, Followed::Outputs).await;
+}
+
+async fn committed_only(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+
+    begin_both(w.as_ref(), 1..=2);
+    sleep(SETTLE).await;
+    follower.assert_quiet().await;
+    w.abort().await.unwrap();
+    follower.assert_quiet().await;
+
+    commit_both(w.as_ref(), [3]).await;
+    assert_eq!(followed_seqs(&follower.some(100).await), [3]);
+    follower.assert_quiet().await;
+}
+
+/// A follower does not yield the journal records of a unit of work still
+/// open, nor of an aborted one, and goes on with the next committed.
+pub async fn follower_does_not_see_uncommitted_or_aborted_records(
+    make: StorageFactory,
+    name: String,
+) {
+    committed_only(make, name, Followed::Journal).await;
+}
+
+/// As [`follower_does_not_see_uncommitted_or_aborted_records`], for outputs.
+pub async fn outputs_follower_does_not_see_uncommitted_or_aborted_records(
+    make: StorageFactory,
+    name: String,
+) {
+    committed_only(make, name, Followed::Outputs).await;
+}
+
+/// Followers of another instance, opened while a node owns the partition,
+/// take nothing from it: its writer still commits, its source keeps the
+/// partition and receives the next command.
+pub async fn follower_does_not_fence_the_writer_or_take_commands(
+    make: StorageFactory,
+    name: String,
+) {
+    let (a, b) = (make().await, make().await);
+    let source = joined(a.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    commit_both(w.as_ref(), [1]).await;
+    Followed::Journal.stored(a.as_ref(), &name, 0, 1).await;
+    Followed::Outputs.stored(a.as_ref(), &name, 0, 1).await;
+
+    let mut journal = Followed::Journal
+        .open(b.as_ref(), &name, 0, FollowFrom::End)
+        .await;
+    let mut outputs = Followed::Outputs
+        .open(b.as_ref(), &name, 0, FollowFrom::End)
+        .await;
+    begin_both(w.as_ref(), [2]);
+    w.commit(0).await.expect("the writer is not fenced");
+    assert_eq!(followed_seqs(&journal.some(100).await), [2]);
+    assert_eq!(followed_seqs(&outputs.some(100).await), [2]);
+
+    let sink = a.command_sink(&name).unwrap();
+    for n in 0..3 {
+        let sent = sink.send("a", b"{}", &[]).await.unwrap();
+        match next_event(source.as_ref()).await {
+            ConsumerEvent::Command(c) => assert_eq!((c.partition, c.offset), sent),
+            other => panic!("expected command {n}, got {other:?}"),
+        }
+    }
+    w.begin().unwrap();
+    w.commit(3).await.expect("the writer is still not fenced");
+    let committed = a.reader().committed_offsets(&name, 1).await.unwrap();
+    assert_eq!(committed, [Some(3)]);
+}
+
+async fn right_after_open(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    for seq in 1..=5 {
+        let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+        commit_both(w.as_ref(), [seq]).await;
+        assert_eq!(followed_seqs(&follower.some(100).await), [seq]);
+        what.stored(storage.as_ref(), &name, 0, seq as usize).await;
+    }
+    // Appended before the open, committed after it.
+    begin_both(w.as_ref(), 6..=7);
+    sleep(SETTLE).await;
+    let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+    w.commit(0).await.unwrap();
+    let mut got = follower.some(100).await;
+    if got.len() < 2 {
+        got.extend(follower.some(100).await);
+    }
+    assert_eq!(followed_seqs(&got), [6, 7]);
+}
+
+/// A journal record committed as soon as a follower from the end is open is
+/// delivered, although the follower was not waiting yet; so is one appended
+/// before the follower was opened, in a unit of work committed after.
+pub async fn record_committed_right_after_open_is_delivered(make: StorageFactory, name: String) {
+    right_after_open(make, name, Followed::Journal).await;
+}
+
+/// As [`record_committed_right_after_open_is_delivered`], for outputs.
+pub async fn outputs_follower_record_committed_right_after_open_is_delivered(
+    make: StorageFactory,
+    name: String,
+) {
+    right_after_open(make, name, Followed::Outputs).await;
+}
+
+async fn dropped_next(make: StorageFactory, name: String, what: Followed) {
+    const RECORDS: usize = 200;
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+
+    let write = commit_in_mixed_units(w.as_ref(), RECORDS as u64);
+    let follow = async {
+        let (mut got, mut dropped) = (Vec::new(), 0);
+        for wait_ms in (0..5).cycle() {
+            if got.len() >= RECORDS {
+                break;
+            }
+            match timeout(Duration::from_millis(wait_ms), follower.next(3)).await {
+                Ok(records) => got.extend(records.expect("next of a follower")),
+                Err(_) => dropped += 1,
+            }
+        }
+        (got, dropped)
+    };
+    let ((), (got, dropped)) = timeout(WAIT, async { tokio::join!(write, follow) })
+        .await
+        .expect("records not all followed within timeout");
+    assert!(dropped > 0, "no call of next was dropped");
+    assert_eq!(got, what.stored(storage.as_ref(), &name, 0, RECORDS).await);
+    follower.assert_quiet().await;
+}
+
+/// Calls of [`JournalFollow::next`] given up after 0 to 4 ms, again and
+/// again while records are committed, lose none and repeat none.
+pub async fn dropped_next_loses_nothing(make: StorageFactory, name: String) {
+    dropped_next(make, name, Followed::Journal).await;
+}
+
+/// As [`dropped_next_loses_nothing`], for outputs.
+pub async fn outputs_follower_dropped_next_loses_nothing(make: StorageFactory, name: String) {
+    dropped_next(make, name, Followed::Outputs).await;
+}
+
+async fn reopened(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let open = |from| what.open(storage.as_ref(), &name, 0, from);
+
+    // On an empty partition, at its end and from its start.
+    let at_end = open(FollowFrom::End).await.next_offset();
+    let mut from_start = open(FollowFrom::After(-1)).await;
+    let start = from_start.next_offset();
+    commit_both(w.as_ref(), 1..=3).await;
+    let stored = what.stored(storage.as_ref(), &name, 0, 3).await;
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        got.extend(from_start.some(100).await);
+    }
+    assert_eq!(got, stored);
+    for from in [at_end - 1, start - 1, -1] {
+        let mut follower = open(FollowFrom::After(from)).await;
+        assert_eq!(follower.some(1).await, stored[..1], "after {from}");
+    }
+
+    // At the end of a partition with records, given up with nothing
+    // returned; the records are committed while no follower is open.
+    let mut follower = open(FollowFrom::End).await;
+    let end = follower.next_offset();
+    assert!(
+        end > stored[2].offset(),
+        "{end} is not past the last record"
+    );
+    let nothing = timeout(Duration::from_millis(50), follower.next(1)).await;
+    assert!(nothing.is_err(), "{nothing:?}");
+    assert_eq!(follower.next_offset(), end, "moved with nothing returned");
+    drop(follower);
+    commit_both(w.as_ref(), 4..=5).await;
+    commit_both(w.as_ref(), 6..=8).await;
+    let stored = what.stored(storage.as_ref(), &name, 0, 8).await;
+
+    // Replaced after each batch, whatever it had received beyond that.
+    let (mut next, mut got) = (end, Vec::new());
+    while got.len() < 5 {
+        let mut follower = open(FollowFrom::After(next - 1)).await;
+        assert!(follower.next_offset() >= next);
+        got.extend(follower.some(2).await);
+        next = follower.next_offset();
+        assert!(next > got[got.len() - 1].offset(), "{next} was returned");
+        if let Some(following) = stored.get(3 + got.len()) {
+            assert!(next <= following.offset(), "{next} skips a record");
+        }
+    }
+    assert_eq!(got, stored[3..]);
+}
+
+/// A follower opened after the [`JournalFollow::next_offset`] of another,
+/// less one, goes on exactly where that one was: one opened at the end that
+/// returned nothing, one that returned some records, one on an empty
+/// partition. After offset -1 is from the first record.
+pub async fn follower_reopened_at_its_next_offset_misses_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    reopened(make, name, Followed::Journal).await;
+}
+
+/// As [`follower_reopened_at_its_next_offset_misses_nothing`], for outputs.
+pub async fn outputs_follower_reopened_at_its_next_offset_misses_nothing(
+    make: StorageFactory,
+    name: String,
+) {
+    reopened(make, name, Followed::Outputs).await;
+}
+
+async fn max_zero(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    let source = joined(storage.as_ref(), &name, 1).await;
+    let w = source.open_partition(0).await.unwrap();
+    let mut follower = what.open(storage.as_ref(), &name, 0, FollowFrom::End).await;
+    let res = timeout(WAIT, follower.next(0)).await.expect("no wait");
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    // The refusal does not end the follower.
+    commit_both(w.as_ref(), [1]).await;
+    assert_eq!(followed_seqs(&follower.some(1).await), [1]);
+}
+
+/// [`JournalFollow::next`] of at most 0 records is refused at once, and the
+/// follower stays usable.
+pub async fn follow_with_max_zero_is_refused(make: StorageFactory, name: String) {
+    max_zero(make, name, Followed::Journal).await;
+}
+
+/// As [`follow_with_max_zero_is_refused`], for outputs.
+pub async fn outputs_follower_with_max_zero_is_refused(make: StorageFactory, name: String) {
+    max_zero(make, name, Followed::Outputs).await;
+}
+
+async fn missing(make: StorageFactory, name: String, what: Followed) {
+    let storage = make().await;
+    storage.ensure(&name, 2).await.unwrap();
+    let absent = format!("{name}-missing");
+    let nul = format!("{name}\0");
+    for from in [FollowFrom::End, FollowFrom::After(0)] {
+        for (agent_type, partition) in [(&absent, 0), (&name, 2), (&name, -1), (&nul, 0)] {
+            let res = what
+                .try_open(storage.as_ref(), agent_type, partition, from)
+                .await;
+            assert!(
+                matches!(res, Err(StorageError::Config(_))),
+                "{agent_type:?}/{partition} {from:?}: not Config"
+            );
+        }
+    }
+}
+
+/// Following a journal partition that is not set up fails at the open.
+pub async fn follow_of_a_missing_type_or_partition_is_refused(make: StorageFactory, name: String) {
+    missing(make, name, Followed::Journal).await;
+}
+
+/// As [`follow_of_a_missing_type_or_partition_is_refused`], for outputs.
+pub async fn outputs_follower_of_a_missing_type_or_partition_is_refused(
+    make: StorageFactory,
+    name: String,
+) {
+    missing(make, name, Followed::Outputs).await;
+}
+
+/// The agents whose outputs the paging cases interleave; the first is the
+/// one asked for.
+const PAGED: [&str; 3] = ["paged-a", "paged-b", "paged-c"];
+/// The most calls a paging case makes before it gives up on the end.
+const MAX_PAGES: usize = 2_000;
+
+/// One writer per partition of `name`, which is set up with `partitions`.
+struct Writers {
+    // The writers go first: a writer may keep its source's membership alive.
+    writers: Vec<Box<dyn PartitionWriter>>,
+    _source: Box<dyn CommandSource>,
+}
+
+impl Writers {
+    async fn open(storage: &dyn Storage, name: &str, partitions: i32) -> Writers {
+        let source = joined(storage, name, partitions).await;
+        let mut writers = Vec::new();
+        for p in 0..partitions {
+            writers.push(source.open_partition(p).await.expect("open_partition"));
+        }
+        Writers {
+            writers,
+            _source: source,
+        }
+    }
+
+    /// Commits one unit of work per partition used, holding the outputs
+    /// `(agent, seq)` in order, each on its agent's partition.
+    async fn outputs(&self, outputs: &[(&str, u64)]) {
+        let partitions = i32::try_from(self.writers.len()).expect("partitions");
+        for (p, w) in (0..).zip(&self.writers) {
+            let of_p: Vec<_> = outputs
+                .iter()
+                .filter(|(agent, _)| partition_for(agent, partitions) == p)
+                .collect();
+            if of_p.is_empty() {
+                continue;
+            }
+            w.begin().expect("begin");
+            for (agent, seq) in of_p {
+                w.append_output(agent, &out(*seq, "json"))
+                    .expect("append_output");
+            }
+            w.commit(0).await.expect("commit");
+        }
+    }
+
+    /// Commits `count` dead letters to `partition`, at source offsets from
+    /// `from`.
+    async fn dead(&self, partition: i32, from: i64, count: i64) {
+        let w = &self.writers[usize::try_from(partition).expect("partition")];
+        w.begin().expect("begin");
+        for offset in from..from + count {
+            w.append_dead(&DeadRecord {
+                partition,
+                offset,
+                key: Some(b"a".to_vec()),
+                payload: format!("{partition}-{offset}").into_bytes(),
+                headers: Vec::new(),
+                reason: DeadReason::Misplaced,
+                truncated: None,
+            })
+            .expect("append_dead");
+        }
+        w.commit(0).await.expect("commit");
+    }
+}
+
+/// The outputs `from..from + count` of `asked`, each followed by one of each
+/// other agent of [`PAGED`].
+fn interleaved(from: u64, count: u64) -> Vec<(&'static str, u64)> {
+    (from..from + count)
+        .flat_map(|seq| PAGED.map(|agent| (agent, seq)))
+        .collect()
+}
+
+/// Every output of `agent` as the store holds it, by
+/// [`JournalRead::read_outputs`].
+async fn stored_outputs(
+    reader: &dyn JournalRead,
+    name: &str,
+    partitions: i32,
+    agent: &str,
+) -> Vec<OutputMessage> {
+    let mut outputs = reader
+        .read_outputs(name, partition_for(agent, partitions))
+        .await
+        .expect("read_outputs");
+    outputs.retain(|o| o.agent_id == agent);
+    outputs
+}
+
+/// Reads `agent`'s outputs from `cursor` until there are no more; returns
+/// them with the last cursor.
+async fn outputs_from(
+    reader: &dyn JournalRead,
+    name: &str,
+    agent: &str,
+    mut cursor: Option<String>,
+    limit: usize,
+    max_scan: usize,
+) -> (Vec<OutputMessage>, String) {
+    let mut outputs = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let page = reader
+            .read_agent_outputs(name, agent, cursor.as_deref(), limit, max_scan)
+            .await
+            .expect("read_agent_outputs");
+        assert!(page.items.len() <= limit, "{page:?}");
+        outputs.extend(page.items);
+        if !page.more {
+            return (outputs, page.next);
+        }
+        cursor = Some(page.next);
+    }
+    panic!("no end after {MAX_PAGES} pages");
+}
+
+/// As [`outputs_from`], for dead letters.
+async fn dead_from(
+    reader: &dyn JournalRead,
+    name: &str,
+    mut cursor: Option<String>,
+    limit: usize,
+) -> (Vec<DeadRecord>, String) {
+    let mut dead = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let page = reader
+            .read_dead_page(name, cursor.as_deref(), limit)
+            .await
+            .expect("read_dead_page");
+        assert!(page.items.len() <= limit, "{page:?}");
+        dead.extend(page.items);
+        if !page.more {
+            return (dead, page.next);
+        }
+        cursor = Some(page.next);
+    }
+    panic!("no end after {MAX_PAGES} pages");
+}
+
+/// Pages of one agent's outputs, read until [`Page::more`] is `false`, are
+/// that agent's outputs in order, whatever other agents' lie between.
+pub async fn agent_outputs_page_through_equals_the_agents_outputs(
+    make: StorageFactory,
+    name: String,
+) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    for unit in 0..10 {
+        writers.outputs(&interleaved(unit * 25, 25)).await;
+    }
+    let reader = storage.reader();
+    let want = stored_outputs(reader.as_ref(), &name, 1, PAGED[0]).await;
+    assert_eq!(want.len(), 250);
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 100, 10_000).await;
+    assert_eq!(got, want);
+}
+
+/// With a `max_scan` smaller than what lies between an agent's outputs,
+/// repeated calls still end with every one of them.
+pub async fn agent_outputs_bounded_scan_makes_progress(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    let others: Vec<(&str, u64)> = (0..45).map(|seq| (PAGED[1], seq)).collect();
+    for seq in 0..3 {
+        writers.outputs(&others).await;
+        writers.outputs(&[(PAGED[0], seq)]).await;
+    }
+    writers.outputs(&others).await;
+    let reader = storage.reader();
+    let want = stored_outputs(reader.as_ref(), &name, 1, PAGED[0]).await;
+    assert_eq!(want.len(), 3);
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 2, 10).await;
+    assert_eq!(got, want);
+}
+
+/// The cursor of a read that reached the end returns, later, what was
+/// committed since and nothing else; also after a page that filled its limit
+/// exactly at the end. Over three partitions.
+pub async fn agent_outputs_cursor_survives_new_outputs(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    writers.outputs(&interleaved(0, 4)).await;
+    let reader = storage.reader();
+    for agent in PAGED {
+        let want = stored_outputs(reader.as_ref(), &name, 3, agent).await;
+        assert_eq!(want.len(), 4);
+        for limit in [3, 4, 5] {
+            let (got, _) = outputs_from(reader.as_ref(), &name, agent, None, limit, 10_000).await;
+            assert_eq!(got, want, "{agent} in pages of {limit}");
+        }
+    }
+    let (_, next) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 100, 10_000).await;
+    let (none, next) =
+        outputs_from(reader.as_ref(), &name, PAGED[0], Some(next), 100, 10_000).await;
+    assert_eq!(none, []);
+
+    writers.outputs(&interleaved(4, 3)).await;
+    let want = stored_outputs(reader.as_ref(), &name, 3, PAGED[0]).await;
+    let (got, _) = outputs_from(reader.as_ref(), &name, PAGED[0], Some(next), 100, 10_000).await;
+    assert_eq!(got, want[4..]);
+}
+
+/// An agent with no outputs has an empty listing, on a partition with no
+/// records and on one with other agents'; an agent type that is not set up,
+/// and U+0000 in a name, are refused.
+pub async fn agent_outputs_of_an_unknown_agent_is_empty(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 1).await;
+    let reader = storage.reader();
+    for _ in 0..2 {
+        let (got, next) = outputs_from(reader.as_ref(), &name, "nobody", None, 10, 10_000).await;
+        assert_eq!(got, []);
+        let (got, _) = outputs_from(reader.as_ref(), &name, "nobody", Some(next), 10, 10_000).await;
+        assert_eq!(got, []);
+        writers.outputs(&interleaved(0, 2)).await;
+    }
+    let absent = format!("{name}-missing");
+    let nul = format!("{name}\0");
+    for (agent_type, agent) in [(&absent, "a"), (&nul, "a"), (&name, "a\0")] {
+        let res = reader
+            .read_agent_outputs(agent_type, agent, None, 10, 10)
+            .await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+    for agent_type in [&absent, &nul] {
+        let res = reader.read_dead_page(agent_type, None, 10).await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+}
+
+/// A cursor that does not parse, one of the other listing included, is
+/// [`StorageError::Config`], and the error does not repeat it.
+pub async fn bad_cursor_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 2).await;
+    writers.outputs(&interleaved(0, 1)).await;
+    let reader = storage.reader();
+    let (_, outputs) = outputs_from(reader.as_ref(), &name, PAGED[0], None, 10, 10_000).await;
+    let (_, dead) = dead_from(reader.as_ref(), &name, None, 10).await;
+
+    let junk = [
+        "",
+        "0",
+        "nonsense-secret",
+        "o",
+        "s",
+        "d",
+        "o-1",
+        "s-1,-1",
+        "d-1,0",
+    ];
+    for bad in junk.into_iter().chain([dead.as_str()]) {
+        let err = reader
+            .read_agent_outputs(&name, PAGED[0], Some(bad), 10, 10)
+            .await
+            .expect_err("outputs cursor accepted");
+        assert!(matches!(err, StorageError::Config(_)), "{bad:?}: {err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+    for bad in junk.into_iter().chain([outputs.as_str(), "d0", "d0,0,0"]) {
+        let err = reader
+            .read_dead_page(&name, Some(bad), 10)
+            .await
+            .expect_err("dead cursor accepted");
+        assert!(matches!(err, StorageError::Config(_)), "{bad:?}: {err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
+}
+
+/// Pages of dead letters, read until [`Page::more`] is `false`, are what
+/// [`JournalRead::read_dead`] returns, over three partitions.
+pub async fn dead_page_through_equals_read_dead(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    for (partition, count) in [(0, 5), (1, 1), (2, 4)] {
+        writers.dead(partition, 0, count).await;
+    }
+    let reader = storage.reader();
+    let want = reader.read_dead(&name).await.expect("read_dead");
+    assert_eq!(want.len(), 10);
+    for limit in [2, 5, 100] {
+        let (got, _) = dead_from(reader.as_ref(), &name, None, limit).await;
+        assert_eq!(got, want, "in pages of {limit}");
+    }
+}
+
+/// A later call with the cursor of a finished listing returns the dead
+/// letters committed since, also those of a partition before the last one
+/// listed.
+pub async fn dead_page_cursor_survives_new_dead_letters(make: StorageFactory, name: String) {
+    let storage = make().await;
+    let writers = Writers::open(storage.as_ref(), &name, 3).await;
+    let reader = storage.reader();
+    let (none, next) = dead_from(reader.as_ref(), &name, None, 2).await;
+    assert_eq!(none, []);
+    writers.dead(1, 0, 3).await;
+    let (first, next) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    assert_eq!(first, reader.read_dead(&name).await.expect("read_dead"));
+
+    writers.dead(2, 10, 2).await;
+    writers.dead(0, 20, 1).await;
+    let (new, next) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    let at: Vec<_> = new.iter().map(|d| (d.partition, d.offset)).collect();
+    assert_eq!(at, [(0, 20), (2, 10), (2, 11)]);
+    let (none, _) = dead_from(reader.as_ref(), &name, Some(next), 2).await;
+    assert_eq!(none, []);
+}
+
+/// A `limit` or `max_scan` of 0 is [`StorageError::Config`].
+pub async fn page_limit_zero_is_refused(make: StorageFactory, name: String) {
+    let storage = make().await;
+    storage.ensure(&name, 1).await.expect("ensure");
+    let reader = storage.reader();
+    for (limit, max_scan) in [(0, 10), (10, 0)] {
+        let res = reader
+            .read_agent_outputs(&name, "a", None, limit, max_scan)
+            .await;
+        assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+    }
+    let res = reader.read_dead_page(&name, None, 0).await;
+    assert!(matches!(res, Err(StorageError::Config(_))), "{res:?}");
+}
 
 /// A new random agent key.
 fn new_key() -> AgentKey {

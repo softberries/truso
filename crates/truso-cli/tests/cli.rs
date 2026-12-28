@@ -15,6 +15,10 @@ use truso_runtime::{AgentOptions, BlobOptions, Node, RuntimeError};
 use truso_storage::{DeadReason, headers, partition_for};
 use truso_testkit::{StorageFixture, change_keys};
 
+/// The gateway end to end, with the helpers of this file.
+#[path = "cli/gateway.rs"]
+mod gateway;
+
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
 async fn fixture() -> &'static StorageFixture {
@@ -914,6 +918,58 @@ async fn journal_prints_encrypted_when_the_key_is_missing_without_erase() {
 }
 
 #[tokio::test]
+async fn journal_prints_rejection_code_of_an_encrypted_type_without_keys() {
+    let (f, name, node) = encrypted_counter_node("cli-enc-code").await;
+    for _ in 0..2 {
+        let out = truso(
+            f,
+            &["send", &name, "acct-1", ADD_MARKED, "--command-id", "c-1"],
+        )
+        .await;
+        assert!(out.status.success(), "send failed: {}", stderr(&out));
+    }
+    timeout(T, async {
+        while !stored(f, &name, "acct-1")
+            .await
+            .iter()
+            .any(|env| env.kind() == Kind::InputRejected)
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the duplicate was not rejected");
+    node.stop().await;
+    let sealed = stored(f, &name, "acct-1").await;
+    let p = partition_for("acct-1", PARTITIONS);
+    change_keys(f.storage().as_ref(), &name, PARTITIONS, p, |w| {
+        w.delete_key("acct-1")
+    })
+    .await;
+
+    let out = truso(f, &["journal", &name, "acct-1"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[3].starts_with("4 InputRejected "), "{}", lines[3]);
+    assert!(
+        lines[3].ends_with(r#" reason="duplicate_command" <encrypted>"#),
+        "{}",
+        lines[3]
+    );
+    assert!(!printed.contains(MARK), "{printed}");
+    assert_no_ciphertext(&printed, &sealed);
+
+    let out = truso(f, &["journal", &name, "acct-1", "--json"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let last: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().last().unwrap()).unwrap();
+    assert_eq!(last["reason"], "duplicate_command");
+    assert_eq!(last["payload"], "<encrypted>");
+}
+
+#[tokio::test]
 async fn dead_prints_decrypted_or_placeholder() {
     let (f, name, node) = encrypted_counter_node("cli-enc-dead").await;
     let storage = f.storage();
@@ -980,4 +1036,209 @@ async fn dead_prints_decrypted_or_placeholder() {
         let lossy = String::from_utf8_lossy(&rec.payload);
         assert!(!printed.contains(lossy.as_ref()), "{printed}");
     }
+}
+
+/// The `token: …` and `sha256: …` that `truso gateway token` prints.
+async fn gateway_token() -> (String, String) {
+    let out = run(&[], &["gateway", "token"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let printed = stdout(&out);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 2, "two lines");
+    let token = lines[0].strip_prefix("token: ").expect("token line");
+    let sha = lines[1].strip_prefix("sha256: ").expect("sha256 line");
+    (token.to_owned(), sha.to_owned())
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[tokio::test]
+async fn gateway_token_prints_a_token_and_its_hash() {
+    let (token, sha) = gateway_token().await;
+    assert!(is_lower_hex_64(
+        token.strip_prefix("truso_").expect("prefix")
+    ));
+    assert!(is_lower_hex_64(&sha));
+    assert_ne!(gateway_token().await.0, token);
+}
+
+#[tokio::test]
+async fn gateway_refuses_to_start_without_tokens() {
+    // No storage is configured: the refusal comes before it is opened.
+    let out = run(&[], &["gateway", "--types", "counter"]).await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("--tokens") && err.contains("--insecure-no-auth"),
+        "{err}"
+    );
+    assert!(!err.contains("TRUSO_KAFKA_BOOTSTRAP"), "{err}");
+
+    // A bad tokens file is refused without quoting it.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tokens.toml");
+    let sha = "a".repeat(64);
+    std::fs::write(
+        &file,
+        format!("[[token]]\nname = \"app\"\nsha256 = \"{sha}"),
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let out = run(&[], &["gateway", "--types", "counter", "--tokens", file]).await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("line 3") && !err.contains("aaaa"), "{err}");
+}
+
+#[tokio::test]
+async fn gateway_refuses_no_auth_on_a_non_loopback_address() {
+    let f = fixture().await;
+    let name = f.unique_name("cli-gw-open");
+    f.storage().ensure(&name, PARTITIONS).await.unwrap();
+    let args = [
+        "gateway",
+        "--listen",
+        "0.0.0.0:0",
+        "--types",
+        &name,
+        "--insecure-no-auth",
+    ];
+    let out = truso(f, &args).await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("loopback"), "{err}");
+}
+
+#[tokio::test]
+async fn gateway_refuses_an_unknown_type() {
+    let f = fixture().await;
+    let args = [
+        "gateway",
+        "--listen",
+        "127.0.0.1:0",
+        "--types",
+        "no-such-type",
+        "--insecure-no-auth",
+    ];
+    let out = truso(f, &args).await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no-such-type"), "{err}");
+}
+
+/// The status and body of `GET path` at `addr`; `None` if nothing answers.
+async fn http_get(addr: &str, path: &str) -> Option<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(addr).await.ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    socket.write_all(request.as_bytes()).await.ok()?;
+    let mut response = String::new();
+    timeout(T, socket.read_to_string(&mut response))
+        .await
+        .expect("no response")
+        .ok()?;
+    let status = response.split(' ').nth(1)?.parse().ok()?;
+    let body = response.split_once("\r\n\r\n")?.1.to_owned();
+    Some((status, body))
+}
+
+#[tokio::test]
+async fn gateway_serves_healthz_and_stops_on_sigterm() {
+    let f = fixture().await;
+    let name = f.unique_name("cli-gw");
+    f.storage().ensure(&name, PARTITIONS).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tokens.toml");
+    let (_, sha) = gateway_token().await;
+    std::fs::write(
+        &file,
+        format!(
+            "[[token]]\nname = \"app\"\nsha256 = \"{sha}\"\nroles = [\"send\"]\ntypes = [\"*\"]\n"
+        ),
+    )
+    .unwrap();
+    // The CLI cannot report a port it chose: take one that is free now.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_truso"));
+    cmd.args(["gateway", "--listen", &addr, "--types", &name, "--tokens"])
+        .arg(&file);
+    for var in STORAGE_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.envs(f.node_env()).kill_on_drop(true);
+    let mut child = cmd.spawn().expect("spawn truso");
+    let deadline = Instant::now() + T;
+    let health = loop {
+        if let Some(response) = http_get(&addr, "/healthz").await {
+            break response;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the gateway exited before answering"
+        );
+        assert!(Instant::now() < deadline, "no /healthz");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(health, (200, r#"{"status":"ok"}"#.to_owned()));
+    // Ready once it follows every partition.
+    loop {
+        let (status, body) = http_get(&addr, "/readyz").await.expect("readyz");
+        if status == 200 {
+            break;
+        }
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains(r#""code":"not_ready""#), "{body}");
+        assert!(Instant::now() < deadline, "not ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = http_get(&addr, "/v1/nothing").await.expect("an answer");
+    assert_eq!(status, 404);
+    assert!(body.contains(r#""code":"not_found""#), "{body}");
+    let pid = child.id().expect("pid of a running child").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = timeout(T, child.wait())
+        .await
+        .expect("truso did not stop on SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+
+/// SIGTERM while the gateway still asks an unreachable storage about its
+/// types ends the process: not only once the storage call gives up.
+#[tokio::test]
+async fn gateway_stops_on_sigterm_during_startup() {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_truso"));
+    cmd.args(["gateway", "--listen", "127.0.0.1:0", "--types", "counter"])
+        .arg("--insecure-no-auth");
+    for var in STORAGE_VARS {
+        cmd.env_remove(var);
+    }
+    // Nothing listens on port 1: the question is never answered.
+    cmd.env("TRUSO_KAFKA_BOOTSTRAP", "127.0.0.1:1")
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().expect("spawn truso");
+    // Nothing tells us the signal handlers are installed: give it time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(child.try_wait().unwrap().is_none(), "the gateway exited");
+    let pid = child.id().expect("pid of a running child").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("run kill");
+    assert!(killed.success());
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("truso did not stop on SIGTERM")
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
 }

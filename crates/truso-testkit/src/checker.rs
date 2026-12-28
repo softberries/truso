@@ -88,7 +88,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use truso_blob::{BlobError, BlobRef, BlobStore};
-use truso_core::{Compaction, Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest};
+use truso_core::{Compaction, Envelope, Kind, MAX_TOOL_RETRIES, ToolRequest, reason_is_code};
 use truso_storage::{AgentKeys, CommandRecord, DeadRecord, OutputMessage, Storage, StorageError};
 
 use crate::tool_server::Invocation;
@@ -742,7 +742,9 @@ fn erased_agents(journal: &[Envelope]) -> BTreeSet<&str> {
 /// and holds its payload (not a blob reference): its payload, and its
 /// reason if it has one, are replaced by their plaintext and `encryption`
 /// cleared. Only the marker says a record is sealed: a reason of a record
-/// without it is plain text, whatever its prefix. Returns `false`, and
+/// without it is plain text, whatever its prefix. The reason of a marked
+/// rejection record ([`reason_is_code`]) that is not sealed text is plain
+/// too, and is kept. Returns `false`, and
 /// leaves `env` as it was, if the agent has no key, or payload or reason
 /// does not open with it (another key sealed it, or it was altered).
 fn open_record(keys: &AgentKeys, env: &mut Envelope) -> bool {
@@ -766,6 +768,9 @@ fn open_record(keys: &AgentKeys, env: &mut Envelope) -> bool {
     };
     let reason = match env.reason.as_deref() {
         None => None,
+        Some(code) if reason_is_code(env.kind()) && !truso_crypt::is_sealed_text(code) => {
+            Some(code.to_owned())
+        }
         Some(sealed) => {
             let aad = truso_crypt::Aad::Reason {
                 agent_id,
@@ -2883,9 +2888,10 @@ mod tests {
 
     // ---- Encryption and erase ----------------------------------------------
 
-    /// Seals `env` with `key` as the runtime writes a record of an
-    /// encrypted agent: a reason as sealed text, and then, or for a
-    /// non-empty payload, the payload with the marker.
+    /// Seals `env` with `key` as a record of an encrypted agent: a reason as
+    /// sealed text, and then, or for a non-empty payload, the payload with
+    /// the marker. The runtime leaves the fixed code of a rejection record in
+    /// plaintext; sealed here too, it is as in journals written before that.
     fn seal_record(key: &AgentKey, env: &mut Envelope) {
         if env.payload.is_empty() && env.reason.is_none() {
             return;
@@ -2955,6 +2961,32 @@ mod tests {
         b.h.journal[n - 2].reason = Some("down".into());
         b.h.journal[n - 1].reason = Some("down".into());
         (b, call)
+    }
+
+    /// The runtime leaves the fixed code of a rejection plaintext beside a
+    /// sealed payload; journals written before that seal it too.
+    #[test]
+    fn rejection_reason_opens_plaintext_or_sealed() {
+        let key = AgentKey::generate().unwrap();
+        let keys = AgentKeys::from([("a".to_owned(), key.clone())]);
+        for kind in [Kind::InputRejected, Kind::ResultRejected] {
+            let plain = Envelope {
+                agent_id: "a".into(),
+                seq: 1,
+                kind: kind as i32,
+                payload: b"detail".to_vec(),
+                reason: Some("duplicate_command".into()),
+                ..Default::default()
+            };
+            let mut old = plain.clone();
+            seal_record(&key, &mut old);
+            let mut new = old.clone();
+            new.reason = plain.reason.clone();
+            for mut env in [old, new] {
+                assert!(open_record(&keys, &mut env));
+                assert_eq!(env, plain);
+            }
+        }
     }
 
     #[test]
