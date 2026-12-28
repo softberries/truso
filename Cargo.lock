@@ -4506,8 +4506,8 @@ dependencies = [
  "tracing-subscriber",
  "truso-core",
  "truso-crypt",
- "truso-effects",
  "truso-runtime",
+ "truso-sdk-env",
  "truso-storage",
  "truso-testkit",
 ]
@@ -4566,6 +4566,25 @@ dependencies = [
  "truso-kafka",
  "truso-state",
  "truso-storage",
+ "truso-testkit",
+]
+
+[[package]]
+name = "truso-sdk-env"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "counter",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "truso-core",
+ "truso-effects",
+ "truso-gateway",
+ "truso-runtime",
  "truso-testkit",
 ]
 

@@ -491,6 +491,9 @@ async fn stream_resumed_from_zero_without_outputs_starts_with_a_gap() {
     let (_, name, gw) = one("gw-gap-none", Runs::Counter).await;
     let mut events = from_zero(&gw, &name).await;
     assert_eq!(events.next().await, Some(gap()));
+    // The agent's first output ever arrives on the same stream.
+    let output = add(&gw, &name, "a").await;
+    assert_eq!(events.next().await, Some(event_of(&output)));
     drop(events);
     gw.stop().await;
 }

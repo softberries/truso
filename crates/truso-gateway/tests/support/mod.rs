@@ -16,11 +16,9 @@ use tokio::time::timeout;
 use truso_core::Envelope;
 use truso_gateway::{GatewayConfig, Tokens, new_token, serve};
 use truso_runtime::{AgentOptions, Node};
+use truso_sdk_env::agents::{self, Clerk, SummaryOnce, Talker};
 use truso_storage::partition_for;
 use truso_testkit::StorageFixture;
-
-pub mod agents;
-use agents::{Clerk, SummaryOnce, Talker};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
