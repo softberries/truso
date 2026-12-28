@@ -1607,6 +1607,32 @@ async fn statements_run_at_read_committed_whatever_the_role_default() {
     assert!(matches!(res, Ok((0, 1))), "{res:?}");
 }
 
+/// A send that cannot reach the database is `Abortable`: worth a retry, as
+/// the sink stays usable. The first send of a sink included, which reads the
+/// partition count.
+#[tokio::test]
+async fn send_to_an_unreachable_database_is_abortable() {
+    // Port 1: nothing listens, so the connection is refused.
+    let mut cfg = PostgresConfig::new("postgres://user@127.0.0.1:1/db");
+    cfg.liveness_timeout = Duration::from_millis(500);
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let sink = PostgresStorage::connect_lazy(cfg)
+        .unwrap()
+        .command_sink("nowhere")
+        .unwrap();
+    let first = timeout(WAIT, sink.send("a", b"1", &[])).await.unwrap();
+    assert!(
+        matches!(first, Err(StorageError::Abortable(_))),
+        "{first:?}"
+    );
+    let placed = sink.send_to_partition(0, "a", b"1", &[]);
+    let placed = timeout(WAIT, placed).await.unwrap();
+    assert!(
+        matches!(placed, Err(StorageError::Abortable(_))),
+        "{placed:?}"
+    );
+}
+
 /// A commit whose connection is terminated while the statement runs is
 /// `Fatal` (whether it committed is unknown), not `Abortable`.
 #[tokio::test]

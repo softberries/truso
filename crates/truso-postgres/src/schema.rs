@@ -939,7 +939,12 @@ pub(crate) async fn partition_count(
     select_partitions(pool, stmts, agent_type)
         .await
         .map_err(sql)?
-        .ok_or_else(|| StorageError::Config(format!("agent type {agent_type} is not set up")))
+        .ok_or_else(|| not_registered(agent_type))
+}
+
+/// The error for an `agent_type` that has not been set up.
+pub(crate) fn not_registered(agent_type: &str) -> StorageError {
+    StorageError::Config(format!("agent type {agent_type} is not set up"))
 }
 
 /// As [`partition_count`], but `None` if `agent_type` has not been set up,
@@ -956,7 +961,7 @@ pub(crate) async fn find_partitions(
 }
 
 /// The stored partition count of `agent_type`, if it is registered.
-async fn select_partitions(
+pub(crate) async fn select_partitions(
     pool: &PgPool,
     stmts: &Statements,
     agent_type: &str,

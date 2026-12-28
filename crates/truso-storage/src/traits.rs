@@ -398,7 +398,9 @@ pub trait PartitionWriter: Send + Sync {
 /// Sends commands to an agent type's partitions. Each send is durable and
 /// readable by [`CommandSource::next`] once it returns `Ok`. A send retried
 /// after an error may store the command twice: delivery is at least once,
-/// and receivers tell duplicates apart by a command id header.
+/// and receivers tell duplicates apart by a command id header. A backend that
+/// can tell that it could not be reached for now fails a send with
+/// [`StorageError::Abortable`]; the sink stays usable.
 ///
 /// A record over [`Storage::max_record_bytes`] (key, payload and headers
 /// together) fails with [`StorageError::RecordTooLarge`] and stores nothing;

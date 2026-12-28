@@ -26,6 +26,9 @@ const ATTEMPT_LABEL: &str = "truso.testkit.attempt";
 /// Bootstrap address of the broker's internal listener, from inside its container.
 const INTERNAL_BOOTSTRAP: &str = "localhost:9093";
 
+/// The script testcontainers starts the broker with, inside its container.
+const KAFKA_START_SCRIPT: &str = "/opt/kafka/testcontainers_start.sh";
+
 /// Docker Compose file holding the `redpanda` service (profile `redpanda`).
 /// Its image tag comes from `TRUSO_TEST_REDPANDA_TAG`, read by Compose.
 const COMPOSE_FILE: &str = concat!(
@@ -242,6 +245,67 @@ impl KafkaFixture {
     /// If `docker unpause` cannot run or fails.
     pub fn unpause(&self) {
         self.docker_on_broker("unpause");
+    }
+
+    /// Shuts the broker down (SIGTERM), as the first half of a restart, and
+    /// waits until its process is gone: its connections are closed and new
+    /// ones fail until [`KafkaFixture::start_broker`]. The container goes on
+    /// (a restarted one gets another host port), and with it the broker's
+    /// data and address. Every client of the broker is affected, so no other
+    /// test may use it meanwhile. Blocks until the broker is gone.
+    ///
+    /// # Panics
+    ///
+    /// On Redpanda, if `docker exec` cannot run, or if the broker does not
+    /// stop within 60 s.
+    pub fn stop_broker(&self) {
+        // The container's own command waits for the broker and would end the
+        // container with it: it is stopped first, for good.
+        self.exec_in_kafka(
+            &[],
+            "pkill -STOP -P 1 bash && pkill -TERM java || exit 1; \
+             for _ in $(seq 600); do \
+             pgrep --runstates D,R,S java > /dev/null || exit 0; sleep 0.1; done; exit 1",
+        );
+    }
+
+    /// Starts the broker stopped by [`KafkaFixture::stop_broker`] again, on
+    /// the same address and data, and waits until it answers. Blocks until
+    /// then.
+    ///
+    /// # Panics
+    ///
+    /// On Redpanda, if `docker exec` cannot run, or if the broker does not
+    /// answer.
+    pub fn start_broker(&self) {
+        self.exec_in_kafka(&["--detach"], KAFKA_START_SCRIPT);
+        self.exec_in_kafka(
+            &[],
+            &format!(
+                "for _ in $(seq 60); do /opt/kafka/bin/kafka-topics.sh \
+                 --bootstrap-server {INTERNAL_BOOTSTRAP} --list > /dev/null 2>&1 && exit 0; \
+                 sleep 0.5; done; exit 1"
+            ),
+        );
+    }
+
+    /// Runs `script` with `bash` in the Kafka container; panics on failure.
+    fn exec_in_kafka(&self, options: &[&str], script: &str) {
+        let Broker::Kafka(container) = &self.broker else {
+            panic!("the Redpanda service cannot be restarted: it keeps its data in memory");
+        };
+        let out = Command::new("docker")
+            .arg("exec")
+            .args(options)
+            .args([container.id(), "bash", "-c", script])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run docker exec");
+        assert!(
+            out.status.success(),
+            "docker exec in the Kafka container failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// Runs `docker <command> <broker container>`; panics on failure.

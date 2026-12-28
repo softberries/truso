@@ -77,6 +77,31 @@ pub(crate) fn commit_error(err: sqlx::Error) -> StorageError {
     sql(err)
 }
 
+/// Maps an error of sending a command ([`truso_storage::CommandSink`]).
+///
+/// A database that cannot be reached for now is [`StorageError::Abortable`]:
+/// another send may succeed. Unlike for a commit it does not matter that the
+/// outcome is unknown, since a send is at least once. Every other error is
+/// that of [`sql`].
+pub(crate) fn send_error(err: sqlx::Error) -> StorageError {
+    match &err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => StorageError::Abortable(err.to_string()),
+        sqlx::Error::Database(db) if unreachable(&db.code().unwrap_or_default()) => {
+            StorageError::Abortable(err.to_string())
+        }
+        _ => sql(err),
+    }
+}
+
+/// Whether SQLSTATE `code` says that the server has ended the session or
+/// takes none for now: class `08` (connection exception), `57P01` to `57P03`
+/// (the server shuts down, has crashed or starts up) and `55000` (the
+/// database does not accept connections; the send statement does nothing
+/// that raises it).
+fn unreachable(code: &str) -> bool {
+    code.starts_with("08") || ["57P01", "57P02", "57P03", "55000"].contains(&code)
+}
+
 /// Whether a commit that failed with SQLSTATE `code` may have committed or
 /// lost its session (see [`commit_error`]).
 fn outcome_unknown(code: &str) -> bool {
@@ -108,6 +133,24 @@ mod tests {
             sql(sqlx::Error::PoolClosed),
             StorageError::Fatal(_)
         ));
+    }
+
+    #[test]
+    fn a_send_that_cannot_reach_the_database_is_abortable() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        for err in [reset.into(), sqlx::Error::PoolTimedOut] {
+            assert!(matches!(send_error(err), StorageError::Abortable(_)));
+        }
+        assert!(matches!(
+            send_error(sqlx::Error::PoolClosed),
+            StorageError::Fatal(_)
+        ));
+        for code in ["08006", "57P01", "57P02", "57P03", "55000"] {
+            assert!(unreachable(code), "{code}");
+        }
+        for code in ["", "22021", "28P01", "42P01", "57014", "57P04", "XX000"] {
+            assert!(!unreachable(code), "{code}");
+        }
     }
 
     #[test]
