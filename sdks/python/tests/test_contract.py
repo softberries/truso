@@ -68,8 +68,8 @@ def test_models_accept_the_documents_examples() -> None:
 
 @pytest.mark.xfail(
     strict=True,
-    raises=(ModuleNotFoundError, AssertionError),
-    reason="the client methods and truso._operations arrive in later M4d-2a tasks (up to Task 6)",
+    raises=AssertionError,
+    reason="the client methods arrive in later M4d-2a tasks (up to Task 6)",
 )
 def test_every_operation_is_covered() -> None:
     covered: dict[str, str] = importlib.import_module("truso._operations").COVERED
