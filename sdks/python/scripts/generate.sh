@@ -20,6 +20,8 @@ uv run --frozen datamodel-codegen \
     --input-file-type openapi \
     --output-model-type pydantic_v2.BaseModel \
     --target-python-version 3.10 \
+    --base-class truso._base.RedactedModel \
+    --custom-template-dir scripts/templates \
     --use-subclass-enum \
     --formatters builtin \
     --disable-timestamp \

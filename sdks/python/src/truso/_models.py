@@ -6,21 +6,22 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field, RootModel
+from pydantic import AwareDatetime, Field, RootModel
+from truso._base import RedactedModel
 
 
-class Blob(BaseModel):
+class Blob(RedactedModel):
     hash: str = Field(..., description='Lowercase hex.')
     media_type: str
     size: int
 
 
-class Cause(BaseModel):
+class Cause(RedactedModel):
     offset: int
     partition: int
 
 
-class DeadLetter(BaseModel):
+class DeadLetter(RedactedModel):
     key_present: bool
     offset: int
     partition: int
@@ -37,7 +38,7 @@ class DeadLetter(BaseModel):
     )
 
 
-class DeadLetterPage(BaseModel):
+class DeadLetterPage(RedactedModel):
     items: list[DeadLetter]
     more: bool = Field(
         ...,
@@ -46,7 +47,7 @@ class DeadLetterPage(BaseModel):
     next: str = Field(..., description='The `cursor` to read on from.')
 
 
-class Duplicate(BaseModel):
+class Duplicate(RedactedModel):
     offset: int
     partition: int = Field(..., description='Where the command is stored.')
     status: Literal['duplicate']
@@ -66,11 +67,11 @@ class ErrorCode(str, Enum):
     storage_error = 'storage_error'
 
 
-class Gap(BaseModel):
+class Gap(RedactedModel):
     pass
 
 
-class Output(BaseModel):
+class Output(RedactedModel):
     agent_id: str
     codec: str
     offset: int
@@ -84,7 +85,7 @@ class Output(BaseModel):
     seq: int
 
 
-class OutputPage(BaseModel):
+class OutputPage(RedactedModel):
     items: list[Output]
     more: bool = Field(
         ...,
@@ -93,33 +94,33 @@ class OutputPage(BaseModel):
     next: str = Field(..., description='The `cursor` to read on from.')
 
 
-class Owner(BaseModel):
+class Owner(RedactedModel):
     address: str
     node_id: str
     partition: int
     since: AwareDatetime | None = Field(..., description='Null for a time RFC 3339 cannot express.')
 
 
-class Owners(BaseModel):
+class Owners(RedactedModel):
     owners: list[Owner]
     partitions: int = Field(..., description='How many the agent type has.')
 
 
-class Peer(BaseModel):
+class Peer(RedactedModel):
     ask: str | None = None
     id: str
     outcome: str | None = None
     type: str
 
 
-class Pending(BaseModel):
+class Pending(RedactedModel):
     offset: int
     partition: int = Field(..., description='Where the command is stored.')
     seq: int | None = Field(None, description="Of the command's first journal record.")
     status: Literal['pending']
 
 
-class Record(BaseModel):
+class Record(RedactedModel):
     blob: Blob | None = None
     call: str | None = None
     cause: Cause | None = None
@@ -138,7 +139,7 @@ class Record(BaseModel):
     time: AwareDatetime | None = Field(..., description='Null for a time RFC 3339 cannot express.')
 
 
-class RecordPage(BaseModel):
+class RecordPage(RedactedModel):
     items: list[Record]
     more: bool = Field(
         ...,
@@ -147,17 +148,12 @@ class RecordPage(BaseModel):
     next: str = Field(..., description='The `cursor` to read on from.')
 
 
-class Code(str, Enum):
+class RejectionCode(str, Enum):
     rejected = 'rejected'
     wait_not_open = 'wait_not_open'
 
 
-class RejectionBody(BaseModel):
-    code: Code
-    message: str
-
-
-class Stored(BaseModel):
+class Stored(RedactedModel):
     offset: int
     partition: int = Field(..., description='Where the command is stored.')
     status: Literal['stored']
@@ -169,7 +165,7 @@ class Wait(str, Enum):
     output = 'output'
 
 
-class Accepted(BaseModel):
+class Accepted(RedactedModel):
     offset: int
     output: Output | None = Field(None, description='With `wait=output`, where there can be one.')
     partition: int = Field(..., description='Where the command is stored.')
@@ -177,20 +173,29 @@ class Accepted(BaseModel):
     status: Literal['accepted']
 
 
-class CommandDecided(RootModel[Accepted | Duplicate]):
+class CommandDecided(RedactedModel, RootModel[Accepted | Duplicate]):
     root: Accepted | Duplicate
 
 
-class CommandStored(RootModel[Stored | Pending]):
+class CommandStored(RedactedModel, RootModel[Stored | Pending]):
     root: Stored | Pending
 
 
-class ErrorBody(BaseModel):
+class ErrorBody(RedactedModel):
     code: ErrorCode
     message: str
 
 
-class Rejected(BaseModel):
+class RejectionBody(RedactedModel):
+    code: RejectionCode
+    message: str
+
+
+class Error(RedactedModel):
+    error: ErrorBody
+
+
+class Rejected(RedactedModel):
     error: RejectionBody
     offset: int
     partition: int = Field(..., description='Where the command is stored.')
@@ -199,7 +204,3 @@ class Rejected(BaseModel):
         description='A code of the runtime; `agent` if the agent rejected it or failed on it. `sealed` if the journal holds the code encrypted, which the gateway cannot read, and `unknown` if it holds none.',
     )
     status: Literal['rejected']
-
-
-class Error(BaseModel):
-    error: ErrorBody
