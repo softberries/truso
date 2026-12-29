@@ -41,10 +41,14 @@ pub struct ShipmentRecord {
     pub delivered: bool,
 }
 
+/// The highest score a [`FraudReport`] may hold.
+pub(crate) const MAX_FRAUD_SCORE: u8 = 100;
+
 /// Answer of [`FRAUD`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FraudReport {
-    /// Likelihood that the payment was fraudulent, 0 to 100.
+    /// Likelihood that the payment was fraudulent, 0 to 100. A higher
+    /// score is not an answer: the dispute is left to a person.
     pub score: u8,
     /// Who holds the card.
     pub cardholder: Cardholder,

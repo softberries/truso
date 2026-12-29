@@ -15,7 +15,8 @@ use truso_core::{
 use crate::config;
 use crate::merchant::{Merchant, MerchantCommand};
 use crate::tools::{
-    FRAUD, FraudReport, NetworkAnswer, ORDER, OrderRecord, SHIPMENT, SUBMIT, ShipmentRecord,
+    FRAUD, FraudReport, MAX_FRAUD_SCORE, NetworkAnswer, ORDER, OrderRecord, SHIPMENT, SUBMIT,
+    ShipmentRecord,
 };
 
 /// Name of the tool the model must call to return its [`Assessment`]. It is
@@ -218,6 +219,8 @@ pub struct DisputeState {
     pub submission: Option<NetworkAnswer>,
     /// How the dispute ended.
     pub outcome: Option<Outcome>,
+    /// Why it was left to a person, if it was.
+    pub human_reason: Option<HumanReason>,
     /// The pending call that answers a merchant's note.
     pub note_call: Option<CallId>,
     /// How many merchant notes were taken.
@@ -300,6 +303,15 @@ pub enum DisputeEvent {
         /// Why.
         reason: HumanReason,
     },
+    /// The card network's answer to a submission reported unknown came after
+    /// all. The dispute stays with its person.
+    AnsweredLate {
+        /// The answer.
+        answer: NetworkAnswer,
+    },
+    /// A submission reported unknown turned out to have failed. The dispute
+    /// stays with its person.
+    RefusedLate,
     /// The model was asked to answer a merchant's note.
     NoteAsked {
         /// Id of the call.
@@ -368,6 +380,8 @@ pub struct DisputeReport {
     pub stage: Stage,
     /// How it ended.
     pub outcome: Option<Outcome>,
+    /// Why it was left to a person, if it was.
+    pub human_reason: Option<HumanReason>,
     /// The lookups that answered, by tool name.
     pub evidence: Vec<String>,
     /// The payment's fraud score.
@@ -381,8 +395,9 @@ pub struct DisputeReport {
     pub reasons: Vec<String>,
     /// What was decided.
     pub decision: Option<Decision>,
-    /// The card network's reference of the submission.
-    pub submission: Option<String>,
+    /// What the card network answered to the submission, also if it answered
+    /// after the dispute was left to a person.
+    pub submission: Option<NetworkAnswer>,
     /// How many merchant notes were taken.
     pub notes: u64,
 }
@@ -402,6 +417,7 @@ impl DisputeState {
             currency: case.currency.clone(),
             stage: self.stage,
             outcome: self.outcome,
+            human_reason: self.human_reason,
             evidence: evidence
                 .into_iter()
                 .filter(|(_, answered)| *answered)
@@ -417,7 +433,7 @@ impl DisputeState {
                 .map(|a| a.reasons.clone())
                 .unwrap_or_default(),
             decision: self.decision,
-            submission: self.submission.as_ref().map(|s| s.reference.clone()),
+            submission: self.submission.clone(),
             notes: self.notes,
         }
     }
@@ -486,9 +502,7 @@ impl Agent for Dispute {
                 // A lookup of a dispute already left to a person.
                 _ => Decided::Accept(vec![]),
             },
-            // The dispute is already left to a person, who finds the outcome
-            // in the journal.
-            Input::LateResult(_) => Decided::Accept(vec![]),
+            Input::LateResult(late) => late_answer(state, case, late.outcome, ctx),
             Input::LlmResult(result) if state.note_call.as_ref() == Some(&result.call_id) => {
                 note_answered(Some(result.output), ctx)
             }
@@ -597,7 +611,12 @@ impl Agent for Dispute {
                 close(state, outcome_of(answer));
             }
             DisputeEvent::Expired => close(state, Outcome::Expired),
-            DisputeEvent::HandedOver { .. } => close(state, Outcome::NeedsHuman),
+            DisputeEvent::HandedOver { reason } => {
+                state.human_reason = Some(*reason);
+                close(state, Outcome::NeedsHuman);
+            }
+            DisputeEvent::AnsweredLate { answer } => state.submission = Some(answer.clone()),
+            DisputeEvent::RefusedLate => state.human_reason = Some(HumanReason::SubmissionFailed),
             DisputeEvent::NoteAsked { call_id } => {
                 state.note_call = Some(call_id.clone());
                 state.notes += 1;
@@ -716,6 +735,9 @@ fn found(tool: Option<&str>, call_id: CallId, outcome: ToolOutcome) -> Option<Di
         },
         FRAUD => {
             let report: FraudReport = answer(outcome)?;
+            if report.score > MAX_FRAUD_SCORE {
+                return None;
+            }
             DisputeEvent::FraudScored {
                 call_id,
                 #[cfg(feature = "v2")]
@@ -861,6 +883,35 @@ fn submitted(case: &ChargebackEvent, outcome: ToolOutcome, ctx: &mut Ctx) -> Dec
     ctx.emit(&DisputeOutput::Submitted);
     tell_closed(case, outcome_of(&answer), ctx);
     Decided::Accept(vec![DisputeEvent::Submitted { answer }])
+}
+
+/// Takes the outcome of a call reported unknown before. Only one of the
+/// submission matters: it is recorded once, and the merchant is told of a
+/// win. One that cannot be read tells nothing new.
+fn late_answer(
+    state: &DisputeState,
+    case: &ChargebackEvent,
+    outcome: Result<Value, String>,
+    ctx: &mut Ctx,
+) -> Decided<DisputeEvent> {
+    // An unknown lookup leaves the dispute to a person before it submits.
+    if state.human_reason != Some(HumanReason::SubmissionUnknown) || state.submission.is_some() {
+        return Decided::Accept(vec![]);
+    }
+    let Ok(value) = outcome else {
+        return Decided::Accept(vec![DisputeEvent::RefusedLate]);
+    };
+    let Ok(answer) = serde_json::from_value::<NetworkAnswer>(value) else {
+        return Decided::Accept(vec![]);
+    };
+    if answer.won {
+        ctx.send(
+            Merchant::TYPE,
+            &case.merchant_id,
+            &MerchantCommand::SubmissionWonLate,
+        );
+    }
+    Decided::Accept(vec![DisputeEvent::AnsweredLate { answer }])
 }
 
 fn outcome_of(answer: &NetworkAnswer) -> Outcome {

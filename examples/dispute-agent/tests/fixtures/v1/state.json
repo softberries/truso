@@ -35,6 +35,7 @@
   "decision": null,
   "submission": null,
   "outcome": null,
+  "human_reason": null,
   "note_call": null,
   "notes": 0
 }

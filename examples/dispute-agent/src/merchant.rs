@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use truso_core::{Agent, Ctx, Decision, Input};
 
 use crate::config;
-use crate::dispute::Outcome;
+use crate::dispute::{Dispute, Outcome};
 
 /// Id of the recurring digest timer.
 const DIGEST: &str = "digest";
@@ -33,7 +33,8 @@ pub struct MerchantState {
 }
 
 /// What a dispute tells its merchant. Taken only as a message from another
-/// agent, whose id is the dispute's; a client that sends one is refused.
+/// agent of type [`Dispute::TYPE`], whose id is the dispute's; any other
+/// sender is refused.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MerchantCommand {
     /// The dispute opened.
@@ -43,6 +44,9 @@ pub enum MerchantCommand {
         /// How it ended.
         outcome: Outcome,
     },
+    /// The card network ruled for the merchant after the dispute had closed
+    /// with the submission's outcome unknown.
+    SubmissionWonLate,
 }
 
 /// Events the merchant agent records.
@@ -59,6 +63,11 @@ pub enum MerchantEvent {
         dispute_id: String,
         /// How it ended.
         outcome: Outcome,
+    },
+    /// A closed dispute was won after all.
+    WonLate {
+        /// Id of the dispute.
+        dispute_id: String,
     },
     /// A digest was emitted.
     DigestSent,
@@ -100,7 +109,7 @@ impl Agent for Merchant {
         ctx: &mut Ctx,
     ) -> Decision<MerchantEvent> {
         match input {
-            Input::Message(message) => {
+            Input::Message(message) if message.from.agent_type == Dispute::TYPE => {
                 let dispute_id = message.from.id;
                 let open = state.open.contains(&dispute_id);
                 match message.body {
@@ -115,6 +124,12 @@ impl Agent for Merchant {
                             dispute_id,
                             outcome,
                         }])
+                    }
+                    MerchantCommand::SubmissionWonLate if !open => {
+                        Decision::Accept(vec![MerchantEvent::WonLate { dispute_id }])
+                    }
+                    MerchantCommand::SubmissionWonLate => {
+                        Decision::Reject("the dispute is still open".to_owned())
                     }
                     MerchantCommand::DisputeOpened => {
                         Decision::Reject("the dispute is already open".to_owned())
@@ -135,7 +150,7 @@ impl Agent for Merchant {
                 }));
                 Decision::Accept(vec![MerchantEvent::DigestSent])
             }
-            Input::Command(_) => {
+            Input::Command(_) | Input::Message(_) => {
                 Decision::Reject("only a dispute reports to a merchant".to_owned())
             }
             _ => Decision::Reject("unsupported input".to_owned()),
@@ -156,6 +171,7 @@ impl Agent for Merchant {
                 state.closed += 1;
                 state.won += u64::from(*outcome == Outcome::Won);
             }
+            MerchantEvent::WonLate { .. } => state.won += 1,
             MerchantEvent::DigestSent => state.digests += 1,
         }
     }

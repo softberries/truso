@@ -17,14 +17,15 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 use truso_core::{
-    Agent, AgentRef, Block, CallId, ConversationPolicy, Kind, LlmOutput, LlmRequest, Message, Role,
-    RollingSummariser, StopReason, Usage, WaitId,
+    Agent, AgentRef, Block, CallId, ConversationPolicy, Envelope, Kind, LlmOutput, LlmRequest,
+    Message, Role, RollingSummariser, StopReason, Usage, WaitId,
 };
 use truso_effects::{OpenAiProvider, Semantics, Tool};
-use truso_runtime::{AgentOptions, Node};
+use truso_runtime::{AgentOptions, BatchOptions, Clock, Node};
 use truso_storage::Storage;
 use truso_testkit::{
-    AgentHarness, CommandClient, RecordedRequest, Reply, ScriptedServer, StorageFixture,
+    AgentHarness, CommandClient, ManualClock, RecordedRequest, Reply, ScriptedServer,
+    StorageFixture,
 };
 use url::Url;
 
@@ -38,12 +39,18 @@ const LARGE: u64 = 90_000;
 /// The journal and snapshot the dispute agent wrote at schema version 1.
 const V1: &str = "tests/fixtures/v1";
 
+/// How long a dispute waits for its merchant, and the time between digests.
+/// No test waits for them: the clock of the harness and of the node moves
+/// only when the test moves it.
+const DEADLINE: Duration = Duration::from_secs(60 * 60);
+const DIGEST_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
+
 /// The configuration of every test in this process.
 fn config() -> AppConfig {
     AppConfig {
-        merchant_deadline: Duration::from_secs(15),
+        merchant_deadline: DEADLINE,
         wait_threshold_cents: 50_000,
-        digest_every: Duration::from_secs(1),
+        digest_every: DIGEST_EVERY,
         model: "test-model".into(),
     }
 }
@@ -274,7 +281,7 @@ fn large_dispute_is_decided_by_the_merchants_reply() {
     let (wait, due) = h.open_waits().remove(0);
     assert!(due.is_some());
     assert_eq!(outputs[3]["wait_id"], json!(wait));
-    assert_eq!(outputs[3]["deadline_s"], 15);
+    assert_eq!(outputs[3]["deadline_s"], 3600);
 
     // A reply that is not one leaves the wait open.
     h.reply(&wait, &json!({"decision": "maybe"}));
@@ -300,7 +307,7 @@ fn passed_deadline_expires_the_dispute_once() {
     let mut h = assessing(LARGE);
     assess(&mut h, "fight");
     let (wait, _) = h.open_waits().remove(0);
-    h.advance(Duration::from_secs(14)).fire_due();
+    h.advance(DEADLINE - Duration::from_secs(1)).fire_due();
     assert_eq!(h.state().stage, Stage::AwaitingMerchant);
     h.advance(Duration::from_secs(1)).fire_due();
     h.advance(Duration::from_secs(60)).fire_due();
@@ -356,6 +363,7 @@ fn off_shape_assessment_needs_a_human() {
         );
         assert_eq!(h.state().outcome, Some(Outcome::NeedsHuman));
         assert!(h.pending_tools().is_empty());
+        assert_eq!(report(&mut h)["human_reason"], "assessment_unusable");
         check(&h);
     }
     // Text beside the call does not spoil it.
@@ -363,6 +371,14 @@ fn off_shape_assessment_needs_a_human() {
     let (call, _) = llm_call(&h);
     h.resolve_llm_with(&call, output(vec![text(), good()], StopReason::ToolUse));
     assert_eq!(types(&h).last().unwrap(), "decided");
+}
+
+/// The report the dispute gives now.
+fn report(h: &mut AgentHarness<Dispute>) -> Value {
+    h.send(DisputeCommand::Report);
+    let report = h.outputs::<Value>().pop().unwrap();
+    assert_eq!(report["type"], "report");
+    report
 }
 
 #[test]
@@ -389,27 +405,85 @@ fn failed_effects_need_a_human() {
     assert!(h.pending_llm().is_empty());
     check(&h);
 
-    // An answer of another shape.
-    let mut h = harness();
-    h.send(DisputeCommand::Open(case(ID, SMALL)));
-    let (call, _) = tool_call(&h, FRAUD);
-    h.resolve_tool(&call, json!({"cardholder": marker(ID)}));
-    assert_eq!(reason(&h), "evidence_unavailable");
-    check(&h);
+    // An answer of another shape, a score out of range included.
+    for answer in [
+        json!({"cardholder": marker(ID)}),
+        json!({"score": 101, "cardholder": marker(ID)}),
+    ] {
+        let mut h = harness();
+        h.send(DisputeCommand::Open(case(ID, SMALL)));
+        let (call, _) = tool_call(&h, FRAUD);
+        h.resolve_tool(&call, answer);
+        assert_eq!(reason(&h), "evidence_unavailable");
+        assert_eq!(report(&mut h)["fraud_score"], Value::Null);
+        check(&h);
+    }
 
     let mut h = assessing(SMALL);
     assess(&mut h, "fight");
     let (call, _) = tool_call(&h, SUBMIT);
     h.fail_tool(&call, "400 refused");
     assert_eq!(reason(&h), "submission_failed");
+    assert_eq!(report(&mut h)["human_reason"], "submission_failed");
+    check(&h);
+}
 
+/// A dispute whose submission ended as unknown.
+fn submission_unknown() -> (AgentHarness<Dispute>, CallId) {
     let mut h = assessing(SMALL);
     assess(&mut h, "fight");
     let (call, _) = tool_call(&h, SUBMIT);
-    h.unknown_tool(&call, "owner_changed")
-        .resolve_tool(&call, tool_answer(SUBMIT, ID));
-    assert_eq!(reason(&h), "submission_unknown");
-    assert_eq!(h.state().outcome, Some(Outcome::NeedsHuman));
+    h.unknown_tool(&call, "owner_changed");
+    let last = h.outputs::<Value>().pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"type": "needs_human", "reason": "submission_unknown"})
+    );
+    (h, call)
+}
+
+/// The network's answer to a submission reported unknown is kept and
+/// reported, and the merchant is told of a win; the dispute stays with its
+/// person.
+#[test]
+fn late_submission_answer_is_recorded() {
+    for won in [true, false] {
+        let (mut h, call) = submission_unknown();
+        assert_eq!(report(&mut h)["submission"], Value::Null);
+        let sent = h.sent().len();
+        let answer = json!({"reference": "ref-9", "won": won});
+        h.resolve_tool(&call, answer.clone());
+        let report = report(&mut h);
+        assert_eq!(report["submission"], answer);
+        assert_eq!(report["outcome"], "needs_human");
+        assert_eq!(report["human_reason"], "submission_unknown");
+        let told: Vec<Value> = h.sent()[sent..]
+            .iter()
+            .map(|m| serde_json::from_slice(&m.body).unwrap())
+            .collect();
+        let expected = if won {
+            vec![json!("SubmissionWonLate")]
+        } else {
+            vec![]
+        };
+        assert_eq!(told, expected);
+        check(&h);
+    }
+
+    // Refused after all: it is known not to have been taken.
+    let (mut h, call) = submission_unknown();
+    let sent = h.sent().len();
+    h.fail_tool(&call, "400 refused");
+    assert_eq!(report(&mut h)["human_reason"], "submission_failed");
+    assert_eq!(h.sent().len(), sent);
+    check(&h);
+
+    // A late answer that cannot be read tells nothing new.
+    let (mut h, call) = submission_unknown();
+    h.resolve_tool(&call, json!("done"));
+    let report = report(&mut h);
+    assert_eq!(report["human_reason"], "submission_unknown");
+    assert_eq!(report["submission"], Value::Null);
     check(&h);
 }
 
@@ -434,7 +508,7 @@ fn report_returns_the_state_summary() {
     let before = h.state().clone();
     h.send(DisputeCommand::Report);
     assert_eq!(h.state(), &before, "a report changes nothing");
-    let report = h.outputs::<Value>().pop().unwrap();
+    let last = h.outputs::<Value>().pop().unwrap();
     let mut expected = json!({
         "type": "report",
         "dispute_id": ID,
@@ -443,6 +517,7 @@ fn report_returns_the_state_summary() {
         "currency": "EUR",
         "stage": "awaiting_merchant",
         "outcome": null,
+        "human_reason": null,
         "evidence": [ORDER, SHIPMENT, FRAUD],
         "fraud_score": 42,
         "recommendation": "fight",
@@ -454,7 +529,7 @@ fn report_returns_the_state_summary() {
     if cfg!(feature = "v2") {
         expected["risk_band"] = json!("medium");
     }
-    assert_eq!(report, expected);
+    assert_eq!(last, expected);
     check(&h);
 }
 
@@ -601,8 +676,8 @@ fn merchant_counts_its_disputes_and_sends_digests() {
     // Closed already: counted once.
     h.deliver(&from("d-3"), &closed(Outcome::Won));
     assert!(h.outputs::<Value>().is_empty());
-    h.advance(Duration::from_secs(1)).fire_due();
-    h.advance(Duration::from_secs(1)).fire_due();
+    h.advance(DIGEST_EVERY).fire_due();
+    h.advance(DIGEST_EVERY).fire_due();
     let digest = |number| {
         json!({"type": "digest", "number": number, "open": 1, "closed": 3, "won": 2,
                "win_rate_percent": 66})
@@ -610,6 +685,38 @@ fn merchant_counts_its_disputes_and_sends_digests() {
     assert_eq!(h.outputs::<Value>(), [digest(1), digest(2)]);
     assert_eq!(h.pending_timers().len(), 1, "the digest recurs");
     h.assert_replay_matches();
+}
+
+#[test]
+fn merchant_counts_a_late_win_of_a_closed_dispute() {
+    configure(config());
+    let mut h = AgentHarness::<Merchant>::new("m-1");
+    let dispute = AgentRef {
+        agent_type: Dispute::TYPE.into(),
+        id: "d-1".into(),
+    };
+    let late = json!("SubmissionWonLate");
+    h.deliver(&dispute, &MerchantCommand::DisputeOpened);
+    // Not closed yet.
+    h.deliver(&dispute, &late);
+    assert_eq!(h.state().won, 0);
+    let outcome = Outcome::NeedsHuman;
+    h.deliver(&dispute, &MerchantCommand::DisputeClosed { outcome });
+    h.deliver(&dispute, &late);
+    assert_eq!((h.state().closed, h.state().won), (1, 1));
+    h.assert_replay_matches();
+}
+
+#[test]
+fn merchant_listens_to_disputes_only() {
+    configure(config());
+    let mut h = AgentHarness::<Merchant>::new("m-1");
+    let other = AgentRef {
+        agent_type: "other".into(),
+        id: "d-1".into(),
+    };
+    h.deliver(&other, &MerchantCommand::DisputeOpened);
+    assert!(h.state().open.is_empty() && h.pending_timers().is_empty());
 }
 
 #[test]
@@ -760,9 +867,38 @@ fn agent_types(outputs: &BTreeMap<String, Vec<Value>>, agent: &str) -> Vec<Strin
         .unwrap_or_default()
 }
 
+/// Waits until the journal of agent type `name` holds `n` records of
+/// `kind`, and returns them.
+async fn records_until(
+    storage: &Arc<dyn Storage>,
+    name: &str,
+    kind: Kind,
+    n: usize,
+) -> Vec<Envelope> {
+    let deadline = Instant::now() + T;
+    loop {
+        let mut found = Vec::new();
+        for p in 0..PARTITIONS {
+            let records = storage.reader().read_partition(name, p, 0).await.unwrap();
+            found.extend(records.into_iter().map(|(_, env)| env));
+        }
+        found.retain(|env| env.kind() == kind);
+        if found.len() >= n {
+            return found;
+        }
+        let seen = found.len();
+        assert!(
+            Instant::now() < deadline,
+            "{seen} of {n} {kind:?} in {name}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The whole app on one node, encrypted: a small dispute, one the merchant
 /// replies to, one that expires and one with an off-shape assessment, and
-/// the digest of their merchant.
+/// the digest of their merchant. The node's clock stands still until the
+/// reply is taken, so a slow machine cannot miss the deadline.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_on_a_node() {
     configure(config());
@@ -774,8 +910,15 @@ async fn the_app_on_a_node() {
     let server = ScriptedServer::start().await;
     server.respond_with(outside);
     let llm = OpenAiProvider::new(format!("{}/v1", server.url()), None).unwrap();
+    let clock = ManualClock::starting_now();
+    // Off: a batch closes by the node's clock, which stands still.
+    let no_batch = BatchOptions {
+        max_commands: 1,
+        max_wait: Duration::ZERO,
+    };
     let mut builder = Node::builder()
         .storage(fixture.storage())
+        .clock(clock.clone())
         .llm(Arc::new(llm));
     for tool in tools(&Url::parse(&server.url()).unwrap()).unwrap() {
         builder = builder.tool(Arc::new(tool));
@@ -784,9 +927,14 @@ async fn the_app_on_a_node() {
         .register::<Dispute>(
             AgentOptions::new(PARTITIONS)
                 .tools([ORDER, SHIPMENT, FRAUD, SUBMIT])
+                .batch(no_batch)
                 .encrypted(true),
         )
-        .register::<Merchant>(AgentOptions::new(PARTITIONS).encrypted(true))
+        .register::<Merchant>(
+            AgentOptions::new(PARTITIONS)
+                .batch(no_batch)
+                .encrypted(true),
+        )
         .build()
         .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -808,8 +956,10 @@ async fn the_app_on_a_node() {
             .await;
     }
 
-    let waiting = outputs_until(&disputes, "wait of reply-1", |o| {
-        agent_types(o, "reply-1").contains(&"needs_merchant".to_owned())
+    let waiting = outputs_until(&disputes, "waits of reply-1 and late-1", |o| {
+        ["reply-1", "late-1"]
+            .iter()
+            .all(|id| agent_types(o, id).contains(&"needs_merchant".to_owned()))
     })
     .await;
     let wait = waiting["reply-1"]
@@ -824,15 +974,25 @@ async fn the_app_on_a_node() {
         )
         .await
         .unwrap();
-    outputs_until(&disputes, "end of every dispute", |o| {
+    let before = outputs_until(&disputes, "end of all but late-1", |o| {
         [
             ("small-1", "submitted"),
             ("reply-1", "submitted"),
-            ("late-1", "expired"),
             ("odd-1", "needs_human"),
         ]
         .iter()
         .all(|(id, last)| agent_types(o, id).contains(&(*last).to_owned()))
+    })
+    .await;
+    assert_eq!(
+        agent_types(&before, "late-1").last().unwrap(),
+        "needs_merchant"
+    );
+    // Past the deadline, short of the digest. Due times count from the real
+    // time of the records, a little after the clock's start.
+    clock.advance(DEADLINE + (DIGEST_EVERY - DEADLINE) / 2);
+    outputs_until(&disputes, "expiry of late-1", |o| {
+        agent_types(o, "late-1").contains(&"expired".to_owned())
     })
     .await;
     for (id, _) in cases {
@@ -844,12 +1004,14 @@ async fn the_app_on_a_node() {
             .all(|(id, _)| agent_types(o, id).contains(&"report".to_owned()))
     })
     .await;
-    let digests = outputs_until(&merchants, "final digest", |o| {
-        o.get("m-1")
-            .and_then(|digests| digests.last())
-            .is_some_and(|d| d["closed"] == 4)
-    })
-    .await;
+    // The merchant heard of four openings and four ends; then its digest is
+    // due, and the next one is not.
+    records_until(&storage, Merchant::TYPE, Kind::Event, 8).await;
+    let timers = records_until(&storage, Merchant::TYPE, Kind::TimerScheduled, 1).await;
+    let every = i64::try_from(DIGEST_EVERY.as_millis()).unwrap();
+    let left = timers[0].timestamp_ms + every - clock.now().as_millis();
+    clock.advance(Duration::from_millis(left.try_into().unwrap()));
+    let digests = outputs_until(&merchants, "digest", |o| o.contains_key("m-1")).await;
     stop.send(()).unwrap();
     timeout(T, running)
         .await
@@ -877,8 +1039,8 @@ async fn the_app_on_a_node() {
     for (id, rest) in expected {
         assert_eq!(agent_types(&ended, id), [&start, rest].concat(), "{id}");
     }
-    let last = digests["m-1"].last().unwrap();
-    let MerchantOutput::Digest(digest) = serde_json::from_value(last.clone()).unwrap();
+    assert_eq!(digests["m-1"].len(), 1, "{digests:?}");
+    let MerchantOutput::Digest(digest) = serde_json::from_value(digests["m-1"][0].clone()).unwrap();
     assert_eq!((digest.open, digest.closed, digest.won), (0, 4, 2));
     assert_eq!(digest.win_rate_percent, Some(50));
 
