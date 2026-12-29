@@ -3,7 +3,7 @@
 Sends commands to Truso agents over the gateway's HTTP `/v1` API and reads what they put out. It has a
 synchronous client (`truso.Client`) and an asyncio one (`truso.AsyncClient`) with the same methods.
 
-It needs Python 3.10 or later and depends on `httpx` and `pydantic` 2. The version is `0.0.0` and the
+It needs Python 3.10 or later and depends on `httpx` (0.26 to 0.29) and `pydantic` 2. The version is `0.0.0` and the
 package is not published: install it from a checkout of the repository.
 
 ```sh
@@ -68,7 +68,13 @@ agent = client.agent(counter, "acct-1")
 `Client(base_url, token, *, timeout=30.0, max_retries=3, max_reconnects=None, http=None)`.
 `token` may be `None` for a gateway without authentication. `base_url` is `http://` or `https://`, a
 host and optionally a path; one with an `@` (a user or password), a query or a fragment is refused.
-Close the client with `close()` or use it as a context manager. An `httpx.Client` passed as `http` is used and not closed.
+Close the client with `close()` or use it as a context manager.
+
+An `httpx.Client` passed as `http` is used and not closed. Its connection pool must be large enough: one
+connection for each open `stream()`, two for each `follow()` (it reads pages while it holds its stream) and
+one for each call made at the same time. `httpx` allows 100 by default; when they are taken, a call waits
+for one and then fails with `TransportError` (`cause_type` `PoolTimeout`), and a stream waits and tries
+again. The client the SDK makes itself has no limit.
 
 `client.agent(type, id)` and `client.type(type)` send nothing. A token needs the role of the call:
 `send`, `reply`, `erase`, `read` (outputs, journal, streams) or `admin` (regenerate, dead letters,
@@ -102,7 +108,9 @@ raises `TypeError`. Without `idempotency_key` a random UUID4 is used; the outcom
 | `"output"` | the agent's first output after the acceptance is stored | the same, and `Accepted.output` |
 
 `timeout_ms` is how long the gateway waits: 30 000 by default, and with the gateway's default settings
-from 1 to 120 000 (otherwise `BadRequest`).
+from 1 to 120 000. The client raises `TypeError` for a value that is not an `int` (a `bool` neither) and
+`ValueError` for a negative one, and sends nothing. 0 and values above the maximum reach the gateway,
+which answers `BadRequest`.
 
 ### reply
 
@@ -212,8 +220,8 @@ wait as `Pending`.
 ## Errors
 
 Everything the client raises for a failed call derives from `TrusoError`. Misuse of the API (an empty
-type or id, a payload that is not JSON, a bad `base_url` or key) raises `ValueError` or `TypeError`
-before anything is sent. There is one exception to both, under [Limits](#limits) (`httpx.InvalidURL`).
+type or id, a payload that is not JSON, a bad `base_url` or key, an id or a cursor too long for a URL)
+raises `ValueError` or `TypeError` before anything is sent.
 
 | Class | When |
 |---|---|
@@ -231,13 +239,32 @@ before anything is sent. There is one exception to both, under [Limits](#limits)
 | `TransportError` | no answer: the connection failed or timed out. `cause_type` |
 | `UnexpectedResponse` | an answer the client cannot read, from the gateway or a proxy. `status` |
 
-`ApiError` has `status`, `code`, `message`, `retry_after` and `maybe_stored`. `TransportError` and
-`UnexpectedResponse` have `maybe_stored` too.
+`ApiError` has `status`, `code`, `message`, `retry_after`, `maybe_stored` and `idempotency_key`.
+`TransportError` and `UnexpectedResponse` have the last two as well. Errors can be copied and pickled; a
+pickled error holds its attributes, the key and the gateway's message among them.
 
 **`maybe_stored` is true when the command may have been stored although the call failed.** It is true
 on `send`, `reply`, `erase` and `regenerate` after a transport error, after a 5xx other than `not_ready`
 and `overloaded`, and after an unreadable answer that is not a 4xx. It stays true
 when a later attempt of the same call fails differently. It is always false for reads.
+
+`False` does not mean that nothing was stored. The command of a `Rejected` was stored, and so was the reply
+of a `WaitNotOpen`: the agent decided on them, and the error says so by its class. `maybe_stored` is false
+on both unless an earlier attempt of the call failed without an answer.
+
+**`idempotency_key` is the key of the `send` or `reply` that failed**, the one you gave or the one the
+client made; `None` for every other call. To repeat the command, send it with that key: without it, the
+repeat is a second command, and both may be applied.
+
+```python
+command = {"Add": {"amount": 1}}
+try:
+    agent.send(command)
+except (truso.TransportError, truso.StorageUnavailable) as error:
+    agent.send(command, idempotency_key=error.idempotency_key)
+```
+
+The dedupe window bounds this too (see [Limits](#limits)).
 
 ## Retries
 
@@ -256,9 +283,9 @@ capped at 30 s.
 Every retry of one `send` or `reply` carries the same `Idempotency-Key`, so the agent applies the
 command once. That protection has limits (see [Limits](#limits)); set `max_retries=0` where they matter.
 
-`timeout` (30 s by default) applies to calls that do not wait. It is `httpx`'s timeout: the limit of each
-connect, read, write and wait for a connection, not of the attempt as a whole. A call with
-`wait="processed"` or `"output"` ignores it and uses 30 s + `timeout_ms` (30 s if unset) + 5 s.
+`timeout` is 30 s by default. It is `httpx`'s timeout: the limit of each connect, read, write and wait for
+a connection, not of the attempt as a whole. A call with `wait="processed"` or `"output"` uses 30 s +
+`timeout_ms` (30 s if unset) + 5 s, or `timeout` if that is longer.
 
 ## Streams and follow
 
@@ -274,9 +301,12 @@ with agent.follow() as outputs:
 ```
 
 `follow(*, cursor=None)` yields the outputs the gateway still holds after `cursor`, then each new one,
-in the order of `seq` and each once, across pages, reconnects and gaps. It ends only when you close it
-or it fails. It pages through what is stored, then reads the stream, and pages again when the stream
-reports a gap.
+in the order of `seq` and each once, across pages, reconnects and gaps. It pages through what is stored,
+then reads the stream, and pages again when the stream reports a gap.
+
+It runs until you close it or it fails: the loop above would block if the agent had only one output.
+A 500 for one of its pages ends it with `StorageFailed`. On Kafka the gateway answers a listing with 500
+also for a passing error, so a long-running reader should expect it and start again.
 
 ### stream
 
@@ -292,6 +322,8 @@ with agent.stream(last_seq=first.output.seq) as stream:
             print(item.seq, item.payload)
             break
 ```
+
+A stream too runs until you close it or it fails, and reading it blocks while nothing arrives.
 
 `stream(*, last_seq=None)` yields the outputs as they are made. With `last_seq`, it first replays the later
 ones from the gateway's window (by default 10,000 records or 60 s), but only if the window still holds an
@@ -350,6 +382,8 @@ ids, wait ids, keys and cursors. The attributes hold them, so do not log those.
 
 ## Limits
 
+The package is not published, and its version is `0.0.0`.
+
 Delivery and dedupe:
 
 - A repeat of an idempotency key is recognised only within the agent's dedupe window (by default 24
@@ -368,8 +402,13 @@ Streams:
   and `follow()` block without an error. A sync stream that is blocked cannot be closed from another
   thread. To stop an async reader, cancel its task.
 - With `max_reconnects=N`, `follow()` applies the limit to its page reads too (not `max_retries`).
-- `follow()` holds the stream while it reads pages: an `http=` client needs at least two connections.
-- `follow()` does not expose its cursor.
+- The stream of a type is best effort: it cannot be resumed, and what is made while it reconnects is not
+  delivered.
+- `follow()` holds the stream while it reads pages: an `http=` client needs two connections for each.
+- `follow()` ends when one of its pages is answered with 500 (see [follow](#follow)).
+- `follow()` cannot be resumed by another process, as it does not expose its cursor. To keep your place, read
+  `outputs(cursor=saved).pages()`, save `pager.cursor` after you have handled a page, and drop outputs whose
+  `seq` is not above the last one you handled: after a crash the last page is read again.
 - `follow(cursor=...)` may repeat an output from before the cursor, if nothing is stored after the cursor
   yet and the gateway's stream lags behind storage. This was found by reading the code and has not been
   reproduced.
@@ -381,8 +420,9 @@ Transport and errors:
 - `timeout` is not a total limit on an attempt.
 - With the async client, a body far over the gateway's limit can end as `TransportError` with
   `maybe_stored=True` instead of `PayloadTooLarge`, after it was sent again on every retry.
-- An id too long for a URL raises `httpx.InvalidURL`, which is neither a `TrusoError` nor a `ValueError`.
-- The client's errors cannot be pickled or copied.
+- `maybe_stored` is true after every transport error of a mutating call, also when the connection was never
+  made (`ConnectError`, `ConnectTimeout`, `PoolTimeout`) and nothing can have been sent. `erase` and
+  `regenerate` are not repeated then either.
 - The gateway speaks plain HTTP; TLS is a proxy's job.
 - On Kafka the gateway answers a listing with 500 also for a passing error, which is not retried.
 
@@ -390,20 +430,22 @@ Logs. Ids and cursors can still reach a log through:
 
 - a handler or formatter that does its own `%` formatting of `record.msg` and `record.args`;
 - your own code or hook calling `str(request.url)`;
-- an `http=` client whose authentication or event hook replaces the URL;
+- an `http=` client whose authentication or event hook replaces the URL with a new one, made from text or
+  with `join` (a copy made with `copy_with` or `copy_merge_params` is cut as well);
 - the logs of proxies, and response headers that a proxy adds (`httpcore` logs them at `DEBUG`).
 
 Numbers. An `int` in a JSON payload is encoded by Python's `json` module, which by default refuses more
-than 4300 digits: `send` and `reply` then raise `TypeError`, and a listing that holds such a number raises
-`UnexpectedResponse`. Whether an agent can read a large number is up to its types.
+than 4300 digits (CPython 3.10.0 to 3.10.6 has no such limit): `send` and `reply` then raise `TypeError`,
+and a listing that holds such a number raises `UnexpectedResponse`. Whether an agent can read a large number is up to its types.
 
 ## What was verified
 
-Local runs on 2026-12-29 on one macOS machine, at commit `836afff` plus this example. No CI run exists.
+Local runs on 2026-12-29 on one macOS machine, at commit `66dd65f` plus this file. No CI run exists.
+The throwaway scripts were run at `836afff` and not again.
 
 | Claim | How | Where |
 |---|---|---|
-| The whole test suite passes: 746 tests | on PostgreSQL and on Kafka, each with Python 3.13.5 and 3.10.18 | `tests/` |
+| The whole test suite passes: 985 tests | on PostgreSQL and on Kafka, each with Python 3.13.5 and 3.10.18 | `tests/` |
 | `uv pip install ./sdks/python` installs it | run into a fresh virtual environment (Python 3.13.5) | this checkout |
 | The quickstart's output | run on PostgreSQL and on Kafka; the output above is the Kafka run; no token in it | `examples/quickstart.py` |
 | The code examples of this README run | the Python blocks, in order, on PostgreSQL and on Kafka (Python 3.13.5); `watch` in a thread with one send | this file |
@@ -414,7 +456,7 @@ Local runs on 2026-12-29 on one macOS machine, at commit `836afff` plus this exa
 | `erase` and `regenerate` are not repeated after a cut answer | test | `test_erase_is_not_repeated_after_a_cut_connection` |
 | A repeated reply after success raises `WaitNotOpen(after_retry=True)` | test | `test_reply_repeated_after_success_raises_wait_not_open_after_retry` |
 | What is retried, backoff, `Retry-After`, proxy 502/503/504 | unit tests | `tests/unit/test_retry.py`, `test_client.py` |
-| `follow()` yields each output once, in order, under a restart and a gap | test against a real gateway | `test_follow_is_complete_under_restart_and_gap` |
+| `follow()` yields each output once, in order, over two gateway restarts with a window of 5 records; it reconnected after each | test against a real gateway | `test_follow_is_complete_under_restart_and_gap` |
 | `stream()` resumes or reports a gap | tests against a real gateway | `tests/integration/test_streams.py` |
 | Idle and reconnect behaviour of streams | unit tests with a scripted transport and a silent server | `tests/unit/test_stream_client.py` |
 | No token in errors, `repr` or captured logs, over the cases the test provokes | test | `test_token_never_appears` |
@@ -422,8 +464,18 @@ Local runs on 2026-12-29 on one macOS machine, at commit `836afff` plus this exa
 | The async client can lose a 413 | Kafka, 20 sends each with `max_retries=0`: 1 MiB, 20 `PayloadTooLarge`; 4 MiB, 19 `TransportError` | a throwaway script, not in the suite |
 | An `int` of 2**70 comes back from the journal unchanged | a throwaway script, both backends, in a field the counter skips | not in the test suite |
 | 4300 digits are encoded, 4301 raise `TypeError`; a listing body with 4301 digits raises `UnexpectedResponse` | a throwaway script on Python 3.13.5 and 3.10.18 calling the request builder and the page parser, no gateway | not in the test suite |
-| `httpx.InvalidURL` for a 70 000 character id; errors cannot be pickled or copied | a throwaway script | not in the test suite |
-| Dedupe window defaults; `wait="output"` semantics; `timeout_ms` range; roles; `timeout`; the stream and `follow()` limits; the ways ids can still reach a log | read in the code, not tested by this package | `truso-core/src/agent.rs`, `truso-gateway/src/hub.rs`, `truso/_core.py` |
+| An error holds the key of its `send` or `reply`, shows it in no `repr`, `str`, `args` or traceback, and a second call with it sends the same key | unit tests | `test_an_error_holds_the_key_of_its_command_and_does_not_show_it` |
+| Errors can be copied and pickled with their attributes, and the copies show nothing either | unit test, every class and pickle protocol | `tests/test_redaction.py`, `test_an_error_and_its_copies_hold_the_key_and_do_not_show_it` |
+| 110 open streams do not block a `send` on the same client | unit test over sockets, both clients | `test_open_streams_do_not_block_a_send` |
+| An id or a cursor of 70 000 characters raises `ValueError` and nothing is sent | unit test | `test_an_id_or_a_cursor_too_long_for_a_url_is_a_value_error` |
+| The log line stays cut when an authentication or a hook changes a copy of the URL | unit test | `test_a_url_that_an_auth_or_a_hook_rewrites_is_not_logged` |
+| The timeout of a waiting call; `timeout_ms` that is negative or no `int` | unit tests | `tests/unit/test_core.py`, `test_a_bad_timeout_ms_is_refused` |
+| `AsyncClient` has the methods and arguments of `Client` | unit test of the signatures | `tests/unit/test_twins.py` |
+| It works with `httpx` 0.26.0, 0.27.2, 0.28.1 and 0.29.0 | the unit tests with each on Python 3.13.5, with 0.26.0 and 0.29.0 also on 3.10.18; the integration tests with 0.29.0 only | `tests/unit`, `tests/test_redaction.py` |
+| Roles | partly tested: a token without the role, or for another type, gets `Forbidden`; the role of each route was read in the code | the `forbidden` tests in `tests/integration/test_calls.py`; `truso-gateway/src/auth.rs`, `routes/` |
+| The range of `timeout_ms` | read in the code | `truso-gateway/src/routes/send.rs`, `config.rs` |
+| The ways ids can still reach a log | read in the code | `truso/_wire.py` |
+| Dedupe window defaults; `wait="output"` semantics; what `timeout` limits; the stream and `follow()` limits | read in the code, not tested by this package | `truso-core/src/agent.rs`, `truso-gateway/src/hub.rs`, `truso/_core.py`, `httpx` |
 | Kafka retention of outputs; 500 on Kafka listings; repeat in `follow(cursor=...)` | read in the code, not observed | `truso-kafka/src/topics.rs`, the gateway |
 
 Not run: Python 3.14 or PyPy; Windows or Linux; HTTPS, an HTTPS proxy, HTTP/2 or SOCKS; Redpanda; the
