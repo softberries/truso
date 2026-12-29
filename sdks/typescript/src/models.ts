@@ -17,7 +17,10 @@ export type Blob = Schemas["Blob"];
 export type Cause = Schemas["Cause"];
 /** The answer to a command once the agent has decided on it. */
 export type CommandDecided = Schemas["CommandDecided"];
-/** The answer to a command that is stored and not yet known to be decided. */
+/**
+ * The 202 answer: {@link Stored}, or {@link Pending} if the wait ended without the output the
+ * caller asked for.
+ */
 export type CommandStored = Schemas["CommandStored"];
 /** A command that was set aside as unprocessable. */
 export type DeadLetter = Schemas["DeadLetter"];
@@ -43,7 +46,11 @@ export type Owner = Schemas["Owner"];
 export type Owners = Schemas["Owners"];
 /** The other agent of a record. */
 export type Peer = Schemas["Peer"];
-/** The command is stored and no decision came within the wait. */
+/**
+ * The command is stored, and the wait ended without the output the caller asked for: at its
+ * timeout, or because the gateway stopped or could not follow the agent. With `seq` the command
+ * was accepted and only the output is missing.
+ */
 export type Pending = Schemas["Pending"];
 /** One record of an agent's journal. */
 export type Record = Schemas["Record"];
