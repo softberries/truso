@@ -22,7 +22,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 use truso_client::models::Output;
 use truso_client::{
-    Agent, ApiErrorKind, Client, EraseOptions, Error, FollowOptions, PageOptions, Pager,
+    Agent, ApiErrorKind, Client, EraseOptions, Error, FollowOptions, PageOptions, Pager, Payload,
     RegenerateOptions, ReplyOptions, SendOptions, SendOutcome, StreamItem, StreamOptions, Wait,
 };
 use truso_testkit::free_address;
@@ -585,6 +585,9 @@ async fn outcomes(seen: &mut Seen, tap: &Tap, client: &Client, env: &Info, id: &
     let wait = asked_wait(&clerk, MARKER).await;
     let options = replied(Wait::Output);
     seen.object(&options);
+    seen.object(&ReplyOptions::default().idempotency_key(GIVEN_KEY));
+    seen.object(&Payload::from(json!(MARKER)));
+    seen.object(&Payload::from(MARKER.as_bytes().to_vec()));
     let replied = bounded(clerk.reply(&wait, json!(MARKER), options)).await;
     let replied = replied.expect("accepted");
     for outcome in [&duplicate, &accepted, &stored, &pending, &replied] {
@@ -601,9 +604,9 @@ async fn outcomes(seen: &mut Seen, tap: &Tap, client: &Client, env: &Info, id: &
     wait
 }
 
-/// Pagers, pages and what is in them; returns the cursor of the counter's
-/// outputs.
-async fn listings(seen: &mut Seen, client: &Client, env: &Info, id: &str) -> String {
+/// Pagers, pages and what is in them; returns the cursor of each listing, that
+/// of the counter's outputs first.
+async fn listings(seen: &mut Seen, client: &Client, env: &Info, id: &str) -> Vec<String> {
     let counter = client.agent(&env.types.counter, id);
     let clerk = client.agent(&env.types.clerk, id);
     let sealed = client.agent(&env.types.sealed, id);
@@ -650,23 +653,32 @@ async fn listings(seen: &mut Seen, client: &Client, env: &Info, id: &str) -> Str
                 seen.wire(item);
             }
             cursors.push(pager.cursor().expect("a cursor").to_owned());
+            serde_json::to_string(&found).expect("JSON")
         }};
     }
     let limit = || PageOptions::default().limit(1);
     listing!(counter.outputs(limit()));
     listing!(clerk.outputs(PageOptions::default()));
     listing!(counter.journal(PageOptions::default()));
-    listing!(clerk.journal(PageOptions::default()));
+    let journal = listing!(clerk.journal(PageOptions::default()));
     listing!(sealed_type.dead(PageOptions::default()));
-    let cursor = cursors.swap_remove(0);
-    // `o<offset>` on Kafka, which is short and still in no text by chance.
-    assert!(cursor.len() >= 2, "too short to look for");
-    let options = PageOptions::default().cursor(&cursor);
+    // The marker is looked for in the debug text of what did hold it.
+    assert!(journal.contains(MARKER), "no marker in the journal");
+    // The dead letter cannot hold it: of an erased agent's command the payload
+    // is dropped, and only its length is kept.
+    assert!(letter.payload.is_none() && letter.truncated.is_some());
+    // `o<offset>` and `j<offset>` on Kafka, which are short and still in no
+    // text by chance.
+    assert!(
+        cursors.iter().all(|c| c.len() >= 2),
+        "too short to look for"
+    );
+    let options = PageOptions::default().cursor(&cursors[0]);
     seen.object(&options);
 
     let owners = bounded(client.agent_type(&env.types.counter).owners()).await;
     seen.wire(&owners.expect("owners"));
-    cursor
+    cursors
 }
 
 /// Every error: the gateway's own, those that have to be put in the way, and
@@ -823,15 +835,6 @@ async fn streams(seen: &mut Seen, tap: &Tap, env: &Info, id: &str, cursor: &str)
     seen.error("Forbidden", first);
     seen.object(&refused);
 
-    let options = StreamOptions::default().last_seq(0);
-    seen.object(&options);
-    let mut gapped = counter.stream(options);
-    seen.object(&gapped);
-    let gap = bounded(gapped.next()).await.expect("an item");
-    let gap = gap.expect("a gap");
-    assert_eq!(gap, StreamItem::Gap);
-    seen.object(&gap);
-
     let options = FollowOptions::default().cursor(cursor);
     seen.object(&options);
     let mut follow = counter.follow(options);
@@ -862,13 +865,39 @@ async fn streams(seen: &mut Seen, tap: &Tap, env: &Info, id: &str, cursor: &str)
     let resumed = heads.last().expect("a request");
     assert!(header(resumed, "last-event-id").is_some(), "no resume");
 
+    let options = StreamOptions::default().last_seq(0);
+    seen.object(&options);
+    let mut gapped = counter.stream(options);
+    seen.object(&gapped);
+    let gap = bounded(gapped.next()).await.expect("an item");
+    let gap = gap.expect("a gap");
+    assert_eq!(gap, StreamItem::Gap);
+    seen.object(&gap);
+    // And an output of this agent, after the gap.
+    write().await;
+    let item = bounded(gapped.next()).await.expect("an item");
+    let item = item.expect("an output");
+    assert!(
+        matches!(&item, StreamItem::Output(o) if o.agent_id == id),
+        "not an output of this agent"
+    );
+    seen.object(&item);
+
     let mut typed = client.agent_type(&env.types.counter).stream();
     let opened = tap.streams();
     let made = async {
         tap.opened(opened + 1).await;
         write().await;
     };
-    let item = next_while(&mut typed, made).await.expect("an item");
+    let mut item = next_while(&mut typed, made).await.expect("an item");
+    // Other tests write to the type too: read on to one of this agent.
+    let mine = async {
+        while !matches!(&item, StreamItem::Output(o) if o.agent_id == id) {
+            item = typed.next().await.expect("an item").expect("no error");
+        }
+        item
+    };
+    let item = bounded(mine).await;
     seen.object(&item);
     seen.object(&follow);
     seen.object(&gapped);
@@ -912,10 +941,10 @@ async fn token_never_appears() {
     seen.object(&RegenerateOptions::default());
 
     let wait_id = outcomes(&mut seen, &tap, &client, env, &id).await;
-    let cursor = listings(&mut seen, &client, env, &id).await;
+    let cursors = listings(&mut seen, &client, env, &id).await;
     let mut canned_keys = Vec::new();
     errors(&mut seen, &mut canned_keys, &tap, env, &id).await;
-    streams(&mut seen, &tap, env, &id, &cursor).await;
+    streams(&mut seen, &tap, env, &id, &cursors[0]).await;
 
     let heads = tap.heads();
     let sent: HashSet<&str> = keys(&heads).into_iter().collect();
@@ -932,7 +961,8 @@ async fn token_never_appears() {
     credentials.extend(canned_keys.iter().map(String::as_str));
     credentials.extend(seen.keys.iter().map(String::as_str));
     let mut all = credentials.clone();
-    all.extend([&id, AGENT, &wait_id, WAIT, CURSOR, &cursor, MARKER, MESSAGE]);
+    all.extend([&id, AGENT, &wait_id, WAIT, CURSOR, MARKER, MESSAGE]);
+    all.extend(cursors.iter().map(String::as_str));
     for (what, texts, secrets) in [
         ("printed", &seen.texts, all),
         ("wire data as JSON", &seen.wire_json, credentials),
