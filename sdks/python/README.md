@@ -293,9 +293,11 @@ with agent.stream(last_seq=first.output.seq) as stream:
             break
 ```
 
-`stream(*, last_seq=None)` yields the outputs as they are made; with `last_seq`, those after it that the
-gateway's window (by default 10,000 records or 60 s) still holds. It reconnects after the last output it
-yielded. A `Gap` item says outputs may have been left out here (also when nothing was, for example after a gateway restart); `stream()`
+`stream(*, last_seq=None)` yields the outputs as they are made. With `last_seq`, it first replays the later
+ones from the gateway's window (by default 10,000 records or 60 s), but only if the window still holds an
+output of this agent at or below `last_seq`. Otherwise it yields a `Gap` and replays nothing, even if the
+window holds later outputs; use `follow()` to read them. It reconnects the same way, after the last output
+it yielded. A `Gap` item says outputs may have been left out here (also when nothing was, for example after a gateway restart); `stream()`
 does not fill it, `follow()` does.
 
 ```python
@@ -308,8 +310,8 @@ def watch(client: truso.Client, agent_type: str) -> None:
 The stream of a type cannot be resumed: after a reconnect it yields a `Gap`, and what was made in
 between is not delivered. It is best effort.
 
-A stream connects when it is first read, so outputs made before that are not in it (unless `last_seq`
-asks for them). After 45 s without a byte it reconnects. Reconnects back off from 100 ms to 5 s and are
+A stream connects when it is first read, so outputs made before that are not in it (except those that
+`last_seq` replays, as above). After 45 s without a byte it reconnects. Reconnects back off from 100 ms to 5 s and are
 unlimited unless `max_reconnects` sets a limit on attempts without an event in between. An answer that
 a retry cannot help, such as 401, 403 or 404, raises at once.
 
@@ -356,7 +358,8 @@ Delivery and dedupe:
 - With `wait="stored"` the answer never says `Duplicate` or `Rejected`, also on a retry.
 - `wait="output"` gives the first output after the acceptance, not necessarily this command's.
 - A `Duplicate` carries no output.
-- A repeated reply, once the wait is closed, is answered `WaitNotOpen`, not `Duplicate`.
+- A repeated reply, once the wait is closed, is answered `WaitNotOpen`, not `Duplicate`, when the call waits.
+  With `wait="stored"` it returns `Stored`.
 - `erase` and `regenerate` are not repeated after a failure that may have stored the order.
 
 Streams:
@@ -390,8 +393,9 @@ Logs. Ids and cursors can still reach a log through:
 - an `http=` client whose authentication or event hook replaces the URL;
 - the logs of proxies, and response headers that a proxy adds (`httpcore` logs them at `DEBUG`).
 
-Numbers. A Python `int` of any size is written to the request as it is; whether an agent can read it is
-up to its types.
+Numbers. An `int` in a JSON payload is encoded by Python's `json` module, which by default refuses more
+than 4300 digits: `send` and `reply` then raise `TypeError`, and a listing that holds such a number raises
+`UnexpectedResponse`. Whether an agent can read a large number is up to its types.
 
 ## What was verified
 
@@ -406,7 +410,7 @@ Local runs on 2026-12-29 on one macOS machine, at commit `836afff` plus this exa
 | Every operation of the gateway's document has a method | test | `tests/test_contract.py`, `test_every_operation_is_covered` |
 | Generated models match the committed document | test | `test_generated_models_are_current` |
 | Send with each wait mode, reply, pagers, owners, dead letters | tests against a real gateway and node, both backends | `tests/integration/test_calls.py` |
-| Sends with retries through gateway and node restarts are applied once | 400 increments per client, answers cut in the transport (not on the socket) | `test_sends_with_retries_through_restarts_are_applied_once` |
+| Sends with retries through gateway and node restarts are applied once | 8 agents, each with its own client, 50 increments each (400 per run), with the sync and with the async client; answers cut in the transport (not on the socket) | `test_sends_with_retries_through_restarts_are_applied_once` |
 | `erase` and `regenerate` are not repeated after a cut answer | test | `test_erase_is_not_repeated_after_a_cut_connection` |
 | A repeated reply after success raises `WaitNotOpen(after_retry=True)` | test | `test_reply_repeated_after_success_raises_wait_not_open_after_retry` |
 | What is retried, backoff, `Retry-After`, proxy 502/503/504 | unit tests | `tests/unit/test_retry.py`, `test_client.py` |
@@ -417,6 +421,7 @@ Local runs on 2026-12-29 on one macOS machine, at commit `836afff` plus this exa
 | Paths and queries are cut from `httpx`'s log line; a forward proxy still receives the whole URL | tests | `tests/unit/test_log_redaction.py` |
 | The async client can lose a 413 | Kafka, 20 sends each with `max_retries=0`: 1 MiB, 20 `PayloadTooLarge`; 4 MiB, 19 `TransportError` | a throwaway script, not in the suite |
 | An `int` of 2**70 comes back from the journal unchanged | a throwaway script, both backends, in a field the counter skips | not in the test suite |
+| 4300 digits are encoded, 4301 raise `TypeError`; a listing body with 4301 digits raises `UnexpectedResponse` | a throwaway script on Python 3.13.5 and 3.10.18 calling the request builder and the page parser, no gateway | not in the test suite |
 | `httpx.InvalidURL` for a 70 000 character id; errors cannot be pickled or copied | a throwaway script | not in the test suite |
 | Dedupe window defaults; `wait="output"` semantics; `timeout_ms` range; roles; `timeout`; the stream and `follow()` limits; the ways ids can still reach a log | read in the code, not tested by this package | `truso-core/src/agent.rs`, `truso-gateway/src/hub.rs`, `truso/_core.py` |
 | Kafka retention of outputs; 500 on Kafka listings; repeat in `follow(cursor=...)` | read in the code, not observed | `truso-kafka/src/topics.rs`, the gateway |
