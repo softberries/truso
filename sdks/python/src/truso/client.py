@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 import httpx
 
-from truso import _core, _models, errors, outcomes
+from truso import _core, _models, _wire, errors, outcomes
 
 if TYPE_CHECKING:
     # 3.10 has no typing.Self; only the type checker reads this.
@@ -128,6 +128,7 @@ class Client:
             content=request.content,
             timeout=request.timeout,
         )
+        _wire.redact_in_logs(sent)
         try:
             response = self._http.send(sent, follow_redirects=False)
         except httpx.RequestError as cause:
