@@ -48,9 +48,23 @@ impl fmt::Debug for GatewayError {
     }
 }
 
-/// The `code` of an error response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Code {
+/// Declares [`Code`] and [`Code::ALL`] from one list.
+macro_rules! codes {
+    ($($code:ident),+ $(,)?) => {
+        /// The `code` of an error response.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Code {
+            $($code),+
+        }
+
+        impl Code {
+            /// Every code.
+            pub(crate) const ALL: &'static [Code] = &[$(Code::$code),+];
+        }
+    };
+}
+
+codes!(
     BadRequest,
     Unauthorized,
     Forbidden,
@@ -62,7 +76,7 @@ pub(crate) enum Code {
     NotReady,
     StorageUnavailable,
     StorageError,
-}
+);
 
 /// Seconds in the `Retry-After` header of an [`Code::Overloaded`] response.
 const RETRY_AFTER_SECONDS: &str = "1";

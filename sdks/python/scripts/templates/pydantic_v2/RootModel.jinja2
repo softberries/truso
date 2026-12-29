@@ -1,0 +1,19 @@
+{#- The generator applies --base-class to every model but a root model. This adds it.
+    RedactedModel is imported by the module's other models. #}
+{%- set field = fields[0] %}
+class {{ class_name }}(RedactedModel, {{ base_class }}[{{ field.type_hint }}]):
+{%- if description %}
+    {{ description }}
+{%- endif %}
+{%- for line in class_body_lines %}
+    {{ line }}
+{%- endfor %}
+{%- if field.annotated %}
+    root: {{ field.annotated }}
+{%- elif field.field %}
+    root: {{ field.type_hint }} = {{ field.field }}
+{%- elif not field.required %}
+    root: {{ field.type_hint }} = {{ field.represented_default }}
+{%- else %}
+    root: {{ field.type_hint }}
+{%- endif %}

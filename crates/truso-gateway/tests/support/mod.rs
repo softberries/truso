@@ -2,9 +2,7 @@
 //! route tests.
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use counter::Counter;
@@ -16,11 +14,9 @@ use tokio::time::timeout;
 use truso_core::Envelope;
 use truso_gateway::{GatewayConfig, Tokens, new_token, serve};
 use truso_runtime::{AgentOptions, Node};
+use truso_sdk_env::agents::{self, Clerk, SummaryOnce, Talker};
 use truso_storage::partition_for;
-use truso_testkit::StorageFixture;
-
-pub mod agents;
-use agents::{Clerk, SummaryOnce, Talker};
+use truso_testkit::{StorageFixture, free_address};
 
 static STORAGE: OnceCell<StorageFixture> = OnceCell::const_new();
 
@@ -75,22 +71,6 @@ pub struct Gw {
     stop: Vec<oneshot::Sender<()>>,
     gateway: JoinHandle<()>,
     node: Option<JoinHandle<()>>,
-}
-
-/// An address free now, outside the range outgoing connections are given
-/// ports from: the parallel tests open many before the gateway binds.
-fn free_address() -> SocketAddr {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = (std::process::id() % 20_000) as u16;
-    for _ in 0..20_000 {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 10_000 + (first + n % 20_000) % 20_000;
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        if TcpListener::bind(address).is_ok() {
-            return address;
-        }
-    }
-    panic!("no free port");
 }
 
 impl Gw {

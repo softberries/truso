@@ -41,7 +41,7 @@ reqwest = { version = "0.13.5", default-features = false }
 tokio = { version = "1.54.1", features = ["io-util", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
-# The LLM provider of the test agent that has a context view.
-truso-effects = { path = "../truso-effects" }
 truso-runtime = { path = "../truso-runtime" }
+# The test agents no example provides.
+truso-sdk-env = { path = "../truso-sdk-env" }
 truso-testkit = { path = "../truso-testkit" }

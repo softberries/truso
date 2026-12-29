@@ -423,3 +423,36 @@ async fn readyz_is_503_until_followers_are_open_then_200() {
     let page = gateway.page("agents/a/outputs").await;
     assert!(items(&page).is_empty());
 }
+
+#[tokio::test]
+async fn openapi_is_printed_without_a_backend() {
+    let kafka = [("TRUSO_KAFKA_BOOTSTRAP", "127.0.0.1:1")];
+    let postgres = [
+        ("TRUSO_STORAGE", "postgres"),
+        ("TRUSO_POSTGRES_URL", "postgres://truso@127.0.0.1:1/truso"),
+    ];
+    for env in [&kafka[..], &postgres[..]] {
+        let out = run(env, &["gateway", "openapi"]).await;
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(document["openapi"], "3.1.0");
+    }
+}
+
+/// The copy that client SDKs are generated from. Set `TRUSO_UPDATE_OPENAPI=1`
+/// to write it anew.
+#[tokio::test]
+async fn committed_openapi_document_is_current() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdks/openapi.json");
+    let out = run(&[], &["gateway", "openapi"]).await;
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    if std::env::var("TRUSO_UPDATE_OPENAPI").is_ok_and(|v| v == "1") {
+        std::fs::write(path, &out.stdout).unwrap();
+    }
+    let committed = std::fs::read(path).unwrap_or_default();
+    assert!(
+        out.stdout == committed,
+        "sdks/openapi.json is not what `truso gateway openapi` prints: run this test with \
+         TRUSO_UPDATE_OPENAPI=1"
+    );
+}
