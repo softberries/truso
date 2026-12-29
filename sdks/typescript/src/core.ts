@@ -206,7 +206,9 @@ const tagOf = (value: unknown): string => Object.prototype.toString.call(value);
 /**
  * Refuses functions, symbols, numbers that are not finite, `undefined` or a hole in an array, and
  * an invalid `Date`. Still dropped without an error: object properties that are `undefined`, and
- * what `JSON.stringify` does not read, such as the entries of a `Map` or a `Set`.
+ * what `JSON.stringify` does not read, such as the entries of a `Map` or a `Set`. Two more are
+ * sent as something else without an error: a boxed number that is not finite, such as
+ * `new Number(NaN)`, as `null`, and a `SharedArrayBuffer` inside a JSON payload as `{}`.
  */
 function strict(this: unknown, key: string, value: unknown): unknown {
   // Before `toJSON`, which turns an invalid date into `null`.
@@ -383,6 +385,61 @@ function getRequest(
     mutating: false,
     keyed: false,
   });
+}
+
+/**
+ * `url` without a trailing slash, if requests can be made below it. Throws `RangeError`, which
+ * does not quote it: it may hold a password.
+ */
+export function baseUrl(url: string): string {
+  // Anywhere: with an unencoded `/` in a password the `@` is not in the host part.
+  if (url.includes("@")) {
+    throw new RangeError("the base URL may not hold a user or a password: pass a token");
+  }
+  // `URL` reads `http:host`, backslashes and surrounding spaces as what was probably meant.
+  let usable = /^https?:\/\/[^/]/i.test(url) && !/[\s\x00-\x1f\x7f\\?#]/.test(url);
+  if (usable) {
+    try {
+      new URL(url);
+    } catch {
+      // Its error quotes the URL.
+      usable = false;
+    }
+  }
+  if (!usable) {
+    throw new RangeError("the base URL is http:// or https://, a host, and at most a path");
+  }
+  return url.replace(/\/+$/, "");
+}
+
+/** `GET /readyz`, which needs no token. */
+export function readyRequest(options: Options): Request {
+  return new BuiltRequest({
+    method: "GET",
+    path: "/readyz",
+    query: {},
+    headers: { "User-Agent": options.userAgent },
+    body: undefined,
+    timeoutMs: options.timeoutMs,
+    mutating: false,
+    keyed: false,
+  });
+}
+
+/**
+ * Marks `failure` as `maybeStored` if an `earlier` attempt of its call was. Returns whether any
+ * attempt up to this one was.
+ */
+export function carryMaybeStored(failure: TrusoError, earlier: boolean): boolean {
+  if (
+    failure instanceof ApiError ||
+    failure instanceof TransportError ||
+    failure instanceof UnexpectedResponse
+  ) {
+    failure.maybeStored ||= earlier;
+    return failure.maybeStored;
+  }
+  return earlier;
 }
 
 /** A page of `outputs` or `journal` of an agent, or of `dead` of a type. */
