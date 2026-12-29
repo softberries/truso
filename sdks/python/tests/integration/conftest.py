@@ -36,7 +36,13 @@ def free_port() -> int:
         return port
 
 
-__all__ = ["Clients", "Env", "call", "items", "pages"]
+__all__ = ["Clients", "Env", "body_limit", "call", "items", "pages"]
+
+
+def body_limit() -> int:
+    """The largest body the gateway takes: the backend's record limit less its headroom."""
+    postgres = os.environ.get("TRUSO_TEST_STORAGE") == "postgres"
+    return (16 * 1024 * 1024 if postgres else 1_000_000) - 4_096
 
 
 class Env:

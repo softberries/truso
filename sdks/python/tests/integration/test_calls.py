@@ -6,12 +6,11 @@ What the gateway answers is what its own tests show, in
 
 import asyncio
 import base64
-import os
 import uuid
 from typing import Any
 
 import pytest
-from conftest import Clients, Env, call, items, pages
+from conftest import Clients, Env, body_limit, call, items, pages
 
 import truso
 
@@ -334,9 +333,7 @@ async def test_oversized_body_is_payload_too_large(clients: Clients, agent_id: s
     # in tests/send.rs: body_over_the_limit_is_413_and_nothing_is_stored. Far
     # over it, the gateway closes the connection while the body is still being
     # written, and the async client can then lose the 413.
-    postgres = os.environ.get("TRUSO_TEST_STORAGE") == "postgres"
-    limit = (16 * 1024 * 1024 if postgres else 1_000_000) - 4_096
-    payload = bytes(limit + 1)
+    payload = bytes(body_limit() + 1)
 
     with pytest.raises(truso.PayloadTooLarge) as raised:
         await call(counter(clients, agent_id).send, payload)
