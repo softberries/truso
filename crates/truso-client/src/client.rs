@@ -402,7 +402,9 @@ impl StreamOptions {
 #[must_use]
 pub struct FollowOptions {
     /// Where to start: the `next` of a page of [`Agent::outputs`], or its
-    /// [`Pager::cursor`]. From the first output still held unless set.
+    /// [`Pager::cursor`]. From the first output still held unless set. With
+    /// nothing stored after it, an output from just before it may come once
+    /// more; a caller for whom that matters compares `seq`.
     pub cursor: Option<String>,
 }
 
@@ -561,7 +563,10 @@ impl Agent {
     /// order of its `seq`.
     ///
     /// It pages through what is stored, reads the stream, and pages again after
-    /// a gap. "Once" is of one `Follow`: a new one starts at its cursor.
+    /// a gap. "Once" is of one `Follow`: a new one starts at its cursor. With
+    /// nothing stored after the cursor, an output from just before it may come
+    /// once more; a caller for whom that matters compares
+    /// [`Output::seq`](crate::models::Output::seq).
     ///
     /// It asks for the first page when it is first polled, and ends only after
     /// an error, which a 4xx or a 500 is at once. Dropping it closes its
