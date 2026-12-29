@@ -102,7 +102,10 @@ class Options:
 
     base_url: str
     timeout: float = 30.0
-    """Seconds per attempt of an ordinary call."""
+    """The longest wait, in seconds, of an attempt for a connection or for data.
+
+    An attempt as a whole can take longer. A waiting command is given more.
+    """
     max_retries: int = 3
     max_reconnects: int | None = None
     """Of a stream; ``None`` for no limit."""
@@ -123,7 +126,7 @@ class Request:
     headers: dict[str, str]
     content: bytes | None
     timeout: float
-    """Seconds for one attempt; of a stream, the longest silence."""
+    """Seconds, as :attr:`Options.timeout`; of a stream, the longest silence."""
     mutating: bool
     """Whether it may store a command or an order."""
     keyed: bool
@@ -203,7 +206,7 @@ def _command(
     timeout = options.timeout
     if wait not in (None, "stored"):
         waited_ms = _DEFAULT_WAIT_MS if timeout_ms is None else timeout_ms
-        timeout = _STORE_SECONDS + waited_ms / 1000 + _MARGIN_SECONDS
+        timeout = max(timeout, _STORE_SECONDS + waited_ms / 1000 + _MARGIN_SECONDS)
     return Request(
         method="POST",
         path=path(*segments),
@@ -426,12 +429,21 @@ def ready_request(*, options: Options) -> Request:
     )
 
 
+# The errors of a call that failed, which say what became of its command.
+FAILURES = (errors.ApiError, errors.TransportError, errors.UnexpectedResponse)
+# Of a ``ValueError``. The error of the HTTP library is not chained: it may quote the URL.
+URL_REFUSED = (
+    "the URL of the request is not valid: a type, an id or a cursor is too long, "
+    "or the base URL is malformed"
+)
+
+
 def carry_maybe_stored(failure: errors.TrusoError, earlier: bool) -> bool:
     """Marks ``failure`` as ``maybe_stored`` if an ``earlier`` attempt of its call was.
 
     Returns whether any attempt up to this one was.
     """
-    if not isinstance(failure, (errors.ApiError, errors.TransportError, errors.UnexpectedResponse)):
+    if not isinstance(failure, FAILURES):
         return earlier
     failure.maybe_stored = failure.maybe_stored or earlier
     return failure.maybe_stored

@@ -142,6 +142,94 @@ async def test_a_retried_send_keeps_its_key(kind: Kind) -> None:
     assert len({request.content for request in script.requests}) == 1
 
 
+def answer(status: int, code: str) -> httpx.Response:
+    """The error of a stored command that was decided against."""
+    value = {"status": "rejected", "partition": 0, "offset": 1, "reason": code}
+    return httpx.Response(status, json={**value, "error": {"code": code, "message": "m"}})
+
+
+FAILS: list[tuple[Step, type[truso.TrusoError]]] = [
+    (httpx.ReadTimeout, truso.TransportError),
+    (now(503, "storage_unavailable"), truso.StorageUnavailable),
+    (now(503, "not_ready"), truso.NotReady),
+    (error(400, "bad_request"), truso.BadRequest),
+    (error(418, "new_code"), truso.ApiError),
+    (answer(409, "wait_not_open"), truso.WaitNotOpen),
+    (answer(422, "rejected"), truso.Rejected),
+    (httpx.Response(200, text="<html>"), truso.UnexpectedResponse),
+]
+
+
+@pytest.mark.parametrize(("step", "raises"), FAILS)
+@pytest.mark.parametrize("given", [None, "SENTINEL-KEY"])
+@pytest.mark.parametrize("method", ["send", "reply"])
+async def test_an_error_holds_the_key_of_its_command_and_does_not_show_it(
+    kind: Kind, method: str, given: str | None, step: Step, raises: type[truso.TrusoError]
+) -> None:
+    script = Script(step)
+    agent = kind.client(script, max_retries=1).agent("t", "a")
+    args = (1,) if method == "send" else ("w", 1)
+
+    with pytest.raises(raises) as raised:
+        await call(getattr(agent, method), *args, idempotency_key=given)
+
+    failure: Any = raised.value
+    (key,) = {request.headers["Idempotency-Key"] for request in script.requests}
+    assert failure.idempotency_key == key
+    assert given in (None, key)
+    for text in (repr(failure), str(failure), repr(failure.args), shown(failure)):
+        assert key not in text
+
+    # Sent again with that key, it is the same command.
+    script.steps = [stored()]
+    await call(getattr(agent, method), *args, idempotency_key=failure.idempotency_key)
+    assert script.requests[-1].headers["Idempotency-Key"] == key
+
+
+@pytest.mark.parametrize(("step", "raises"), FAILS)
+async def test_an_error_of_a_call_without_a_key_holds_none(
+    kind: Kind, step: Step, raises: type[truso.TrusoError]
+) -> None:
+    client = kind.client(Script(step), max_retries=0, max_reconnects=0)
+    agent = client.agent("t", "a")
+    for function, args in (
+        (agent.erase, ()),
+        (agent.regenerate, ()),
+        (drain, (agent.outputs(),)),
+        (client.type("t").owners, ()),
+        (drain, (agent.stream(),)),
+    ):
+        with pytest.raises(raises) as raised:
+            await call(function, *args)
+        failure: Any = raised.value
+        assert failure.idempotency_key is None
+
+
+async def test_an_id_or_a_cursor_too_long_for_a_url_is_a_value_error(kind: Kind) -> None:
+    script = Script(stored())
+    client = kind.client(script)
+    long = AGENT_ID + "x" * 70_000
+    agent = client.agent("t", long)
+    other = client.agent("t", "a")
+    for function, args in (
+        (agent.send, (1,)),
+        (agent.erase, ()),
+        (other.reply, (long, 1)),
+        (drain, (agent.outputs(),)),
+        (drain, (other.outputs(cursor=long),)),
+        (drain, (agent.stream(),)),
+        (drain, (agent.follow(),)),
+        (client.type(long).owners, ()),
+    ):
+        with pytest.raises(ValueError) as raised:
+            await call(function, *args)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert "SENTINEL" not in shown(raised.value) + repr(raised.value)
+
+    assert not script.requests
+
+
 async def test_a_retried_reply_that_finds_the_wait_closed_says_so(kind: Kind) -> None:
     closed = httpx.Response(
         409,

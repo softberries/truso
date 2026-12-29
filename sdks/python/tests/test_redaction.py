@@ -1,7 +1,11 @@
-"""No generated model shows a payload, an id or a cursor in ``repr``, ``str`` or a validation error."""
+"""No generated model and no error shows a payload, an id, a key or a cursor in ``repr`` or ``str``."""
 
+import copy
 import json
+import pickle
 import re
+import traceback
+from collections.abc import Callable
 from datetime import datetime
 from enum import Enum
 from types import NoneType, UnionType
@@ -10,7 +14,7 @@ from typing import Any, Literal, Union, get_args, get_origin
 import pytest
 from pydantic import BaseModel, RootModel, ValidationError
 
-from truso import _models
+from truso import _models, errors
 
 SECRET = "SENTINEL-SECRET"
 SECRET_NUMBER = 777000777
@@ -149,3 +153,61 @@ def test_redaction_leaves_the_attributes_readable() -> None:
     assert page.model_dump()["items"][0]["agent_id"] == SECRET
     assert repr(page) == "OutputPage(more=True)"
     assert repr(page.items[0]) == "Output(seq=1, partition=2, offset=3)"
+
+
+def subclasses(of: type[errors.TrusoError]) -> list[type[errors.TrusoError]]:
+    return [of, *(found for sub in of.__subclasses__() for found in subclasses(sub))]
+
+
+def an_error(cls: type[errors.TrusoError]) -> errors.TrusoError:
+    """One with a sentinel in every attribute that comes from a request or an answer."""
+    if issubclass(cls, errors.ApiError):
+        extra: dict[str, Any] = {}
+        if cls is errors.Rejected:
+            extra = {"reason": SECRET, "partition": 2, "offset": 3}
+        if cls is errors.WaitNotOpen:
+            extra = {"after_retry": True}
+        return cls(
+            400, SECRET, SECRET, retry_after=1.5, maybe_stored=True, idempotency_key=SECRET, **extra
+        )
+    if cls is errors.TransportError:
+        return errors.TransportError(OSError(SECRET), maybe_stored=True, idempotency_key=SECRET)
+    if cls is errors.UnexpectedResponse:
+        return errors.UnexpectedResponse(502, maybe_stored=True, idempotency_key=SECRET)
+    return cls()
+
+
+COPIES: dict[str, Callable[[Any], Any]] = {
+    "itself": lambda error: error,
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    **{
+        f"pickle {protocol}": lambda error, protocol=protocol: pickle.loads(
+            pickle.dumps(error, protocol)
+        )
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+    },
+}
+
+
+@pytest.mark.parametrize("copied", COPIES.values(), ids=COPIES.keys())
+@pytest.mark.parametrize("cls", subclasses(errors.TrusoError), ids=lambda cls: cls.__name__)
+def test_an_error_and_its_copies_hold_the_key_and_do_not_show_it(
+    cls: type[errors.TrusoError], copied: Callable[[Any], Any]
+) -> None:
+    error = an_error(cls)
+
+    made = copied(error)
+
+    assert type(made) is cls
+    assert vars(made) == vars(error)
+    assert (made.args, str(made), repr(made)) == (error.args, str(error), repr(error))
+    if cls is not errors.TrusoError:
+        assert vars(made)["idempotency_key"] == SECRET
+        assert vars(made)["maybe_stored"] is True
+    for text in (repr(made), str(made), f"{made}", repr(made.args)):
+        assert_no_leak(text)
+    try:
+        raise made
+    except errors.TrusoError as raised:
+        assert_no_leak("".join(traceback.format_exception(raised)))

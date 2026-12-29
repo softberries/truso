@@ -39,7 +39,7 @@ class Duplicate(_Outcome):
     """The agent had already accepted a command with this key."""
 
     after_retry: bool = field(repr=False)
-    """Whether this answered a retry: the earlier attempt was then the one accepted."""
+    """Whether this answered a retry: an earlier attempt may then have been the one accepted."""
 
 
 @dataclass(frozen=True)

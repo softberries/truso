@@ -96,9 +96,17 @@ class AsyncStream(AsyncIterator[_T]):
 class AsyncClient:
     """A client of one gateway.
 
-    ``timeout`` is in seconds, for each attempt of an ordinary call; a waiting
-    command is given longer than its ``timeout_ms``. A client passed as
-    ``http`` is used and not closed.
+    ``timeout`` is the longest an attempt waits for a connection or for data, in
+    seconds; an attempt as a whole can take longer. A waiting command is given
+    longer than its ``timeout_ms``, and never less than ``timeout``.
+
+    ``max_reconnects`` is how often in a row a stream, or a page read of
+    ``follow``, tries again without hearing anything. By default there is no
+    limit: with a wrong host, a stream blocks and raises nothing.
+
+    A client passed as ``http`` is used and not closed. Its pool needs a
+    connection for each open stream, two for each ``follow``, and one for each
+    call made at the same time.
     """
 
     def __init__(
@@ -155,14 +163,19 @@ class AsyncClient:
         return AsyncAgentType(self, type)
 
     def _build(self, request: _core.Request) -> httpx.Request:
-        sent = self._http.build_request(
-            request.method,
-            self._options.base_url + request.path,
-            params=request.query,
-            headers=request.headers,
-            content=request.content,
-            timeout=request.timeout,
-        )
+        try:
+            sent = self._http.build_request(
+                request.method,
+                self._options.base_url + request.path,
+                params=request.query,
+                headers=request.headers,
+                content=request.content,
+                timeout=request.timeout,
+            )
+        except httpx.InvalidURL:
+            sent = None
+        if sent is None:
+            raise ValueError(_core.URL_REFUSED)
         return _wire.redact_in_logs(sent)
 
     async def _once(self, request: _core.Request) -> tuple[int, Mapping[str, str], bytes]:
@@ -194,12 +207,17 @@ class AsyncClient:
 
     async def _command(self, request: _core.Request) -> outcomes.SendOutcome:
         key = request.headers.get("Idempotency-Key")
-        return await self._call(
-            request,
-            lambda status, headers, body, attempt: _core.parse_send(
-                status, headers, body, key=key, attempt=attempt
-            ),
-        )
+        try:
+            return await self._call(
+                request,
+                lambda status, headers, body, attempt: _core.parse_send(
+                    status, headers, body, key=key, attempt=attempt
+                ),
+            )
+        except _core.FAILURES as error:
+            # Without it, the caller could only send the command as another one.
+            error.idempotency_key = key
+            raise
 
     def _pager(
         self,
@@ -365,7 +383,10 @@ class AsyncAgent:
         timeout_ms: int | None = None,
         idempotency_key: str | None = None,
     ) -> outcomes.SendOutcome:
-        """Sends a command: ``bytes`` as they are, anything else as JSON."""
+        """Sends a command: ``bytes`` as they are, anything else as JSON.
+
+        If it fails, the error's ``idempotency_key`` is the key to send it again with.
+        """
         return await self._client._command(
             _core.send_request(
                 self._type,
@@ -387,7 +408,10 @@ class AsyncAgent:
         timeout_ms: int | None = None,
         idempotency_key: str | None = None,
     ) -> outcomes.SendOutcome:
-        """Answers an open wait of the agent with JSON."""
+        """Answers an open wait of the agent with JSON.
+
+        If it fails, the error's ``idempotency_key`` is the key to send it again with.
+        """
         return await self._client._command(
             _core.reply_request(
                 self._type,
@@ -448,13 +472,19 @@ class AsyncAgent:
         It reconnects after the last output it yielded. A
         :class:`~truso.outcomes.Gap` says that outputs may have been left out;
         ``follow`` reads those.
+
+        Reading it blocks until there is an output. It reconnects without limit, and
+        without a word, unless the client has ``max_reconnects``.
         """
         return AsyncStream(self._client._agent_stream(self._type, self._id, last_seq))
 
     def follow(self, *, cursor: str | None = None) -> AsyncStream[_models.Output]:
         """Every output the gateway still holds after ``cursor``, and then each new one.
 
-        Each comes once, in the order of its ``seq``.
+        Each comes once, in the order of its ``seq``. Reading it blocks until there is
+        an output. It reconnects without limit, and without a word, unless the client
+        has ``max_reconnects``. That limit, not ``max_retries``, is also the one of its
+        page reads. A page read that is answered 500 ends it.
         """
         return AsyncStream(self._client._follow(self._type, self._id, cursor))
 
@@ -479,7 +509,8 @@ class AsyncAgentType:
         """The outputs of every agent of the type as they are made.
 
         It cannot be resumed: after a reconnect it yields a
-        :class:`~truso.outcomes.Gap`, for outputs may have been left out.
+        :class:`~truso.outcomes.Gap`, for outputs may have been left out. It blocks and
+        reconnects as the stream of an agent does.
         """
         return AsyncStream(self._client._type_stream(self._type))
 

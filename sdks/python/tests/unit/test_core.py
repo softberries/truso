@@ -173,7 +173,7 @@ def test_a_token_that_cannot_be_a_header_is_refused_without_showing_it(token: st
     assert "SENTINEL" not in str(refused.value)
 
 
-def test_waiting_send_timeout_is_30_plus_wait_plus_5() -> None:
+def test_waiting_send_timeout_is_30_plus_wait_plus_5_or_the_clients_if_longer() -> None:
     slow = _core.Options(base_url="http://gateway", timeout=7.0)
     for wait in ["processed", "output"]:
         assert send(wait=wait).timeout == 65.0
@@ -189,6 +189,14 @@ def test_waiting_send_timeout_is_30_plus_wait_plus_5() -> None:
     for wait_value in [None, "stored"]:
         assert send(wait=wait_value, timeout_ms=1500).timeout == 30.0
         assert _core.send_request("t", "a", 1, wait=wait_value, options=slow).timeout == 7.0
+    # A longer timeout of the client's is not cut.
+    patient = _core.Options(base_url="http://gateway", timeout=100.0)
+    assert _core.send_request("t", "a", 1, wait="output", options=patient).timeout == 100.0
+    assert _core.erase_request("t", "a", wait="processed", options=patient).timeout == 100.0
+    longer = _core.reply_request(
+        "t", "a", "w", 1, wait="processed", timeout_ms=120_000, options=patient
+    )
+    assert longer.timeout == 155.0
     assert _core.owners_request("t", options=slow).timeout == 7.0
     assert _core.page_request("dead", "t", None, None, None, options=slow).timeout == 7.0
 

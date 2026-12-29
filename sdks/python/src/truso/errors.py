@@ -2,22 +2,40 @@
 
 No error prints anything that came from a request or from the body of an answer:
 ``repr``, ``str`` and ``args`` hold the class, the status and the code. The rest
-is read from the attributes.
+is read from the attributes, which a copy or a pickled error keeps.
 
-``maybe_stored`` is true if the command or order of the failed attempt may have
-been stored all the same. It is false for every read.
+``maybe_stored`` is true if the call failed without an answer to whether its
+command or order was stored: it may have been, by this or an earlier attempt. It
+is false for every read. False does not say that nothing was stored: a
+:class:`Rejected` command always was, and so was the reply of a
+:class:`WaitNotOpen`.
+
+``idempotency_key`` is the key of a ``send`` or ``reply`` that failed. Sent again
+with it, the command is the same one and not a second, within the agent's dedupe
+window.
 """
 
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # What a code of the gateway looks like. Anything else is not printed.
 _PRINTABLE_CODE = re.compile(r"[a-z_]{1,64}")
 
 
+def _remade(cls: type[TrusoError], args: tuple[Any, ...]) -> TrusoError:
+    """An error of ``cls`` before its attributes are set, without calling ``__init__``."""
+    return cls.__new__(cls, *args)
+
+
 class TrusoError(Exception):
     """The base of every error of this client."""
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Copies and pickles. By default ``__init__`` is called with ``args``, which
+        # are only what may be printed.
+        return _remade, (type(self), self.args), self.__dict__
 
 
 class ApiError(TrusoError):
@@ -36,7 +54,9 @@ class ApiError(TrusoError):
     retry_after: float | None
     """The seconds of the ``Retry-After`` header, if it held a number of them."""
     maybe_stored: bool
-    """Whether the command may have been stored all the same."""
+    """Whether it is unknown if the command was stored (see the module's text)."""
+    idempotency_key: str | None
+    """The key of the failed ``send`` or ``reply``, to repeat it with; else ``None``. Never shown."""
 
     def __init__(
         self,
@@ -46,6 +66,7 @@ class ApiError(TrusoError):
         *,
         retry_after: float | None = None,
         maybe_stored: bool = False,
+        idempotency_key: str | None = None,
     ) -> None:
         shown = code if _PRINTABLE_CODE.fullmatch(code) else "?"
         super().__init__(f"{type(self).__name__}(status={status}, code='{shown}')")
@@ -54,6 +75,7 @@ class ApiError(TrusoError):
         self.message = message
         self.retry_after = retry_after
         self.maybe_stored = maybe_stored
+        self.idempotency_key = idempotency_key
 
     def __repr__(self) -> str:
         return str(self)
@@ -76,7 +98,7 @@ class NotFound(ApiError):
 
 
 class WaitNotOpen(ApiError):
-    """409 ``wait_not_open``: the reply's wait is not open."""
+    """409 ``wait_not_open``: the reply was stored, and its wait is not open."""
 
     after_retry: bool
     """Whether this answered a retry: an earlier attempt may then have closed the wait."""
@@ -89,9 +111,17 @@ class WaitNotOpen(ApiError):
         *,
         retry_after: float | None = None,
         maybe_stored: bool = False,
+        idempotency_key: str | None = None,
         after_retry: bool = False,
     ) -> None:
-        super().__init__(status, code, message, retry_after=retry_after, maybe_stored=maybe_stored)
+        super().__init__(
+            status,
+            code,
+            message,
+            retry_after=retry_after,
+            maybe_stored=maybe_stored,
+            idempotency_key=idempotency_key,
+        )
         self.after_retry = after_retry
 
 
@@ -120,8 +150,16 @@ class Rejected(ApiError):
         offset: int,
         retry_after: float | None = None,
         maybe_stored: bool = False,
+        idempotency_key: str | None = None,
     ) -> None:
-        super().__init__(status, code, message, retry_after=retry_after, maybe_stored=maybe_stored)
+        super().__init__(
+            status,
+            code,
+            message,
+            retry_after=retry_after,
+            maybe_stored=maybe_stored,
+            idempotency_key=idempotency_key,
+        )
         self.reason = reason
         self.partition = partition
         self.offset = offset
@@ -149,12 +187,17 @@ class TransportError(TrusoError):
     cause_type: str
     """The class name of what the HTTP library raised."""
     maybe_stored: bool
-    """Whether the command may have been stored all the same."""
+    """Whether it is unknown if the command was stored (see the module's text)."""
+    idempotency_key: str | None
+    """The key of the failed ``send`` or ``reply``, to repeat it with; else ``None``. Never shown."""
 
-    def __init__(self, cause: BaseException, *, maybe_stored: bool) -> None:
+    def __init__(
+        self, cause: BaseException, *, maybe_stored: bool, idempotency_key: str | None = None
+    ) -> None:
         # The cause itself is not kept: it holds the request, and that the token.
         self.cause_type = type(cause).__name__
         self.maybe_stored = maybe_stored
+        self.idempotency_key = idempotency_key
         super().__init__(self.cause_type)
 
     def __str__(self) -> str:
@@ -171,12 +214,17 @@ class UnexpectedResponse(TrusoError):
     status: int
     """The HTTP status."""
     maybe_stored: bool
-    """Whether the command may have been stored all the same."""
+    """Whether it is unknown if the command was stored (see the module's text)."""
+    idempotency_key: str | None
+    """The key of the failed ``send`` or ``reply``, to repeat it with; else ``None``. Never shown."""
 
-    def __init__(self, status: int, *, maybe_stored: bool = False) -> None:
+    def __init__(
+        self, status: int, *, maybe_stored: bool = False, idempotency_key: str | None = None
+    ) -> None:
         super().__init__(f"UnexpectedResponse(status={status})")
         self.status = status
         self.maybe_stored = maybe_stored
+        self.idempotency_key = idempotency_key
 
     def __repr__(self) -> str:
         return str(self)
