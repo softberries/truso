@@ -191,6 +191,25 @@ async fn ready_line_names_types_and_tokens() {
 }
 
 #[tokio::test]
+async fn an_address_that_is_not_loopback_is_refused() {
+    let port = free_address().port();
+    for host in ["0.0.0.0", "[::]", "192.0.2.1"] {
+        let run = Command::new(env!("CARGO_BIN_EXE_truso-sdk-env"))
+            .args(["--listen", &format!("{host}:{port}")])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        // At once: nothing is started first.
+        let run = timeout(Duration::from_secs(30), run).await;
+        let run = run.expect("did not exit in time").unwrap();
+        assert!(!run.status.success(), "{host}");
+        assert!(run.stdout.is_empty(), "{host}");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        assert!(stderr.contains("loopback"), "{host}: {stderr}");
+    }
+}
+
+#[tokio::test]
 async fn gateway_stops_and_starts_on_the_same_address() {
     let mut env = Env::start().await;
     let (status, body) = env.add("output").await;

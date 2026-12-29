@@ -34,7 +34,8 @@ const T: Duration = Duration::from_secs(150);
 /// A storage backend, a node and a gateway for the client SDKs' tests.
 #[derive(Parser)]
 struct Args {
-    /// The gateway's address.
+    /// The gateway's address, a loopback one: the ready line gives away tokens
+    /// that may do everything.
     #[arg(long, default_value = "127.0.0.1:18080")]
     listen: SocketAddr,
     /// Most records a follower of the gateway keeps.
@@ -295,6 +296,11 @@ fn say(line: &Value) -> io::Result<()> {
 async fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.listen.port() != 0, "--listen needs a port");
+    ensure!(
+        args.listen.ip().is_loopback(),
+        "--listen takes a loopback address only, not {}",
+        args.listen.ip()
+    );
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt()
