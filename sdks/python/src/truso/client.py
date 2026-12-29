@@ -116,7 +116,7 @@ class Client:
         )
         self._policy = _core.RetryPolicy(max_retries)
         self._owned = http is None
-        self._http = httpx.Client() if http is None else http
+        self._http = httpx.Client(limits=_wire.LIMITS) if http is None else http
 
     def close(self) -> None:
         """Closes the connections, unless the HTTP client was passed in."""

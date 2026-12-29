@@ -6,6 +6,10 @@ import sys
 
 import httpx
 
+# Every stream holds a connection for as long as it is open, so their number is not
+# limited; httpx allows 100, and then lets a call wait for one until it fails.
+LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=20)
+
 
 class _LogSafeURL(httpx.URL):
     """A URL that does not give its path and query to a log line.

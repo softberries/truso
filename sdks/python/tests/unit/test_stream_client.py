@@ -146,10 +146,7 @@ async def pull(stream: Any) -> Any:
 
 
 async def close(stream: Any) -> None:
-    if hasattr(stream, "aclose"):
-        await within(stream.aclose(), SECONDS)
-    else:
-        stream.close()
+    await bounded.close(stream, SECONDS)
 
 
 async def ended(stream: Any) -> bool:
@@ -450,11 +447,13 @@ class SilentServer:
                 return
             self.accepted += 1
             self._connections.append(connection)
-            connection.recv(65536)
-            connection.sendall(
-                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
-                b"transfer-encoding: chunked\r\n\r\n"
-            )
+            connection.sendall(self.answer(connection.recv(65536)))
+
+    def answer(self, request: bytes) -> bytes:
+        return (
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+            b"transfer-encoding: chunked\r\n\r\n"
+        )
 
     def close(self) -> None:
         self._listener.close()
@@ -480,3 +479,35 @@ async def test_silence_for_the_idle_timeout_reconnects(kind: str) -> None:
         closing = silent.close()
         if inspect.isawaitable(closing):
             await within(closing, SECONDS)
+
+
+class OneOutputServer(SilentServer):
+    """Gives each stream one output and then nothing, and stores each command."""
+
+    def answer(self, request: bytes) -> bytes:
+        if request.startswith(b"POST"):
+            body = b'{"status":"stored","partition":0,"offset":1}'
+            return b"HTTP/1.1 202 Accepted\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body)
+        event = output(1)
+        return super().answer(request) + b"%x\r\n%s\r\n" % (len(event), event)
+
+
+async def test_open_streams_do_not_block_a_send(kind: str) -> None:
+    server = OneOutputServer()
+    made: Any = truso.Client if kind == "sync" else truso.AsyncClient
+    one = made(server.url, TOKEN, timeout=2.0, max_retries=0)
+    # More than the 100 connections httpx has in a pool by default.
+    streams = [one.agent("t", f"a{number}").stream() for number in range(110)]
+    try:
+        for stream in streams:
+            assert (await pull(stream)).seq == 1
+
+        sent = await within(bounded.call(one.agent("t", "a").send, 1), SECONDS)
+
+        assert isinstance(sent, truso.Stored)
+        assert server.accepted == 111
+    finally:
+        server.close()
+        for stream in streams:
+            await close(stream)
+        await bounded.call(one.close)

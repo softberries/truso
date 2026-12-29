@@ -76,6 +76,14 @@ def pull(stream: Any) -> "asyncio.Future[Any]":
     return asyncio.ensure_future(following())
 
 
+async def close(stream: Any, seconds: float = SECONDS) -> None:
+    """Closes a stream of either kind."""
+    if hasattr(stream, "aclose"):
+        await within(stream.aclose(), seconds)
+    else:
+        await within(in_thread(stream.close), seconds)
+
+
 async def within(awaitable: Any, seconds: float = SECONDS) -> Any:
     return await asyncio.wait_for(awaitable, seconds)
 

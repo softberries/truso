@@ -120,7 +120,7 @@ class AsyncClient:
         )
         self._policy = _core.RetryPolicy(max_retries)
         self._owned = http is None
-        self._http = httpx.AsyncClient() if http is None else http
+        self._http = httpx.AsyncClient(limits=_wire.LIMITS) if http is None else http
 
     async def close(self) -> None:
         """Closes the connections, unless the HTTP client was passed in."""
