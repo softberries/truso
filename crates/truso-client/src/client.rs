@@ -18,6 +18,7 @@ use crate::models::{
 use crate::outcome::SendOutcome;
 use crate::pager::{Of, Pager};
 use crate::retry::RetryPolicy;
+use crate::stream::{Follow, OutputStream};
 use crate::transport::{Answer, Http, Reqwest, call};
 
 /// A client of one gateway. It is cheap to clone: clones share their
@@ -70,16 +71,22 @@ impl ClientBuilder {
         self
     }
 
-    /// How often in a row a stream tries again without hearing anything.
-    /// Without this there is no limit, and with a wrong host a stream then
-    /// retries silently for ever.
+    /// How often in a row a stream tries again without an event, and a `follow`
+    /// without an event or a page. Without this there is no limit, and with a
+    /// wrong host a stream then retries silently for ever.
+    ///
+    /// With it, a quiet stream that a proxy closes regularly fails once the
+    /// limit is reached. A gap the gateway sends is an event; the comments it
+    /// sends on a silent stream, and the gap a type's stream yields after a
+    /// reconnect, are none.
     pub fn max_reconnects(mut self, max_reconnects: u32) -> Self {
         self.max_reconnects = Some(max_reconnects);
         self
     }
 
     /// The longest a stream is silent before it connects again; 45 s unless
-    /// set, and not zero.
+    /// set, and not zero. A comment of the gateway breaks the silence. It is
+    /// counted from when the next item is asked for.
     pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = Some(idle_timeout);
         self
@@ -93,8 +100,9 @@ impl ClientBuilder {
     /// retry policy beyond `reqwest`'s default either: `erase` and `regenerate`
     /// are not safe to repeat, and [`Error::maybe_stored`] would not know of an
     /// attempt made in there. It needs no limit on connections, nor a timeout
-    /// over all requests: each request gets its own. Its default headers and
-    /// its proxies apply.
+    /// over all requests: each request gets its own, and a stream none. Its
+    /// default headers, its proxies, and its timeouts of connecting and of
+    /// reading apply.
     pub fn http(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
@@ -371,6 +379,47 @@ impl fmt::Debug for PageOptions {
     }
 }
 
+/// Of [`Agent::stream`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+#[must_use]
+pub struct StreamOptions {
+    /// The `seq` of the output to start after. Only new outputs unless set.
+    pub last_seq: Option<u64>,
+}
+
+impl StreamOptions {
+    /// Starting after the output with this `seq`.
+    pub fn last_seq(mut self, last_seq: u64) -> Self {
+        self.last_seq = Some(last_seq);
+        self
+    }
+}
+
+/// Of [`Agent::follow`].
+#[derive(Clone, Default)]
+#[non_exhaustive]
+#[must_use]
+pub struct FollowOptions {
+    /// Where to start: the `next` of a page of [`Agent::outputs`], or its
+    /// [`Pager::cursor`]. From the first output still held unless set.
+    pub cursor: Option<String>,
+}
+
+impl FollowOptions {
+    /// Starting at `cursor`.
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+}
+
+impl fmt::Debug for FollowOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FollowOptions").finish_non_exhaustive()
+    }
+}
+
 /// The wait of a command or an order, as it is sent.
 fn waiting(wait: Option<Wait>, wait_timeout: Option<Duration>) -> Waiting {
     Waiting {
@@ -465,6 +514,71 @@ impl Agent {
         Pager::new::<OutputPage>(self.client.clone(), of, &self.agent_type, options)
     }
 
+    /// The agent's outputs as they are made.
+    ///
+    /// With [`StreamOptions::last_seq`] it first replays the later ones, but
+    /// only if the gateway still holds an output of the agent at or below it;
+    /// otherwise it yields a [`StreamItem::Gap`] and replays nothing. When its
+    /// connection is lost it connects again, after the last output it yielded.
+    /// A gap says that outputs may have been left out; [`Self::follow`] reads
+    /// those.
+    ///
+    /// It connects when it is first polled, and ends only after an error, which
+    /// a 4xx or a 500 is at once. Dropping it closes its connection. It
+    /// connects again without limit unless
+    /// [`ClientBuilder::max_reconnects`] sets one: with a wrong host it then
+    /// retries silently for ever.
+    ///
+    /// ```no_run
+    /// # async fn run(agent: truso_client::Agent) -> Result<(), truso_client::Error> {
+    /// use futures_util::StreamExt;
+    /// use truso_client::{StreamItem, StreamOptions};
+    ///
+    /// let mut stream = agent.stream(StreamOptions::default());
+    /// while let Some(item) = stream.next().await {
+    ///     match item? {
+    ///         StreamItem::Output(output) => println!("output {}", output.seq),
+    ///         StreamItem::Gap => println!("outputs may be missing here"),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`StreamItem::Gap`]: crate::StreamItem::Gap
+    pub fn stream(&self, options: StreamOptions) -> OutputStream {
+        OutputStream::of_agent(
+            self.client.inner.http.clone(),
+            self.client.options(),
+            &self.agent_type,
+            &self.id,
+            options.last_seq,
+        )
+    }
+
+    /// Every output that storage still holds after
+    /// [`FollowOptions::cursor`], and then each new one: each once, in the
+    /// order of its `seq`.
+    ///
+    /// It pages through what is stored, reads the stream, and pages again after
+    /// a gap. "Once" is of one `Follow`: a new one starts at its cursor.
+    ///
+    /// It asks for the first page when it is first polled, and ends only after
+    /// an error, which a 4xx or a 500 is at once. Dropping it closes its
+    /// connections. It tries again without limit unless
+    /// [`ClientBuilder::max_reconnects`] sets one: with a wrong host it then
+    /// retries silently for ever. That limit, and not
+    /// [`ClientBuilder::max_retries`], is also the one of its pages.
+    pub fn follow(&self, options: FollowOptions) -> Follow {
+        Follow::new(
+            self.client.inner.http.clone(),
+            self.client.options(),
+            &self.agent_type,
+            &self.id,
+            options.cursor,
+        )
+    }
+
     /// The agent's journal.
     pub fn journal(&self, options: PageOptions) -> Pager<Record> {
         let of = Of::Journal(self.id.clone());
@@ -486,6 +600,20 @@ pub struct AgentType {
 }
 
 impl AgentType {
+    /// The outputs of every agent of the type as they are made.
+    ///
+    /// It cannot be resumed: after a reconnect it yields a
+    /// [`StreamItem::Gap`], for outputs may have been left out. It connects,
+    /// fails and tries again as [`Agent::stream`] does: without limit unless
+    /// [`ClientBuilder::max_reconnects`] sets one, so with a wrong host it
+    /// retries silently for ever.
+    ///
+    /// [`StreamItem::Gap`]: crate::StreamItem::Gap
+    pub fn stream(&self) -> OutputStream {
+        let http = self.client.inner.http.clone();
+        OutputStream::of_type(http, self.client.options(), &self.name)
+    }
+
     /// The type's dead letters.
     pub fn dead(&self, options: PageOptions) -> Pager<DeadLetter> {
         Pager::new::<DeadLetterPage>(self.client.clone(), Of::Dead, &self.name, options)
@@ -557,6 +685,9 @@ mod tests {
         send(pager.next_page());
         send(agent.journal(PageOptions::default()).into_stream());
         send(kind.dead(PageOptions::default()).into_stream());
+        send(agent.stream(StreamOptions::default()));
+        send(agent.follow(FollowOptions::default()));
+        send(kind.stream());
     }
 
     #[tokio::test]
@@ -664,6 +795,12 @@ mod tests {
             format!("{:?}", agent.outputs(cursor())),
             format!("{:?}", agent.journal(cursor())),
             format!("{:?}", kind.dead(cursor())),
+            format!("{:?}", agent.stream(StreamOptions::default().last_seq(1))),
+            format!("{:?}", kind.stream()),
+            {
+                let options = FollowOptions::default().cursor("SENTINEL-CURSOR");
+                format!("{options:?} {:?}", agent.follow(options.clone()))
+            },
         ];
         for shown in shown {
             assert!(!shown.contains("SENTINEL"), "{shown}");

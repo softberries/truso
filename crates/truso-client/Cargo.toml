@@ -6,6 +6,15 @@ license.workspace = true
 description = "A client for Truso's HTTP gateway"
 publish = false
 
+# `calls` and `streams` are modules of one binary.
+autotests = false
+
+[[test]]
+name = "contract"
+
+[[test]]
+name = "integration"
+
 [lints]
 workspace = true
 

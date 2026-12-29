@@ -21,6 +21,8 @@ use crate::models::{ErrorCode, Output, Owners, Wait};
 use crate::outcome::{
     AcceptedOutcome, DuplicateOutcome, PendingOutcome, SendOutcome, StoredOutcome,
 };
+use crate::sse::SseEvent;
+use crate::stream::StreamItem;
 
 const USER_AGENT: &str = "truso-rust/0.0.0";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -570,6 +572,30 @@ pub fn stream_request(
     }
     request.timeout = options.idle_timeout;
     Ok(request)
+}
+
+/// Whether an answer is the stream that was asked for.
+pub fn is_event_stream(status: u16, content_type: Option<&str>) -> bool {
+    let essence = content_type.and_then(|value| value.split(';').next());
+    status == 200 && essence.is_some_and(|e| e.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// What an event of an output stream says; `None` for a kind not known here.
+pub fn parse_event(event: &SseEvent) -> Result<Option<StreamItem>, Error> {
+    match event.event.as_str() {
+        "gap" => Ok(Some(StreamItem::Gap)),
+        "output" => {
+            let data = event.data.as_str();
+            // The error of the parser is dropped: it can quote the data.
+            let output = is_object(data.as_bytes())
+                .then(|| serde_json::from_str(data).ok())
+                .flatten();
+            // Skipped, it would be missing without a word.
+            let output = output.ok_or_else(|| unexpected(200, false))?;
+            Ok(Some(StreamItem::Output(output)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The failure of an attempt of `request` that had no answer.
@@ -1167,6 +1193,22 @@ pub(crate) mod tests {
         }
         // The gateway answers 400 to a resumption of a type's stream.
         assert!(stream_request("t", None, Some(1), &o).is_err());
+    }
+
+    #[test]
+    fn only_a_200_of_its_media_type_is_a_stream() {
+        for (status, content_type, expected) in [
+            (200, Some("text/event-stream"), true),
+            (200, Some("Text/Event-Stream ; charset=utf-8"), true),
+            (200, Some("text/event-stream-x"), false),
+            (200, Some("application/json"), false),
+            (200, None, false),
+            (204, Some("text/event-stream"), false),
+            (503, Some("text/event-stream"), false),
+        ] {
+            let found = is_event_stream(status, content_type);
+            assert_eq!(found, expected, "{status} {content_type:?}");
+        }
     }
 
     #[test]

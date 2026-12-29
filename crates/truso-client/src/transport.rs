@@ -6,12 +6,15 @@
 
 use std::fmt;
 use std::future::Future;
+use std::time::Duration;
 
-use reqwest::Method;
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
-use crate::core::{Options, Request, attach_key, carry_maybe_stored, transport_error, url_of};
+use crate::core::{
+    Options, Request, attach_key, carry_maybe_stored, is_event_stream, transport_error, url_of,
+};
 use crate::error::{Error, TransportKind};
 use crate::retry::RetryPolicy;
 
@@ -37,6 +40,33 @@ pub(crate) trait Http {
     /// The answer, or what kept it from arriving.
     fn send(&self, request: &Request)
     -> impl Future<Output = Result<Answer, TransportKind>> + Send;
+}
+
+/// What a request for a stream is answered with.
+pub(crate) enum Opened<B> {
+    /// The body of a stream, unread.
+    Events(B),
+    /// Anything else.
+    Other(Answer),
+}
+
+/// The body of a stream. Dropping it closes the connection.
+pub(crate) trait Chunks: Send + 'static {
+    /// Its next bytes, `None` at its end, or what broke it off.
+    fn chunk(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>, TransportKind>> + Send;
+}
+
+/// Requests for streams. They have no timeout of their own: the caller drops
+/// what takes too long.
+pub(crate) trait StreamHttp: Http + Send + Sync + 'static {
+    /// The body of a stream.
+    type Body: Chunks;
+
+    /// The answer, or what kept it from arriving.
+    fn open(
+        &self,
+        request: &Request,
+    ) -> impl Future<Output = Result<Opened<Self::Body>, TransportKind>> + Send;
 }
 
 /// The gateway, through `reqwest`.
@@ -91,44 +121,81 @@ fn kind_of(error: &reqwest::Error, otherwise: TransportKind) -> TransportKind {
     }
 }
 
-impl Http for Reqwest {
-    async fn send(&self, request: &Request) -> Result<Answer, TransportKind> {
+impl Reqwest {
+    /// `request`, given up `within` a time that covers its answer's body.
+    fn built(&self, request: &Request, within: Duration) -> Result<RequestBuilder, TransportKind> {
         let url = url_of(&self.base_url, request).ok_or(TransportKind::Other)?;
         let method = match request.method {
             "GET" => Method::GET,
             _ => Method::POST,
         };
-        let mut sent = self.client.request(method, url).timeout(request.timeout);
+        let mut built = self.client.request(method, url).timeout(within);
         for (name, value) in &request.headers {
             let mut value = HeaderValue::from_str(value).map_err(|_| TransportKind::Other)?;
             // Kept out of what `reqwest` and `hyper` print of a request.
             value.set_sensitive(matches!(*name, "Authorization" | "Idempotency-Key"));
-            sent = sent.header(*name, value);
+            built = built.header(*name, value);
         }
         if let Some(body) = &request.body {
-            sent = sent.body(body.clone());
+            built = built.body(body.clone());
         }
-        let response = sent
-            .send()
-            .await
-            .map_err(|e| kind_of(&e, TransportKind::Other))?;
-        let status = response.status().as_u16();
-        let retry_after = retry_after(response.headers());
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| kind_of(&e, TransportKind::Body))?;
-        Ok(Answer {
-            status,
-            retry_after,
-            body: body.into(),
-        })
+        Ok(built)
+    }
+}
+
+async fn head(request: RequestBuilder) -> Result<Response, TransportKind> {
+    let sent = request.send().await;
+    sent.map_err(|e| kind_of(&e, TransportKind::Other))
+}
+
+async fn answer(response: Response) -> Result<Answer, TransportKind> {
+    let status = response.status().as_u16();
+    let retry_after = retry_after(response.headers());
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| kind_of(&e, TransportKind::Body))?;
+    Ok(Answer {
+        status,
+        retry_after,
+        body: body.into(),
+    })
+}
+
+impl Http for Reqwest {
+    async fn send(&self, request: &Request) -> Result<Answer, TransportKind> {
+        answer(head(self.built(request, request.timeout)?).await?).await
+    }
+}
+
+impl StreamHttp for Reqwest {
+    type Body = Response;
+
+    async fn open(&self, request: &Request) -> Result<Opened<Response>, TransportKind> {
+        // Longer than any stream lasts, in place of a timeout that the caller's
+        // `reqwest::Client` may have.
+        let response = head(self.built(request, Duration::MAX)?).await?;
+        let content_type = response.headers().get(CONTENT_TYPE);
+        let content_type = content_type.and_then(|value| value.to_str().ok());
+        if is_event_stream(response.status().as_u16(), content_type) {
+            return Ok(Opened::Events(response));
+        }
+        answer(response).await.map(Opened::Other)
+    }
+}
+
+impl Chunks for Response {
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>, TransportKind> {
+        // The method of `reqwest`, which goes before that of the trait.
+        let chunk = Response::chunk(self).await;
+        let chunk = chunk.map_err(|e| kind_of(&e, TransportKind::Body))?;
+        Ok(chunk.map(Into::into))
     }
 }
 
 /// A number from 0 to 1 for the jitter, from the random bits of a UUID: its
 /// first six bytes hold none of the fixed ones.
-fn random() -> f64 {
+pub(crate) fn random() -> f64 {
     let bytes = *Uuid::new_v4().as_bytes();
     let bits = bytes[..6]
         .iter()

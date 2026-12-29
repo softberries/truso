@@ -3,19 +3,14 @@
 //! What the gateway answers is what its own tests show, in
 //! `crates/truso-gateway/tests`.
 
-mod support;
-
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use support::env::{Env, Info, shared};
-use support::tap::{Tap, listen};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use truso_client::models::{DeadLetter, Output};
 use truso_client::{
     Agent, AgentType, ApiErrorKind, Client, EraseOptions, Error, PageOptions, Pager,
@@ -23,21 +18,12 @@ use truso_client::{
 };
 use uuid::Uuid;
 
-/// Upper bound on any wait of a test.
-const T: Duration = Duration::from_secs(200);
-/// Waits that must not time out, on a loaded machine neither.
-const LONG: Duration = Duration::from_secs(120);
-
-async fn bounded<F: Future>(future: F) -> F::Output {
-    timeout(T, future).await.expect("not in time")
-}
+use crate::support::env::{Env, Info, shared};
+use crate::support::tap::{Tap, listen};
+use crate::support::{LONG, bounded, unique};
 
 fn add_2() -> Value {
     json!({"Add": {"amount": 2}})
-}
-
-fn unique() -> String {
-    Uuid::new_v4().simple().to_string()
 }
 
 fn client(env: &Info, token: &str) -> Client {
