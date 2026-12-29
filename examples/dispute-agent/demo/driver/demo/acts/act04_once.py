@@ -98,7 +98,12 @@ def paused(stack: Stack, world: World, clients: Clients, report: Report) -> tupl
         "nothing with it."
     )
     target = aim(stack, world, clients, "submit", 42, COUNT)
+    # Read again right before the pause: the calls must be waiting, and in this node's hands.
+    owners = stack.owners("dispute")
     waiting = {c.seq for c in world.holding("submit", target.disputes)}
+    landed = waiting == {c.seq for c in target.calls} and all(
+        owners.get(p) == target.node for p in target.partitions
+    )
     report.doing(f"docker pause {target.node}, which waits for {len(waiting)} answers.")
     since = time.monotonic()
     stack.pause(target.node)
@@ -112,7 +117,7 @@ def paused(stack: Stack, world: World, clients: Clients, report: Report) -> tupl
     finally:
         world.release()
     stack.wait_ready()
-    return target, bool(waiting)
+    return target, landed
 
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
@@ -120,6 +125,10 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.note(
         "The app declares the submission as Queryable: a repeat is allowed only after asking the "
         "receiver whether the first one happened. This needs a receiver with a status endpoint."
+    )
+    report.note(
+        "The network here also knows a call id it has seen and does not file it twice. So a count "
+        "of filed responses would hide a second send; a check of its own looks for those."
     )
     first, kill_landed = killed(stack, world, clients, report)
     second, pause_landed = paused(stack, world, clients, report)

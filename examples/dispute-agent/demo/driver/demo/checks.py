@@ -160,16 +160,18 @@ class Report:
         self.finished.append(self.act)
 
     def abort(self, error: BaseException) -> None:
-        """Records that the act could not go on, as a failed check."""
+        """Records that the act could not go on: as a failed check, or as one not exercised if
+        its fault missed. Either fails the run."""
         if isinstance(error, NotSeen):
-            landed = not isinstance(error, NotLanded)
+            missed = isinstance(error, NotLanded)
             self.check(
-                "the act ran to its end" if landed else "the fault landed where it was aimed",
+                "the fault landed where it was aimed" if missed else "the act ran to its end",
                 source=error.source,
                 expected=f"{error.what}, within {error.timeout:.0f} s",
                 seen=error.seen,
-                passed=False,
-                exercised=landed,
+                # A miss contradicts no claim; it leaves them unchecked.
+                passed=missed,
+                exercised=not missed,
             )
         else:
             self.check(

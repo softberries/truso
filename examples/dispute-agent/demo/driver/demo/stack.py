@@ -260,6 +260,27 @@ class Stack:
             raise StackError(f"{other} still runs: stop it before starting {node} {version}")
         self._docker("start", self._container(self._service(node, version)))
 
+    def mend(self) -> list[str]:
+        """Lets paused nodes run on and starts those that are down; returns which. Tries every
+        node, then fails if one could not be mended."""
+        mended, failed = [], []
+        for node in NODES:
+            try:
+                service = self._service(node)
+                state = self._state(service)
+                if state["Paused"]:
+                    self._docker("unpause", self._container(service))
+                elif not state["Running"]:
+                    self._docker("start", self._container(service))
+                else:
+                    continue
+                mended.append(node)
+            except StackError as error:
+                failed.append(str(error))
+        if failed:
+            raise StackError("; ".join(failed))
+        return mended
+
     def wipe_state(self, node: str) -> None:
         """Empties the state volume of a stopped node."""
         if self.running(node):

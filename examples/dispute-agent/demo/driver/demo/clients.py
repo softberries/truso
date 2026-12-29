@@ -21,9 +21,13 @@ FOUGHT = ("decided:fight", "submitted")
 ACCEPTED = ("decided:accept",)
 GATHERED = ("opened", "evidence_gathered")
 ASKED = (*GATHERED, "needs_merchant")
+#: Left to a person because of what the model answered, or that it did not. The other reasons for
+#: ``needs_human`` have to do with the tools, which the acts expect to work in the end.
+NO_ASSESSMENT = ("needs_human:assessment_unusable", "needs_human:assessment_failed")
 CLOSED_PATHS = {
     (*GATHERED, *ACCEPTED),
     (*GATHERED, *FOUGHT),
+    *((*GATHERED, step) for step in NO_ASSESSMENT),
     (*ASKED, "expired"),
     (*ASKED, "merchant_replied", *ACCEPTED),
     (*ASKED, "merchant_replied", *FOUGHT),
@@ -31,12 +35,12 @@ CLOSED_PATHS = {
 
 
 #: The steps after which a dispute does nothing more by itself.
-LAST = {"decided:accept", "submitted", "expired", "needs_human"}
+LAST = {"decided:accept", "submitted", "expired"}
 
 
 def ended(steps: tuple[str, ...]) -> bool:
     """Whether the dispute has ended, whatever way it took: see ``CLOSED_PATHS``."""
-    return bool(steps) and steps[-1] in LAST
+    return bool(steps) and (steps[-1] in LAST or steps[-1].startswith("needs_human:"))
 
 
 def at_rest(steps: tuple[str, ...]) -> bool:
@@ -52,13 +56,14 @@ def each(items: Iterable[str], read: Callable[[str], T]) -> dict[str, T]:
 
 
 def steps_of(outputs: Iterable[dict[str, Any]]) -> tuple[str, ...]:
-    """The steps a dispute's outputs show, a decision with its value."""
+    """The steps a dispute's outputs show: a decision with its value, ``needs_human`` with why."""
     steps = []
     for output in outputs:
         # The runtime's own output of a wait has no type.
         kind = output.get("type")
         if kind is not None and kind not in ANSWERS:
-            steps.append(f"decided:{output['decision']}" if kind == "decided" else kind)
+            detail = output.get({"decided": "decision", "needs_human": "reason"}.get(kind, ""))
+            steps.append(f"{kind}:{detail}" if detail else kind)
     return tuple(steps)
 
 
@@ -74,6 +79,7 @@ class Clients:
         self._client = stack.client()
         #: Every dispute fed in this run.
         self.fed: list[str] = []
+        self._merchants: dict[str, str] = {}
         # A stack that is kept (--keep) already holds the disputes of seed 0.
         self._base = 1000 * int(os.environ.get("DEMO_SEED") or 0)
 
@@ -91,12 +97,13 @@ class Clients:
         self.fed += [i for i in self.ids(batch, count) if i not in self.fed]
         arguments = ("--count", str(count), "--seed", str(self._base + batch), *options)
         try:
-            return self._stack.feeder(*arguments)
+            lines = self._stack.feeder(*arguments)
         except StackError as error:
             lines = json_lines(error.stdout)
             if not lines:
                 raise
-            return lines
+        self._merchants.update((line["dispute_id"], line["merchant_id"]) for line in lines)
+        return lines
 
     def open(self, batch: int, count: int) -> list[str]:
         """Feeds ``batch`` once and in order; returns its disputes. Fails unless every
@@ -106,6 +113,14 @@ class Clients:
         if outcomes != dict.fromkeys(ids, "accepted"):
             raise EvidenceError(f"the feeder's chargebacks were not all accepted: {outcomes}")
         return ids
+
+    def merchants(self, ids: Iterable[str]) -> dict[str, str]:
+        """The merchant of each dispute, as the feeder sent it. One fed by an earlier run on a
+        kept stack is asked for it."""
+        ids = set(ids)
+        unknown = self.reports(ids - self._merchants.keys())
+        self._merchants.update((i, report["merchant_id"]) for i, report in unknown.items())
+        return {i: self._merchants[i] for i in sorted(ids)}
 
     def reply(self, disputes: Sequence[str], count: int, decision: str) -> list[str]:
         """Has the portal reply to ``count`` of the waiting ``disputes``; returns which."""

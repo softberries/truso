@@ -5,21 +5,25 @@ uv run --no-project --with ../../../../sdks/python python -m unittest discover t
 
 import contextlib
 import io
+import json
 import os
 import sys
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from demo.acts.act04_once import sent_blind
+from demo.acts.act01_duplicates import one_opening
+from demo.acts.act04_once import doubled_or_missing, history, sent_blind
+from demo.acts.act05_waits import closings, messages, on_time
 from demo.checks import EvidenceError, Look, NotLanded, NotSeen, Report, scaled, wait_until
-from demo.clients import steps_of
-from demo.journal import Record, ignored, problems
+from demo.clients import CLOSED_PATHS, at_rest, ended, steps_of
+from demo.faults import Target
+from demo.journal import Record, ignored, llm_calls, problems
 from demo.narrate import Narrator
 from demo.world import Call
 
@@ -88,7 +92,7 @@ class ExitCode(Quiet):
         made = report(2)
         made.begin(2, "t", "p")
         made.abort(NotLanded("a held call", 0, "the ledger", 60))
-        self.assertFalse(made.checks[0].exercised)
+        self.assertEqual(made.checks[0].result, "NOT EXERCISED")
         self.assertEqual(made.exit_code(), 1)
 
     def test_the_table_says_what_is_missing(self) -> None:
@@ -138,8 +142,16 @@ class Waiting(unittest.TestCase):
                 self.assertRaises(ValueError, scaled, 1)
 
 
-def record(seq: int, kind: str, call: str | None = None) -> Record:
-    return Record(seq, kind, call, datetime.now(UTC), None)
+def record(
+    seq: int,
+    kind: str,
+    call: str | None = None,
+    payload: object = None,
+    time: datetime | None = None,
+    **fields: str,
+) -> Record:
+    body = None if payload is None else json.dumps(payload)
+    return Record(seq, kind, call, time or datetime.now(UTC), body, **fields)
 
 
 class Journals(unittest.TestCase):
@@ -160,8 +172,102 @@ class Journals(unittest.TestCase):
         self.assertEqual(len(problems(twice)), 1)
         self.assertEqual(problems([]), ["the journal is empty"])
 
+    def test_a_repeated_llm_call_shows_whatever_became_of_it(self) -> None:
+        whole = [record(1, "LlmIntent", "a:1"), record(2, "LlmResult", "a:1")]
+        before = llm_calls([whole])
+        self.assertEqual(before, {"LlmIntent": 1, "LlmResult": 1})
+        tool = record(3, "DuplicateResultIgnored", "a:2")
+        self.assertEqual(llm_calls([[*whole, tool]]), before)
+        for kind in ("DuplicateResultIgnored", "LlmFailed", "LlmIntent"):
+            self.assertNotEqual(llm_calls([[*whole, record(3, kind, "a:1")]]), before)
+
+
+class Openings(unittest.TestCase):
+    taken = record(1, "InputReceived", payload={"Open": {}})
+    repeat = record(2, "InputRejected", reason="duplicate_command")
+
+    def test_the_runtime_stopped_the_repeat(self) -> None:
+        self.assertTrue(one_opening([self.taken, self.repeat]))
+
+    def test_the_app_refused_it_or_took_it_or_it_never_came(self) -> None:
+        self.assertFalse(one_opening([self.taken, record(2, "InputRejected", reason="rejected")]))
+        self.assertFalse(one_opening([self.taken, self.taken, self.repeat]))
+        self.assertFalse(one_opening([self.taken]))
+
+
+class Messages(unittest.TestCase):
+    def test_taken_and_refused(self) -> None:
+        journal = [
+            record(1, "InputReceived", payload="DisputeOpened", peer="d"),
+            record(2, "InputReceived", payload={"DisputeClosed": {"outcome": "Won"}}, peer="d"),
+            record(3, "InputRejected", peer="d", reason="duplicate_command"),
+            record(4, "InputReceived", payload={"timer": "digest"}),
+        ]
+        taken = {("d", "DisputeOpened"): 1, ("d", "DisputeClosed"): 1}
+        self.assertEqual(messages({"m": journal}), (taken, []))
+        journal.append(record(5, "InputRejected", peer="d", reason="rejected"))
+        self.assertEqual(messages({"m": journal}), (taken, ["d: rejected"]))
+
+
+class Waits(unittest.TestCase):
+    due = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def journal(self, how: str, late_by: float) -> list[Record]:
+        opened = {"wait": "d:w1", "due": self.due.timestamp() * 1000}
+        closed = self.due + timedelta(seconds=late_by)
+        return [
+            record(1, "WaitOpened", payload=opened, time=self.due - timedelta(seconds=60)),
+            record(2, "WaitClosed", payload={"wait": "d:w1", "how": how}, time=closed),
+        ]
+
+    def test_closings(self) -> None:
+        self.assertEqual(closings(self.journal("timed_out", 1)), ["timed_out"])
+        self.assertEqual(closings(self.journal("timed_out", 1)[:1]), [])
+
+    def test_on_time(self) -> None:
+        self.assertTrue(on_time(self.journal("timed_out", 0)))
+        self.assertFalse(on_time(self.journal("timed_out", -0.001)))
+
 
 class Submissions(unittest.TestCase):
+    def network(self, *calls: tuple[str, str, bool, str]) -> list[Call]:
+        return [
+            Call(n, route, dispute, f"{dispute}:1", performed, False, outcome, None)
+            for n, (route, dispute, performed, outcome) in enumerate(calls)
+        ]
+
+    def test_doubled_or_missing(self) -> None:
+        world = mock.Mock()
+        world.calls.return_value = self.network(
+            ("submit", "once", True, "performed"),
+            ("submit", "once", False, "repeat"),
+            ("submit", "twice", True, "performed"),
+            ("submit", "twice", True, "performed"),
+            ("submit", "accepted", True, "performed"),
+            ("submit", "unheard", True, "performed"),
+        )
+        fought = ("opened", "decided:fight", "submitted")
+        steps = {i: fought for i in ("once", "twice", "never")}
+        steps["accepted"] = ("opened", "decided:accept")
+        steps["quiet"] = ("opened", "decided:accept")
+        self.assertEqual(
+            doubled_or_missing(world, steps),
+            {"twice": 2, "never": 0, "accepted": 1, "unheard": 1},
+        )
+
+    def test_history(self) -> None:
+        calls = self.network(
+            ("submit", "a", False, "expired"),
+            ("submit", "b", True, "abandoned"),
+            ("status", "a", True, "not_done"),
+            ("submit", "a", True, "performed"),
+            ("status", "b", True, "done"),
+        )
+        target = Target("node-1", ("node-2", "node-3"), (0,), tuple(calls[:2]))
+        self.assertEqual(
+            history(calls, target), [("submit", "not_done", "submit"), ("submit", "done")]
+        )
+
     def blind(self, *routes: str) -> list[str]:
         calls = [
             Call(n, route, "d", "d:1", True, False, "performed", None)
@@ -184,6 +290,32 @@ class Steps(unittest.TestCase):
             {"type": "decided", "decision": "fight"},
         ]
         self.assertEqual(steps_of(outputs), ("opened", "decided:fight"))
+
+    def test_the_ways_to_an_end(self) -> None:
+        start = ("opened", "evidence_gathered")
+        for path in CLOSED_PATHS:
+            self.assertTrue(ended(path) and path[:2] == start, path)
+        for path in (
+            (*start, "needs_merchant"),
+            (*start, "decided:fight"),
+            (*start, "submitted"),
+            (*start, "evidence_gathered", "decided:accept"),
+            (*start, "needs_merchant", "decided:accept"),
+            ("opened", "decided:accept"),
+        ):
+            self.assertNotIn(path, CLOSED_PATHS)
+        self.assertTrue(at_rest((*start, "needs_merchant")))
+        self.assertFalse(ended((*start, "needs_merchant")))
+
+    def test_a_person_is_an_end_only_for_want_of_an_assessment(self) -> None:
+        def path(reason: str) -> tuple[str, ...]:
+            last = {"type": "needs_human", "reason": reason}
+            return steps_of([{"type": "opened"}, {"type": "evidence_gathered"}, last])
+
+        self.assertIn(path("assessment_unusable"), CLOSED_PATHS)
+        self.assertIn(path("assessment_failed"), CLOSED_PATHS)
+        self.assertNotIn(path("evidence_unavailable"), CLOSED_PATHS)
+        self.assertTrue(ended(path("evidence_unavailable")))
 
 
 if __name__ == "__main__":

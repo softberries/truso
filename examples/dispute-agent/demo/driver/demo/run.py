@@ -4,6 +4,8 @@ import os
 import sys
 import traceback
 
+import httpx
+
 from demo.acts import ACTS
 from demo.checks import EvidenceError, Report
 from demo.clients import Clients
@@ -20,6 +22,18 @@ def chosen() -> list[int]:
     if unknown:
         raise ValueError(f"DEMO_ACTS names no such act: {unknown}")
     return acts
+
+
+def tidy(stack: Stack, world: World, narrator: Narrator) -> None:
+    """Undoes the faults an act left when it was cut short, for whoever looks into the stack."""
+    try:
+        released = world.release()
+        mended = stack.mend()
+    except (EvidenceError, httpx.HTTPError) as error:
+        narrator.note(f"the stack could not be put right again: {error}")
+        return
+    if released or mended:
+        narrator.note(f"put right again: {released} held calls, nodes {mended or 'none'}")
 
 
 def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
@@ -42,6 +56,7 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
             traceback.print_exc(file=sys.stderr)
     finally:
         clients.close()
+        tidy(stack, world, narrator)
     report.table(f"Checks on {stack.backend}, LLM: {llm}")
     if len(acts) < len(ACTS):
         narrator.note(f"only these acts were asked for: {acts}")

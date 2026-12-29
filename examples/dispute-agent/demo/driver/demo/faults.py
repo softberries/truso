@@ -78,6 +78,19 @@ def aim(
     )
 
 
+def wait_moved(stack: Stack, target: Target, since: float) -> float:
+    """Waits until the other nodes own the disputes' partitions that ``target`` had; returns the
+    seconds from ``since``."""
+
+    def look() -> Look[dict[int, str]]:
+        owners = stack.owners("dispute")
+        return Look(all(owners.get(p) in target.survivors for p in target.partitions), owners)
+
+    what = f"{target.node}'s partitions to be owned by {' or '.join(target.survivors)}"
+    wait_until(look, what, 60, OWNERS, 0.1)
+    return time.monotonic() - since
+
+
 def wait_owners(stack: Stack, nodes: Collection[str], since: float) -> float:
     """Waits until ``nodes`` alone own every partition of both types; returns the seconds from
     ``since``, a ``time.monotonic()``."""

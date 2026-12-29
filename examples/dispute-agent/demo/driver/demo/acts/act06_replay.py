@@ -1,12 +1,13 @@
 """Act 6: a rebuild must not redo work."""
 
+import time
 from collections import Counter
 
-from demo.acts.act04_once import doubled_or_missing
-from demo.checks import Look, Report, wait_until
-from demo.clients import CLOSED_PATHS, LISTING, Clients, ended
+from demo.acts.act04_once import doubled_or_missing, sent_blind
+from demo.checks import Look, Report, scaled, wait_until
+from demo.clients import CLOSED_PATHS, LISTING, NO_ASSESSMENT, Clients, ended
 from demo.faults import OWNERS
-from demo.journal import read
+from demo.journal import JOURNAL, llm_calls, read
 from demo.stack import Stack
 from demo.world import LEDGER, World
 
@@ -17,13 +18,17 @@ PROBLEM = (
 )
 
 
-def llm_calls(stack: Stack, world: World, clients: Clients, ids: list[str]) -> tuple[int, str]:
-    """How many LLM calls were made, and where that number comes from."""
-    if clients.llm == "scripted":
-        return world.counts().get("llm", 0), LEDGER
-    journals = read(stack, ids)
-    count = sum(r.kind == "LlmResult" for records in journals.values() for r in records)
-    return count, "the LLM results in the journals (Truso's own record, not independent)"
+#: How long a real model may take to answer a call the rebuild should not have made.
+LATE_ANSWER = 20
+
+
+def model_calls(stack: Stack, world: World, clients: Clients, ids: list[str]) -> str:
+    """What is on record about LLM calls: in the journals and, if ``world`` is the LLM, there."""
+    count = llm_calls(read(stack, ids).values())
+    journals = ", ".join(f"{n} {kind}" for kind, n in sorted(count.items())) or "nothing"
+    if clients.llm != "scripted":
+        return f"in the journals {journals}"
+    return f"{world.counts().get('llm', 0)} requests received; in the journals {journals}"
 
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
@@ -41,6 +46,11 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         seen=f"{len(ids) - len(astray)} of {len(ids)}" + (f"; others: {astray}" if astray else ""),
         passed=not astray,
     )
+    handed = Counter(s[-1].partition(":")[2] for s in steps.values() if s[-1] in NO_ASSESSMENT)
+    report.note(
+        f"{handed.total()} of them ended with a person, for want of a usable answer from the "
+        f"model{f': {dict(handed)}' if handed else ''}."
+    )
     wrong = doubled_or_missing(world, steps)
     report.check(
         "still one performed submission per fought dispute, over the whole run",
@@ -50,12 +60,25 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=not wrong,
         exercised=any("decided:fight" in s for s in steps.values()),
     )
+    sends = world.calls("submit", "status")
+    submissions = [c for c in sends if c.route == "submit"]
+    blind = sent_blind(sends)
+    repeats = [c.call_id for c in submissions if c.outcome == "repeat"]
+    report.check(
+        "no response was sent a second time without asking first, over the whole run",
+        source=f"{LEDGER}, in order of arrival",
+        expected=f"{len(submissions)} submissions, none again without a status request before it, "
+        "none the network had to recognise as a repeat",
+        seen=f"without asking: {blind or 'none'}; recognised as a repeat: {repeats or 'none'}",
+        passed=not blind and not repeats,
+        exercised=bool(submissions),
+    )
 
     owned = Counter(stack.owners("dispute").values())
     node = max(owned, key=lambda name: owned[name])
     reports = clients.reports(ids)
     counts = world.counts()
-    llm, llm_source = llm_calls(stack, world, clients, ids)
+    llm = model_calls(stack, world, clients, ids)
     report.doing(
         f"Every dispute is asked for its report. Then {node} is stopped and its disk wiped."
     )
@@ -83,10 +106,11 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.check(
         "the node rebuilt its disputes from snapshots and the journal",
         source=f"{log}, and {OWNERS}",
-        expected=f"no file on its disk at the start; snapshots read for every partition with disputes ({rebuilt} disputes in all)",
+        expected=f"no file on its disk at the start; snapshots read for "
+        f"every partition with disputes ({rebuilt} disputes in all), then the records after them",
         seen=f"{left} files; {snapshots} snapshots, then {replayed} journal records replayed"
         + (f"; no snapshot in partitions {without}" if without else ""),
-        passed=left == 0 and not without and snapshots > 0,
+        passed=left == 0 and not without and snapshots > 0 and replayed > 0,
         exercised=rebuilt > 0,
     )
     after = clients.reports(ids)
@@ -99,15 +123,24 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=calls == counts,
         exercised=landed,
     )
-    llm_after, _ = llm_calls(stack, world, clients, ids)
+    scripted = clients.llm == "scripted"
+    if not scripted:
+        report.doing(f"Giving a call that should not be there {scaled(LATE_ANSWER):.0f} s to show.")
+        time.sleep(scaled(LATE_ANSWER))
+    llm_after = model_calls(stack, world, clients, ids)
     report.check(
         "the model was not asked again",
-        source=llm_source,
-        expected=f"{llm} LLM calls",
-        seen=f"{llm_after} LLM calls",
-        passed=llm_after == llm and llm > 0,
-        exercised=landed,
+        source=f"{LEDGER}, and {JOURNAL}" if scripted else f"{JOURNAL}: Truso's own record",
+        expected=f"as before the stop: {llm}",
+        seen=llm_after,
+        passed=llm_after == llm,
+        exercised=landed and "LlmIntent" in llm,
     )
+    if not scripted:
+        report.note(
+            "Limit: nobody outside Truso counts the calls to a real model here. A repeated call "
+            "shows in the journal by its answer; one whose answer never arrived would not show."
+        )
     differ = [i for i in ids if after[i] != reports[i]]
     report.check(
         "every dispute reports what it reported before",

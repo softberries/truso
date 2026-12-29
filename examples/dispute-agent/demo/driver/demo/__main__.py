@@ -11,8 +11,9 @@ from demo.stack import BACKENDS, Stack
 INTRO = (
     "An agent handles card chargebacks: it gathers evidence, has a model assess it, asks the "
     "merchant about large amounts, and files the response with the card network. Three nodes run "
-    "it. Each act names a problem, breaks something, and checks the result against a witness that "
-    "is not the app."
+    "it. Each act names a problem, breaks something, and checks the result. Every check names its "
+    "evidence: where there is one, a witness outside Truso; else Truso's own records, or the app's "
+    "own account."
 )
 
 

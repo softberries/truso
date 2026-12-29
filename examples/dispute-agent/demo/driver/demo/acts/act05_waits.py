@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from demo.checks import EvidenceError, Look, NotSeen, Report, wait_until
 from demo.clients import ACCEPTED, ASKED, FOUGHT, LISTING, Clients, at_rest, ended
-from demo.journal import JOURNAL, Record, read
+from demo.journal import DUPLICATE, JOURNAL, Record, read
 from demo.stack import NODES, Stack
 from demo.world import World
 
@@ -16,6 +16,8 @@ PROBLEM = (
     "forgotten."
 )
 COUNT = 20
+#: The longest deadline the act sits through: it is for a demo's setting, not for days.
+LONGEST = 120
 REPLIES = 3
 
 
@@ -72,9 +74,11 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     replied = clients.reply(candidates, min(REPLIES, len(candidates)), reply)
     silent = [i for i in asked if i not in replied]
     report.doing(f"The other {len(silent)} merchants say nothing. Waiting for the deadline.")
+    # The last wait opened before the restart, so it is over a deadline from now at the latest.
+    patience = min(deadline + 30, LONGEST)
     unfinished = None
     try:
-        clients.wait_steps(asked, ended, "every waiting dispute to end", 90)
+        clients.wait_steps(asked, ended, "every waiting dispute to end", patience)
     except NotSeen as missed:
         # The checks below say what is missing; then the act ends here.
         unfinished = missed
@@ -124,7 +128,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     )
     if unfinished:
         raise unfinished
-    digest(world, clients, report)
+    digest(stack, world, clients, report)
 
 
 def closings(records: list[Record]) -> list[str]:
@@ -142,7 +146,7 @@ def on_time(records: list[Record]) -> bool:
     )
 
 
-def digest(world: World, clients: Clients, report: Report) -> None:
+def digest(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Holds the merchants' own counts, kept from messages, against the disputes' listings."""
     disputes = world.disputes() | set(clients.fed)
     report.doing(
@@ -150,24 +154,56 @@ def digest(world: World, clients: Clients, report: Report) -> None:
         "count, and a timer of its own puts out a digest every 30 s."
     )
     clients.wait_steps(disputes, ended, "every dispute so far to end", 90)
-    merchants = [f"merchant-{n}" for n in range(3)]
+    expected = {
+        merchant: (0, count)
+        for merchant, count in sorted(Counter(clients.merchants(disputes).values()).items())
+    }
 
-    def look() -> Look[tuple[int, int]]:
-        listings = clients.outputs("merchant", merchants)
-        last = [listed[-1].payload for listed in listings.values() if listed]
-        opened, closed = (sum(d[name] for d in last) for name in ("open", "closed"))
-        return Look((opened, closed) == (0, len(disputes)), (opened, closed))
+    def look() -> Look[dict[str, tuple[int, int] | None]]:
+        listings = clients.outputs("merchant", expected)
+        counts = {
+            merchant: (listed[-1].payload["open"], listed[-1].payload["closed"]) if listed else None
+            for merchant, listed in listings.items()
+        }
+        return Look(counts == expected, counts)
 
-    source = "the merchant agents' own digests (the app's count), against the disputes' listings"
+    source = "the merchant agents' own digests (the app's count), against what the feeder sent"
     try:
-        opened, closed = wait_until(look, "digests that count every dispute", 75, source, 2)
+        counts = wait_until(look, "digests that count every dispute", 75, source, 2)
     except NotSeen as missed:
         report.note(str(missed))
-        opened, closed = look().seen
+        counts = look().seen
     report.check(
-        "the merchants' agents heard of every case, each once",
+        "each merchant's agent heard of every one of its cases, opened and ended",
         source=source,
-        expected=f"0 open, {len(disputes)} closed, over {len(merchants)} merchants",
-        seen=f"{opened} open, {closed} closed",
-        passed=(opened, closed) == (0, len(disputes)),
+        expected=f"open and closed, by merchant: {expected}",
+        seen=counts,
+        passed=counts == expected,
     )
+    received, refusals = messages(read(stack, expected, "merchant"))
+    due = Counter((i, name) for i in disputes for name in ("DisputeOpened", "DisputeClosed"))
+    odd = {
+        f"{i} {name}": received[i, name]
+        for i, name in sorted(received.keys() | due.keys())
+        if received[i, name] != due[i, name]
+    }
+    report.check(
+        "each merchant's agent was handed each message once",
+        source=f"{JOURNAL}, of the merchants' agents",
+        expected=f"{due.total()} messages taken, 2 from each dispute, and none refused by the app",
+        seen=f"{received.total()} taken, {len(refusals)} refused"
+        + (f"; other than once: {odd}" if odd else "")
+        + (f"; refused: {refusals}" if refusals else ""),
+        passed=not odd and not refusals,
+    )
+
+
+def messages(journals: dict[str, list[Record]]) -> tuple[Counter[tuple[str, str]], list[str]]:
+    """The messages from disputes that the agents took, by sender and name; and those their code
+    refused. One the runtime recognised as a repeat is neither: the app never saw it."""
+    sent = [r for records in journals.values() for r in records if r.peer]
+    taken = Counter((r.peer or "", r.command()) for r in sent if r.kind == "InputReceived")
+    refusals = [
+        f"{r.peer}: {r.reason}" for r in sent if r.kind == "InputRejected" and r.reason != DUPLICATE
+    ]
+    return taken, refusals

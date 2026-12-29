@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from demo.checks import Look, Report, wait_until
 from demo.clients import LISTING, Clients
+from demo.journal import DUPLICATE, JOURNAL, Record, read, refused
 from demo.stack import Stack
 from demo.world import World
 
@@ -52,13 +53,35 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     counts = wait_until(opened, "an 'opened' output from every accepted event", 60, LISTING)
     wrong = {i: n for i, n in counts.items() if n != 1}
     report.check(
-        "each chargeback opened exactly one case",
+        "no chargeback was lost: each opened its case",
         source=LISTING,
         expected=f"{count} disputes with one 'opened' output each",
         seen=f"{count - len(wrong)} of {count}" + (f"; others: {wrong}" if wrong else ""),
         passed=not wrong,
         exercised=shuffled,
     )
+    journals = read(stack, ids)
+    stopped = [i for i in ids if one_opening(journals[i])]
+    odd = {i: refused(journals[i]) for i in ids if i not in stopped}
+    report.check(
+        "each case was asked to open once: Truso stopped the repeat before the app's code saw it",
+        source=JOURNAL,
+        expected=f"{count} journals with one opening command received and one refused as "
+        f"'{DUPLICATE}'",
+        seen=f"{len(stopped)} of {count}" + (f"; others, refused as: {odd}" if odd else ""),
+        passed=not odd,
+        exercised=shuffled,
+    )
+    report.note(
+        "The app would refuse a second opening of its own accord, so one case each is no proof by "
+        "itself. The journal tells the two apart."
+    )
     report.note(
         "Limit: a key is remembered per dispute for 24 hours and its last 1024 keys by default."
     )
+
+
+def one_opening(records: list[Record]) -> bool:
+    """Whether the app was handed one ``Open``, and its one repeat was refused by the runtime."""
+    openings = [r for r in records if r.kind == "InputReceived" and r.command() == "Open"]
+    return len(openings) == 1 and refused(records) == [DUPLICATE]

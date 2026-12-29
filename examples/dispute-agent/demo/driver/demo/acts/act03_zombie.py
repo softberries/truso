@@ -2,12 +2,13 @@
 
 import time
 from collections import Counter
+from dataclasses import dataclass
 
 from demo.checks import Look, NotSeen, Report, wait_until
 from demo.clients import ASKED, CLOSED_PATHS, LISTING, Clients, at_rest
-from demo.faults import aim, wait_owners
-from demo.journal import JOURNAL, ignored, problems, read
-from demo.stack import Stack
+from demo.faults import Target, aim, wait_moved
+from demo.journal import ANSWERS, JOURNAL, ignored, problems, read
+from demo.stack import NODES, Stack
 from demo.world import LEDGER, World
 
 TITLE = "a paused node comes back as a zombie"
@@ -16,16 +17,36 @@ PROBLEM = (
     "up, believes it is still in charge, and carries on where it stopped."
 )
 COUNT = 10
+ATTEMPTS = 3
 #: What a node logs when it finds that it lost a partition.
 LOST = ("writer fenced", "partitions revoked", "calls of a partition this node lost cancelled")
 
 
-def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
+@dataclass(frozen=True)
+class Attempt:
+    """One pause of a node with lookups under way, and what came of it."""
+
+    target: Target
+    #: Whether the node still waited for its answers once it was frozen.
+    frozen: bool
+    #: The calls ``world`` answered to both owners.
+    twice: set[str]
+    #: Those of them whose later answer is in a journal, as ignored.
+    late: set[str]
+    #: What the node logged from before the pause on.
+    log: str
+
+
+def attempt(
+    number: int, stack: Stack, world: World, clients: Clients, report: Report
+) -> tuple[list[str], Attempt]:
     """Pauses the node with the most order lookups under way, lets another take over, and wakes it
-    with the answers of its old calls waiting for it."""
-    ids = clients.ids(30, COUNT)
+    with the answers of its old calls waiting for it. Returns the new disputes, and what came."""
+    batch = 29 + number
+    ids = clients.ids(batch, COUNT)
     report.doing(f"{COUNT} new chargebacks. The order service does not answer.")
-    target = aim(stack, world, clients, "order", 30, COUNT)
+    logged = {node: len(stack.logs(node)) for node in NODES}
+    target = aim(stack, world, clients, "order", batch, COUNT)
     report.doing(
         f"docker pause {target.node}, which waits for {len(target.calls)} of the answers. The "
         "order service now answers; what it sends to the frozen node waits in its sockets."
@@ -35,40 +56,57 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     try:
         frozen = {c.seq for c in world.holding("order", target.disputes)}
         world.release()
-        seconds = wait_owners(stack, target.survivors, paused)
-        report.note(
-            f"Takeover: {seconds:.1f} s after the pause the other two nodes owned every partition."
-        )
+        # No longer than this: an answer older than the lookup's timeout is not taken any more.
+        seconds = wait_moved(stack, target, paused)
     finally:
-        logged = len(stack.logs(target.node))
         stack.unpause(target.node)
+    report.note(
+        f"Takeover: {seconds:.1f} s after the pause the other two nodes owned its disputes."
+    )
     report.doing(f"docker unpause {target.node}: it wakes up with the answers in its hands.")
     clients.wait_steps(ids, at_rest, "every dispute to end or to wait for its merchant", 90)
     stack.wait_ready()
-    answered_twice = {
-        call_id
-        for call_id, times in Counter(
-            c.call_id
-            for c in world.calls("order", disputes=target.disputes)
-            if c.outcome == "performed"
-        ).items()
-        if times > 1
-    }
+    answered = Counter(
+        c.call_id
+        for c in world.calls("order", disputes=target.disputes)
+        if c.outcome == "performed" and c.call_id
+    )
+    twice = {call_id for call_id, times in answered.items() if times > 1}
 
-    def late() -> Look[set[str]]:
+    def look() -> Look[set[str]]:
         journals = read(stack, target.disputes)
-        calls = {call for records in journals.values() for call in ignored(records)}
-        return Look(bool(answered_twice & calls), answered_twice & calls)
+        late = twice & {call for records in journals.values() for call in ignored(records)}
+        return Look(bool(late), late)
 
     try:
-        late_calls = wait_until(late, "a late result in a journal", 20, JOURNAL, 1)
+        late = wait_until(look, "a late result in a journal", 10, JOURNAL, 1)
     except NotSeen:
-        late_calls = set()
+        late = set()
+    log = stack.logs(target.node)[logged[target.node] :]
+    return ids, Attempt(target, bool(frozen), twice, late, log)
+
+
+def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
+    """Repeats the fault until an old answer did reach the node in time, or gives up."""
+    ids: list[str] = []
+    attempts: list[Attempt] = []
+    while not any(a.late for a in attempts) and len(attempts) < ATTEMPTS:
+        if attempts:
+            report.note(
+                "No late answer was taken this time: a lookup gives up 10 s after it began, and the "
+                f"node has to wake before that. The fault is repeated, attempt {len(attempts) + 1} of at most {ATTEMPTS}."
+            )
+        fed, made = attempt(len(attempts) + 1, stack, world, clients, report)
+        ids += fed
+        attempts.append(made)
+    report.note(f"Attempts: {len(attempts)}. The checks cover the disputes of all of them.")
 
     # Read after the zombie is back and its results are in, so that what it broke would show.
     steps = clients.steps(ids)
     bad_steps = {i: " ".join(s) for i, s in steps.items() if s != ASKED and s not in CLOSED_PATHS}
-    landed = bool(frozen)
+    landed = all(a.frozen for a in attempts)
+    twice = set().union(*(a.twice for a in attempts))
+    late = set().union(*(a.late for a in attempts))
     report.check(
         "no dispute has a doubled or missing step",
         source=LISTING,
@@ -78,7 +116,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=not bad_steps,
         exercised=landed,
     )
-    found = {i: p for i, records in read(stack, ids).items() if (p := problems(records))}
+    journals = read(stack, ids)
+    found = {i: p for i, records in journals.items() if (p := problems(records))}
     report.check(
         "no journal has a gap, and every call in it has one answer that counted",
         source=JOURNAL,
@@ -87,19 +126,22 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=not found,
         exercised=landed,
     )
+    counted = Counter(r.call for records in journals.values() for r in records if r.kind in ANSWERS)
+    double = [call for call in twice if counted[call] != 1]
     report.check(
-        "results that came from both the old and the new owner were taken once, the later ignored",
+        "a late result of the old owner was ignored: at least one came, and none counted twice",
         source=f"{LEDGER} (who was answered) and {JOURNAL}",
-        expected="at least one late result, each journaled as ignored beside the one that counted",
-        seen=f"{len(answered_twice)} calls answered to both owners; {len(late_calls)} late results "
-        "journaled as DuplicateResultIgnored",
-        passed=not any(i in found for i in target.disputes),
-        exercised=landed and bool(late_calls),
+        expected="of the calls answered to both owners, at least one with its later result "
+        "journaled as ignored, and each with one result that counted",
+        seen=f"{len(twice)} calls answered to both owners; {len(late)} late results journaled as "
+        f"DuplicateResultIgnored; {len(double)} calls without exactly one result",
+        passed=not double,
+        exercised=landed and bool(late),
     )
-    woke = stack.logs(target.node)[logged:]
-    seen = [f"'{text}' {woke.count(text)} times" for text in LOST if text in woke]
+    last = attempts[-1]
+    seen = [f"'{text}' {last.log.count(text)} times" for text in LOST if text in last.log]
     report.note(
-        f"How {target.node} learned that it had lost its partitions, from its own log on "
+        f"How {last.target.node} learned that it had lost its partitions, from its own log on "
         f"{stack.backend}: {', '.join(seen) or 'it logged none of the lines looked for'}."
     )
     report.note(

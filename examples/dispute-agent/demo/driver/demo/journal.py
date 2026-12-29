@@ -16,6 +16,8 @@ from demo.stack import Stack
 
 #: How the checks name this evidence.
 JOURNAL = "truso journal --json, read from the backend by the CLI"
+#: The reason of an input rejected because its idempotency key was seen before.
+DUPLICATE = "duplicate_command"
 INTENTS = {"ToolIntent", "LlmIntent"}
 ANSWERS = {
     "ToolResult",
@@ -36,29 +38,64 @@ class Record:
     call: str | None
     time: datetime
     payload: str | None = field(repr=False)
+    #: Why an input was rejected.
+    reason: str | None = None
+    #: The id of the agent whose message this is.
+    peer: str | None = None
 
-    def json(self) -> dict[str, Any]:
-        """The payload of a record of the runtime's own, such as ``WaitOpened``."""
+    def json(self) -> Any:
+        """The payload of a record of the runtime's own, such as ``WaitOpened``, or of an input."""
         return json.loads(self.payload or "{}")
 
+    def command(self) -> str:
+        """The name of the command an input holds."""
+        body = self.json()
+        return body if isinstance(body, str) else next(iter(body), "")
 
-def read(stack: Stack, ids: Iterable[str]) -> dict[str, list[Record]]:
-    """The journal of each dispute, in order of ``seq``."""
 
-    def one(dispute: str) -> list[Record]:
+def read(stack: Stack, ids: Iterable[str], agent_type: str = "dispute") -> dict[str, list[Record]]:
+    """The journal of each agent, in order of ``seq``."""
+
+    def one(agent_id: str) -> list[Record]:
         def look() -> Look[list[Record]]:
-            lines = stack.cli("journal", "dispute", dispute, "--json").splitlines()
-            records = []
-            for line in map(json.loads, lines):
-                time = datetime.fromisoformat(line["time"])
-                records.append(
-                    Record(line["seq"], line["kind"], line["call"], time, line["payload"])
-                )
-            return Look(True, records)
+            lines = stack.cli("journal", agent_type, agent_id, "--json").splitlines()
+            return Look(True, [parsed(json.loads(line)) for line in lines])
 
-        return wait_until(look, f"the journal of {dispute}", 60, JOURNAL)
+        return wait_until(look, f"the journal of {agent_id}", 60, JOURNAL)
 
     return each(ids, one)
+
+
+def parsed(line: dict[str, Any]) -> Record:
+    """A record from a line of ``truso journal --json``."""
+    return Record(
+        seq=line["seq"],
+        kind=line["kind"],
+        call=line["call"],
+        time=datetime.fromisoformat(line["time"]),
+        payload=line["payload"],
+        reason=line["reason"],
+        peer=line["peer"] and line["peer"]["id"],
+    )
+
+
+def refused(records: Iterable[Record]) -> list[str]:
+    """Why each input was rejected that was. ``DUPLICATE`` is the runtime's own answer to an input
+    whose key it remembers: the app's code never saw that one."""
+    return [r.reason or "" for r in records if r.kind == "InputRejected"]
+
+
+def llm_calls(journals: Iterable[Sequence[Record]]) -> Counter[str]:
+    """How many records of each kind there are about LLM calls. An answer to a call made again is
+    journaled as ignored, not as a second result, so results alone would not show one."""
+    count: Counter[str] = Counter()
+    for records in journals:
+        calls = {r.call for r in records if r.kind == "LlmIntent"}
+        count.update(r.kind for r in records if r.kind.startswith("Llm"))
+        count.update(
+            r.kind for r in records if r.kind == "DuplicateResultIgnored" and r.call in calls
+        )
+    return count
 
 
 def problems(records: Sequence[Record]) -> list[str]:
