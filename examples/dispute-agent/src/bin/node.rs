@@ -73,9 +73,9 @@ struct Args {
     llm: Llm,
     #[arg(long, env = "TRUSO_MODEL")]
     model: Option<String>,
-    #[arg(long, env = "OPENAI_BASE_URL")]
+    #[arg(long, env = "OPENAI_BASE_URL", hide_env_values = true)]
     openai_base_url: Option<String>,
-    #[arg(long, env = "WORLD_URL")]
+    #[arg(long, env = "WORLD_URL", hide_env_values = true)]
     world_url: Url,
     #[arg(long, env = "TRUSO_PARTITIONS")]
     partitions: i32,

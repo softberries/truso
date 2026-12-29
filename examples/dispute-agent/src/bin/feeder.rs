@@ -15,8 +15,10 @@
 //!
 //! One JSON line goes to stdout per send: `event_id`, `dispute_id`,
 //! `merchant_id`, `amount_cents` and `outcome` (`accepted`, `duplicate`,
-//! `pending`, `stored` or `error`, the last with `error`). The exit code is 0
-//! only if every send ended `accepted` or `duplicate`.
+//! `pending`, `stored` or `error`). An `error` line also has `error`, a text,
+//! and `maybe_stored`: whether the command may have been stored although the
+//! send failed. The exit code is 0 only if every send ended `accepted` or
+//! `duplicate`. After five sends in a row ended `error` the run stops.
 
 use std::time::Duration;
 
@@ -33,6 +35,10 @@ use truso_core::Agent as _;
 const PROCESSED: Duration = Duration::from_secs(60);
 /// The deadline of one send, its retries included.
 const SEND: Duration = Duration::from_secs(180);
+/// How many sends in a row may end in an error before the run stops.
+const MAX_ERRORS_IN_A_ROW: usize = 5;
+/// The longest name `--token-env` takes. A token of the gateway is longer.
+const MAX_NAME: usize = 64;
 
 /// Reason codes of the card networks, as the events carry them.
 const REASONS: [&str; 3] = ["13.1", "10.4", "4853"];
@@ -48,7 +54,7 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     token_env: String,
     /// How many chargebacks.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
     count: u64,
     /// Over how many merchants.
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
@@ -107,8 +113,14 @@ async fn send(client: &Client, event: &ChargebackEvent) -> anyhow::Result<Value>
         Ok(Ok(SendOutcome::Duplicate(_))) => ("duplicate", None),
         Ok(Ok(SendOutcome::Pending(_))) => ("pending", None),
         Ok(Ok(SendOutcome::Stored(_))) => ("stored", None),
-        Ok(Err(error)) => ("error", Some(error.to_string())),
-        Err(_) => ("error", Some(format!("no answer in {SEND:?}"))),
+        // `maybe_stored` is also true of a connection never made, of which
+        // nothing was sent.
+        Ok(Err(error)) => {
+            let maybe_stored = error.maybe_stored() && !error.is_connect();
+            ("error", Some((error.to_string(), maybe_stored)))
+        }
+        // Given up on while under way.
+        Err(_) => ("error", Some((format!("no answer in {SEND:?}"), true))),
     };
     let mut line = json!({
         "event_id": event.event_id,
@@ -117,19 +129,34 @@ async fn send(client: &Client, event: &ChargebackEvent) -> anyhow::Result<Value>
         "amount_cents": event.amount_cents,
         "outcome": outcome,
     });
-    if let Some(error) = error {
+    if let Some((error, maybe_stored)) = error {
         line["error"] = error.into();
+        line["maybe_stored"] = maybe_stored.into();
     }
     Ok(line)
+}
+
+/// The token in the variable `name`. No error quotes `name`: it may be a
+/// token passed by mistake.
+fn token(name: &str) -> anyhow::Result<String> {
+    let plausible = name.len() <= MAX_NAME
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    anyhow::ensure!(
+        plausible,
+        "--token-env takes the name of a variable (letters, digits and _, at most {MAX_NAME}), \
+         not a token"
+    );
+    std::env::var(name)
+        .ok()
+        .filter(|token| !token.is_empty())
+        .context("the variable --token-env names holds no token")
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let token = std::env::var(&args.token_env)
-        .ok()
-        .filter(|token| !token.is_empty())
-        .with_context(|| format!("the variable {} holds no token", args.token_env))?;
+    let token = token(&args.token_env)?;
     let client = Client::new(&args.gateway, Some(&token)).context("--gateway")?;
 
     let copies = if args.duplicates { 2 } else { 1 };
@@ -140,12 +167,26 @@ async fn main() -> anyhow::Result<()> {
         shuffle(&mut events, args.seed);
     }
     let mut failed = 0_usize;
-    for event in &events {
+    let mut errors_in_a_row = 0;
+    for (sent, event) in (1..).zip(&events) {
         let line = send(&client, event).await?;
-        if !matches!(line["outcome"].as_str(), Some("accepted" | "duplicate")) {
+        let outcome = line["outcome"].as_str();
+        if !matches!(outcome, Some("accepted" | "duplicate")) {
             failed += 1;
         }
+        errors_in_a_row = if outcome == Some("error") {
+            errors_in_a_row + 1
+        } else {
+            0
+        };
         println!("{line}");
+        anyhow::ensure!(
+            errors_in_a_row < MAX_ERRORS_IN_A_ROW,
+            "stopped after {MAX_ERRORS_IN_A_ROW} sends in a row ended in error: {} of {} sends \
+             were not made",
+            events.len() - sent,
+            events.len()
+        );
     }
     anyhow::ensure!(
         failed == 0,

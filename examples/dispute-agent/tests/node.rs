@@ -344,13 +344,9 @@ async fn the_demo_processes_handle_the_feeders_chargebacks() {
     assert!(llm.iter().any(|c| c["kind"] == "summary"), "{llm:?}");
 
     // Which state version the node binary was built at.
-    waiting
-        .send(
-            json!("Report"),
-            SendOptions::default().wait(Wait::Processed),
-        )
-        .await
-        .expect("a report");
+    let options = SendOptions::default().wait(Wait::Processed);
+    let sent = timeout(T, waiting.send(json!("Report"), options)).await;
+    sent.expect("in time").expect("a report");
     let found = outputs_until(&client, "dispute", &dispute_id(6), "report", |o| {
         types(o).contains(&"report")
     })
