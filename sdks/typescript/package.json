@@ -1,0 +1,35 @@
+{
+  "name": "truso",
+  "version": "0.0.0",
+  "description": "TypeScript SDK for the Truso HTTP gateway",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "generate": "scripts/generate.sh",
+    "build": "tsc -p tsconfig.build.json && mkdir -p dist/generated && cp src/generated/openapi.d.ts dist/generated/",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.build.json --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run --exclude 'tests/integration/**'",
+    "test:integration": "vitest run tests/integration",
+    "format:check": "prettier --check 'src/**/*.ts' '!src/generated/**' 'tests/**/*.ts' '*.ts' '*.json'"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "openapi-typescript": "7.13.0",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}
