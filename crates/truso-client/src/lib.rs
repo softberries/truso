@@ -21,6 +21,11 @@
 //! # }
 //! ```
 
+/// Compiles and runs the code of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 mod client;
 mod core;
 mod error;
