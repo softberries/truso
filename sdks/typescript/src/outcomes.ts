@@ -49,7 +49,10 @@ export class Accepted extends Outcome {
     this.#output = output;
   }
 
-  /** With `wait: "output"`, what the agent put out after it, where there can be one. */
+  /**
+   * With `wait: "output"`, what the agent put out after it, where there can be one. Printing it in
+   * Node is cut; `JSON.stringify` and a browser console are not.
+   */
   get output(): Output | undefined {
     return this.#output;
   }

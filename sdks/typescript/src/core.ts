@@ -26,6 +26,7 @@ import {
 } from "./errors.js";
 import type { Output, Owners, Wait } from "./models.js";
 import { Accepted, Duplicate, Pending, type SendOutcome, Stored } from "./outcomes.js";
+import { redact } from "./redact.js";
 
 // The gateway's request timeout, which storing a waiting command is given, its default wait, and
 // a margin, so that it answers before the client gives up.
@@ -200,12 +201,22 @@ function copyOf(value: ArrayBuffer | ArrayBufferView): Uint8Array {
   return new Uint8Array(view);
 }
 
-/** Refuses what `JSON.stringify` would silently turn into `null` or leave out. */
-function strict(_key: string, value: unknown): unknown {
+const tagOf = (value: unknown): string => Object.prototype.toString.call(value);
+
+/**
+ * Refuses functions, symbols, numbers that are not finite, `undefined` or a hole in an array, and
+ * an invalid `Date`. Still dropped without an error: object properties that are `undefined`, and
+ * what `JSON.stringify` does not read, such as the entries of a `Map` or a `Set`.
+ */
+function strict(this: unknown, key: string, value: unknown): unknown {
+  // Before `toJSON`, which turns an invalid date into `null`.
+  const given = (this as JsonObject)[key];
   if (
     typeof value === "function" ||
     typeof value === "symbol" ||
-    (typeof value === "number" && !Number.isFinite(value))
+    (typeof value === "number" && !Number.isFinite(value)) ||
+    (value === undefined && Array.isArray(this)) ||
+    (tagOf(given) === "[object Date]" && Number.isNaN((given as Date).getTime()))
   ) {
     throw new TypeError();
   }
@@ -215,7 +226,8 @@ function strict(_key: string, value: unknown): unknown {
 function encodeJson(payload: unknown): Uint8Array {
   let text: string | undefined;
   try {
-    text = JSON.stringify(payload, strict);
+    // `JSON.stringify` would send a bare `SharedArrayBuffer` as `{}`.
+    if (tagOf(payload) !== "[object SharedArrayBuffer]") text = JSON.stringify(payload, strict);
   } catch {
     // The error would quote the payload's keys.
     text = undefined;
@@ -525,7 +537,7 @@ function outcomeOf(
   if (status === 200 && kind === "accepted" && seq !== undefined) {
     const output = value["output"] ?? undefined;
     if (output !== undefined && !isOutput(output)) return undefined;
-    return new Accepted(partition, offset, key, seq, output);
+    return new Accepted(partition, offset, key, seq, output && redact(output, "Output"));
   }
   return undefined;
 }
@@ -568,7 +580,7 @@ function readObject(status: number, headers: Headers, body: Uint8Array): JsonObj
   return value;
 }
 
-/** One page of a listing. */
+/** One page of a listing. Printing in Node is cut; `JSON.stringify` and a browser console are not. */
 export interface Page<T> {
   items: T[];
   /** The cursor to read on from. */
@@ -577,7 +589,10 @@ export interface Page<T> {
   more: boolean;
 }
 
-/** A page of outputs, journal records or dead letters. The items are checked to be objects. */
+/**
+ * A page of outputs, journal records or dead letters. The items are checked to be objects. Printing
+ * the page or an item in Node is cut; `JSON.stringify` and a browser console are not.
+ */
 export function parsePage<T>(status: number, headers: Headers, body: Uint8Array): Page<T> {
   const { items, next, more } = readObject(status, headers, body);
   if (
@@ -588,16 +603,16 @@ export function parsePage<T>(status: number, headers: Headers, body: Uint8Array)
   ) {
     throw unexpected(status, false);
   }
-  return { items: items as T[], next, more };
+  return redact({ items: items as T[], next, more }, "Page", "Item");
 }
 
-/** The answer of `owners`. */
+/** The answer of `owners`. Printing in Node is cut; `JSON.stringify` and a browser console are not. */
 export function parseOwners(status: number, headers: Headers, body: Uint8Array): Owners {
   const { owners, partitions } = readObject(status, headers, body);
   if (!Array.isArray(owners) || !owners.every(isObject) || !isInt(partitions)) {
     throw unexpected(status, false);
   }
-  return { owners: owners as Owners["owners"], partitions };
+  return redact({ owners: owners as Owners["owners"], partitions }, "Owners", "Owner");
 }
 
 /** What is retried, and after how long. */
@@ -605,7 +620,11 @@ export class RetryPolicy {
   readonly #maxRetries: number;
   readonly #random: () => number;
 
+  /** Throws `RangeError` if `maxRetries` is not a non-negative integer. */
   constructor(maxRetries: number, random: () => number = Math.random) {
+    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+      throw new RangeError("maxRetries is a non-negative integer");
+    }
     this.#maxRetries = maxRetries;
     this.#random = random;
   }

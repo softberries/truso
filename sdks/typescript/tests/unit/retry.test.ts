@@ -137,6 +137,13 @@ describe("RetryPolicy", () => {
     expect(Number.isFinite(error.retryAfterMs)).toBe(true);
   });
 
+  test.each([Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, "3" as unknown as number])(
+    "a maxRetries of %s is refused",
+    (maxRetries) => {
+      expect(() => new RetryPolicy(maxRetries)).toThrow(RangeError);
+    },
+  );
+
   test("stops after maxRetries", () => {
     const policy = new RetryPolicy(3);
     const error = failure(503, "not_ready");

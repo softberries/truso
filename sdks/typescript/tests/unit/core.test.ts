@@ -175,6 +175,11 @@ describe("requests", () => {
     }
   });
 
+  test("a valid Date and bytes in shared memory are sent", () => {
+    expect(text(send([new Date(0)]).body)).toBe('["1970-01-01T00:00:00.000Z"]');
+    expect(Array.from(send(new Uint8Array(new SharedArrayBuffer(2))).body ?? [])).toEqual([0, 0]);
+  });
+
   test("an undefined property is left out, as JSON.stringify does", () => {
     expect(text(send({ a: 1, b: undefined }).body)).toBe('{"a":1}');
   });
@@ -191,6 +196,11 @@ describe("requests", () => {
     ["NaN", { SENTINEL: Number.NaN }],
     ["infinity", [Number.POSITIVE_INFINITY]],
     ["a nested function", { SENTINEL: () => 1 }],
+    ["undefined in an array", { SENTINEL: [undefined, 1] }],
+    ["a hole in an array", new Array(1)],
+    ["an invalid Date", new Date(Number.NaN)],
+    ["a nested invalid Date", { SENTINEL: [new Date("SENTINEL")] }],
+    ["a SharedArrayBuffer", new SharedArrayBuffer(1)],
     [
       "a toJSON that throws",
       {
