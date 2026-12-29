@@ -3,7 +3,7 @@
 import argparse
 import sys
 
-from demo.checks import time_factor
+from demo.checks import EvidenceError, time_factor
 from demo.narrate import Narrator
 from demo.run import run_acts
 from demo.stack import BACKENDS, Stack
@@ -34,7 +34,11 @@ def main() -> int:
     narrator = Narrator(args.auto)
     narrator.intro([INTRO, f"Backend: {args.backend}. LLM: {args.llm}."])
     stack = Stack(args.backend)
-    stack.up()
+    try:
+        stack.up()
+    except EvidenceError as error:
+        print(f"the stack did not start: {error}", file=sys.stderr)
+        return 1
     report = run_acts(stack, args.llm, args.big, narrator)
     if not args.keep:
         stack.down()

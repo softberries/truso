@@ -4,7 +4,7 @@ from collections import Counter
 from datetime import UTC, datetime
 
 from demo.checks import EvidenceError, Look, NotSeen, Report, wait_until
-from demo.clients import ACCEPTED, ASKED, CLOSED_PATHS, FOUGHT, LISTING, Clients
+from demo.clients import ACCEPTED, ASKED, FOUGHT, LISTING, Clients, at_rest, ended
 from demo.journal import JOURNAL, Record, read
 from demo.stack import NODES, Stack
 from demo.world import World
@@ -25,7 +25,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     ids = clients.open(50, COUNT)
     clients.wait_steps(
         ids,
-        lambda s: s[:3] == ASKED or s in CLOSED_PATHS,
+        at_rest,
         "every dispute to end or to ask its merchant",
         60,
     )
@@ -74,7 +74,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.doing(f"The other {len(silent)} merchants say nothing. Waiting for the deadline.")
     unfinished = None
     try:
-        clients.wait_steps(asked, lambda s: s in CLOSED_PATHS, "every waiting dispute to end", 90)
+        clients.wait_steps(asked, ended, "every waiting dispute to end", 90)
     except NotSeen as missed:
         # The checks below say what is missing; then the act ends here.
         unfinished = missed
@@ -149,7 +149,7 @@ def digest(world: World, clients: Clients, report: Report) -> None:
         "Each dispute tells its merchant's agent when it opens and when it ends. That agent keeps "
         "count, and a timer of its own puts out a digest every 30 s."
     )
-    clients.wait_steps(disputes, lambda s: s in CLOSED_PATHS, "every dispute so far to end", 90)
+    clients.wait_steps(disputes, ended, "every dispute so far to end", 90)
     merchants = [f"merchant-{n}" for n in range(3)]
 
     def look() -> Look[tuple[int, int]]:

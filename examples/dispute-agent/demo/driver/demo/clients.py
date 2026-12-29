@@ -30,6 +30,20 @@ CLOSED_PATHS = {
 }
 
 
+#: The steps after which a dispute does nothing more by itself.
+LAST = {"decided:accept", "submitted", "expired", "needs_human"}
+
+
+def ended(steps: tuple[str, ...]) -> bool:
+    """Whether the dispute has ended, whatever way it took: see ``CLOSED_PATHS``."""
+    return bool(steps) and steps[-1] in LAST
+
+
+def at_rest(steps: tuple[str, ...]) -> bool:
+    """Whether the dispute has ended or waits for its merchant."""
+    return ended(steps) or steps[-1:] == ("needs_merchant",)
+
+
 def each(items: Iterable[str], read: Callable[[str], T]) -> dict[str, T]:
     """``read`` of every item, several at a time."""
     items = list(items)

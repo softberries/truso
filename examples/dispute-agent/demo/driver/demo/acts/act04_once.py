@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection
 
 from demo.checks import Look, Report
-from demo.clients import ASKED, CLOSED_PATHS, LISTING, Clients
+from demo.clients import LISTING, Clients, at_rest
 from demo.faults import Target, aim, must_land, wait_owners
 from demo.stack import Stack
 from demo.world import LEDGER, Call, World
@@ -51,9 +51,7 @@ def sent_blind(calls: Collection[Call]) -> list[str]:
 
 def settled(clients: Clients, ids: list[str]) -> None:
     """Waits until every dispute has ended or waits for its merchant."""
-    clients.wait_steps(
-        ids, lambda s: s == ASKED or s in CLOSED_PATHS, "every submission to be answered", SETTLE
-    )
+    clients.wait_steps(ids, at_rest, "every submission to be answered", SETTLE)
 
 
 def killed(stack: Stack, world: World, clients: Clients, report: Report) -> tuple[Target, bool]:

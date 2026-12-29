@@ -27,26 +27,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     answers = defaultdict(list)
     for line in lines:
         answers[line["dispute_id"]].append(line["outcome"])
-    first_seen = list(answers)
-
-    def opened() -> Look[dict[str, int]]:
-        listings = clients.outputs("dispute", ids)
-        counts = {
-            i: sum(o.payload.get("type") == "opened" for o in listed)
-            for i, listed in listings.items()
-        }
-        return Look(all(counts.values()), counts)
-
-    counts = wait_until(opened, "an 'opened' output from every dispute", 60, LISTING)
-    wrong = {i: n for i, n in counts.items() if n != 1}
-    report.check(
-        "each chargeback opened exactly one case",
-        source=LISTING,
-        expected=f"{count} disputes with one 'opened' output each",
-        seen=f"{count - len(wrong)} of {count}" + (f"; others: {wrong}" if wrong else ""),
-        passed=not wrong,
-        exercised=len(lines) == 2 * count and first_seen != ids,
-    )
+    shuffled = len(lines) == 2 * count and list(answers) != ids
     good = [i for i in ids if answers[i] == ["accepted", "duplicate"]]
     others = {i: answers[i] for i in ids if i not in good}
     report.check(
@@ -55,7 +36,28 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         expected=f"accepted, then duplicate, for each of {count} events",
         seen=f"{len(good)} of {count}" + (f"; others: {others}" if others else ""),
         passed=len(good) == count,
-        exercised=len(lines) == 2 * count and first_seen != ids,
+        exercised=shuffled,
+    )
+
+    def opened() -> Look[dict[str, int]]:
+        listings = clients.outputs("dispute", ids)
+        counts = {
+            i: sum(o.payload.get("type") == "opened" for o in listed)
+            for i, listed in listings.items()
+        }
+        # One that was never accepted will not open, and is counted below.
+        due = [i for i in ids if "accepted" in answers[i]]
+        return Look(all(counts[i] for i in due), counts)
+
+    counts = wait_until(opened, "an 'opened' output from every accepted event", 60, LISTING)
+    wrong = {i: n for i, n in counts.items() if n != 1}
+    report.check(
+        "each chargeback opened exactly one case",
+        source=LISTING,
+        expected=f"{count} disputes with one 'opened' output each",
+        seen=f"{count - len(wrong)} of {count}" + (f"; others: {wrong}" if wrong else ""),
+        passed=not wrong,
+        exercised=shuffled,
     )
     report.note(
         "Limit: a key is remembered per dispute for 24 hours and its last 1024 keys by default."

@@ -4,7 +4,7 @@ from collections import Counter
 
 from demo.acts.act04_once import doubled_or_missing
 from demo.checks import Look, Report, wait_until
-from demo.clients import CLOSED_PATHS, LISTING, Clients
+from demo.clients import CLOSED_PATHS, LISTING, Clients, ended
 from demo.faults import OWNERS
 from demo.journal import read
 from demo.stack import Stack
@@ -32,7 +32,15 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         clients.open(60, 20)
     ids = sorted(world.disputes() | set(clients.fed))
     report.doing(f"Waiting until nothing is under way: all {len(ids)} disputes so far have ended.")
-    steps = clients.wait_steps(ids, lambda s: s in CLOSED_PATHS, "every dispute to end", 120)
+    steps = clients.wait_steps(ids, ended, "every dispute to end", 120)
+    astray = {i: " ".join(s) for i, s in steps.items() if s not in CLOSED_PATHS}
+    report.check(
+        "every dispute of the run took one of the app's ways to its end, no step missing or doubled",
+        source=LISTING,
+        expected=f"{len(ids)} disputes",
+        seen=f"{len(ids) - len(astray)} of {len(ids)}" + (f"; others: {astray}" if astray else ""),
+        passed=not astray,
+    )
     wrong = doubled_or_missing(world, steps)
     report.check(
         "still one performed submission per fought dispute, over the whole run",
@@ -53,7 +61,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     )
     stack.stop(node)
     stack.wipe_state(node)
-    empty = stack.state_files(node) == []
+    left = len(stack.state_files(node))
     report.doing(f"{node} is started with nothing on its disk.")
     stack.start(node)
     stack.wait_ready()
@@ -68,18 +76,18 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     lines = wait_until(recovered, f"{node} to own and recover partitions", 60, log)
     held = Counter(clients.partitions(ids).values())
     rebuilt = sum(held[p] for p in lines)
-    landed = empty and rebuilt > 0
+    landed = left == 0 and rebuilt > 0
     without = sorted(p for p in lines if held[p] and int(lines[p]["from_snapshots"]) == 0)
     snapshots = sum(int(lines[p]["from_snapshots"]) for p in lines)
     replayed = sum(int(lines[p]["replayed"]) for p in lines)
     report.check(
         "the node rebuilt its disputes from snapshots and the journal",
         source=f"{log}, and {OWNERS}",
-        expected=f"snapshots read for every partition with disputes ({rebuilt} disputes in all)",
-        seen=f"{snapshots} snapshots, then {replayed} journal records replayed"
+        expected=f"no file on its disk at the start; snapshots read for every partition with disputes ({rebuilt} disputes in all)",
+        seen=f"{left} files; {snapshots} snapshots, then {replayed} journal records replayed"
         + (f"; no snapshot in partitions {without}" if without else ""),
-        passed=not without and snapshots > 0,
-        exercised=landed,
+        passed=left == 0 and not without and snapshots > 0,
+        exercised=rebuilt > 0,
     )
     after = clients.reports(ids)
     calls = world.counts()

@@ -4,7 +4,7 @@ import time
 from collections import Counter
 
 from demo.checks import Look, NotSeen, Report, wait_until
-from demo.clients import ASKED, CLOSED_PATHS, LISTING, Clients
+from demo.clients import ASKED, CLOSED_PATHS, LISTING, Clients, at_rest
 from demo.faults import aim, wait_owners
 from demo.journal import JOURNAL, ignored, problems, read
 from demo.stack import Stack
@@ -43,9 +43,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         logged = len(stack.logs(target.node))
         stack.unpause(target.node)
     report.doing(f"docker unpause {target.node}: it wakes up with the answers in its hands.")
-    clients.wait_steps(
-        ids, lambda s: s == ASKED or s in CLOSED_PATHS, "every dispute to go its way", 90
-    )
+    clients.wait_steps(ids, at_rest, "every dispute to end or to wait for its merchant", 90)
     stack.wait_ready()
     answered_twice = {
         call_id
