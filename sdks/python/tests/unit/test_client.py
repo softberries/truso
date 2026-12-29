@@ -1,7 +1,6 @@
 """The two clients against a scripted transport."""
 
 import asyncio
-import inspect
 import time
 import traceback
 from collections.abc import Callable
@@ -9,6 +8,8 @@ from typing import Any
 
 import httpx
 import pytest
+from bounded import call
+from bounded import items as drain
 
 import truso
 
@@ -56,8 +57,15 @@ class Kind:
         self.name = name
 
     def http(self, script: Callable[[httpx.Request], httpx.Response], **kwargs: Any) -> Any:
-        made: Any = httpx.Client if self.name == "sync" else httpx.AsyncClient
-        return made(transport=httpx.MockTransport(script), **kwargs)
+        if self.name == "sync":
+            return httpx.Client(transport=httpx.MockTransport(script), **kwargs)
+
+        async def yielding(request: httpx.Request) -> httpx.Response:
+            # So that a client that loops can still be cancelled.
+            await asyncio.sleep(0)
+            return script(request)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(yielding), **kwargs)
 
     def client(self, script: Script, token: str | None = TOKEN, **kwargs: Any) -> Any:
         made: Any = truso.Client if self.name == "sync" else truso.AsyncClient
@@ -68,18 +76,6 @@ class Kind:
 @pytest.fixture(params=["sync", "async"])
 def kind(request: pytest.FixtureRequest) -> Kind:
     return Kind(request.param)
-
-
-async def call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    if inspect.iscoroutinefunction(function):
-        return await function(*args, **kwargs)
-    return await asyncio.to_thread(function, *args, **kwargs)
-
-
-async def drain(pager: Any) -> list[Any]:
-    if isinstance(pager, truso.AsyncPager):
-        return [item async for item in pager]
-    return await asyncio.to_thread(list, pager)
 
 
 def shown(raised: BaseException) -> str:

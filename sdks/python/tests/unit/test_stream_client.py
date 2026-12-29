@@ -11,8 +11,10 @@ import traceback
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
+import bounded
 import httpx
 import pytest
+from bounded import within
 
 import truso
 
@@ -64,6 +66,8 @@ class Body(httpx.SyncByteStream, httpx.AsyncByteStream):
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for chunk in self:
+            # So that a client that loops can still be cancelled.
+            await asyncio.sleep(0)
             yield chunk
 
     def close(self) -> None:
@@ -123,23 +127,22 @@ def kind(request: pytest.FixtureRequest) -> str:
 
 
 def client(kind: str, script: Script, **kwargs: Any) -> Any:
-    http: Any = httpx.Client if kind == "sync" else httpx.AsyncClient
+    async def yielding(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0)
+        return script(request)
+
+    http: Any = (
+        httpx.Client(transport=httpx.MockTransport(script))
+        if kind == "sync"
+        else httpx.AsyncClient(transport=httpx.MockTransport(yielding))
+    )
     made: Any = truso.Client if kind == "sync" else truso.AsyncClient
-    return made("http://g", TOKEN, http=http(transport=httpx.MockTransport(script)), **kwargs)
-
-
-_END = object()
+    return made("http://g", TOKEN, http=http, **kwargs)
 
 
 async def pull(stream: Any) -> Any:
-    """The next item of either stream; ``_END`` if there is none."""
-    if hasattr(stream, "__anext__"):
-        try:
-            return await asyncio.wait_for(stream.__anext__(), SECONDS)
-        except StopAsyncIteration:
-            return _END
-    # A StopIteration cannot be carried out of a thread.
-    return await asyncio.wait_for(asyncio.to_thread(next, stream, _END), SECONDS)
+    """The next item of either stream; ``END`` if there is none."""
+    return await within(bounded.pull(stream), SECONDS)
 
 
 async def close(stream: Any) -> None:
@@ -150,7 +153,7 @@ async def close(stream: Any) -> None:
 
 
 async def ended(stream: Any) -> bool:
-    return await pull(stream) is _END
+    return await pull(stream) is bounded.END
 
 
 def seqs(*items: Any) -> list[Any]:
@@ -362,7 +365,7 @@ async def test_a_sync_stream_that_is_dropped_closes_its_response() -> None:
     # A refusal first: its error must not keep the stream alive.
     script.steps = [error(503, "not_ready"), script.events(output(1), output(2))]
     stream = client("sync", script).agent("t", "a").stream()
-    assert next(stream).seq == 1
+    assert (await pull(stream)).seq == 1
 
     # Without the collector: dropping the last reference is enough.
     gc.disable()

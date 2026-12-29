@@ -24,6 +24,8 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# For tests/bounded.py, which both directories of tests use.
+pythonpath = ["tests"]
 addopts = "--strict-markers"
 asyncio_default_fixture_loop_scope = "function"
 

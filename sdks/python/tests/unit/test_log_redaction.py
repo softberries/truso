@@ -1,15 +1,14 @@
 """No log line holds an id, a cursor, a token or a key, and the wire holds all of them."""
 
-import asyncio
-import inspect
 import logging
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
 import pytest
+from bounded import call, items, pull, within
 
 import truso
 
@@ -84,28 +83,14 @@ def server() -> Iterator[tuple[str, list[str]]]:
         running.server_close()
 
 
-async def call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    if inspect.iscoroutinefunction(function):
-        return await function(*args, **kwargs)
-    return await asyncio.to_thread(function, *args, **kwargs)
-
-
 async def every_call(client: Any) -> None:
     agent = client.agent("t", AGENT)
     await call(agent.send, 1, idempotency_key=KEY)
     await call(agent.reply, WAIT, 1, idempotency_key=KEY)
     await call(agent.regenerate, generator=GENERATOR)
-    pager = agent.outputs(cursor=CURSOR, limit=2)
-    if isinstance(pager, truso.AsyncPager):
-        assert [item async for item in pager] == []
-    else:
-        assert await asyncio.to_thread(list, pager) == []
+    assert await items(agent.outputs(cursor=CURSOR, limit=2)) == []
     with pytest.raises(truso.BadRequest):
-        journal = agent.journal()
-        if isinstance(journal, truso.AsyncPager):
-            [item async for item in journal]
-        else:
-            await asyncio.to_thread(list, journal)
+        await items(agent.journal())
     with pytest.raises(truso.TransportError):
         await call(agent.erase)
 
@@ -173,11 +158,10 @@ async def test_a_transport_that_reads_the_url_as_text_sees_all_of_it(kind: str) 
 
 async def first_of(stream: Any) -> Any:
     """The first item of either stream, which is then closed."""
+    item = await within(pull(stream), 10)
     if hasattr(stream, "__anext__"):
-        item = await asyncio.wait_for(stream.__anext__(), 10)
         await stream.aclose()
     else:
-        item = await asyncio.wait_for(asyncio.to_thread(next, stream), 10)
         stream.close()
     return item
 

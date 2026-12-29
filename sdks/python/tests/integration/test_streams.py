@@ -2,13 +2,11 @@
 
 What the gateway sends is what its own tests show, in
 ``crates/truso-gateway/tests/read.rs``. Every wait here has a bound: a stream
-that yields nothing fails its test. A sync stream is read on a daemon thread,
-which is left behind if its test fails.
+that yields nothing fails its test (see ``tests/bounded.py``).
 """
 
 import asyncio
 import itertools
-import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -17,7 +15,8 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-from conftest import Clients, Env, call, items
+from bounded import SECONDS, call, items, pull, within
+from conftest import Clients, Env
 
 import truso
 
@@ -26,7 +25,6 @@ pytestmark = pytest.mark.asyncio
 ADD_1 = {"Add": {"amount": 1}}
 LONG = 120_000
 # A bound on one wait; a loaded machine with a fresh container stays well below it.
-SECONDS = 60.0
 
 
 class Watch:
@@ -79,38 +77,6 @@ async def until(condition: Any, seconds: float = SECONDS) -> None:
         await asyncio.sleep(0.01)
 
 
-def pull(stream: Any) -> "asyncio.Future[Any]":
-    """Asks either stream for its next item."""
-    if hasattr(stream, "__anext__"):
-        following: asyncio.Future[Any] = asyncio.ensure_future(stream.__anext__())
-        return following
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[Any] = loop.create_future()
-
-    def settle(item: Any, error: Exception | None) -> None:
-        if future.done():
-            return
-        if error is None:
-            future.set_result(item)
-        else:
-            future.set_exception(error)
-
-    def work() -> None:
-        try:
-            item = next(stream)
-        except Exception as error:  # noqa: BLE001 - handed to whoever waits
-            loop.call_soon_threadsafe(settle, None, error)
-        else:
-            loop.call_soon_threadsafe(settle, item, None)
-
-    threading.Thread(target=work, daemon=True).start()
-    return future
-
-
-async def within(awaitable: Any, seconds: float = SECONDS) -> Any:
-    return await asyncio.wait_for(awaitable, seconds)
-
-
 async def take(stream: Any, count: int) -> list[Any]:
     return [await within(pull(stream)) for _ in range(count)]
 
@@ -133,6 +99,14 @@ async def add(agent: Any) -> int:
 def counter(clients: Clients, agent_id: str, env: Env | None = None, **kwargs: Any) -> Any:
     env = env or clients.env
     return clients(env=env, **kwargs).agent(env.types["counter"], agent_id)
+
+
+def values(got: list[Any]) -> list[Any]:
+    """The counter's value of each output; a gap as it is."""
+    return [
+        (item.payload or {}).get("value") if isinstance(item, truso.Output) else item
+        for item in got
+    ]
 
 
 async def restart_gateway(env: Env) -> None:
@@ -196,13 +170,20 @@ async def test_stream_resumes_after_gateway_restart_without_loss_or_repeat(
         if isinstance(item, truso.Output) and item.seq >= last:
             break
         pending = pull(stream)
+    # And two more, so that there are neighbours after the reconnect.
+    for _ in range(2):
+        last = await add(agent)
+    while not (isinstance(got[-1], truso.Output) and got[-1].seq >= last):
+        got.append(await within(pull(stream)))
 
     outputs = [item for item in got if isinstance(item, truso.Output)]
     seqs = [out.seq for out in outputs]
     assert seqs == sorted(set(seqs)), "none twice, in order"
-    if len(outputs) == len(got):
-        expected = [{"value": value} for value in range(1, len(got) + 1)]
-        assert [out.payload for out in outputs] == expected
+    assert [getattr(item, "payload", item) for item in got[:2]] == [{"value": 1}, {"value": 2}]
+    # The counter adds 1 each time: only a gap may stand where a value is skipped.
+    for earlier, later in itertools.pairwise(got):
+        if isinstance(earlier, truso.Output) and isinstance(later, truso.Output):
+            assert values([later]) == [values([earlier])[0] + 1], values(got)
     await close(stream)
 
 
@@ -337,12 +318,15 @@ class Tap:
         self.url = ""
         self.opened = 0
         self.closed_by_client = 0
+        self._passing = asyncio.Event()
+        self._passing.set()
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
         self.url = f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
 
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await self._passing.wait()
         up_reader, up_writer = await asyncio.open_connection(*self._target)
         self.opened += 1
         self._writers += [writer, up_writer]
@@ -361,6 +345,15 @@ class Tap:
         for task in (from_client(), copy(up_reader, writer)):
             running = asyncio.ensure_future(task)
             self._tasks.add(running)
+
+    def cut(self) -> None:
+        """Closes every connection; new ones are held until :meth:`restore`."""
+        self._passing.clear()
+        for writer in self._writers:
+            writer.close()
+
+    def restore(self) -> None:
+        self._passing.set()
 
     async def close(self) -> None:
         for writer in self._writers:
@@ -405,6 +398,36 @@ async def test_breaking_out_closes_the_connection(
     await add(agent)
     await asyncio.sleep(2)
     assert watch.requests == asked
+
+
+async def test_stream_replays_what_it_missed_when_only_its_connection_is_cut(
+    clients: Clients, tap: Tap, watch: Watch, agent_id: str
+) -> None:
+    agent = counter(clients, agent_id)
+    stream = through(clients, tap, watch, agent_id).stream()
+    first = pull(stream)
+    await watch.opened()
+    await add(agent)
+    await add(agent)
+    got = [await within(first), *await take(stream, 1)]
+
+    tap.cut()
+    pending = pull(stream)
+    # Made while the client has no connection; the gateway stays up.
+    missed = [await add(agent) for _ in range(3)]
+    assert watch.streams == 1
+    tap.restore()
+    await watch.opened(2)
+    missed.append(await add(agent))
+
+    got.append(await within(pending))
+    while isinstance(got[-1], truso.Gap) or got[-1].seq < missed[-1]:
+        got.append(await within(pull(stream)))
+
+    # No gap, nothing lost and nothing twice.
+    assert values(got) == [1, 2, 3, 4, 5, 6]
+    assert [out.seq for out in got[2:]] == missed
+    await close(stream)
 
 
 async def test_async_cancel_closes_the_connection(env: Env, tap: Tap, agent_id: str) -> None:
