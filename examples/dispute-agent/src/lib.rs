@@ -11,6 +11,7 @@
 mod dispute;
 mod merchant;
 mod tools;
+pub mod world;
 
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
