@@ -1,0 +1,22 @@
+{
+  "tokens": [
+    {
+      "name": "admin",
+      "token": "truso_<64 hex characters, made for each run>",
+      "roles": ["send", "read", "reply", "erase", "admin"],
+      "types": ["*"]
+    },
+    {
+      "name": "feeder",
+      "token": "truso_<64 hex characters, made for each run>",
+      "roles": ["send"],
+      "types": ["dispute"]
+    },
+    {
+      "name": "back-office",
+      "token": "truso_<64 hex characters, made for each run>",
+      "roles": ["reply", "read"],
+      "types": ["dispute"]
+    }
+  ]
+}

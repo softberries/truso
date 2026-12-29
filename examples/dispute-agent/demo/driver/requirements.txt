@@ -1,0 +1,3 @@
+# What the Python SDK (sdks/python, installed beside this) runs on, pinned.
+httpx==0.28.1
+pydantic==2.12.5

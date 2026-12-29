@@ -1,0 +1,407 @@
+"""The demo's running stack: what the driver starts, breaks and looks into.
+
+The driver runs in a container with the host's Docker socket. It touches only containers that carry
+the label of the compose project, all of which ``demo.sh`` created; it creates and removes none.
+Every call has a deadline. Nothing here prints a token.
+"""
+
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import truso
+
+BACKENDS = ("kafka", "postgres")
+NODES = ("node-1", "node-2", "node-3")
+TYPES = ("dispute", "merchant")
+VERSIONS = ("v1", "v2")
+#: Partitions of each agent type (TRUSO_PARTITIONS in compose.yml).
+PARTITIONS = 6
+PROJECT = "truso-demo"
+GATEWAY_URL = "http://gateway:8080"
+WORLD_URL = "http://world:8700"
+BLOB_DIR = "/data/blobs"
+TOKEN_DIR = Path("/run/client-tokens")
+KAFKA_BIN = "/opt/kafka/bin"
+
+
+class StackError(RuntimeError):
+    """A step of the stack that did not happen."""
+
+
+class Stack:
+    """The compose project ``truso-demo`` on one backend."""
+
+    def __init__(self, backend: str) -> None:
+        if backend not in BACKENDS:
+            raise ValueError(f"unknown backend {backend!r}: expected one of {BACKENDS}")
+        self.backend = backend
+
+    # Containers
+
+    def _docker(
+        self, *args: str, timeout: float = 60, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Runs ``docker``; ``env`` is added to the client's environment, so that
+        ``exec -e NAME`` passes a value without putting it on a command line."""
+        try:
+            done = subprocess.run(
+                ["docker", *args],
+                check=False,
+                capture_output=True,
+                timeout=timeout,
+                env={**os.environ, **(env or {})},
+            )
+        except subprocess.TimeoutExpired:
+            raise StackError(f"docker {args[0]} took over {timeout} s") from None
+        if done.returncode != 0:
+            raise StackError(
+                f"docker {args[0]} exited {done.returncode}: {done.stderr.decode(errors='replace')}"
+            )
+        return done
+
+    def _container(self, service: str) -> str:
+        """The id of the project's container of ``service``."""
+        ids = (
+            self._docker(
+                "ps",
+                "--all",
+                "--quiet",
+                "--filter",
+                f"label=com.docker.compose.project={PROJECT}",
+                "--filter",
+                f"label=com.docker.compose.service={service}",
+                "--filter",
+                "label=com.docker.compose.oneoff=False",
+            )
+            .stdout.decode()
+            .split()
+        )
+        if len(ids) != 1:
+            raise StackError(f"expected one container of {service}, found {len(ids)}")
+        return ids[0]
+
+    def _state(self, service: str) -> dict[str, Any]:
+        out = self._docker("inspect", "--format", "{{json .State}}", self._container(service))
+        return json.loads(out.stdout)
+
+    def _start_service(self, service: str) -> None:
+        if not self._state(service)["Running"]:
+            self._docker("start", self._container(service))
+
+    def _service(self, node: str, version: str | None = None) -> str:
+        """The compose service of ``node``: of ``version``, else of the one that
+        is running, else of the one that ran last."""
+        if node not in NODES:
+            raise ValueError(f"unknown node {node!r}")
+        if version is not None:
+            if version not in VERSIONS:
+                raise ValueError(f"unknown version {version!r}")
+            return node if version == "v1" else f"{node}-v2"
+        first, second = self._state(node), self._state(f"{node}-v2")
+        if first["Running"] or second["Running"]:
+            return node if first["Running"] else f"{node}-v2"
+        # Never-started containers have the zero time, which sorts first.
+        return f"{node}-v2" if second["StartedAt"] > first["StartedAt"] else node
+
+    def running(self, node: str) -> bool:
+        """Whether the node's container runs (a paused one does)."""
+        return bool(self._state(self._service(node))["Running"])
+
+    def version(self, node: str) -> str:
+        """``v1`` or ``v2``: the running container's, else the last one's."""
+        return "v2" if self._service(node).endswith("-v2") else "v1"
+
+    # Lifecycle
+
+    def up(self, timeout: float = 180) -> None:
+        """Starts whatever of the stack is not running and waits until the
+        gateway is ready and the three nodes share both types' partitions."""
+        self._start_service(self.backend)
+        for service in ("world", "tools", "portal"):
+            self._start_service(service)
+        for node in NODES:
+            self._start_service(self._service(node))
+        self._start_service("gateway")
+        self.wait_ready(timeout=timeout)
+
+    def down(self) -> None:
+        """Stops the stack's containers. ``demo.sh`` removes them."""
+        services = ["gateway", "portal", *NODES, *(f"{n}-v2" for n in NODES)]
+        for service in [*services, "world", "tools", self.backend]:
+            state = self._state(service)
+            container = self._container(service)
+            if state["Paused"]:
+                self._docker("unpause", container)
+            if state["Running"] or state["Restarting"]:
+                self._docker("stop", "--timeout", "10", container)
+
+    def wait_ready(self, nodes: Sequence[str] = NODES, timeout: float = 120) -> None:
+        """Waits until exactly ``nodes`` own the partitions of both types (the
+        CLI's listing), each of them has logged an assignment since it was last
+        started, and the gateway and ``world`` answer."""
+
+        def ready() -> str | None:
+            httpx.get(f"{WORLD_URL}/ledger", timeout=5).raise_for_status()
+            httpx.get(f"{GATEWAY_URL}/readyz", timeout=5).raise_for_status()
+            for agent_type in TYPES:
+                owners = self.owners(agent_type)
+                if len(owners) != PARTITIONS or set(owners.values()) != set(nodes):
+                    return f"owners of {agent_type}: {owners}"
+            for node in nodes:
+                service = self._service(node)
+                since = self._state(service)["StartedAt"]
+                if "partitions assigned" not in self._logs_of(service, since):
+                    return f"{node} has logged no assignment since {since}"
+            return None
+
+        self._poll(f"{list(nodes)} to own both types", timeout, ready, logs_of=nodes)
+
+    def _poll(
+        self,
+        what: str,
+        timeout: float,
+        attempt: Callable[[], str | None],
+        logs_of: Sequence[str] = (),
+    ) -> None:
+        """Repeats ``attempt`` until it returns ``None``; it returns, or raises,
+        what was seen instead."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                seen = attempt()
+            except (StackError, truso.TrusoError, httpx.HTTPError) as error:
+                seen = f"{type(error).__name__}: {error}"
+            if seen is None:
+                return
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        tails = ""
+        for node in logs_of:
+            tails += f"\n--- {node} ---\n" + "\n".join(self.logs(node).splitlines()[-15:])
+        raise StackError(f"waited {timeout} s for {what}; last seen: {seen}{tails}")
+
+    # Faults
+
+    def kill(self, node: str) -> None:
+        """SIGKILL. The node stays down until :meth:`start`."""
+        self._docker("kill", self._container(self._service(node)))
+
+    def pause(self, node: str) -> None:
+        """Freezes the node's processes; its connections stay open."""
+        self._docker("pause", self._container(self._service(node)))
+
+    def unpause(self, node: str) -> None:
+        """Lets a paused node run on."""
+        self._docker("unpause", self._container(self._service(node)))
+
+    def stop(self, node: str) -> None:
+        """SIGTERM: the node leaves its partitions and exits."""
+        self._docker("stop", "--timeout", "30", self._container(self._service(node)))
+
+    def start(self, node: str, version: str = "v1") -> None:
+        """Starts the node at ``version``; its other version must not be running.
+        Does not wait: see :meth:`wait_ready`."""
+        other = self._service(node, "v2" if version == "v1" else "v1")
+        if self._state(other)["Running"]:
+            raise StackError(f"{other} still runs: stop it before starting {node} {version}")
+        self._docker("start", self._container(self._service(node, version)))
+
+    def wipe_state(self, node: str) -> None:
+        """Empties the state volume of a stopped node."""
+        if self.running(node):
+            raise StackError(f"{node} runs: stop it before wiping its state")
+        self._exec("tools", "find", f"/data/wipe/{node}", "-mindepth", "1", "-delete")
+
+    def state_files(self, node: str) -> list[str]:
+        """The files in the node's state volume."""
+        self._service(node)
+        out = self._exec("tools", "find", f"/data/wipe/{node}", "-type", "f")
+        return out.decode().split()
+
+    # Evidence
+
+    def _exec(
+        self, service: str, *command: str, timeout: float = 60, env: dict[str, str] | None = None
+    ) -> bytes:
+        passed = [flag for name in env or {} for flag in ("--env", name)]
+        return self._docker(
+            "exec", *passed, self._container(service), *command, timeout=timeout, env=env
+        ).stdout
+
+    def _logs_of(self, service: str, since: str | None = None) -> str:
+        args = ["logs"] + (["--since", since] if since else [])
+        done = self._docker(*args, self._container(service))
+        return (done.stdout + done.stderr).decode(errors="replace")
+
+    def logs(self, node: str, version: str | None = None) -> str:
+        """Everything the node's container has logged, over all its starts. By
+        default the container that runs, or ran last. ``node`` may also be
+        ``gateway`` or ``world``."""
+        service = node if node in ("gateway", "world") else self._service(node, version)
+        return self._logs_of(service)
+
+    def metrics(self, node: str) -> dict[str, float]:
+        """The running node's metrics, ``name{labels}`` to value. A counter
+        that has not counted yet is absent."""
+        response = httpx.get(f"http://{self._service(node)}:9464/metrics", timeout=10)
+        response.raise_for_status()
+        series = {}
+        for line in response.text.splitlines():
+            if line and not line.startswith("#"):
+                name, _, value = line.rpartition(" ")
+                series[name] = float(value)
+        return series
+
+    def ledger(self) -> dict[str, Any]:
+        """``world``'s ledger of the calls it received."""
+        response = httpx.get(f"{WORLD_URL}/ledger", timeout=10)
+        response.raise_for_status()
+        return response.json()
+
+    def control(self, name: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """``POST /control/<name>`` on ``world``: hold, release, fail, llm,
+        submit, reset."""
+        response = httpx.post(f"{WORLD_URL}/control/{name}", json=body, timeout=10)
+        response.raise_for_status()
+        return response.json()
+
+    def cli(self, *args: str, timeout: float = 60) -> str:
+        """The ``truso`` CLI of the image, against this backend, with the shared
+        blob store. ``journal`` prints decrypted payloads, the cardholder marker
+        among them: do not print its output as it is."""
+        return self._exec(
+            "tools", "truso", f"--blob-dir={BLOB_DIR}", *args, timeout=timeout
+        ).decode()
+
+    def owners(self, agent_type: str) -> dict[int, str]:
+        """Partition to node id, as ``truso owners`` lists them."""
+        lines = self.cli("owners", agent_type).splitlines()
+        return {int(line.split()[0]): line.split()[1] for line in lines}
+
+    def raw_records(self, agent_type: str) -> Iterator[bytes]:
+        """The stored bytes of the type's journal and snapshot records, read with
+        the backend's own tools and not through Truso: one item per record, the
+        agent id (the Kafka key) and what is stored beside it."""
+        if not re.fullmatch(r"[a-z0-9_-]+", agent_type):
+            raise ValueError(f"not an agent type name: {agent_type!r}")
+        if self.backend == "kafka":
+            yield from self._kafka_records(agent_type)
+        else:
+            yield from self._postgres_records(agent_type)
+
+    def _kafka_records(self, agent_type: str) -> Iterator[bytes]:
+        for store in ("journal", "snapshots"):
+            topic = f"truso.{agent_type}.{store}"
+            # A consumer of a topic that does not exist reads nothing: fail instead.
+            self._exec(
+                "kafka",
+                f"{KAFKA_BIN}/kafka-topics.sh",
+                "--bootstrap-server=kafka:29092",
+                "--describe",
+                f"--topic={topic}",
+            )
+            # Records are binary, so they are told apart by a separator no record holds.
+            separator = f"--record-{secrets.token_hex(16)}--"
+            out = self._exec(
+                "kafka",
+                f"{KAFKA_BIN}/kafka-console-consumer.sh",
+                "--bootstrap-server=kafka:29092",
+                f"--topic={topic}",
+                "--from-beginning",
+                "--timeout-ms=5000",
+                "--formatter-property=print.key=true",
+                "--formatter-property=print.headers=true",
+                f"--formatter-property=line.separator={separator}",
+                timeout=120,
+            )
+            yield from out.split(separator.encode())[:-1]
+
+    def _postgres_records(self, agent_type: str) -> Iterator[bytes]:
+        for table, column in (("journal", "envelope"), ("snapshots", "record")):
+            query = (
+                f"SELECT agent_id, encode({column}, 'hex') FROM truso.{table} "
+                f"WHERE agent_type = '{agent_type}' ORDER BY partition, agent_id"
+                + (', "offset"' if table == "journal" else "")
+            )
+            out = self._exec(
+                "postgres",
+                *("psql", "--username=truso", "--dbname=truso", "--no-psqlrc"),
+                *("--tuples-only", "--no-align", "--field-separator=\t"),
+                "--set=ON_ERROR_STOP=1",
+                f"--command={query}",
+                timeout=120,
+            )
+            for line in out.decode().splitlines():
+                agent_id, value = line.rsplit("\t", 1)
+                yield agent_id.encode() + b"\t" + bytes.fromhex(value)
+
+    # The gateway and its clients
+
+    def token(self, name: str) -> str:
+        """This run's token ``admin``, ``feeder`` or ``back-office``. Never print it."""
+        return (TOKEN_DIR / name).read_text()
+
+    def client(self, name: str = "admin") -> truso.Client:
+        """A gateway client with the token ``name``."""
+        return truso.Client(GATEWAY_URL, self.token(name))
+
+    def outputs(self, agent_type: str, agent_id: str) -> list[dict[str, Any]]:
+        """The payloads of every output the gateway lists for the agent."""
+        with self.client() as client:
+            return [output.payload for output in client.agent(agent_type, agent_id).outputs()]
+
+    def wait_output(
+        self, agent_type: str, agent_id: str, kind: str, timeout: float = 90
+    ) -> dict[str, Any]:
+        """Waits for an output of ``type`` ``kind`` in the agent's listing and
+        returns its first."""
+        found: list[dict[str, Any]] = []
+
+        def listed() -> str | None:
+            outputs = self.outputs(agent_type, agent_id)
+            # The runtime's own wait output has no "type".
+            found.extend(o for o in outputs if o.get("type") == kind)
+            return None if found else f"outputs: {[o.get('type') for o in outputs]}"
+
+        self._poll(f"'{kind}' from {agent_type}/{agent_id}", timeout, listed)
+        return found[0]
+
+    def _json_lines(
+        self, service: str, command: Sequence[str], token: str, timeout: float
+    ) -> list[dict[str, Any]]:
+        out = self._exec(service, *command, timeout=timeout, env={"TRUSO_TOKEN": self.token(token)})
+        return [json.loads(line) for line in out.decode().splitlines() if line]
+
+    def feeder(self, *args: str, timeout: float = 600) -> list[dict[str, Any]]:
+        """Runs the Rust feeder with ``args`` (``--count``, ``--seed``, ...) and
+        returns its lines, one per send. Fails if any send was not accepted or a
+        duplicate."""
+        command = ["feeder", f"--gateway={GATEWAY_URL}", "--token-env=TRUSO_TOKEN", *args]
+        return self._json_lines("tools", command, "feeder", timeout)
+
+    def portal(
+        self,
+        disputes: Sequence[str],
+        reply_to: int,
+        decision: str = "fight",
+        timeout: int = 120,
+    ) -> list[dict[str, Any]]:
+        """Runs the TypeScript merchant portal over ``disputes``: it replies to the
+        first ``reply_to`` that ask for the merchant and returns one line each."""
+        command = [
+            *("node", "portal.ts", GATEWAY_URL),
+            f"--reply-to={reply_to}",
+            f"--decision={decision}",
+            f"--timeout-s={timeout}",
+            *disputes,
+        ]
+        return self._json_lines("portal", command, "back-office", timeout + 30)

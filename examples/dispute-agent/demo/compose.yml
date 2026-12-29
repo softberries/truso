@@ -1,0 +1,209 @@
+# The demo stack: one of the backends (profile kafka or postgres), three Truso
+# nodes, a gateway, the stand-in outside world, and the containers the driver
+# runs things in. Started by demo.sh, which sets DEMO_BACKEND. No port is
+# published: everything talks on the project's own network.
+
+name: truso-demo
+
+x-storage: &storage
+  TRUSO_STORAGE: ${DEMO_BACKEND:-kafka}
+  TRUSO_KAFKA_BOOTSTRAP: kafka:29092
+  TRUSO_POSTGRES_URL: postgres://truso@postgres:5432/truso
+  TRUSO_LIVENESS_TIMEOUT_MS: "6000"
+
+x-node-env: &node-env
+  <<: *storage
+  TRUSO_PARTITIONS: "6"
+  TRUSO_STATE_DIR: /data/state
+  WORLD_URL: http://world:8700
+  DEMO_BLOB_DIR: /data/blobs
+  DEMO_METRICS_LISTEN: 0.0.0.0:9464
+  # "7 days" in the story.
+  DEMO_MERCHANT_DEADLINE_S: ${DEMO_MERCHANT_DEADLINE_S:-60}
+  DEMO_DIGEST_EVERY_S: ${DEMO_DIGEST_EVERY_S:-30}
+  DEMO_IDLE_AFTER_S: ${DEMO_IDLE_AFTER_S:-20}
+  DEMO_SNAPSHOT_EVERY: ${DEMO_SNAPSHOT_EVERY:-5}
+  DEMO_MAX_TURNS: ${DEMO_MAX_TURNS:-6}
+  # A variable with no value is passed from the caller's environment if it is
+  # set there, and is otherwise absent. Keys are in no file.
+  TRUSO_LLM: ${TRUSO_LLM:-scripted}
+  TRUSO_MODEL:
+  ANTHROPIC_API_KEY:
+  OPENAI_API_KEY:
+  OPENAI_BASE_URL:
+  NO_COLOR: "1"
+
+x-node: &node
+  image: truso-demo/app:latest
+  command: ["dispute-node"]
+  # A node that exits by itself comes back; one stopped or killed with docker
+  # stays down until it is started.
+  restart: unless-stopped
+  depends_on:
+    kafka: { condition: service_healthy, required: false }
+    postgres: { condition: service_healthy, required: false }
+    world: { condition: service_started }
+
+services:
+  kafka:
+    profiles: [kafka]
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    # Named or in memory: the image declares these as volumes, which would
+    # otherwise be left behind unnamed.
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 15s
+      retries: 40
+
+  postgres:
+    profiles: [postgres]
+    image: postgres:17
+    environment:
+      POSTGRES_USER: truso
+      POSTGRES_DB: truso
+      # No password: the port is not published, and only this project's
+      # containers are on the network.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the server of the image's first-run setup listens on the
+      # socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "truso", "-d", "truso"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+
+  world:
+    image: truso-demo/app:latest
+    command: ["world"]
+    restart: unless-stopped
+    environment:
+      NO_COLOR: "1"
+
+  node-1:
+    <<: *node
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-1 }
+    volumes: ["state-1:/data/state", "blobs:/data/blobs"]
+  node-2:
+    <<: *node
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-2 }
+    volumes: ["state-2:/data/state", "blobs:/data/blobs"]
+  node-3:
+    <<: *node
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-3 }
+    volumes: ["state-3:/data/state", "blobs:/data/blobs"]
+
+  # The next state version of the dispute agent, under the same node ids and
+  # state volumes. demo.sh creates these stopped; the driver starts one only
+  # after its v1 twin has stopped.
+  node-1-v2:
+    <<: *node
+    profiles: [v2]
+    command: ["dispute-node-v2"]
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-1 }
+    volumes: ["state-1:/data/state", "blobs:/data/blobs"]
+  node-2-v2:
+    <<: *node
+    profiles: [v2]
+    command: ["dispute-node-v2"]
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-2 }
+    volumes: ["state-2:/data/state", "blobs:/data/blobs"]
+  node-3-v2:
+    <<: *node
+    profiles: [v2]
+    command: ["dispute-node-v2"]
+    environment: { <<: *node-env, TRUSO_NODE_ID: node-3 }
+    volumes: ["state-3:/data/state", "blobs:/data/blobs"]
+
+  gateway:
+    image: truso-demo/app:latest
+    command:
+      - truso
+      - gateway
+      - --types=dispute,merchant
+      - --listen=0.0.0.0:8080
+      - --tokens=/run/gateway-tokens/tokens.toml
+    # It exits until the nodes have set up both types.
+    restart: on-failure
+    environment:
+      <<: *storage
+      NO_COLOR: "1"
+    volumes: ["gateway-tokens:/run/gateway-tokens:ro"]
+    depends_on:
+      node-1: { condition: service_started }
+      node-2: { condition: service_started }
+      node-3: { condition: service_started }
+
+  # Where the driver runs the truso CLI and the Rust feeder (docker exec). The
+  # state volumes are here so that the driver can empty a stopped node's.
+  tools:
+    image: truso-demo/app:latest
+    build: { context: ../../.., dockerfile: examples/dispute-agent/demo/Dockerfile, target: app }
+    command: ["sleep", "infinity"]
+    init: true
+    environment:
+      <<: *storage
+      DEMO_BLOB_DIR: /data/blobs
+      NO_COLOR: "1"
+    volumes:
+      - blobs:/data/blobs
+      - state-1:/data/wipe/node-1
+      - state-2:/data/wipe/node-2
+      - state-3:/data/wipe/node-3
+
+  # Where the driver runs the TypeScript merchant portal (docker exec).
+  portal:
+    image: truso-demo/portal:latest
+    build: { context: ../../.., dockerfile: examples/dispute-agent/demo/Dockerfile, target: portal }
+    command: ["sleep", "infinity"]
+    init: true
+
+  driver:
+    profiles: [driver]
+    image: truso-demo/driver:latest
+    build: { context: ../../.., dockerfile: examples/dispute-agent/demo/Dockerfile, target: driver }
+    init: true
+    environment:
+      DEMO_BACKEND: ${DEMO_BACKEND:-kafka}
+      TRUSO_LLM: ${TRUSO_LLM:-scripted}
+      TRUSO_MODEL:
+    volumes:
+      # The host's Docker socket: it gives this container full control of the
+      # Docker daemon, which is as much as root on the host. The driver uses it
+      # to kill, pause and restart the containers of this project (label
+      # com.docker.compose.project=truso-demo) and to read their logs.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - client-tokens:/run/client-tokens
+      - gateway-tokens:/run/gateway-tokens
+
+volumes:
+  kafka-data:
+  postgres-data:
+  state-1:
+  state-2:
+  state-3:
+  blobs:
+  # This run's tokens, made by the driver: their hashes for the gateway, the
+  # tokens themselves for the driver only.
+  gateway-tokens:
+  client-tokens:

@@ -1,0 +1,17 @@
+# What the image build sees (BuildKit reads this file for demo/Dockerfile).
+# Everything is left out but what is listed.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!examples
+!benches
+!proto
+!sdks/python
+!sdks/typescript
+**/target
+**/node_modules
+**/dist
+**/__pycache__
+**/.venv
+**/.env*

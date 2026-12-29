@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# The dispute demo. Needs Docker with Compose 2.20 or later, and nothing else.
+#
+#   ./demo.sh <kafka|postgres> [--auto] [--llm scripted|anthropic|openai] [--big] [--keep]
+#   ./demo.sh down
+#
+# A run builds the images, makes its tokens, starts the stack, runs the driver
+# and removes everything it created (not the images and the build cache). The
+# exit code is the driver's. It refuses to start over an earlier run's leftovers.
+#
+# For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+readonly here
+readonly project=truso-demo
+readonly label="label=com.docker.compose.project=$project"
+
+usage() {
+  echo "usage: $0 <kafka|postgres> [--auto] [--llm scripted|anthropic|openai] [--big] [--keep]" >&2
+  echo "       $0 down" >&2
+  exit 2
+}
+
+compose() {
+  docker compose --project-name "$project" --file "$here/compose.yml" "$@"
+}
+
+# What exists of the project, one "kind name" per line.
+leftovers() {
+  docker ps --all --filter "$label" --format 'container {{.Names}}'
+  docker volume ls --filter "$label" --format 'volume {{.Name}}'
+  docker network ls --filter "$label" --format 'network {{.Name}}'
+}
+
+# Removes the project's containers, volumes and networks, and nothing else.
+remove() {
+  compose --progress quiet --profile kafka --profile postgres --profile v2 --profile driver \
+    down --volumes --remove-orphans --timeout 10 || true
+  # What compose.yml no longer describes is still found by the project's label.
+  local id
+  for id in $(docker ps --all --quiet --filter "$label"); do
+    docker rm --force --volumes "$id" >/dev/null
+  done
+  for id in $(docker volume ls --quiet --filter "$label"); do
+    docker volume rm "$id" >/dev/null
+  done
+  for id in $(docker network ls --quiet --filter "$label"); do
+    docker network rm "$id" >/dev/null
+  done
+}
+
+# Stops the run if anything of the project exists: nothing is reused.
+refuse_leftovers() {
+  local left
+  left=$(leftovers)
+  [ -z "$left" ] || {
+    echo "demo: the compose project $project already exists, from an earlier run or one still running:"
+    printf '%s\n' "$left" | sed 's/^/  /'
+    echo "demo: nothing of it is reused. Remove it with:  $0 down"
+    exit 1
+  } >&2
+}
+
+[ $# -ge 1 ] || usage
+command=$1
+shift
+
+command -v docker >/dev/null || { echo "demo: docker is not installed" >&2; exit 1; }
+docker info >/dev/null 2>&1 || { echo "demo: the Docker daemon does not answer" >&2; exit 1; }
+
+case $command in
+  down)
+    [ $# -eq 0 ] || usage
+    remove
+    left=$(leftovers)
+    if [ -n "$left" ]; then
+      printf 'demo: still there:\n%s\n' "$left" >&2
+      exit 1
+    fi
+    echo "demo: nothing of the project $project is left"
+    exit 0
+    ;;
+  kafka | postgres) ;;
+  *) usage ;;
+esac
+backend=$command
+
+auto=0
+big=0
+keep=0
+llm=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --auto) auto=1 ;;
+    --big) big=1 ;;
+    --keep) keep=1 ;;
+    --llm)
+      [ $# -ge 2 ] || usage
+      llm=$2
+      shift
+      ;;
+    *) usage ;;
+  esac
+  shift
+done
+llm=${llm:-${TRUSO_LLM:-scripted}}
+case $llm in
+  scripted | anthropic | openai) ;;
+  *) usage ;;
+esac
+export DEMO_BACKEND=$backend
+export TRUSO_LLM=$llm
+
+refuse_leftovers
+
+echo "demo: building the images (the first build compiles Truso and takes several minutes)"
+compose --profile "$backend" --profile driver build
+# Another run may have started while this one built.
+refuse_leftovers
+
+# shellcheck disable=SC2329 # called by the EXIT trap
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [ "$keep" -eq 1 ]; then
+    echo "demo: --keep: the stack is left as it is. Remove it with:  $0 down"
+  else
+    echo "demo: removing the stack"
+    remove
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "demo: making this run's tokens"
+compose --progress quiet run --rm --no-deps -T driver python -m demo.tokens
+
+echo "demo: starting the stack on $backend with the $llm LLM"
+compose --progress quiet --profile "$backend" up --detach \
+  "$backend" world node-1 node-2 node-3 gateway tools portal
+compose --progress quiet --profile "$backend" --profile v2 create node-1-v2 node-2-v2 node-3-v2
+
+driver=(python)
+if [ -n "${DEMO_SCRIPT:-}" ]; then
+  driver+=("$DEMO_SCRIPT")
+else
+  driver+=(-m demo)
+fi
+driver+=(--backend "$backend" --llm "$llm")
+[ "$auto" -eq 0 ] || driver+=(--auto)
+[ "$big" -eq 0 ] || driver+=(--big)
+[ "$keep" -eq 0 ] || driver+=(--keep)
+
+# A terminal only when a presenter is there to press a key.
+run=(run --rm --no-deps)
+if [ "$auto" -eq 1 ] || [ ! -t 0 ]; then
+  run+=(-T)
+fi
+
+status=0
+compose --progress quiet --profile "$backend" "${run[@]}" driver "${driver[@]}" || status=$?
+exit "$status"
