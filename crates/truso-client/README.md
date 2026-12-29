@@ -10,7 +10,7 @@ The version is `0.0.0` and the crate is not published to crates.io. Depend on a 
 [dependencies]
 truso-client = { path = "../truso/crates/truso-client" }
 futures-util = "0.3"  # `.next()` on a stream
-serde_json = "1"      # payloads are `serde_json::Value`
+serde_json = "1"      # payloads you send are `serde_json::Value`; received ones are `Json`
 serde = { version = "1", features = ["derive"] }  # to parse payloads into your types
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
@@ -87,7 +87,7 @@ fn main() -> Result<(), Error> {
 | Builder method | Default | What it sets |
 |---|---|---|
 | `token` | none | the bearer token |
-| `timeout` | 30 s | the longest one attempt of a call takes, the answer's body included |
+| `timeout` | 30 s | the longest one attempt of a call takes, the answer's body included; a waited call gets more, see [Retries](#retries) |
 | `max_retries` | 3 | attempts after the first one |
 | `max_reconnects` | unlimited | reconnects in a row of a stream without an event |
 | `idle_timeout` | 45 s | the longest silence of a stream before it reconnects |
@@ -96,10 +96,12 @@ fn main() -> Result<(), Error> {
 A `reqwest::Client` that you pass with `http` must not follow redirects
 (`redirect(reqwest::redirect::Policy::none())`): `reqwest` follows them by default. It must have no retry
 policy beyond `reqwest`'s default, because `erase` and `regenerate` are not safe to repeat. Each open stream
-holds a connection, so nothing around it may cap connections below the number of streams you hold.
+holds a connection, and a `follow` can use a second one while it reads pages after a gap, so nothing around
+it may cap connections below that.
 
 The client the crate makes follows no redirect and uses the proxy named by `HTTP_PROXY`, `HTTPS_PROXY` or
-`ALL_PROXY`, minus `NO_PROXY`. A proxy receives the whole URL of an `http://` request, ids included.
+`ALL_PROXY`, minus `NO_PROXY`. A proxy receives the whole of an `http://` request: the URL with its ids,
+the token and the payload.
 
 `client.agent(type, id)` and `client.agent_type(type)` send nothing. An empty type or id, `.` and `..` are
 refused by the call that would send them. A token needs the role of the call: `send`, `reply`, `erase`,
@@ -278,6 +280,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(payload.parse::<Counted>()?.value, 3);
     assert_eq!(payload.to_value()?["value"], 3);
 
+    // 2^64: exact as a `u128`.
+    let big: Json = serde_json::from_str("18446744073709551616")?;
+    assert_eq!(big.parse::<u128>()?, 1 << 64);
+
     // Kept as text; `serde_json` cannot hold it as a `Value`.
     let huge: Json = serde_json::from_str("1e400")?;
     assert!(huge.to_value().is_err());
@@ -286,8 +292,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 This differs from the Python and TypeScript clients, which hand out decoded values. `to_value` and `parse`
-have `serde_json`'s limits: no more than 127 levels of nesting, no `1e400`, and an integer outside 64 bits
-becomes an `f64`. An `f64` can also come back one unit off unless `serde_json`'s `float_roundtrip` feature is
+have `serde_json`'s limits: no more than 127 levels of nesting and no `1e400`. `to_value` reads an integer
+outside 64 bits as an `f64`; `parse::<u128>` and `parse::<i128>` read one in their range exactly. An `f64` can also come back one unit off unless `serde_json`'s `float_roundtrip` feature is
 on; add `serde_json = { version = "1", features = ["float_roundtrip"] }` if that matters.
 
 ## Outcomes
@@ -307,7 +313,8 @@ the acceptance. If several callers talk to one agent, it may belong to another c
 
 ## Errors
 
-A rejected command (422) is an error. The other ways a stored command can end are the four outcomes.
+A rejected command (422) and a reply to a wait that is not open (409) are errors. The other ways are the four
+outcomes.
 
 | `Error` | When |
 |---|---|
@@ -338,12 +345,16 @@ when a later attempt of the same call fails differently. It is false for every r
 `false` does not mean that nothing was stored. The command of a `Rejected` was stored, and so was the reply
 of a `WaitNotOpen`. `maybe_stored()` is false on both unless an earlier attempt may have stored it.
 
-It is also true when no connection was made and so nothing can have been sent. `Error::is_connect()` tells
-that case apart; the client does not act on it.
+It is also true when the failure is that no connection was made; the client does not act on that.
+`Error::is_connect()` says that the last attempt made no connection. It says nothing of earlier attempts of
+the same call: after a retried `send` or `reply` the command may be stored although `is_connect()` is true. For
+`erase` and `regenerate` it does mean nothing was stored, because an attempt of those is repeated only after
+`not_ready` or `overloaded`. With `max_retries(0)` it means nothing was sent.
 
 **`Error::idempotency_key()` is the key of the `send` or `reply` that failed**, the one you gave or the one
 the client made. It is `None` on every other call and on `Invalid`. To repeat the command, send it with that
-key: without it, the repeat is a second command, and both may be applied.
+key: without it, the repeat is a second command, and both may be applied. In the example below the second
+`send` is a new call: its error's `maybe_stored()` does not carry the first one's.
 
 ```rust,no_run
 use serde_json::json;
@@ -380,7 +391,7 @@ capped at 30 s.
 | any other answer, including 500 | not retried | not retried |
 
 Every retry of one `send` or `reply` carries the same `Idempotency-Key`, so the agent applies the command
-once, within the limits below. Set `max_retries(0)` where they matter.
+at most once, within the limits below. Set `max_retries(0)` where they matter.
 
 `timeout` (30 s) is the limit of one attempt. A call with `Wait::Processed` or `Wait::Output` is given 30 s +
 `wait_timeout` (30 s if unset) + 5 s, or `timeout` if that is longer.
@@ -401,9 +412,14 @@ async fn add_order(agent: &Agent, order: &str) -> Result<(), Error> {
     let command = json!({"Add": {"amount": 1}});
     let options = SendOptions::default().idempotency_key(format!("order-{order}"));
     let sent = agent.send(command.clone(), options.clone());
-    if timeout(Duration::from_secs(2), sent).await.is_err() {
+    match timeout(Duration::from_secs(2), sent).await {
+        Ok(result) => {
+            result?;
+        }
         // It may be stored. With the same key this is the same command.
-        agent.send(command, options).await?;
+        Err(_) => {
+            agent.send(command, options).await?;
+        }
     }
     Ok(())
 }
@@ -481,7 +497,8 @@ async fn watch(kind: &AgentType) -> Result<(), Error> {
 The stream of a type cannot be resumed: after a reconnect it yields a `Gap`, and what was made in between is
 not delivered. It is best effort.
 
-After 45 s without a byte a stream reconnects. Reconnects back off from 100 ms to 5 s and are unlimited
+After 45 s without a byte a stream reconnects. Reconnects back off from 100 ms to 5 s (on a 503 of
+the gateway its `Retry-After` replaces the delay, up to 30 s) and are unlimited
 unless `max_reconnects` sets a limit on attempts without an event in between. An answer that a retry cannot
 help, such as 401, 403 or 404, ends the stream at once.
 
@@ -524,6 +541,7 @@ Streams:
   ever. Put a `tokio::time::timeout` around `next()` if that is not wanted.
 - With `max_reconnects(N)`, `follow` applies that limit to its page reads too (not `max_retries`).
 - The stream of a type is best effort.
+- `follow` keeps its stream open while it reads pages after a gap, so one `follow` can use two connections.
 - `follow` does not expose its cursor, so another process cannot resume it. To keep your place, read
   `outputs` page by page, save `Pager::cursor` after you have handled a page, and drop outputs whose `seq` is
   not above the last one you handled.
@@ -542,8 +560,9 @@ Transport and errors:
   `PayloadTooLarge`. With `max_retries(0)` this happened in 4 to 9 of 20 sends of 2 to 16 MiB on Kafka, and in
   3 and 5 of 20 sends of 24 and 64 MiB on PostgreSQL, whose limit is higher. With retries the body is sent
   again each time.
-- `maybe_stored()` is true after every transport error of a mutating call, also when no connection was made
-  (`is_connect()`). `erase` and `regenerate` are not repeated then either.
+- `maybe_stored()` is true after every transport error of a mutating call, also when no connection was made.
+  `erase` and `regenerate` are not repeated then either. `is_connect()` speaks of the last attempt only (see
+  [Errors](#errors)).
 - The response body is read whole, with no size limit in the client.
 - The gateway speaks plain HTTP; TLS is a proxy's job.
 
@@ -559,7 +578,7 @@ its dev-dependency and the doc-test item in `src/lib.rs`. No CI run exists.
 | The blocks that need a gateway work, and print what is said of them | each block's function called from a throwaway crate, on PostgreSQL and Kafka | not in the suite |
 | The quickstart's output | run on PostgreSQL and on Kafka; the output above is the Kafka run; no token in it | `examples/quickstart.rs` |
 | A path dependency and a git dependency (on the local repository, at `72a4e4b`) build | two throwaway crates outside the repository | not in the suite |
-| Every operation of the gateway's document has a method that builds its request | test | `tests/contract.rs`, `every_operation_is_covered` |
+| Every operation of the gateway's document has a request builder | test | `tests/contract.rs`, `every_operation_is_covered` |
 | Wire types match the committed OpenAPI document | test | `tests/contract.rs`, `types_match_the_document` |
 | Each wait mode, reply, pagers, owners, dead letters, roles (partly) | tests against a real gateway and node, both backends | `tests/calls.rs` |
 | Sends with retries through gateway and node restarts are applied once | 8 senders, 50 increments each (400), answers lost on the way | `tests/promises.rs`, `sends_with_retries_through_restarts_are_applied_once` |
@@ -573,7 +592,7 @@ its dev-dependency and the doc-test item in `src/lib.rs`. No CI run exists.
 | 110 open streams do not block a `send` | test | `open_streams_do_not_block_a_send` |
 | No token, key, id, cursor or payload marker in errors and `Debug`, over the cases the test provokes | test | `token_never_appears` |
 | What `TRACE` logging prints | a throwaway crate with `tracing-subscriber` against the PostgreSQL environment: send, listings, follow, stream, a refused connection | not in the suite |
-| The proxy is taken from `HTTP_PROXY` and receives the whole URL | a throwaway listener as the proxy; `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` were not tried | not in the suite |
+| The proxy is taken from `HTTP_PROXY` and receives URL, token and payload | a throwaway listener as the proxy; `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` were not tried | not in the suite |
 | `f64` read one unit off without `float_roundtrip` | a throwaway crate: 29,599 of 100,000 random bit patterns differed, 0 with the feature | not in the suite |
 | The lost 413 | a throwaway crate, 20 sends per size with `max_retries(0)`, both backends | not in the suite |
 | `reqwest` has no limit on open connections | read in the `reqwest` 0.13.5 source | `ClientBuilder` |

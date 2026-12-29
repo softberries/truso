@@ -56,8 +56,12 @@ impl Error {
         }
     }
 
-    /// Whether no connection was made. [`Self::maybe_stored`] does not take
-    /// this into account.
+    /// Whether the last attempt made no connection. It says nothing of earlier
+    /// attempts of the same call: after a retried `send` or `reply` the command
+    /// may be stored although this is true. For `erase` and `regenerate` it
+    /// does mean nothing was stored, as those are repeated only after
+    /// `not_ready` or `overloaded`. With no retries it means nothing was sent.
+    /// [`Self::maybe_stored`] does not take this into account.
     pub fn is_connect(&self) -> bool {
         matches!(self, Self::Transport(e) if e.kind == TransportKind::Connect)
     }
