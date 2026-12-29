@@ -1,0 +1,69 @@
+"""``world``, the stand-in for everything outside Truso, as the acts use it.
+
+Its ledger is the demo's independent witness: it lists every request that arrived, whoever sent it.
+"""
+
+from collections import Counter
+from collections.abc import Collection
+from dataclasses import dataclass
+
+from demo.stack import Stack
+
+#: How the checks name this evidence.
+LEDGER = "world's ledger of the requests it received"
+LOOKUPS = ("order", "shipment", "fraud")
+
+
+@dataclass(frozen=True)
+class Call:
+    """One request in the ledger; see ``world.rs`` for the outcomes."""
+
+    seq: int
+    route: str
+    dispute: str
+    call_id: str | None
+    performed: bool
+    held: bool
+    outcome: str
+    #: Of a held submission: whether its status was first asked while it could still have been
+    #: performed (``early``) or after (``late``).
+    status_asked: str | None
+
+
+class World:
+    """The ledger and the holds."""
+
+    def __init__(self, stack: Stack) -> None:
+        self._stack = stack
+
+    def calls(self, *routes: str, disputes: Collection[str] | None = None) -> list[Call]:
+        """The requests in order of arrival, of ``routes`` (all by default) and ``disputes``."""
+        calls = (Call(**call) for call in self._stack.ledger()["calls"])
+        return [
+            call
+            for call in calls
+            if (not routes or call.route in routes)
+            and (disputes is None or call.dispute in disputes)
+        ]
+
+    def holding(self, route: str, disputes: Collection[str]) -> list[Call]:
+        """The requests of ``route`` held now, whose caller is still connected."""
+        return [c for c in self.calls(route, disputes=disputes) if c.outcome == "holding"]
+
+    def counts(self) -> dict[str, int]:
+        """How many requests each route has received."""
+        return dict(sorted(Counter(call.route for call in self.calls()).items()))
+
+    def disputes(self) -> set[str]:
+        """Every dispute that looked anything up."""
+        return {call.dispute for call in self.calls(*LOOKUPS)}
+
+    def hold(self, route: str, disputes: Collection[str], at: str = "before") -> None:
+        """Holds the next ``route`` request of each dispute: ``before`` it is performed, or
+        ``after``, with only the answer withheld."""
+        for dispute in disputes:
+            self._stack.control("hold", {"route": route, "dispute": dispute, "at": at})
+
+    def release(self) -> int:
+        """Ends every hold; returns how many callers were still there to be answered."""
+        return self._stack.control("release")["released"]

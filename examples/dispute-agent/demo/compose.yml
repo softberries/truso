@@ -187,6 +187,12 @@ services:
       DEMO_BACKEND: ${DEMO_BACKEND:-kafka}
       TRUSO_LLM: ${TRUSO_LLM:-scripted}
       TRUSO_MODEL:
+      # Multiplies every deadline of the driver, for a slow machine.
+      DEMO_TIME_FACTOR: ${DEMO_TIME_FACTOR:-1}
+      # For developing: the acts to run (2,4), and a number that gives a kept
+      # stack new disputes.
+      DEMO_ACTS: ${DEMO_ACTS:-}
+      DEMO_SEED: ${DEMO_SEED:-0}
     volumes:
       # The host's Docker socket: it gives this container full control of the
       # Docker daemon, which is as much as root on the host. The driver uses it

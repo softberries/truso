@@ -2,7 +2,7 @@
 
 The driver runs in a container with the host's Docker socket. It touches only containers that carry
 the label of the compose project, all of which ``demo.sh`` created; it creates and removes none.
-Every call has a deadline. Nothing here prints a token.
+Every call has a deadline, which ``DEMO_TIME_FACTOR`` scales. Nothing here prints a token.
 """
 
 import json
@@ -18,6 +18,8 @@ from typing import Any, Self
 import httpx
 import truso
 
+from demo.checks import EvidenceError, scaled
+
 BACKENDS = ("kafka", "postgres")
 NODES = ("node-1", "node-2", "node-3")
 TYPES = ("dispute", "merchant")
@@ -30,9 +32,11 @@ WORLD_URL = "http://world:8700"
 BLOB_DIR = "/data/blobs"
 TOKEN_DIR = Path("/run/client-tokens")
 KAFKA_BIN = "/opt/kafka/bin"
+#: A field of a node's log line: ``partition=3``, ``agent_type="dispute"``.
+LOG_FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
 
 
-class StackError(RuntimeError):
+class StackError(EvidenceError):
     """A step of the stack that did not happen. ``returncode`` and ``stdout`` are
     those of the command that failed, if one did; the message has no stdout."""
 
@@ -59,7 +63,7 @@ def _short(command: Sequence[str]) -> str:
     return line if len(line) <= 400 else line[:400] + " ..."
 
 
-def _lines(out: bytes) -> list[dict[str, Any]]:
+def json_lines(out: bytes) -> list[dict[str, Any]]:
     """The JSON lines a command printed."""
     return [json.loads(line) for line in out.decode().splitlines() if line]
 
@@ -79,17 +83,18 @@ class Stack:
     ) -> subprocess.CompletedProcess[bytes]:
         """Runs ``docker``; ``env`` is added to the client's environment, so that
         ``exec -e NAME`` passes a value without putting it on a command line."""
+        limit = scaled(timeout)
         try:
             done = subprocess.run(
                 ["docker", *args],
                 check=False,
                 capture_output=True,
-                timeout=timeout,
+                timeout=limit,
                 env={**os.environ, **(env or {})},
             )
         except subprocess.TimeoutExpired as expired:
             raise StackError(
-                f"docker {_short(args)} took over {timeout} s", stdout=expired.stdout or b""
+                f"docker {_short(args)} took over {limit:.0f} s", stdout=expired.stdout or b""
             ) from None
         if done.returncode != 0:
             raise StackError(
@@ -174,25 +179,25 @@ class Stack:
             if state["Paused"]:
                 self._docker("unpause", container)
             if state["Running"] or state["Restarting"]:
-                self._docker("stop", "--timeout", "10", container)
+                self._docker("stop", "--timeout", str(round(scaled(10))), container)
 
     def wait_ready(self, nodes: Sequence[str] = NODES, timeout: float = 120) -> None:
         """Waits until exactly ``nodes`` own the partitions of both types (the
-        CLI's listing), each of them has logged an assignment since it was last
-        started, and the gateway and ``world`` answer."""
+        CLI's listing), each of them has logged the recovery of what it owns since
+        it was last started, and the gateway and ``world`` answer. The listing
+        alone is not enough: it names a node that left until another takes over."""
 
         def ready() -> str | None:
-            httpx.get(f"{WORLD_URL}/ledger", timeout=5).raise_for_status()
-            httpx.get(f"{GATEWAY_URL}/readyz", timeout=5).raise_for_status()
+            httpx.get(f"{WORLD_URL}/ledger", timeout=scaled(5)).raise_for_status()
+            httpx.get(f"{GATEWAY_URL}/readyz", timeout=scaled(5)).raise_for_status()
+            recovered = {node: self.recoveries(node) for node in nodes}
             for agent_type in TYPES:
                 owners = self.owners(agent_type)
                 if len(owners) != PARTITIONS or set(owners.values()) != set(nodes):
                     return f"owners of {agent_type}: {owners}"
-            for node in nodes:
-                service = self._service(node)
-                since = self._state(service)["StartedAt"]
-                if "partitions assigned" not in self._logs_of(service, since):
-                    return f"{node} has logged no assignment since {since}"
+                for partition, node in owners.items():
+                    if (agent_type, partition) not in recovered[node]:
+                        return f"{node} has not recovered partition {partition} of {agent_type}"
             return None
 
         self._poll(f"{list(nodes)} to own both types", timeout, ready, logs_of=nodes)
@@ -206,7 +211,8 @@ class Stack:
     ) -> None:
         """Repeats ``attempt`` until it returns ``None``; it returns, or raises,
         what was seen instead."""
-        deadline = time.monotonic() + timeout
+        limit = scaled(timeout)
+        deadline = time.monotonic() + limit
         while True:
             try:
                 seen = attempt()
@@ -224,7 +230,7 @@ class Stack:
             except StackError as error:
                 tail = f"(its log could not be read: {error})"
             tails += f"\n--- {node} ---\n{tail}"
-        raise StackError(f"waited {timeout} s for {what}; last seen: {seen}{tails}")
+        raise StackError(f"waited {limit:.0f} s for {what}; last seen: {seen}{tails}")
 
     # Faults
 
@@ -242,7 +248,9 @@ class Stack:
 
     def stop(self, node: str) -> None:
         """SIGTERM: the node leaves its partitions and exits."""
-        self._docker("stop", "--timeout", "30", self._container(self._service(node)))
+        self._docker(
+            "stop", "--timeout", str(round(scaled(30))), self._container(self._service(node))
+        )
 
     def start(self, node: str, version: str = "v1") -> None:
         """Starts the node at ``version``; its other version must not be running.
@@ -291,10 +299,22 @@ class Stack:
         service = node if node in ("gateway", "world") else self._service(node, version)
         return self._logs_of(service)
 
+    def recoveries(self, node: str) -> dict[tuple[str, int], dict[str, str]]:
+        """What the node logged when it first took over each partition since its
+        container was last started: the fields of its "partition recovered"
+        line, by agent type and partition."""
+        service = self._service(node)
+        found: dict[tuple[str, int], dict[str, str]] = {}
+        for line in self._logs_of(service, self._state(service)["StartedAt"]).splitlines():
+            if "partition recovered" in line:
+                fields = {name: value.strip('"') for name, value in LOG_FIELD.findall(line)}
+                found.setdefault((fields["agent_type"], int(fields["partition"])), fields)
+        return found
+
     def metrics(self, node: str) -> dict[str, float]:
         """The running node's metrics, ``name{labels}`` to value. A counter
         that has not counted yet is absent."""
-        response = httpx.get(f"http://{self._service(node)}:9464/metrics", timeout=10)
+        response = httpx.get(f"http://{self._service(node)}:9464/metrics", timeout=scaled(10))
         response.raise_for_status()
         series = {}
         for line in response.text.splitlines():
@@ -305,14 +325,14 @@ class Stack:
 
     def ledger(self) -> dict[str, Any]:
         """``world``'s ledger of the calls it received."""
-        response = httpx.get(f"{WORLD_URL}/ledger", timeout=10)
+        response = httpx.get(f"{WORLD_URL}/ledger", timeout=scaled(10))
         response.raise_for_status()
         return response.json()
 
     def control(self, name: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """``POST /control/<name>`` on ``world``: hold, release, fail, llm,
         submit, reset."""
-        response = httpx.post(f"{WORLD_URL}/control/{name}", json=body, timeout=10)
+        response = httpx.post(f"{WORLD_URL}/control/{name}", json=body, timeout=scaled(10))
         response.raise_for_status()
         return response.json()
 
@@ -367,7 +387,7 @@ class Stack:
                 "--bootstrap-server=kafka:29092",
                 f"--topic={topic}",
                 "--from-beginning",
-                "--timeout-ms=5000",
+                f"--timeout-ms={round(scaled(5000))}",
                 "--formatter-property=print.key=true",
                 "--formatter-property=print.headers=true",
                 f"--formatter-property=line.separator={separator}",
@@ -442,7 +462,7 @@ class Stack:
             raise StackError(
                 f"{error}\nlast lines of its output:\n{tail}", error.returncode, error.stdout
             ) from None
-        return _lines(out)
+        return json_lines(out)
 
     def feeder(self, *args: str, timeout: float = 600) -> list[dict[str, Any]]:
         """Runs the Rust feeder with ``args`` (``--count``, ``--seed``, ...) and
@@ -467,7 +487,7 @@ class Stack:
             *("node", "portal.ts", GATEWAY_URL),
             f"--reply-to={reply_to}",
             f"--decision={decision}",
-            f"--timeout-s={timeout}",
+            f"--timeout-s={round(scaled(timeout))}",
             *disputes,
         ]
         try:
@@ -475,5 +495,5 @@ class Stack:
         except StackError as error:
             # The portal's exit code for "every dispute looked at, fewer replies".
             if allow_fewer and error.returncode == 3:
-                return _lines(error.stdout)
+                return json_lines(error.stdout)
             raise

@@ -1,11 +1,19 @@
-"""``python -m demo``: what ``demo.sh`` runs.
-
-The acts are not written yet: this starts the stack, says so and stops it.
-"""
+"""``python -m demo``: what ``demo.sh`` runs. Its exit code says whether every check held."""
 
 import argparse
+import sys
 
+from demo.checks import time_factor
+from demo.narrate import Narrator
+from demo.run import run_acts
 from demo.stack import BACKENDS, Stack
+
+INTRO = (
+    "An agent handles card chargebacks: it gathers evidence, has a model assess it, asks the "
+    "merchant about large amounts, and files the response with the card network. Three nodes run "
+    "it. Each act names a problem, breaks something, and checks the result against a witness that "
+    "is not the app."
+)
 
 
 def arguments() -> argparse.Namespace:
@@ -19,14 +27,19 @@ def arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def main() -> int:
     args = arguments()
+    # A bad value is refused before anything is started.
+    time_factor()
+    narrator = Narrator(args.auto)
+    narrator.intro([INTRO, f"Backend: {args.backend}. LLM: {args.llm}."])
     stack = Stack(args.backend)
     stack.up()
-    print(f"the stack is up on {args.backend} with the {args.llm} LLM; no acts are written yet")
+    report = run_acts(stack, args.llm, args.big, narrator)
     if not args.keep:
         stack.down()
+    return report.exit_code()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

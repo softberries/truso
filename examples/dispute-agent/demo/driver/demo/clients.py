@@ -1,0 +1,151 @@
+"""The clients of the demo: the Rust feeder, the TypeScript portal and the Python SDK."""
+
+import os
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
+
+import truso
+
+from demo.checks import EvidenceError, Look, scaled, wait_until
+from demo.stack import Stack, StackError, json_lines
+
+T = TypeVar("T")
+
+#: How the checks name this evidence.
+LISTING = "the gateway's listing of each dispute's outputs"
+#: Outputs that answer a question rather than mark a step.
+ANSWERS = ("report", "note_answered")
+#: Every way through a dispute, to its end.
+FOUGHT = ("decided:fight", "submitted")
+ACCEPTED = ("decided:accept",)
+GATHERED = ("opened", "evidence_gathered")
+ASKED = (*GATHERED, "needs_merchant")
+CLOSED_PATHS = {
+    (*GATHERED, *ACCEPTED),
+    (*GATHERED, *FOUGHT),
+    (*ASKED, "expired"),
+    (*ASKED, "merchant_replied", *ACCEPTED),
+    (*ASKED, "merchant_replied", *FOUGHT),
+}
+
+
+def each(items: Iterable[str], read: Callable[[str], T]) -> dict[str, T]:
+    """``read`` of every item, several at a time."""
+    items = list(items)
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(items, pool.map(read, items), strict=True))
+
+
+def steps_of(outputs: Iterable[dict[str, Any]]) -> tuple[str, ...]:
+    """The steps a dispute's outputs show, a decision with its value."""
+    steps = []
+    for output in outputs:
+        # The runtime's own output of a wait has no type.
+        kind = output.get("type")
+        if kind is not None and kind not in ANSWERS:
+            steps.append(f"decided:{output['decision']}" if kind == "decided" else kind)
+    return tuple(steps)
+
+
+class Clients:
+    """Sends chargebacks and replies, and reads what the disputes put out."""
+
+    def __init__(self, stack: Stack, llm: str = "scripted", big: bool = False) -> None:
+        self._stack = stack
+        #: Which LLM the nodes call: ``scripted``, ``anthropic`` or ``openai``.
+        self.llm = llm
+        #: How many chargebacks act 1 sends. The other acts need only a few to aim at.
+        self.size = 100 if big else 20 if llm == "scripted" else 10
+        self._client = stack.client()
+        #: Every dispute fed in this run.
+        self.fed: list[str] = []
+        # A stack that is kept (--keep) already holds the disputes of seed 0.
+        self._base = 1000 * int(os.environ.get("DEMO_SEED") or 0)
+
+    def close(self) -> None:
+        """Closes the gateway client."""
+        self._client.close()
+
+    def ids(self, batch: int, count: int) -> list[str]:
+        """The disputes of ``batch``, which the feeder numbers from 0."""
+        return [f"cb-{self._base + batch}-{n}" for n in range(count)]
+
+    def feed(self, batch: int, count: int, *options: str) -> list[dict[str, Any]]:
+        """Sends ``count`` chargebacks of ``batch`` with the feeder; returns its lines, also if
+        some sends failed."""
+        self.fed += [i for i in self.ids(batch, count) if i not in self.fed]
+        arguments = ("--count", str(count), "--seed", str(self._base + batch), *options)
+        try:
+            return self._stack.feeder(*arguments)
+        except StackError as error:
+            lines = json_lines(error.stdout)
+            if not lines:
+                raise
+            return lines
+
+    def open(self, batch: int, count: int) -> list[str]:
+        """Feeds ``batch`` once and in order; returns its disputes. Fails unless every
+        chargeback was accepted."""
+        outcomes = {line["dispute_id"]: line["outcome"] for line in self.feed(batch, count)}
+        ids = self.ids(batch, count)
+        if outcomes != dict.fromkeys(ids, "accepted"):
+            raise EvidenceError(f"the feeder's chargebacks were not all accepted: {outcomes}")
+        return ids
+
+    def reply(self, disputes: Sequence[str], count: int, decision: str) -> list[str]:
+        """Has the portal reply to ``count`` of the waiting ``disputes``; returns which."""
+        lines = self._stack.portal(disputes, reply_to=count, decision=decision)
+        return [line["dispute_id"] for line in lines]
+
+    def outputs(self, agent_type: str, ids: Iterable[str]) -> dict[str, list[truso.Output]]:
+        """The listing of each agent. A listing that fails in passing is read again."""
+
+        def read(agent_id: str) -> list[truso.Output]:
+            agent = self._client.agent(agent_type, agent_id)
+            return wait_until(
+                lambda: Look(True, list(agent.outputs())), f"a listing of {agent_id}", 20, LISTING
+            )
+
+        return each(ids, read)
+
+    def steps(self, ids: Iterable[str]) -> dict[str, tuple[str, ...]]:
+        """The steps each dispute has put out."""
+        listings = self.outputs("dispute", ids)
+        return {i: steps_of(o.payload for o in listed) for i, listed in listings.items()}
+
+    def wait_steps(
+        self,
+        ids: Iterable[str],
+        done: Callable[[tuple[str, ...]], bool],
+        what: str,
+        timeout: float,
+    ) -> dict[str, tuple[str, ...]]:
+        """Waits until ``done`` holds of the steps of every dispute."""
+        ids = list(ids)
+
+        def look() -> Look[dict[str, tuple[str, ...]]]:
+            steps = self.steps(ids)
+            behind = {i: " ".join(s) for i, s in steps.items() if not done(s)}
+            return Look(not behind, behind or steps)
+
+        return wait_until(look, what, timeout, LISTING)
+
+    def partitions(self, ids: Iterable[str]) -> dict[str, int]:
+        """The partition of each dispute that has put anything out."""
+        listings = self.outputs("dispute", ids)
+        return {i: listed[0].partition for i, listed in listings.items() if listed}
+
+    def reports(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Asks each dispute for its report: the app's own account of its state."""
+
+        def ask(agent_id: str) -> dict[str, Any]:
+            agent = self._client.agent("dispute", agent_id)
+            limit = int(scaled(30) * 1000)
+            outcome = agent.send("Report", wait="output", timeout_ms=min(limit, 120_000))
+            output = outcome.output if isinstance(outcome, truso.Accepted) else None
+            if output is None or output.payload.get("type") != "report":
+                raise EvidenceError(f"{agent_id} did not answer with its report: {outcome}")
+            return output.payload
+
+        return each(ids, ask)
