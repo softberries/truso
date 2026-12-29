@@ -80,3 +80,17 @@ def test_every_operation_is_covered() -> None:
         owner = getattr(truso, class_name, None)
         assert class_name in ("Client", "Agent", "AgentType"), operation_id
         assert callable(getattr(owner, method, None)), f"{operation_id}: {dotted} is not a method"
+
+
+def test_every_operation_but_the_type_stream_is_covered() -> None:
+    covered: dict[str, str] = importlib.import_module("truso._operations").COVERED
+    resolved = [
+        dotted
+        for dotted in covered.values()
+        if callable(
+            getattr(getattr(truso, dotted.partition(".")[0], None), dotted.partition(".")[2], None)
+        )
+    ]
+
+    assert sorted(resolved) == sorted(set(covered.values()) - {"AgentType.stream"})
+    assert len(resolved) == 8

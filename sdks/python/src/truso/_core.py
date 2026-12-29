@@ -20,8 +20,8 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, TypeVar
-from urllib.parse import quote
+from typing import Any, Protocol, TypeVar
+from urllib.parse import quote, urlsplit
 
 from pydantic import ValidationError
 
@@ -40,6 +40,10 @@ _STREAM_IDLE_SECONDS = 45.0
 _BACKOFF_FIRST = 0.1
 _BACKOFF_CAP = 5.0
 _RETRY_AFTER_CAP = 30.0
+# Far above any wait, and keeps a huge header from reading as infinity.
+_RETRY_AFTER_READ_CAP = float(2**31)
+# What something between the client and the gateway answers when it is away.
+_PROXY_STATUSES = (502, 503, 504)
 
 # What can be a header value as it is: visible ASCII, with spaces inside. An
 # HTTP library refuses other values with an error that quotes them.
@@ -63,6 +67,15 @@ _ERRORS: dict[str, type[errors.ApiError]] = {
 _NOTHING_STORED = (errors.Overloaded, errors.NotReady)
 
 _Model = TypeVar("_Model", bound=RedactedModel)
+_Item = TypeVar("_Item")
+
+
+class Page(Protocol[_Item]):
+    """What a page of any listing holds."""
+
+    items: list[_Item]
+    more: bool
+    next: str
 
 
 class Token:
@@ -119,6 +132,8 @@ class Request:
 
 def path(*segments: str) -> str:
     """``/v1/`` and the segments, each percent-encoded so that it stays one segment."""
+    if "" in segments:
+        raise ValueError("an agent type, an agent id and a wait id may not be empty")
     encoded: list[str] | None
     try:
         encoded = [quote(segment, safe="") for segment in segments]
@@ -168,6 +183,11 @@ def _command(
     if wait is not None:
         query["wait"] = wait
     if timeout_ms is not None:
+        # A bool is an int to Python only.
+        if type(timeout_ms) is not int:
+            raise TypeError("timeout_ms is an int")
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms may not be negative")
         query["timeout_ms"] = str(timeout_ms)
     if generator is not None:
         query["generator"] = generator
@@ -363,6 +383,56 @@ def stream_request(
     )
 
 
+def base_url(url: str) -> str:
+    """``url`` without a trailing slash, if requests can be made below it.
+
+    No message quotes it: it may hold a password.
+    """
+    # Anywhere: with an unencoded `/` in a password the `@` is not in the host part.
+    if "@" in url:
+        raise ValueError("the base URL may not hold a user or a password: pass a token")
+    try:
+        parts = urlsplit(url)
+        # Read for its check: a port that is no number is refused here.
+        _ = parts.port
+    except ValueError:
+        parts = None
+    if (
+        parts is None
+        or parts.scheme not in ("http", "https")
+        or not parts.netloc
+        or "?" in url
+        or "#" in url
+    ):
+        raise ValueError("the base URL is http:// or https://, a host, and at most a path")
+    return url.rstrip("/")
+
+
+def ready_request(*, options: Options) -> Request:
+    """``GET /readyz``, which needs no token."""
+    return Request(
+        method="GET",
+        path="/readyz",
+        query={},
+        headers={"User-Agent": options.user_agent},
+        content=None,
+        timeout=options.timeout,
+        mutating=False,
+        keyed=False,
+    )
+
+
+def carry_maybe_stored(failure: errors.TrusoError, earlier: bool) -> bool:
+    """Marks ``failure`` as ``maybe_stored`` if an ``earlier`` attempt of its call was.
+
+    Returns whether any attempt up to this one was.
+    """
+    if not isinstance(failure, (errors.ApiError, errors.TransportError, errors.UnexpectedResponse)):
+        return earlier
+    failure.maybe_stored = failure.maybe_stored or earlier
+    return failure.maybe_stored
+
+
 def _object(body: bytes) -> dict[str, Any] | None:
     """The body as a JSON object, or ``None``."""
     try:
@@ -389,7 +459,9 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
     for name, value in headers.items():
         if name.lower() == "retry-after":
             seconds = value.strip()
-            return float(seconds) if _SECONDS.fullmatch(seconds) else None
+            if not _SECONDS.fullmatch(seconds):
+                return None
+            return min(float(seconds), _RETRY_AFTER_READ_CAP)
     return None
 
 
@@ -527,6 +599,8 @@ class RetryPolicy:
             case errors.StorageUnavailable(status=503) if repeatable:
                 retry_after = failure.retry_after
             case errors.TransportError() if repeatable:
+                pass
+            case errors.UnexpectedResponse() if repeatable and failure.status in _PROXY_STATUSES:
                 pass
             case _:
                 return None

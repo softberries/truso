@@ -50,7 +50,8 @@ FAILURES: list[tuple[str, errors.TrusoError, list[str]]] = [
     ("not_ready under 500", failure(500, "not_ready"), []),
     ("overloaded under 400", failure(400, "overloaded"), []),
     ("storage_unavailable under 500", failure(500, "storage_unavailable"), []),
-    ("html 503", _core.parse_error(503, {}, b"<html>", mutating=True), []),
+    ("html 503", _core.parse_error(503, {}, b"<html>", mutating=True), REPEATABLE),
+    ("html 500", _core.parse_error(500, {}, b"<html>", mutating=True), []),
     ("plain", errors.TrusoError(), []),
 ]
 
@@ -135,3 +136,32 @@ def test_max_retries_zero_never_retries() -> None:
     for _, error, _retried in FAILURES:
         for request in REQUESTS.values():
             assert policy.next_delay(request, 0, error) is None
+
+
+@pytest.mark.parametrize("operation", list(REQUESTS))
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_a_proxys_answer_is_retried_like_a_transport_error(operation: str, status: int) -> None:
+    error = _core.parse_error(status, {"Retry-After": "7"}, b"<html>", mutating=True)
+
+    delay = _core.RetryPolicy(3, random.Random(3)).next_delay(REQUESTS[operation], 0, error)
+
+    if operation in REPEATABLE:
+        # The backoff: a proxy's header is not the gateway's.
+        assert delay == random.Random(3).uniform(0, 0.1)
+    else:
+        assert delay is None
+
+
+@pytest.mark.parametrize("status", [200, 302, 418, 500, 501, 505])
+def test_no_other_unreadable_answer_is_retried(status: int) -> None:
+    error = errors.UnexpectedResponse(status)
+
+    assert _core.RetryPolicy(3, None).next_delay(REQUESTS["outputs"], 0, error) is None
+
+
+@pytest.mark.parametrize("header", ["9" * 400, "9" * 5000])
+def test_retry_after_is_always_finite(header: str) -> None:
+    error = failure(503, "overloaded", header)
+
+    assert isinstance(error, errors.ApiError)
+    assert error.retry_after is not None and math.isfinite(error.retry_after)

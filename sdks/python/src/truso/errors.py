@@ -155,7 +155,11 @@ class TransportError(TrusoError):
         # The cause itself is not kept: it holds the request, and that the token.
         self.cause_type = type(cause).__name__
         self.maybe_stored = maybe_stored
-        super().__init__(f"TransportError(cause={self.cause_type}, maybe_stored={maybe_stored})")
+        super().__init__(self.cause_type)
+
+    def __str__(self) -> str:
+        # ``maybe_stored`` is set again if an earlier attempt may have stored.
+        return f"TransportError(cause={self.cause_type}, maybe_stored={self.maybe_stored})"
 
     def __repr__(self) -> str:
         return str(self)
