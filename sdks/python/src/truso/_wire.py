@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import httpx
 
@@ -18,7 +19,13 @@ class _LogSafeURL(httpx.URL):
     ``str`` called by the ``getMessage`` of a log record, and ``repr``, are cut
     short. Everything else reads the whole URL: ``httpx`` itself (cookies), and
     a transport or an authentication that works on the URL as text.
+
+    A changed copy (``copy_with`` and the ``copy_*_param`` methods, which call it)
+    is cut short too. What ``join`` gives, or a URL made from the text, is not.
     """
+
+    def copy_with(self, **kwargs: Any) -> httpx.URL:
+        return _LogSafeURL(self, **kwargs)
 
     def __str__(self) -> str:
         if sys._getframe(1).f_code.co_name == "getMessage":

@@ -2,13 +2,13 @@
 
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
 import pytest
-from bounded import call, items, pull, within
+from bounded import call, close, items, pull, within
 
 import truso
 
@@ -126,6 +126,47 @@ async def test_no_log_line_holds_an_id_a_cursor_a_token_or_a_key(
     assert paths == SENT
 
 
+class Signing(httpx.Auth):
+    """Adds a parameter to the URL, as some proxies ask for."""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        request.url = request.url.copy_merge_params({"sig": "1"})
+        yield request
+
+
+def tag(request: httpx.Request) -> None:
+    request.url = request.url.copy_with(query=request.url.query + b"&tag=1")
+
+
+async def tag_async(request: httpx.Request) -> None:
+    tag(request)
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("rewrites", ["auth", "hook"])
+async def test_a_url_that_an_auth_or_a_hook_rewrites_is_not_logged(
+    kind: str, rewrites: str, server: tuple[str, list[str]], caplog: pytest.LogCaptureFixture
+) -> None:
+    base_url, paths = server
+    for name in (None, "httpx", "httpcore"):
+        caplog.set_level(logging.DEBUG, logger=name)
+
+    if rewrites == "auth":
+        await run(kind, base_url, auth=Signing())
+    else:
+        hook = tag if kind == "sync" else tag_async
+        await run(kind, base_url, event_hooks={"request": [hook]})
+
+    # It was sent as it was rewritten.
+    added = "sig=1" if rewrites == "auth" else "&tag=1"
+    assert len(paths) == len(SENT) and all(path.endswith(added) for path in paths)
+    lines = [record.getMessage() for record in caplog.records]
+    assert sum(line.startswith("HTTP Request:") for line in lines) == 5
+    assert not [line for line in lines if "SENTINEL" in line]
+    assert "SENTINEL" not in caplog.text
+    assert "SENTINEL" not in "".join(repr(record.args) for record in caplog.records)
+
+
 @pytest.mark.parametrize("kind", ["sync", "async"])
 async def test_a_forward_proxy_is_asked_for_the_whole_url(
     kind: str, server: tuple[str, list[str]]
@@ -159,10 +200,7 @@ async def test_a_transport_that_reads_the_url_as_text_sees_all_of_it(kind: str) 
 async def first_of(stream: Any) -> Any:
     """The first item of either stream, which is then closed."""
     item = await within(pull(stream), 10)
-    if hasattr(stream, "__anext__"):
-        await within(stream.aclose(), 10)
-    else:
-        stream.close()
+    await close(stream, 10)
     return item
 
 
