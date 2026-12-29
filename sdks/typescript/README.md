@@ -78,9 +78,9 @@ const agent = client.agent(counter, "acct-1");
 ```
 
 `new Client(baseUrl, token, options?)`. The token may be `undefined` for a gateway without
-authentication; `null` from untyped code is the same. The base URL is `http://` or `https://`, a host and optionally a path. One with an `@`
-anywhere, a query, a fragment, a backslash or whitespace is refused with `RangeError`. There is nothing
-to close except the streams you open.
+authentication; `null` from untyped code is the same. The base URL is `http://` or `https://`, a host
+and optionally a path. One with an `@` anywhere, a query, a fragment, a backslash or whitespace is
+refused with `RangeError`. There is nothing to close except the streams you open.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -266,9 +266,9 @@ quote the value, before anything is sent:
 - a `waitTimeoutMs` that is not an integer or is negative;
 - a `lastSeq` that is not an integer from 0 to 2^53 - 1.
 
-`limit`, `cursor`, `generator`, `wait` and the upper bound of `waitTimeoutMs` are not checked: they are
-sent as given, and the gateway answers a value it does not take with `BadRequest`. A `generator` that
-the agent does not have is `Rejected`, if you wait for the agent's decision.
+`limit`, `cursor`, `generator`, `wait`, and a `waitTimeoutMs` of 0 or above the maximum are not checked:
+they are sent as given, and the gateway answers a value it does not take with `BadRequest`. A
+`generator` that the agent does not have is `Rejected`, if you wait for the agent's decision.
 
 | Class | When |
 |---|---|
