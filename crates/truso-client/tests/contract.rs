@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use truso_client::__private::*;
 use truso_client::models::*;
 
 /// Every free string of the instances `debug_shows_no_payload_or_id` prints.
@@ -267,6 +268,145 @@ fn integers_keep_their_width() {
         other[field] = value;
         assert!(parse::<Accepted>(&other).is_err(), "{other}");
     }
+}
+
+#[test]
+fn integers_keep_their_width_in_listings() {
+    let output: Output = round_trip(
+        "Output",
+        &json!({
+            "agent_id": "a", "codec": "json",
+            "seq": u64::MAX, "offset": i64::MAX, "partition": i32::MAX,
+        }),
+    );
+    assert_eq!(
+        (output.seq, output.offset, output.partition),
+        (u64::MAX, i64::MAX, i32::MAX)
+    );
+
+    let record: Record = round_trip(
+        "Record",
+        &json!({
+            "seq": u64::MAX, "kind": "Event", "codec": "json", "encrypted": false, "time": null,
+            "cause": { "partition": i32::MAX, "offset": i64::MAX },
+            "blob": { "hash": "h", "media_type": "m", "size": u64::MAX },
+        }),
+    );
+    assert_eq!(record.seq, u64::MAX);
+    assert_eq!(record.cause.map(|cause| cause.offset), Some(i64::MAX));
+    assert_eq!(record.blob.map(|blob| blob.size), Some(u64::MAX));
+
+    let dead: DeadLetter = round_trip(
+        "DeadLetter",
+        &json!({
+            "partition": i32::MAX, "offset": i64::MAX, "reason": "r", "key_present": false,
+            "payload_bytes": u64::MAX, "truncated": u64::MAX,
+        }),
+    );
+    assert_eq!(
+        (dead.offset, dead.payload_bytes, dead.truncated),
+        (i64::MAX, u64::MAX, Some(u64::MAX))
+    );
+
+    let pending: Pending = round_trip(
+        "Pending",
+        &json!({
+            "status": "pending", "partition": 0, "offset": i64::MAX, "seq": u64::MAX,
+        }),
+    );
+    assert_eq!((pending.offset, pending.seq), (i64::MAX, Some(u64::MAX)));
+
+    let cause: Cause = round_trip("Cause", &json!({ "partition": 0, "offset": i64::MAX }));
+    assert_eq!(cause.offset, i64::MAX);
+}
+
+/// The request that calls each operation, with `TYPE`, `ID` and `WAIT` for the
+/// parameters of its path, and every optional part given.
+fn calls() -> Vec<(&'static str, Request)> {
+    let options = Options::new("http://gateway").expect("options");
+    let waiting = Waiting {
+        wait: Some(Wait::Output),
+        timeout_ms: Some(1),
+    };
+    let payload = json!(1).into();
+    let page = |listing| page_request(listing, "TYPE", Some("c"), Some(1), &options);
+    [
+        (
+            "sendCommand",
+            send_request("TYPE", "ID", &payload, waiting, None, &options),
+        ),
+        (
+            "reply",
+            reply_request("TYPE", "ID", "WAIT", &json!(1), waiting, None, &options),
+        ),
+        ("erase", erase_request("TYPE", "ID", waiting, &options)),
+        (
+            "regenerate",
+            regenerate_request("TYPE", "ID", Some("g"), waiting, &options),
+        ),
+        ("agentOutputs", page(Listing::Outputs("ID"))),
+        (
+            "agentOutputs",
+            stream_request("TYPE", Some("ID"), Some(1), &options),
+        ),
+        ("agentJournal", page(Listing::Journal("ID"))),
+        ("deadLetters", page(Listing::Dead)),
+        ("typeOutputs", stream_request("TYPE", None, None, &options)),
+        ("owners", owners_request("TYPE", &options)),
+    ]
+    .into_iter()
+    .map(|(operation, request)| (operation, request.expect(operation)))
+    .collect()
+}
+
+#[test]
+fn every_operation_is_covered() {
+    let document = document();
+    let calls = calls();
+    let mut operations = Vec::new();
+    for (template, path) in document["paths"].as_object().expect("paths") {
+        for (method, operation) in path.as_object().expect("a path") {
+            let id = operation["operationId"].as_str().expect("an operationId");
+            operations.push(id);
+            let expected = template
+                .replace("{type}", "TYPE")
+                .replace("{id}", "ID")
+                .replace("{wait_id}", "WAIT");
+            let declared = |place: &str| -> Vec<&str> {
+                operation["parameters"]
+                    .as_array()
+                    .expect("parameters")
+                    .iter()
+                    .filter(|parameter| parameter["in"] == place)
+                    .map(|parameter| parameter["name"].as_str().expect("a name"))
+                    .collect()
+            };
+            let mut sent = Vec::new();
+            for (_, request) in calls.iter().filter(|(called, _)| *called == id) {
+                assert_eq!(request.method, method.to_uppercase(), "{id}");
+                assert_eq!(request.path, expected, "{id}");
+                for (name, _) in &request.query {
+                    assert!(declared("query").contains(name), "{id}: {name}");
+                    sent.push(*name);
+                }
+                for (name, _) in &request.headers {
+                    if ["Idempotency-Key", "Last-Event-ID"].contains(name) {
+                        assert!(declared("header").contains(name), "{id}: {name}");
+                        sent.push(*name);
+                    }
+                }
+            }
+            // Every optional parameter of the document can be given.
+            for name in declared("query").into_iter().chain(declared("header")) {
+                assert!(sent.contains(&name), "{id}: never sends {name}");
+            }
+        }
+    }
+    let mut called: Vec<&str> = calls.iter().map(|(operation, _)| *operation).collect();
+    operations.sort_unstable();
+    called.sort_unstable();
+    called.dedup();
+    assert_eq!(operations, called);
 }
 
 #[test]

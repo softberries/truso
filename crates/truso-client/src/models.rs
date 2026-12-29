@@ -2,17 +2,21 @@
 //! document, under the document's name, except `Error`, which is
 //! [`ErrorResponse`].
 //!
-//! `Debug` prints only `seq`, `partition`, `offset`, `status`, `kind`, `more`
-//! and error codes: no payload, agent id, wait id, cursor or message. The
-//! fields are public and `Serialize` writes them in full.
+//! `Debug` prints no payload, agent id, wait id, cursor, message or address.
+//! What it does print: `seq`, `partition`, `offset`, `status`, `more`, the
+//! partition count of [`Owners`] (`partitions`) and the partition of each
+//! [`Owner`], the value of a [`Wait`], and a record's `kind`, an error code and
+//! a rejection code where they are 1 to 64 ASCII letters or underscores (`..`
+//! otherwise). The fields are public and `Serialize` writes them in full.
 
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-/// A string of the gateway that is printed only if it is a plain word, so
-/// that nothing with an id or a URL in it is.
+/// A string of the gateway that is printed only if it is 1 to 64 ASCII letters
+/// or underscores, and as `..` otherwise. That keeps out a URL or a path; an id
+/// made of those characters only would be printed.
 struct Word<'a>(&'a str);
 
 impl fmt::Debug for Word<'_> {
