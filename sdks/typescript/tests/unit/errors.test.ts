@@ -252,6 +252,44 @@ describe("error answers", () => {
     }
   });
 
+  const SENTINELS = "SENTINEL-SECRET";
+  const init = { retryAfterMs: 1_500, maybeStored: true };
+
+  /** One of every class, with a sentinel in all that comes from a request or an answer. */
+  const full = (): TrusoError[] => [
+    ...[ApiError, BadRequest, Unauthorized, Forbidden, NotFound].map(
+      (cls) => new cls(400, SENTINELS, SENTINELS, init),
+    ),
+    ...[PayloadTooLarge, StorageFailed, Overloaded, NotReady, StorageUnavailable].map(
+      (cls) => new cls(503, SENTINELS, SENTINELS, init),
+    ),
+    new WaitNotOpen(409, SENTINELS, SENTINELS, { ...init, afterRetry: true }),
+    new Rejected(422, SENTINELS, SENTINELS, {
+      ...init,
+      reason: SENTINELS,
+      partition: 2,
+      offset: 3,
+    }),
+    new TransportError(new Error(SENTINELS), { maybeStored: true }),
+    new UnexpectedResponse(502, { maybeStored: true }),
+    new TrusoError(),
+  ];
+
+  test.each([
+    ["itself", (error: TrusoError): unknown => error],
+    ["a spread", (error: TrusoError): unknown => ({ ...error })],
+    ["Object.assign", (error: TrusoError): unknown => Object.assign({}, error)],
+    ["structuredClone", (error: TrusoError): unknown => structuredClone(error)],
+  ])("no error shows what it holds, nor does %s of it", (_, copy) => {
+    for (const error of full()) {
+      error.idempotencyKey = SENTINELS;
+
+      expect(error.idempotencyKey).toBe(SENTINELS);
+      expect(shown(copy(error))).not.toContain("SENTINEL");
+      expect(shown(error)).not.toContain("SENTINEL");
+    }
+  });
+
   test("no error's message, toString, JSON.stringify or inspect holds token, key, payload or body", () => {
     const token = new Token("SENTINEL-TOKEN");
     const options = { ...DEFAULTS, baseUrl: "http://g", token };

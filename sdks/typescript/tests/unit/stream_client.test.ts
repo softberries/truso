@@ -362,6 +362,51 @@ describe("streams", { timeout: TEST_MS }, () => {
     await close(stream);
   });
 
+  test("follow catches up after a gap while its stream dies, and resumes from the pages", async () => {
+    let died = false;
+    let diedBeforeCatchUpEnded = false;
+    const dying: Step = () => {
+      const chunks = [new TextEncoder().encode(GAP_EVENT)];
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const chunk = chunks.shift();
+          if (chunk !== undefined) controller.enqueue(chunk);
+          else {
+            died = true;
+            controller.error(new TypeError("gone"));
+          }
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+    const gateway = script(
+      answer(page([1], "c1")),
+      dying,
+      answer(page([2], "c2", true)),
+      () => {
+        diedBeforeCatchUpEnded = died;
+        return page([3, 4], "c3");
+      },
+      events([output(3), output(4), output(5), output(6)], { stays: true }),
+    );
+    const stream = made(gateway.fetcher).agent("t", "a").follow();
+
+    expect(await takeSeqs(stream, 6)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(diedBeforeCatchUpEnded).toBe(true);
+    expect(gateway.sent.map((s) => s.url.searchParams.get("cursor"))).toEqual([
+      null,
+      null,
+      "c1",
+      "c2",
+      null,
+    ]);
+    expect(gateway.resumedAfter()).toEqual(["1", "4"]);
+    // Nothing more: the next is not one that was yielded.
+    const more = stream.next();
+    await close(stream);
+    expect(await within(more, 1_000)).toEqual({ done: true, value: undefined });
+  });
+
   test("follow reconnects after the last output", async () => {
     const gateway = script(
       answer(page([1], "c1")),
@@ -530,6 +575,87 @@ describe("a caller who stops early", { timeout: TEST_MS }, () => {
     else expect(result).toEqual({ done: true, value: undefined });
     expect(vi.getTimerCount()).toBe(0);
     expect(gateway.sent).toHaveLength(1);
+  });
+
+  /** A request that gets no answer until its signal aborts. */
+  const hanging: Step = (sent) =>
+    new Promise<Response>((_, reject) => {
+      sent.signal.addEventListener("abort", () => reject(sent.signal.reason));
+    });
+
+  /** The request in flight is given up: nothing is asked after it and nothing is left. */
+  async function expectGivenUp(
+    gateway: ReturnType<typeof script>,
+    stream: AsyncIterator<unknown>,
+    requests: number,
+    how: string,
+    caller: AbortController,
+  ): Promise<void> {
+    const waiting = stream.next().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(gateway.sent).toHaveLength(requests);
+    const pending = gateway.sent.at(-1)!;
+    expect(pending.signal.aborted).toBe(false);
+
+    if (how === "abort") caller.abort();
+    else await close(stream);
+
+    const result = await within(waiting, 1_000);
+    if (how === "abort") expect(result).toBe(caller.signal.reason);
+    else expect(result).toEqual({ done: true, value: undefined });
+    expect(pending.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(gateway.sent).toHaveLength(requests);
+    expect(await ended(stream)).toBe(true);
+  }
+
+  test.each([
+    [
+      "stream()",
+      1,
+      (client: Client, signal: AbortSignal) => client.agent("t", "a").stream({ signal }),
+    ],
+    [
+      "a type's stream()",
+      1,
+      (client: Client, signal: AbortSignal) => client.type("t").stream({ signal }),
+    ],
+    [
+      "follow()",
+      2,
+      (client: Client, signal: AbortSignal) => client.agent("t", "a").follow({ signal }),
+    ],
+  ])("return() during the headers wait of %s", async (_, requests, open) => {
+    vi.useFakeTimers();
+    // follow() reads a page first.
+    const gateway = requests === 2 ? script(answer(page([])), hanging) : script(hanging);
+    const caller = new AbortController();
+
+    const stream = open(made(gateway.fetcher), caller.signal);
+
+    await expectGivenUp(gateway, stream, requests, "return", caller);
+  });
+
+  test.each(["abort", "return"])("%s during the first page read of follow()", async (how) => {
+    vi.useFakeTimers();
+    const gateway = script(hanging);
+    const caller = new AbortController();
+    const stream = made(gateway.fetcher).agent("t", "a").follow({ signal: caller.signal });
+
+    await expectGivenUp(gateway, stream, 1, how, caller);
+  });
+
+  test.each(["abort", "return"])("%s during a page read after a gap of follow()", async (how) => {
+    vi.useFakeTimers();
+    const gateway = script(answer(page([])), events([GAP_EVENT], { stays: true }), hanging);
+    const caller = new AbortController();
+    const stream = made(gateway.fetcher).agent("t", "a").follow({ signal: caller.signal });
+
+    await expectGivenUp(gateway, stream, 3, how, caller);
+
+    expect(gateway.sent[1]!.cancelled).toBe(true);
+    expect(gateway.sent[1]!.signal.aborted).toBe(true);
   });
 
   test("a stream that was aborted or closed before it was read asks for nothing", async () => {

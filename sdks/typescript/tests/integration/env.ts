@@ -20,6 +20,10 @@ import { fileURLToPath } from "node:url";
 const PACKAGE = fileURLToPath(new URL("../..", import.meta.url));
 const DEFAULT_BINARY = resolve(PACKAGE, "../../target/debug/truso-sdk-env");
 
+/** The largest body the gateway takes: the backend's record limit less its headroom. */
+export const BODY_LIMIT =
+  (process.env["TRUSO_TEST_STORAGE"] === "postgres" ? 16 * 1024 * 1024 : 1_000_000) - 4_096;
+
 // The first run pulls and starts a container.
 const READY_MS = 300_000;
 // The environment gives a start or a stop of the node or the gateway 150 s.

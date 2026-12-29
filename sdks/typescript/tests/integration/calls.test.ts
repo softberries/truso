@@ -19,16 +19,20 @@ import {
   Unauthorized,
   WaitNotOpen,
 } from "../../src/index.js";
-import { CLOSE_HOOK_MS, type Env, sdkEnvBinary, START_HOOK_MS, startEnv } from "./env.js";
+import {
+  BODY_LIMIT,
+  CLOSE_HOOK_MS,
+  type Env,
+  sdkEnvBinary,
+  START_HOOK_MS,
+  startEnv,
+} from "./env.js";
 
 const BINARY = sdkEnvBinary();
 const ADD_2 = { Add: { amount: 2 } };
 // Waits that must not time out, on a loaded machine neither.
 const LONG = 120_000;
 const TEST_MS = 240_000;
-// The largest body the gateway takes: the backend's record limit less its headroom.
-const BODY_LIMIT =
-  (process.env["TRUSO_TEST_STORAGE"] === "postgres" ? 16 * 1024 * 1024 : 1_000_000) - 4_096;
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
