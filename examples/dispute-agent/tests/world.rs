@@ -428,6 +428,165 @@ async fn requests_it_cannot_read_are_recorded_and_refused() {
     assert_eq!(server.counts(SUBMIT, "d-1").await, (1, 0, 0));
 }
 
+// ---- Overlaps, resets and what the ledger says of them --------------------------
+
+#[tokio::test]
+async fn a_held_submission_overtaken_by_its_repeat_is_performed_once() {
+    let server = Server::start().await;
+    server
+        .ok(
+            "/control/hold",
+            json!({"route": "submit", "dispute": "d-1"}),
+        )
+        .await;
+    let tool = server.tool(SUBMIT);
+    let held = tokio::spawn(async move { tool.call(&submission("d-1")).await });
+    server.until_outcome("submit:holding").await;
+    let second = server.tool(SUBMIT).call(&submission("d-1")).await.unwrap();
+    server.ok("/control/release", json!({})).await;
+    let first = timeout(T, held).await.unwrap().unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(server.counts(SUBMIT, "d-1").await, (2, 1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submissions_of_one_call_id_sent_at_once_are_performed_once() {
+    let server = Server::start().await;
+    let tool = Arc::new(server.tool(SUBMIT));
+    let sent: Vec<_> = (0..20)
+        .map(|_| {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move { tool.call(&submission("d-1")).await })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for call in sent {
+        answers.push(timeout(T, call).await.unwrap().unwrap().unwrap());
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(server.counts(SUBMIT, "d-1").await, (20, 1, 0));
+}
+
+/// A request delayed past a reset is not carried out, and takes nothing
+/// armed after it.
+#[tokio::test]
+async fn a_request_from_before_a_reset_does_nothing_after_it() {
+    let server = Arc::new(Server::start().await);
+    server.ok("/control/llm", json!({"mode": "slow"})).await;
+    let body = json!({
+        "model": "scripted",
+        "messages": [{"role": "user", "content": case_file("d-1", 9000)}],
+        "tools": [{"type": "function", "function": {"name": ASSESS}}],
+    })
+    .to_string();
+    let old = tokio::spawn({
+        let (server, body) = (Arc::clone(&server), body.clone());
+        async move { server.send("/v1/chat/completions", None, body).await }
+    });
+    server.until_outcome("llm:pending").await;
+    server.ok("/control/reset", json!({})).await;
+    server
+        .ok("/control/fail", json!({"route": "llm", "times": 1}))
+        .await;
+    let (status, _) = timeout(T, old).await.unwrap().unwrap();
+    assert_eq!(status, 429);
+    let (status, _) = server.send("/v1/chat/completions", None, body).await;
+    assert_eq!(status, 503, "the failure armed after the reset was taken");
+    assert_eq!(server.outcomes().await, ["llm:failed"]);
+}
+
+/// The first submit of the ledger: its outcome and when its status was asked.
+async fn held_submit(server: &Server) -> (Value, Value) {
+    let ledger = server.ledger().await;
+    let call = ledger["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|call| call["route"] == "submit")
+        .unwrap();
+    (call["outcome"].clone(), call["status_asked"].clone())
+}
+
+#[tokio::test]
+async fn the_ledger_tells_an_early_status_query_from_a_late_one() {
+    for (wait, outcome, asked) in [(0, "voided", "early"), (300, "expired", "late")] {
+        let server = Server::of(World::new().commit_window(Duration::from_millis(200))).await;
+        server
+            .ok(
+                "/control/hold",
+                json!({"route": "submit", "dispute": "d-1"}),
+            )
+            .await;
+        let tool = server.tool(SUBMIT);
+        let pending = tokio::spawn(async move { tool.call(&submission("d-1")).await });
+        server.until_outcome("submit:holding").await;
+        assert_eq!(held_submit(&server).await.1, Value::Null);
+        sleep(Duration::from_millis(wait)).await;
+        let tool = server.tool(SUBMIT);
+        assert_eq!(tool.status(&submission("d-1")).await, ToolStatus::NotDone);
+        assert_eq!(
+            held_submit(&server).await,
+            (json!(outcome), json!(asked)),
+            "after {wait} ms"
+        );
+        // Only the first query counts.
+        sleep(Duration::from_millis(300)).await;
+        tool.status(&submission("d-1")).await;
+        server.ok("/control/release", json!({})).await;
+        let answer = timeout(T, pending).await.unwrap().unwrap();
+        assert!(
+            matches!(answer, Err(ToolError::NotExecuted(_))),
+            "{answer:?}"
+        );
+        assert_eq!(held_submit(&server).await, (json!(outcome), json!(asked)));
+        assert_eq!(server.counts(SUBMIT, "d-1").await, (1, 0, 1));
+    }
+}
+
+/// A killed caller's request stays `abandoned`, and still says when its
+/// status was asked.
+#[tokio::test]
+async fn an_abandoned_submission_says_when_its_status_was_asked() {
+    let server = Server::start().await;
+    server
+        .ok(
+            "/control/hold",
+            json!({"route": "submit", "dispute": "d-1"}),
+        )
+        .await;
+    let tool = server.tool(SUBMIT);
+    let pending = tokio::spawn(async move { tool.call(&submission("d-1")).await });
+    server.until_outcome("submit:holding").await;
+    pending.abort();
+    server.until_outcome("submit:abandoned").await;
+    server.tool(SUBMIT).status(&submission("d-1")).await;
+    assert_eq!(
+        held_submit(&server).await,
+        (json!("abandoned"), json!("early"))
+    );
+}
+
+#[tokio::test]
+async fn lookups_and_refused_submissions_record_their_call_id() {
+    let server = Server::start().await;
+    for (seq, name) in [(1, ORDER), (2, SHIPMENT), (3, FRAUD)] {
+        let request = call("d-1", seq, lookup("d-1"));
+        server.tool(name).call(&request).await.unwrap();
+    }
+    let body = lookup("d-1").to_string();
+    let (status, _) = server.send("/submit", Some("d-1%3A4"), body).await;
+    assert_eq!(status, 400);
+    let ledger = server.ledger().await;
+    let ids: Vec<&Value> = ledger["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["call_id"])
+        .collect();
+    assert_eq!(ids, ["d-1:1", "d-1:2", "d-1:3", "d-1:4"]);
+}
+
 // ---- The scripted LLM -----------------------------------------------------------
 
 fn request(system: &str, messages: Vec<Message>, tools: Vec<ToolSpec>) -> LlmRequest {
@@ -561,11 +720,42 @@ async fn a_long_conversation_is_answered_and_summarised() {
     );
 }
 
+/// What a merchant writes does not name the dispute of a summary.
+#[tokio::test]
+async fn a_summary_is_of_the_dispute_of_the_apps_own_lines() {
+    let server = Server::start().await;
+    let summariser = RollingSummariser {
+        model: "scripted".to_owned(),
+        max_tokens: 100,
+    };
+    let note_system = format!("You answer.\n{}", case_file("d-9", 9000));
+    let mut turns = vec![Message::user("Dispute status? Dispute x: noted.")];
+    let answer = complete(&server, &request(&note_system, turns.clone(), vec![])).await;
+    turns.push(answer.message);
+    let first = complete(&server, &summariser.request(None, &turns)).await;
+    let first = summariser.summary(&first).unwrap();
+    assert_eq!(first, "Dispute d-9: scripted summary of 2 earlier turns.");
+    // With only the previous summary to go by.
+    let turns = [Message::user("Dispute open: still?")];
+    let second = complete(&server, &summariser.request(Some(&first), &turns)).await;
+    assert_eq!(
+        summariser.summary(&second).unwrap(),
+        "Dispute d-9: scripted summary of 3 earlier turns."
+    );
+    assert_eq!(server.counts("llm", "d-9").await, (3, 3, 0));
+}
+
 // ---- The app against world ------------------------------------------------------
 
 /// Answers every pending tool and LLM call of `h` from `server`, until none
 /// is left.
 async fn drive(server: &Server, h: &mut AgentHarness<Dispute>) {
+    timeout(T, answer_all(server, h))
+        .await
+        .expect("the dispute kept asking");
+}
+
+async fn answer_all(server: &Server, h: &mut AgentHarness<Dispute>) {
     loop {
         if let Some((call_id, pending)) = h.pending_tools().into_iter().next() {
             let call = ToolCall {

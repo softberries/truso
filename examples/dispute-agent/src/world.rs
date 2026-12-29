@@ -15,6 +15,10 @@
 //! and less than the commit window has passed since it arrived. So an answer
 //! `not_done` of `/submit/status` stays true of the request it was asked
 //! about.
+//!
+//! Every request is in the ledger but two kinds: a status request without a
+//! `call_id`, and a body over the size limit of `axum` (2 MB). Both are
+//! refused before the server reads them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -114,6 +118,19 @@ struct Call {
     performed: bool,
     held: bool,
     outcome: Outcome,
+    /// Of a held submission: when its status was first asked.
+    status_asked: Option<Asked>,
+    #[serde(skip)]
+    arrived: Instant,
+}
+
+/// Whether a held submission's status was asked while it could still have
+/// been performed (`early`) or after its commit window (`late`).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    Early,
+    Late,
 }
 
 /// One LLM request, in the ledger's `llm`.
@@ -206,6 +223,8 @@ impl Ledger {
             performed: false,
             held: false,
             outcome: Outcome::Pending,
+            status_asked: None,
+            arrived: Instant::now(),
         });
         self.seq
     }
@@ -252,6 +271,62 @@ impl Ledger {
         }
     }
 
+    /// Fails, holds or performs the recorded request `seq`, as told.
+    fn admit(&mut self, seq: u64, route: Route, dispute: &str, work: &Work) -> Admitted {
+        if let Some(left) = self.failures.get_mut(&route)
+            && *left > 0
+        {
+            *left -= 1;
+            self.end(seq, Outcome::Failed);
+            tracing::info!(?route, dispute, "injected failure");
+            return Admitted::Answer(error(StatusCode::SERVICE_UNAVAILABLE, "injected failure"));
+        }
+        let armed = self
+            .holds
+            .iter()
+            .position(|hold| hold.route == route && hold.dispute == dispute);
+        let at = armed.map(|i| self.holds.remove(i).at);
+        let done = (at != Some(At::Before)).then(|| self.perform(dispute, work));
+        if let (None, Some((answer, outcome))) = (at, &done) {
+            self.end(seq, *outcome);
+            tracing::info!(?route, dispute, ?outcome, "answered");
+            return Admitted::Answer(Json(answer).into_response());
+        }
+        let (release, released) = oneshot::channel();
+        self.held.push(release);
+        if let Some(call) = self.call(seq) {
+            call.held = true;
+            call.performed = matches!(done, Some((_, Outcome::Performed)));
+            call.outcome = Outcome::Holding;
+        }
+        tracing::info!(?route, dispute, "holding");
+        Admitted::Held { released, done }
+    }
+
+    /// Notes on every held submission of `call_id` when its status was first
+    /// asked. With `not_done`, one still waiting to be performed never will
+    /// be: `voided` if it still could have been, `expired` if not.
+    fn status_asked(&mut self, call_id: &str, not_done: bool, window: Duration) {
+        for call in &mut self.calls {
+            if call.route != Route::Submit || !call.held || call.call_id.as_deref() != Some(call_id)
+            {
+                continue;
+            }
+            let asked = if call.arrived.elapsed() >= window {
+                Asked::Late
+            } else {
+                Asked::Early
+            };
+            call.status_asked.get_or_insert(asked);
+            if not_done && call.outcome == Outcome::Holding && !call.performed {
+                call.outcome = match asked {
+                    Asked::Early => Outcome::Voided,
+                    Asked::Late => Outcome::Expired,
+                };
+            }
+        }
+    }
+
     fn routes(&self) -> BTreeMap<Route, BTreeMap<&str, Counts>> {
         let mut routes: BTreeMap<Route, BTreeMap<&str, Counts>> = BTreeMap::new();
         for call in &self.calls {
@@ -266,6 +341,17 @@ impl Ledger {
         }
         routes
     }
+}
+
+/// What became of a request at its admission.
+enum Admitted {
+    /// It is answered.
+    Answer(Response),
+    /// It waits for its release; `done` is what was performed already.
+    Held {
+        released: oneshot::Receiver<()>,
+        done: Option<(Value, Outcome)>,
+    },
 }
 
 /// Marks a request whose future is dropped while it waits.
@@ -342,7 +428,9 @@ impl World {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a request, holds, delays or fails it as told, and performs it.
+    /// Records a request, delays it, then fails, holds or performs it as
+    /// told. Without a delay all of it happens under one lock, so no status
+    /// query or reset comes between the record and what is done about it.
     async fn serve(
         &self,
         route: Route,
@@ -352,48 +440,32 @@ impl World {
         llm: Option<LlmCall>,
         work: Work,
     ) -> Response {
-        let arrived = Instant::now();
-        let seq = {
+        let (seq, admitted) = {
             let mut ledger = self.lock();
             let seq = ledger.record(route, dispute, call_id);
             ledger.llm.extend(llm.map(|llm| LlmCall { seq, ..llm }));
-            seq
+            let admitted = delay
+                .is_zero()
+                .then(|| ledger.admit(seq, route, dispute, &work));
+            (seq, admitted)
         };
         // Declared ahead of every later lock guard, so dropped after it.
         let _waiting = Waiting { world: self, seq };
-        if !delay.is_zero() {
-            sleep(delay).await;
-        }
-        let (released, done) = {
-            let mut ledger = self.lock();
-            if let Some(left) = ledger.failures.get_mut(&route)
-                && *left > 0
-            {
-                *left -= 1;
-                ledger.end(seq, Outcome::Failed);
-                tracing::info!(?route, dispute, "injected failure");
-                return error(StatusCode::SERVICE_UNAVAILABLE, "injected failure");
+        let admitted = match admitted {
+            Some(admitted) => admitted,
+            None => {
+                sleep(delay).await;
+                let mut ledger = self.lock();
+                // Gone after a reset: nothing armed since is for it.
+                if ledger.call(seq).is_none() {
+                    return not_executed();
+                }
+                ledger.admit(seq, route, dispute, &work)
             }
-            let armed = ledger
-                .holds
-                .iter()
-                .position(|hold| hold.route == route && hold.dispute == dispute);
-            let at = armed.map(|i| ledger.holds.remove(i).at);
-            let done = (at != Some(At::Before)).then(|| ledger.perform(dispute, &work));
-            if let (None, Some((answer, outcome))) = (at, &done) {
-                ledger.end(seq, *outcome);
-                tracing::info!(?route, dispute, ?outcome, "answered");
-                return Json(answer).into_response();
-            }
-            let (release, released) = oneshot::channel();
-            ledger.held.push(release);
-            if let Some(call) = ledger.call(seq) {
-                call.held = true;
-                call.performed = matches!(done, Some((_, Outcome::Performed)));
-                call.outcome = Outcome::Holding;
-            }
-            tracing::info!(?route, dispute, "holding");
-            (released, done)
+        };
+        let (released, done) = match admitted {
+            Admitted::Answer(response) => return response,
+            Admitted::Held { released, done } => (released, done),
         };
         // A release, a reset or the longest hold: each ends the wait.
         let _ = timeout(MAX_HOLD, released).await;
@@ -401,10 +473,11 @@ impl World {
         let Some(call) = ledger.call(seq) else {
             return not_executed();
         };
-        let voided = call.outcome == Outcome::Voided;
+        let arrived = call.arrived;
+        let dead = matches!(call.outcome, Outcome::Voided | Outcome::Expired);
         let (answer, outcome) = match done {
             Some(done) => done,
-            None if voided => return not_executed(),
+            None if dead => return not_executed(),
             None if matches!(work, Work::Submit { .. })
                 && arrived.elapsed() >= self.shared.commit_window =>
             {
@@ -420,9 +493,9 @@ impl World {
     }
 
     /// Records a request that cannot be read, and refuses it.
-    fn refuse(&self, route: Route, dispute: &str) -> Response {
+    fn refuse(&self, route: Route, dispute: &str, call_id: Option<String>) -> Response {
         let mut ledger = self.lock();
-        let seq = ledger.record(route, dispute, None);
+        let seq = ledger.record(route, dispute, call_id);
         ledger.end(seq, Outcome::Rejected);
         tracing::warn!(?route, dispute, "unreadable request");
         error(StatusCode::BAD_REQUEST, "unreadable request")
@@ -453,25 +526,40 @@ fn hash(text: &str) -> u64 {
     })
 }
 
+/// The call id of a tool's request: its percent-decoded idempotency key.
+fn call_id(headers: &HeaderMap) -> Option<String> {
+    let key = headers.get("Idempotency-Key")?.to_str().ok()?;
+    let id = percent_decode_str(key).decode_utf8().ok()?;
+    Some(id.into_owned())
+}
+
 /// Serves a lookup whose answer follows from the dispute id.
 async fn lookup(
     world: &World,
     route: Route,
+    headers: &HeaderMap,
     body: &Bytes,
     answer: impl FnOnce(&str) -> Value,
 ) -> Response {
     let (_, dispute) = read(body);
     if dispute.is_empty() {
-        return world.refuse(route, &dispute);
+        return world.refuse(route, &dispute, call_id(headers));
     }
     let work = Work::Answer(answer(&dispute));
     world
-        .serve(route, &dispute, None, Duration::ZERO, None, work)
+        .serve(
+            route,
+            &dispute,
+            call_id(headers),
+            Duration::ZERO,
+            None,
+            work,
+        )
         .await
 }
 
-async fn order(State(world): State<World>, body: Bytes) -> Response {
-    lookup(&world, Route::Order, &body, |dispute| {
+async fn order(State(world): State<World>, headers: HeaderMap, body: Bytes) -> Response {
+    lookup(&world, Route::Order, &headers, &body, |dispute| {
         let hash = hash(dispute);
         let item = ["headphones", "keyboard", "monitor", "chair"][(hash % 4) as usize];
         json!({"item": item, "amount_cents": 1_000 + hash % 200_000})
@@ -479,8 +567,8 @@ async fn order(State(world): State<World>, body: Bytes) -> Response {
     .await
 }
 
-async fn shipment(State(world): State<World>, body: Bytes) -> Response {
-    lookup(&world, Route::Shipment, &body, |dispute| {
+async fn shipment(State(world): State<World>, headers: HeaderMap, body: Bytes) -> Response {
+    lookup(&world, Route::Shipment, &headers, &body, |dispute| {
         let hash = hash(dispute);
         let carrier = ["Parcelly", "NorthPost", "VanGo"][(hash % 3) as usize];
         let mut proof = String::from("PROOF OF DELIVERY (synthetic)\n");
@@ -497,8 +585,8 @@ async fn shipment(State(world): State<World>, body: Bytes) -> Response {
     .await
 }
 
-async fn fraud(State(world): State<World>, body: Bytes) -> Response {
-    lookup(&world, Route::Fraud, &body, |dispute| {
+async fn fraud(State(world): State<World>, headers: HeaderMap, body: Bytes) -> Response {
+    lookup(&world, Route::Fraud, &headers, &body, |dispute| {
         json!({
             "score": hash(dispute) % (u64::from(MAX_FRAUD_SCORE) + 1),
             "cardholder": format!("CARDHOLDER-{dispute}"),
@@ -509,25 +597,21 @@ async fn fraud(State(world): State<World>, body: Bytes) -> Response {
 
 async fn submit(State(world): State<World>, headers: HeaderMap, body: Bytes) -> Response {
     let (body, dispute) = read(&body);
-    let call_id = headers
-        .get("Idempotency-Key")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| percent_decode_str(value).decode_utf8().ok());
+    let call_id = call_id(&headers);
     let amount_cents = body["amount_cents"].as_u64();
-    let (false, Some(call_id), Some(amount_cents)) = (dispute.is_empty(), call_id, amount_cents)
-    else {
-        return world.refuse(Route::Submit, &dispute);
+    let (false, Some(id), Some(amount_cents)) = (dispute.is_empty(), &call_id, amount_cents) else {
+        return world.refuse(Route::Submit, &dispute, call_id);
     };
-    let call_id = call_id.into_owned();
+    let id = id.clone();
     let work = Work::Submit {
-        call_id: call_id.clone(),
+        call_id: id.clone(),
         amount_cents,
     };
     world
         .serve(
             Route::Submit,
             &dispute,
-            Some(call_id),
+            Some(id),
             Duration::ZERO,
             None,
             work,
@@ -555,17 +639,8 @@ async fn status(State(world): State<World>, Query(query): Query<StatusQuery>) ->
         Some(result) => (json!({"status": "done", "result": result}), Outcome::Done),
         None => (json!({"status": "not_done"}), Outcome::NotDone),
     };
-    if outcome == Outcome::NotDone {
-        for call in &mut ledger.calls {
-            if call.route == Route::Submit
-                && call.call_id.as_deref() == Some(&call_id)
-                && call.outcome == Outcome::Holding
-                && !call.performed
-            {
-                call.outcome = Outcome::Voided;
-            }
-        }
-    }
+    let not_done = outcome == Outcome::NotDone;
+    ledger.status_asked(&call_id, not_done, world.shared.commit_window);
     ledger.end(seq, outcome);
     tracing::info!(dispute, ?outcome, "status asked");
     Json(answer).into_response()
@@ -576,7 +651,7 @@ async fn status(State(world): State<World>, Query(query): Query<StatusQuery>) ->
 async fn completions(State(world): State<World>, body: Bytes) -> Response {
     let mode = world.lock().mode;
     let Some((request, answer)) = script(&body, mode) else {
-        return world.refuse(Route::Llm, "");
+        return world.refuse(Route::Llm, "", None);
     };
     let delay = match mode {
         LlmMode::Slow => SLOW_DELAY,
@@ -643,11 +718,7 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
             (dispute, message, finish)
         }
         LlmKind::Summary => {
-            let dispute = last
-                .split_once("Dispute ")
-                .and_then(|(_, rest)| rest.split_once(':'))
-                .map(|(dispute, _)| dispute.to_owned())
-                .unwrap_or_default();
+            let dispute = summarised(&last).unwrap_or_default();
             let (previous, turns) = last.split_once("New turns:\n")?;
             let before = previous
                 .split_once("scripted summary of ")
@@ -695,6 +766,20 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
         messages,
     };
     Some((record, answer))
+}
+
+/// The dispute of a summary request, from a line this script wrote earlier:
+/// a note answer in the transcript, or the previous summary. What the
+/// merchant wrote is not read.
+fn summarised(request: &str) -> Option<String> {
+    request.lines().find_map(|line| {
+        let (rest, after) = match line.strip_prefix("assistant: Dispute ") {
+            Some(rest) => (rest, ": noted. "),
+            None => (line.strip_prefix("Dispute ")?, ": scripted summary of "),
+        };
+        rest.split_once(after)
+            .map(|(dispute, _)| dispute.to_owned())
+    })
 }
 
 /// A plain text answer.
