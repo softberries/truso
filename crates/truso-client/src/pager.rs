@@ -1,10 +1,9 @@
 //! A listing, read page by page.
 
 use std::fmt;
-use std::vec;
 
-use futures_util::Stream;
-use futures_util::stream::unfold;
+use futures_util::stream::try_unfold;
+use futures_util::{Stream, StreamExt};
 use serde::de::DeserializeOwned;
 
 use crate::client::{Client, PageOptions};
@@ -141,28 +140,24 @@ impl<T> Pager<T> {
     }
 
     /// The items of the pages that are left, one by one. The stream ends after
-    /// an error.
+    /// an error, and stays at its end.
     pub fn into_stream(self) -> impl Stream<Item = Result<T, Error>> + Send + Unpin
     where
         T: Send + 'static,
     {
-        let start = Some((self, Vec::new().into_iter()));
-        Box::pin(unfold(
-            start,
-            |state: Option<(Self, vec::IntoIter<T>)>| async move {
-                let (mut pager, mut items) = state?;
-                loop {
-                    if let Some(item) = items.next() {
-                        return Some((Ok(item), Some((pager, items))));
-                    }
-                    match pager.next_page().await {
-                        Ok(Some(page)) => items = page.items.into_iter(),
-                        Ok(None) => return None,
-                        Err(error) => return Some((Err(error), None)),
-                    }
+        let start = (self, Vec::<T>::new().into_iter());
+        let items = try_unfold(start, |(mut pager, mut items)| async move {
+            loop {
+                if let Some(item) = items.next() {
+                    return Ok(Some((item, (pager, items))));
                 }
-            },
-        ))
+                match pager.next_page().await? {
+                    Some(page) => items = page.items.into_iter(),
+                    None => return Ok(None),
+                }
+            }
+        });
+        Box::pin(items.fuse())
     }
 }
 

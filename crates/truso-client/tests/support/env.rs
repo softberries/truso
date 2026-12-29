@@ -68,9 +68,10 @@ pub struct Env {
 }
 
 /// The one environment of the tests that do not stop any of it. It runs until
-/// the test process ends: the end of its stdin then ends it.
+/// the test process ends: the end of its stdin then ends it. One that does not
+/// start is not started again: each start can take minutes to fail.
 pub async fn shared() -> &'static Info {
-    static SHARED: OnceCell<Info> = OnceCell::const_new();
+    static SHARED: OnceCell<Option<Info>> = OnceCell::const_new();
     let start = || async {
         let (started, info) = oneshot::channel();
         // A runtime of its own: the one of a test ends with the test.
@@ -86,9 +87,10 @@ pub async fn shared() -> &'static Info {
                 }
             });
         });
-        info.await.expect("the environment did not start")
+        info.await.ok()
     };
-    SHARED.get_or_init(start).await
+    let started = SHARED.get_or_init(start).await.as_ref();
+    started.expect("the environment did not start: see the panic of its thread")
 }
 
 /// The binary to run.

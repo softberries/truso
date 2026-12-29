@@ -89,9 +89,12 @@ impl ClientBuilder {
     ///
     /// Configure it to follow no redirect, with
     /// `redirect(reqwest::redirect::Policy::none())`: `reqwest` follows them by
-    /// default, and would send a payload where the answer points. It needs no
-    /// limit on connections, nor a timeout over all requests: each request
-    /// gets its own. Its default headers and its proxies apply.
+    /// default, and would send a payload where the answer points. Give it no
+    /// retry policy beyond `reqwest`'s default either: `erase` and `regenerate`
+    /// are not safe to repeat, and [`Error::maybe_stored`] would not know of an
+    /// attempt made in there. It needs no limit on connections, nor a timeout
+    /// over all requests: each request gets its own. Its default headers and
+    /// its proxies apply.
     pub fn http(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
@@ -635,7 +638,13 @@ mod tests {
             .wait(Wait::Output)
             .wait_timeout(Duration::from_millis(1_500));
         let waiting = waiting(options.wait, options.wait_timeout);
-        assert_eq!(waiting.timeout_ms, Some(1_500));
+        let client = client();
+        let request =
+            send_request("t", "a", &json!(1).into(), waiting, None, client.options()).unwrap();
+        let timeout_ms = ("timeout_ms", "1500".to_owned());
+        assert!(request.query.contains(&timeout_ms), "{:?}", request.query);
+        // 30 s to store it, the wait, and 5 s for the answer.
+        assert_eq!(request.timeout, Duration::from_millis(36_500));
     }
 
     #[test]

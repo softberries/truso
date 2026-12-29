@@ -414,6 +414,16 @@ async fn the_outputs_pager_reads_to_the_end_in_seq_order() {
     let values: Vec<Value> = found.iter().map(|o| value(o)["value"].clone()).collect();
     assert_eq!(values, [2, 4, 6, 8, 10, 12, 14].map(Value::from));
     assert!(found.is_sorted_by_key(|o| o.seq));
+    // The stream stays at its end.
+    let mut stream = agent.outputs(PageOptions::default()).into_stream();
+    for _ in 0..7 {
+        bounded(stream.next())
+            .await
+            .expect("an item")
+            .expect("an output");
+    }
+    assert!(bounded(stream.next()).await.is_none());
+    assert!(bounded(stream.next()).await.is_none());
     assert_eq!(found, paged);
     assert_eq!(more.pop(), Some(false));
     assert!(more.iter().all(|more| *more));

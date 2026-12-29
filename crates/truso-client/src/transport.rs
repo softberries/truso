@@ -607,6 +607,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_that_stops_half_way_is_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                let half = b"HTTP/1.1 202 Accepted\r\nContent-Length: 10\r\n\r\nhalf";
+                let _ = stream.write_all(half).await;
+                held.push(stream);
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = Reqwest { client, base_url };
+        let mut request = send(None);
+        // Far above what the head takes to arrive.
+        request.timeout = Duration::from_millis(500);
+        let read = |answer: &Answer, attempt| -> Result<SendOutcome, Error> {
+            parse_send(answer.status, None, &answer.body, None, attempt)
+        };
+
+        let called = call(&http, RetryPolicy::new(0), &request, read);
+        let failed = timeout(T, called).await.expect("not in time").unwrap_err();
+
+        let Error::Transport(transport) = &failed else {
+            panic!("{failed:?}");
+        };
+        assert_eq!(transport.kind, TransportKind::Timeout);
+        assert!(failed.maybe_stored());
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn a_connection_that_is_refused_says_so() {
         // Nothing listens there.
         let address = truso_testkit::free_address();

@@ -2,7 +2,8 @@
 //!
 //! [`Client`] sends commands and replies, orders erases and regenerations, and
 //! reads listings. It runs on a `tokio` runtime with time and I/O enabled, and
-//! starts no task and no thread: dropping a future ends what it does.
+//! starts no task of its own; the HTTP library runs one for each connection.
+//! Dropping a future ends its call and its retries.
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), truso_client::Error> {
