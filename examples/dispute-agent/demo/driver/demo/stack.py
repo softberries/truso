@@ -13,7 +13,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import truso
@@ -33,7 +33,35 @@ KAFKA_BIN = "/opt/kafka/bin"
 
 
 class StackError(RuntimeError):
-    """A step of the stack that did not happen."""
+    """A step of the stack that did not happen. ``returncode`` and ``stdout`` are
+    those of the command that failed, if one did; the message has no stdout."""
+
+    def __init__(self, message: str, returncode: int | None = None, stdout: bytes = b"") -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+class RawRecord(bytes):
+    """One stored record; ``store`` is ``journal`` or ``snapshots``."""
+
+    store: str
+
+    def __new__(cls, store: str, data: bytes) -> Self:
+        record = super().__new__(cls, data)
+        record.store = store
+        return record
+
+
+def _short(command: Sequence[str]) -> str:
+    """The command line for a message. No argument holds a token's value."""
+    line = " ".join(command)
+    return line if len(line) <= 400 else line[:400] + " ..."
+
+
+def _lines(out: bytes) -> list[dict[str, Any]]:
+    """The JSON lines a command printed."""
+    return [json.loads(line) for line in out.decode().splitlines() if line]
 
 
 class Stack:
@@ -59,11 +87,16 @@ class Stack:
                 timeout=timeout,
                 env={**os.environ, **(env or {})},
             )
-        except subprocess.TimeoutExpired:
-            raise StackError(f"docker {args[0]} took over {timeout} s") from None
+        except subprocess.TimeoutExpired as expired:
+            raise StackError(
+                f"docker {_short(args)} took over {timeout} s", stdout=expired.stdout or b""
+            ) from None
         if done.returncode != 0:
             raise StackError(
-                f"docker {args[0]} exited {done.returncode}: {done.stderr.decode(errors='replace')}"
+                f"docker {_short(args)} exited {done.returncode}: "
+                f"{done.stderr.decode(errors='replace')}",
+                done.returncode,
+                done.stdout,
             )
         return done
 
@@ -186,7 +219,11 @@ class Stack:
             time.sleep(0.5)
         tails = ""
         for node in logs_of:
-            tails += f"\n--- {node} ---\n" + "\n".join(self.logs(node).splitlines()[-15:])
+            try:
+                tail = "\n".join(self.logs(node).splitlines()[-15:])
+            except StackError as error:
+                tail = f"(its log could not be read: {error})"
+            tails += f"\n--- {node} ---\n{tail}"
         raise StackError(f"waited {timeout} s for {what}; last seen: {seen}{tails}")
 
     # Faults
@@ -233,9 +270,14 @@ class Stack:
         self, service: str, *command: str, timeout: float = 60, env: dict[str, str] | None = None
     ) -> bytes:
         passed = [flag for name in env or {} for flag in ("--env", name)]
-        return self._docker(
-            "exec", *passed, self._container(service), *command, timeout=timeout, env=env
-        ).stdout
+        try:
+            return self._docker(
+                "exec", *passed, self._container(service), *command, timeout=timeout, env=env
+            ).stdout
+        except StackError as error:
+            raise StackError(
+                f"in {service}: {_short(command)}: {error}", error.returncode, error.stdout
+            ) from None
 
     def _logs_of(self, service: str, since: str | None = None) -> str:
         args = ["logs"] + (["--since", since] if since else [])
@@ -287,28 +329,36 @@ class Stack:
         lines = self.cli("owners", agent_type).splitlines()
         return {int(line.split()[0]): line.split()[1] for line in lines}
 
-    def raw_records(self, agent_type: str) -> Iterator[bytes]:
+    def raw_records(self, agent_type: str) -> Iterator[RawRecord]:
         """The stored bytes of the type's journal and snapshot records, read with
         the backend's own tools and not through Truso: one item per record, the
-        agent id (the Kafka key) and what is stored beside it."""
+        agent id (the Kafka key) and what is stored beside it, with ``store``
+        saying which of the two it is. Fails if either has no record, so call it
+        for a type whose agents have written enough to have a snapshot."""
         if not re.fullmatch(r"[a-z0-9_-]+", agent_type):
             raise ValueError(f"not an agent type name: {agent_type!r}")
-        if self.backend == "kafka":
-            yield from self._kafka_records(agent_type)
-        else:
-            yield from self._postgres_records(agent_type)
-
-    def _kafka_records(self, agent_type: str) -> Iterator[bytes]:
         for store in ("journal", "snapshots"):
-            topic = f"truso.{agent_type}.{store}"
-            # A consumer of a topic that does not exist reads nothing: fail instead.
-            self._exec(
-                "kafka",
-                f"{KAFKA_BIN}/kafka-topics.sh",
-                "--bootstrap-server=kafka:29092",
-                "--describe",
-                f"--topic={topic}",
-            )
+            if self.backend == "kafka":
+                records = self._kafka_records(f"truso.{agent_type}.{store}")
+            else:
+                records = self._postgres_records(agent_type, store)
+            if not records:
+                raise StackError(f"no {store} record of {agent_type} was read")
+            yield from (RawRecord(store, record) for record in records)
+
+    def _kafka_records(self, topic: str, reads: int = 6) -> list[bytes]:
+        # A consumer of a topic that does not exist reads nothing: fail instead.
+        self._exec(
+            "kafka",
+            f"{KAFKA_BIN}/kafka-topics.sh",
+            "--bootstrap-server=kafka:29092",
+            "--describe",
+            f"--topic={topic}",
+        )
+        # The consumer stops after a silence, which can come before the end of
+        # the topic. So it is read until two reads in a row agree.
+        previous: list[bytes] | None = None
+        for _ in range(reads):
             # Records are binary, so they are told apart by a separator no record holds.
             separator = f"--record-{secrets.token_hex(16)}--"
             out = self._exec(
@@ -323,26 +373,32 @@ class Stack:
                 f"--formatter-property=line.separator={separator}",
                 timeout=120,
             )
-            yield from out.split(separator.encode())[:-1]
+            records = out.split(separator.encode())[:-1]
+            if previous is not None and sorted(records) == sorted(previous):
+                return records
+            previous = records
+        raise StackError(f"{reads} reads of {topic} never agreed: is it still being written?")
 
-    def _postgres_records(self, agent_type: str) -> Iterator[bytes]:
-        for table, column in (("journal", "envelope"), ("snapshots", "record")):
-            query = (
-                f"SELECT agent_id, encode({column}, 'hex') FROM truso.{table} "
-                f"WHERE agent_type = '{agent_type}' ORDER BY partition, agent_id"
-                + (', "offset"' if table == "journal" else "")
-            )
-            out = self._exec(
-                "postgres",
-                *("psql", "--username=truso", "--dbname=truso", "--no-psqlrc"),
-                *("--tuples-only", "--no-align", "--field-separator=\t"),
-                "--set=ON_ERROR_STOP=1",
-                f"--command={query}",
-                timeout=120,
-            )
-            for line in out.decode().splitlines():
-                agent_id, value = line.rsplit("\t", 1)
-                yield agent_id.encode() + b"\t" + bytes.fromhex(value)
+    def _postgres_records(self, agent_type: str, store: str) -> list[bytes]:
+        column = "envelope" if store == "journal" else "record"
+        query = (
+            f"SELECT agent_id, encode({column}, 'hex') FROM truso.{store} "
+            f"WHERE agent_type = '{agent_type}' ORDER BY partition, agent_id"
+            + (', "offset"' if store == "journal" else "")
+        )
+        out = self._exec(
+            "postgres",
+            *("psql", "--username=truso", "--dbname=truso", "--no-psqlrc"),
+            *("--tuples-only", "--no-align", "--field-separator=\t"),
+            "--set=ON_ERROR_STOP=1",
+            f"--command={query}",
+            timeout=120,
+        )
+        records = []
+        for line in out.decode().splitlines():
+            agent_id, value = line.rsplit("\t", 1)
+            records.append(agent_id.encode() + b"\t" + bytes.fromhex(value))
+        return records
 
     # The gateway and its clients
 
@@ -378,8 +434,15 @@ class Stack:
     def _json_lines(
         self, service: str, command: Sequence[str], token: str, timeout: float
     ) -> list[dict[str, Any]]:
-        out = self._exec(service, *command, timeout=timeout, env={"TRUSO_TOKEN": self.token(token)})
-        return [json.loads(line) for line in out.decode().splitlines() if line]
+        env = {"TRUSO_TOKEN": self.token(token)}
+        try:
+            out = self._exec(service, *command, timeout=timeout, env=env)
+        except StackError as error:
+            tail = "\n".join(error.stdout.decode(errors="replace").splitlines()[-20:])
+            raise StackError(
+                f"{error}\nlast lines of its output:\n{tail}", error.returncode, error.stdout
+            ) from None
+        return _lines(out)
 
     def feeder(self, *args: str, timeout: float = 600) -> list[dict[str, Any]]:
         """Runs the Rust feeder with ``args`` (``--count``, ``--seed``, ...) and
@@ -394,9 +457,12 @@ class Stack:
         reply_to: int,
         decision: str = "fight",
         timeout: int = 120,
+        allow_fewer: bool = False,
     ) -> list[dict[str, Any]]:
-        """Runs the TypeScript merchant portal over ``disputes``: it replies to the
-        first ``reply_to`` that ask for the merchant and returns one line each."""
+        """Runs the TypeScript merchant portal over ``disputes``: it replies to open
+        waits until ``reply_to`` replies are new ones, and returns one line for each
+        of those and no other. Fails if there are fewer, unless ``allow_fewer``:
+        then the shorter list is returned when no other wait was open."""
         command = [
             *("node", "portal.ts", GATEWAY_URL),
             f"--reply-to={reply_to}",
@@ -404,4 +470,10 @@ class Stack:
             f"--timeout-s={timeout}",
             *disputes,
         ]
-        return self._json_lines("portal", command, "back-office", timeout + 30)
+        try:
+            return self._json_lines("portal", command, "back-office", timeout + 30)
+        except StackError as error:
+            # The portal's exit code for "every dispute looked at, fewer replies".
+            if allow_fewer and error.returncode == 3:
+                return _lines(error.stdout)
+            raise

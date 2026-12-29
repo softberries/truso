@@ -11,6 +11,8 @@
 # For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead.
 
 set -euo pipefail
+# An inherited value could start both backends.
+unset COMPOSE_PROFILES
 
 here=$(cd "$(dirname "$0")" && pwd)
 readonly here
@@ -69,6 +71,12 @@ shift
 
 command -v docker >/dev/null || { echo "demo: docker is not installed" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "demo: the Docker daemon does not answer" >&2; exit 1; }
+compose_version=$(docker compose version --short 2>/dev/null) || compose_version=
+if ! [[ ${compose_version#v} =~ ^([0-9]+)\.([0-9]+) ]] ||
+  ((BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 20))); then
+  echo "demo: Docker Compose 2.20 or later is needed, found: ${compose_version:-none}" >&2
+  exit 1
+fi
 
 case $command in
   down)
@@ -123,12 +131,19 @@ refuse_leftovers
 # shellcheck disable=SC2329 # called by the EXIT trap
 cleanup() {
   local status=$?
+  # A second Ctrl-C must not stop the removal half way.
+  trap '' INT TERM
   trap - EXIT
   if [ "$keep" -eq 1 ]; then
     echo "demo: --keep: the stack is left as it is. Remove it with:  $0 down"
   else
     echo "demo: removing the stack"
-    remove
+    # In a process group of its own (set -m): Ctrl-C does not reach it, and
+    # compose would otherwise listen for it again.
+    set -m
+    remove </dev/null &
+    wait $! || echo "demo: not all was removed; run:  $0 down" >&2
+    set +m
   fi
   exit "$status"
 }

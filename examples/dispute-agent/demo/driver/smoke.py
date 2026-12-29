@@ -1,6 +1,6 @@
-"""Smoke test of the demo stack: ``SMOKE=1 ./demo.sh <backend> --auto``.
+"""Smoke test of the demo stack: ``DEMO_SCRIPT=smoke.py ./demo.sh <backend> --auto``.
 
-Starts the stack, sends ten chargebacks, waits for each to be opened, has the portal reply to one,
+Starts the stack, sends ten chargebacks, waits for each to be opened, has the portal answer the four that wait,
 exercises the fault methods of ``Stack`` and stops the stack. Exit code 0 only if every check holds.
 """
 
@@ -8,7 +8,7 @@ import argparse
 import sys
 import time
 
-from demo.stack import NODES, Stack
+from demo.stack import NODES, Stack, StackError
 
 COUNT = 10
 
@@ -18,6 +18,20 @@ def check(ok: bool, label: str, seen: object = "") -> None:
     print(f"{'ok  ' if ok else 'FAIL'} {label}" + (f": {seen}" if seen != "" else ""), flush=True)
     if not ok:
         sys.exit(1)
+
+
+def replied(stack: Stack, ids: list[str], expected: set[str]) -> set[str]:
+    """The disputes whose listing has one ``merchant_replied``, once ``expected`` do."""
+    for dispute in expected:
+        stack.wait_output("dispute", dispute, "merchant_replied")
+    found = set()
+    for dispute in ids:
+        count = sum(o.get("type") == "merchant_replied" for o in stack.outputs("dispute", dispute))
+        if count > 1:
+            check(False, f"{dispute}: answered once", count)
+        if count:
+            found.add(dispute)
+    return found
 
 
 def timed(label: str, started: float) -> None:
@@ -49,23 +63,43 @@ def main() -> None:
     check(True, "gateway listing: ten disputes have an 'opened' output")
     timed("feed and open", started)
 
+    # Four of the ten wait for the merchant (amount over the threshold).
     started = time.monotonic()
-    replies = stack.portal(ids, reply_to=1)
-    check(len(replies) == 1, "portal: one reply", replies)
-    replied = replies[0]["dispute_id"]
-    stack.wait_output("dispute", replied, "merchant_replied")
-    check(True, f"gateway listing: {replied} has 'merchant_replied'")
+    first = {line["dispute_id"] for line in stack.portal(ids, reply_to=2)}
+    check(len(first) == 2, "portal: asked for two of four open waits, two new replies", first)
+    check(replied(stack, ids, first) == first, "gateway listings: exactly those two were answered")
+    second = stack.portal(ids, reply_to=4, allow_fewer=True)
+    others = {line["dispute_id"] for line in second}
+    check(
+        len(second) == 2 and not others & first,
+        "portal, same ids again, four asked: only the two still open",
+        others,
+    )
+    both = first | others
+    check(replied(stack, ids, both) == both, "gateway listings: exactly those four were answered")
+    third = stack.portal(ids, reply_to=1, allow_fewer=True)
+    check(third == [], "portal, same ids again: no new reply, and it says so", third)
+    try:
+        stack.portal(ids, reply_to=1)
+    except StackError as error:
+        check("0 new replies of 1" in str(error), "portal: fewer than asked for is an error")
+    else:
+        check(False, "portal: fewer than asked for is an error")
     timed("portal", started)
 
+    journal = stack.cli("journal", "dispute", ids[0], "--json")
+    # The control of the raw-record check below; the journal itself is not printed.
+    check("CARDHOLDER-" in journal, "CLI journal, decrypted, holds the cardholder marker")
     owners = stack.owners("dispute")
     check(set(owners.values()) == set(NODES), "CLI owners: three nodes own dispute", owners)
-    check("opened" in stack.cli("journal", "dispute", ids[0], "--json"), "CLI journal: an output")
     records = list(stack.raw_records("dispute"))
-    check(
-        len(records) >= COUNT and any(ids[0].encode() in r for r in records),
-        "raw backend records name the dispute",
-        f"{len(records)} records",
-    )
+    for store in ("journal", "snapshots"):
+        held = [r for r in records if r.store == store]
+        check(
+            any(ids[0].encode() in r for r in held),
+            f"raw {store} records name the dispute",
+            f"{len(held)} records",
+        )
     check(
         not any(b"CARDHOLDER-" in r for r in records),
         "raw backend records do not hold the cardholder marker",

@@ -3,12 +3,18 @@
 //   TRUSO_TOKEN=... node portal.ts <gateway> --reply-to K [--decision fight|accept]
 //                                  [--timeout-s N] <dispute>...
 //
-// It follows each dispute's outputs (a stream per agent, which resumes after a lost connection),
-// replies to the first K waits it sees and prints one JSON line per reply. The token needs `read`
-// and `reply` on `dispute`. Exit code 0 only if K replies were taken.
+// It reads each dispute's outputs, follows those that have not yet asked for the merchant (a stream
+// per agent, which resumes after a lost connection) and replies to waits that are still open until K
+// replies are new ones. A dispute whose listing already shows `merchant_replied`, `expired`,
+// `decided` or `needs_human` is left alone. One JSON line per new reply, and nothing else, on
+// standard output: {"dispute_id","wait_id","decision","outcome"}. The token needs `read` and `reply`
+// on `dispute`.
+//
+// Exit code 0: K new replies. 3: every dispute was looked at and fewer than K replies could be made
+// (standard error says how many). 1: an error, the deadline, or a reply whose fate is unknown.
 
 import { parseArgs } from "node:util";
-import { Client, WaitNotOpen } from "truso";
+import { Client, StorageFailed, WaitNotOpen } from "truso";
 
 /** Streams held open at once. */
 const AT_ONCE = 32;
@@ -41,40 +47,85 @@ if (
 
 const client = new Client(gateway, process.env["TRUSO_TOKEN"]);
 const enough = new AbortController();
-const signal = AbortSignal.any([enough.signal, AbortSignal.timeout(timeoutS * 1000)]);
-// Replies being made or taken, and those taken.
-let claimed = 0;
+const deadline = AbortSignal.timeout(timeoutS * 1000);
+const signal = AbortSignal.any([enough.signal, deadline]);
+/** Outputs after which a dispute has no wait left to answer. */
+const CLOSED = new Set(["merchant_replied", "expired", "decided", "needs_human"]);
+
+interface Wait {
+  dispute: string;
+  waitId: string;
+}
+
+// Open waits not yet replied to, replies being made, new replies, and replies of unknown fate.
+const open: Wait[] = [];
+let inFlight = 0;
 let taken = 0;
+let unknown = 0;
 if (replyTo === 0) enough.abort();
 
-/** Follows one dispute until it asks for the merchant, or can no longer do so. */
-async function handle(dispute: string): Promise<void> {
+/** The dispute's open wait; `undefined` if it has none and will get none. */
+async function openWait(dispute: string): Promise<Wait | undefined> {
   const agent = client.agent("dispute", dispute);
+  // The runtime's own output of a wait has no `type`.
+  type Payload = { type?: string; wait_id?: string };
+  let waitId: string | undefined;
+  // The whole listing first: a wait in it may have been answered or have expired since.
+  for await (const output of agent.outputs({ signal })) {
+    const payload = output.payload as Payload;
+    if (CLOSED.has(payload.type ?? "")) return undefined;
+    if (payload.type === "needs_merchant") waitId = payload.wait_id;
+  }
+  if (waitId !== undefined) return { dispute, waitId };
   for await (const output of agent.follow({ signal })) {
-    // The runtime's own output of a wait has no `type`.
-    const payload = output.payload as { type?: string; wait_id?: string };
-    if (payload.type === "decided" || payload.type === "needs_human") return;
-    if (payload.type !== "needs_merchant" || payload.wait_id === undefined) continue;
-    if (claimed >= replyTo) return;
-    claimed += 1;
-    const waitId = payload.wait_id;
-    try {
-      const outcome = await agent.reply(
+    const payload = output.payload as Payload;
+    if (CLOSED.has(payload.type ?? "")) return undefined;
+    if (payload.type === "needs_merchant" && payload.wait_id !== undefined) {
+      return { dispute, waitId: payload.wait_id };
+    }
+  }
+  return undefined;
+}
+
+/** Replies to one wait. Counts it only if this reply is what the agent took. */
+async function reply({ dispute, waitId }: Wait): Promise<void> {
+  try {
+    const outcome = await client
+      .agent("dispute", dispute)
+      .reply(
         waitId,
         { decision, note: "Reply from the merchant portal." },
         { wait: "processed", idempotencyKey: `portal-${waitId}`, signal },
       );
+    // A duplicate that did not answer a retry of this call was sent by an earlier one.
+    if (outcome.kind === "accepted" || (outcome.kind === "duplicate" && outcome.afterRetry)) {
       console.log(
         JSON.stringify({ dispute_id: dispute, wait_id: waitId, decision, outcome: outcome.kind }),
       );
       taken += 1;
       if (taken === replyTo) enough.abort();
-    } catch (error) {
-      // Answered or expired before we got to it: the reply goes to another dispute.
-      if (!(error instanceof WaitNotOpen)) throw error;
-      claimed -= 1;
+    } else if (outcome.kind !== "duplicate") {
+      // Stored, and it may still be applied: no other dispute takes its place.
+      unknown += 1;
+      console.error(`portal: the reply to ${dispute} was ${outcome.kind}: not counted`);
     }
-    return;
+  } catch (error) {
+    // Answered or expired before we got to it.
+    if (!(error instanceof WaitNotOpen)) throw error;
+  }
+}
+
+/** Replies to open waits while replies are still wanted. A wait stays until one of them needs it. */
+async function replyWhileWanted(): Promise<void> {
+  while (taken + unknown + inFlight < replyTo) {
+    const wait = open.shift();
+    if (wait === undefined) return;
+    inFlight += 1;
+    try {
+      await reply(wait);
+    } finally {
+      inFlight -= 1;
+    }
   }
 }
 
@@ -82,7 +133,17 @@ const queue = [...disputes];
 async function worker(): Promise<void> {
   for (let next = queue.shift(); next !== undefined && !signal.aborted; next = queue.shift()) {
     try {
-      await handle(next);
+      let wait: Wait | undefined;
+      try {
+        wait = await openWait(next);
+      } catch (error) {
+        // On Kafka a listing can fail in passing: once more, at the back of the queue.
+        if (!(error instanceof StorageFailed)) throw error;
+        queue.push(next);
+        continue;
+      }
+      if (wait !== undefined) open.push(wait);
+      await replyWhileWanted();
     } catch (error) {
       if (!signal.aborted) throw error;
     }
@@ -91,6 +152,7 @@ async function worker(): Promise<void> {
 
 await Promise.all(Array.from({ length: Math.min(AT_ONCE, queue.length) }, worker));
 if (taken !== replyTo) {
-  console.error(`portal: expected ${replyTo} replies, ${taken} were taken`);
-  process.exit(1);
+  const why = deadline.aborted ? "the deadline passed" : "no other wait was open";
+  console.error(`portal: ${taken} new replies of ${replyTo} asked for; ${why}`);
+  process.exit(deadline.aborted || unknown > 0 ? 1 : 3);
 }
