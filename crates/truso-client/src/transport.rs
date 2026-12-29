@@ -213,6 +213,7 @@ pub(crate) async fn call<T>(
 ) -> Result<T, Error> {
     let mut attempt = 0;
     let mut maybe_stored = false;
+    let mut connected_before = false;
     loop {
         let mut failure = match http.send(request).await {
             Ok(answer) => match read(&answer, attempt) {
@@ -223,9 +224,14 @@ pub(crate) async fn call<T>(
         };
         maybe_stored = carry_maybe_stored(&mut failure, maybe_stored);
         let Some(delay) = policy.next_delay(request, attempt, &failure, random()) else {
+            if connected_before {
+                failure.set_connected_before();
+            }
             attach_key(&mut failure, request);
             return Err(failure);
         };
+        connected_before |=
+            !matches!(&failure, Error::Transport(e) if e.kind == TransportKind::Connect);
         tokio::time::sleep(delay).await;
         attempt += 1;
     }
@@ -389,6 +395,26 @@ mod tests {
                 assert!(failed.maybe_stored(), "{failed:?}");
                 assert!(matches!(&failed, Error::Api(api) if api.kind == *kind));
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_connect_says_that_no_attempt_made_a_connection() {
+        let refused = Step::Lost(TransportKind::Connect);
+        for (first, never) in [
+            (Step::Lost(TransportKind::Timeout), false),
+            (now(503, "storage_unavailable"), false),
+            (proxy(502), false),
+            (refused.clone(), true),
+        ] {
+            let script = Script::new([first, refused.clone()]);
+
+            let failed = command(&script, 3, send(None)).await.unwrap_err();
+
+            assert_eq!(script.sent().len(), 4);
+            assert!(matches!(&failed, Error::Transport(t) if t.kind == TransportKind::Connect));
+            assert_eq!(failed.is_connect(), never, "{failed:?}");
+            assert!(failed.maybe_stored());
         }
     }
 
@@ -780,6 +806,22 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "rustls"))]
+    #[test]
+    fn without_rustls_an_https_url_is_refused_unless_a_client_is_given() {
+        for url in ["https://gateway", "HTTPS://gateway/truso"] {
+            let refused = Client::new(url, None).unwrap_err();
+            assert!(matches!(refused, Error::Invalid(_)), "{refused:?}");
+            assert_eq!(
+                refused.to_string(),
+                "https:// needs the crate's rustls feature"
+            );
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            Client::builder(url).http(http).build().unwrap();
+        }
+        Client::new("http://gateway", None).unwrap();
+    }
+
     #[tokio::test]
     async fn ready_is_one_attempt_without_the_token() {
         for (answer, ready) in [
@@ -794,7 +836,7 @@ mod tests {
             ),
         ] {
             let heads = sent_by(answer, async |client| {
-                assert_eq!(client.ready().await.unwrap(), ready);
+                assert_eq!(client.ready().await, ready);
             })
             .await;
             assert_eq!(heads.len(), 1);

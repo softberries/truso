@@ -124,6 +124,16 @@ impl ClientBuilder {
         if let Some(idle_timeout) = self.idle_timeout {
             options = options.idle_timeout(idle_timeout)?;
         }
+        // Without TLS the client made here would fail every request.
+        if cfg!(not(feature = "rustls"))
+            && self.http.is_none()
+            && options
+                .base_url
+                .to_ascii_lowercase()
+                .starts_with("https://")
+        {
+            return Err(InvalidInput::new("https:// needs the crate's rustls feature").into());
+        }
         // The error of `reqwest` is dropped, as everywhere.
         let http = Reqwest::new(self.http, &options)
             .map_err(|_| InvalidInput::new("the HTTP client cannot be built"))?;
@@ -147,7 +157,9 @@ impl Client {
     /// [`Client::builder`].
     ///
     /// The base URL is `http://` or `https://`, a host and at most a path.
-    /// `https://` needs the crate's `rustls` feature, which is on by default.
+    /// `https://` needs the crate's `rustls` feature, which is on by default;
+    /// without it such a URL is refused, unless [`ClientBuilder::http`] gives a
+    /// client.
     /// The requests follow no redirect, and go through the proxy the
     /// environment names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
     /// `NO_PROXY`), if any.
@@ -175,10 +187,10 @@ impl Client {
 
     /// Whether the gateway answers that it is ready. One attempt, without the
     /// token; `false` also if there is no answer.
-    pub async fn ready(&self) -> Result<bool, Error> {
+    pub async fn ready(&self) -> bool {
         let request = ready_request(&self.inner.options);
         let answer = self.inner.http.send(&request).await;
-        Ok(answer.is_ok_and(|answer| answer.status == 200))
+        answer.is_ok_and(|answer| answer.status == 200)
     }
 
     /// One agent. Nothing is asked of the gateway, and a type or an id that
@@ -525,6 +537,10 @@ impl Agent {
     /// A gap says that outputs may have been left out; [`Self::follow`] reads
     /// those.
     ///
+    /// Without `last_seq` it starts when its first connection is open: outputs
+    /// made before that, also while it is still trying to connect, are not
+    /// reported as a gap. `follow` has them.
+    ///
     /// It connects when it is first polled, and ends only after an error, which
     /// a 4xx or a 500 is at once. Dropping it closes its connection. It
     /// connects again without limit unless
@@ -612,6 +628,9 @@ impl AgentType {
     /// fails and tries again as [`Agent::stream`] does: without limit unless
     /// [`ClientBuilder::max_reconnects`] sets one, so with a wrong host it
     /// retries silently for ever.
+    ///
+    /// It starts when its first connection is open: outputs made before that,
+    /// also while it is still trying to connect, are not reported as a gap.
     ///
     /// [`StreamItem::Gap`]: crate::StreamItem::Gap
     pub fn stream(&self) -> OutputStream {

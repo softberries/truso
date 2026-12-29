@@ -16,7 +16,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
 The crate is in edition 2024. It was built with Rust 1.99.1 only. Its one feature, `rustls`, is on by default
-and is what `https://` needs.
+and is what `https://` needs: without it, making a client of an `https://` URL fails with `Error::Invalid`,
+unless you pass your own `reqwest::Client` with `http`.
 
 ## Quickstart
 
@@ -87,7 +88,7 @@ fn main() -> Result<(), Error> {
 | Builder method | Default | What it sets |
 |---|---|---|
 | `token` | none | the bearer token |
-| `timeout` | 30 s | the longest one attempt of a call takes, the answer's body included; a waited call gets more, see [Retries](#retries) |
+| `timeout` | 30 s | the longest one attempt of a call takes, the answer's body included; a waited call may get more, see [Retries](#retries) |
 | `max_retries` | 3 | attempts after the first one |
 | `max_reconnects` | unlimited | reconnects in a row of a stream without an event |
 | `idle_timeout` | 45 s | the longest silence of a stream before it reconnects |
@@ -110,11 +111,10 @@ refused by the call that would send them. A token needs the role of the call: `s
 ### ready
 
 ```rust,no_run
-use truso_client::{Client, Error};
+use truso_client::Client;
 
-async fn ready(client: &Client) -> Result<(), Error> {
-    println!("{}", client.ready().await?);
-    Ok(())
+async fn ready(client: &Client) {
+    println!("{}", client.ready().await);
 }
 ```
 
@@ -293,8 +293,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 This differs from the Python and TypeScript clients, which hand out decoded values. `to_value` and `parse`
 have `serde_json`'s limits: no more than 127 levels of nesting and no `1e400`. `to_value` reads an integer
-outside 64 bits as an `f64`; `parse::<u128>` and `parse::<i128>` read one in their range exactly. An `f64` can also come back one unit off unless `serde_json`'s `float_roundtrip` feature is
-on; add `serde_json = { version = "1", features = ["float_roundtrip"] }` if that matters.
+outside 64 bits as an `f64`; `parse::<u128>` and `parse::<i128>` read one in their range exactly. An `f64` can
+also come back one unit off unless `serde_json`'s `float_roundtrip` feature is on; add `serde_json = { version = "1", features = ["float_roundtrip"] }` if that matters.
 
 ## Outcomes
 
@@ -313,8 +313,11 @@ the acceptance. If several callers talk to one agent, it may belong to another c
 
 ## Errors
 
-A rejected command (422) and a reply to a wait that is not open (409) are errors. The other ways are the four
-outcomes.
+A rejected command (422) and a reply to a wait that is not open (409) are errors. Everything else that was
+stored comes back as one of the four outcomes.
+
+`Error`, `ErrorCode`, `RejectionCode`, the wire types in `models` and `Page` are `#[non_exhaustive]`: match
+them with a wildcard arm, and do not build them by literal.
 
 | `Error` | When |
 |---|---|
@@ -346,10 +349,8 @@ when a later attempt of the same call fails differently. It is false for every r
 of a `WaitNotOpen`. `maybe_stored()` is false on both unless an earlier attempt may have stored it.
 
 It is also true when the failure is that no connection was made; the client does not act on that.
-`Error::is_connect()` says that the last attempt made no connection. It says nothing of earlier attempts of
-the same call: after a retried `send` or `reply` the command may be stored although `is_connect()` is true. For
-`erase` and `regenerate` it does mean nothing was stored, because an attempt of those is repeated only after
-`not_ready` or `overloaded`. With `max_retries(0)` it means nothing was sent.
+`Error::is_connect()` says that no attempt of the call made a connection, so nothing of it was sent. False
+does not say that one was made. For `stream` and `follow` it speaks of the last attempt only.
 
 **`Error::idempotency_key()` is the key of the `send` or `reply` that failed**, the one you gave or the one
 the client made. It is `None` on every other call and on `Invalid`. To repeat the command, send it with that
@@ -481,6 +482,9 @@ agent at or below `last_seq`. Otherwise it yields a `Gap` and replays nothing; u
 reconnects the same way, after the last output it yielded. A `Gap` can also appear when nothing was left out,
 for example after a gateway restart. `stream` does not fill it, `follow` does.
 
+Without `last_seq` it starts when its first connection is open: outputs made before that, also while it is
+still trying to connect, are not reported as a gap. `follow` has them.
+
 ```rust,no_run
 use futures_util::StreamExt;
 use truso_client::{AgentType, Error};
@@ -495,12 +499,20 @@ async fn watch(kind: &AgentType) -> Result<(), Error> {
 ```
 
 The stream of a type cannot be resumed: after a reconnect it yields a `Gap`, and what was made in between is
-not delivered. It is best effort.
+not delivered. What was made before its first connection opened is not delivered either, and no `Gap` says so.
+It is best effort.
 
 After 45 s without a byte a stream reconnects. Reconnects back off from 100 ms to 5 s (on a 503 of
 the gateway its `Retry-After` replaces the delay, up to 30 s) and are unlimited
 unless `max_reconnects` sets a limit on attempts without an event in between. An answer that a retry cannot
 help, such as 401, 403 or 404, ends the stream at once.
+
+## Differences from the Python client
+
+- `timeout` limits a whole attempt, the answer's body included. Python's limits each wait for a connection or
+  for data. A listing page that takes more than 30 s to arrive, without ever stalling that long, fails here
+  with the default and succeeds there.
+- An agent type, agent id or wait id of `.` or `..` is refused. Python sends them as `%2E` and `%2E%2E`.
 
 ## What the client keeps out of `Debug` and logs
 
@@ -561,21 +573,23 @@ Transport and errors:
   3 and 5 of 20 sends of 24 and 64 MiB on PostgreSQL, whose limit is higher. With retries the body is sent
   again each time.
 - `maybe_stored()` is true after every transport error of a mutating call, also when no connection was made.
-  `erase` and `regenerate` are not repeated then either. `is_connect()` speaks of the last attempt only (see
+  `erase` and `regenerate` are not repeated then either. `is_connect()` tells that case apart (see
   [Errors](#errors)).
 - The response body is read whole, with no size limit in the client.
 - The gateway speaks plain HTTP; TLS is a proxy's job.
 
 ## What was verified
 
-Local runs on 2026-12-29 on one macOS machine, Rust 1.99.1, at commit `72a4e4b` plus this file, the example,
-its dev-dependency and the doc-test item in `src/lib.rs`. No CI run exists.
+Local runs on 2026-12-29 on one macOS machine, Rust 1.99.1. No CI run exists. The tests were run on the code
+this file is committed with. The throwaway runs, "not in the suite", were made at commit `72a4e4b` plus this
+file, the example, its dev-dependency and the doc-test item in `src/lib.rs`, before the fixes of the final
+review, except where a row says otherwise.
 
 | Claim | How | Where |
 |---|---|---|
-| The crate's tests pass: 118 unit, 10 contract, 48 integration, 14 doc | `cargo test -p truso-client` with `TRUSO_TEST_STORAGE` `postgres` and `kafka` | `src/`, `tests/` |
+| The crate's tests pass: 119 unit, 10 contract, 48 integration, 14 doc | `cargo test -p truso-client` with `TRUSO_TEST_STORAGE` `postgres` and `kafka` | `src/`, `tests/` |
 | The README's Rust blocks compile; those not marked `no_run` run | `cargo test -p truso-client --doc` | this file |
-| The blocks that need a gateway work, and print what is said of them | each block's function called from a throwaway crate, on PostgreSQL and Kafka | not in the suite |
+| The blocks that need a gateway work, and print what is said of them | each block's function called from a throwaway crate, on PostgreSQL and Kafka; `ready` and the Cancelling block again after their last change | not in the suite |
 | The quickstart's output | run on PostgreSQL and on Kafka; the output above is the Kafka run; no token in it | `examples/quickstart.rs` |
 | A path dependency and a git dependency (on the local repository, at `72a4e4b`) build | two throwaway crates outside the repository | not in the suite |
 | Every operation of the gateway's document has a request builder | test | `tests/contract.rs`, `every_operation_is_covered` |
@@ -586,6 +600,11 @@ its dev-dependency and the doc-test item in `src/lib.rs`. No CI run exists.
 | `erase` and `regenerate` are not repeated after a cut answer | tests | `erase_is_not_repeated_after_a_cut_connection` and its twin |
 | A repeated reply after success is `WaitNotOpen { after_retry: true }` | test | `reply_repeated_after_success_is_wait_not_open_after_retry` |
 | What is retried, backoff, `Retry-After`, proxy 502/503/504, `maybe_stored`, the key on errors | unit tests | `src/retry.rs`, `src/transport.rs`, `src/error.rs` |
+| `is_connect()` is true only if no attempt of the call made a connection | unit test with scripted answers | `src/transport.rs`, `is_connect_says_that_no_attempt_made_a_connection` |
+| Without `rustls` an `https://` URL is refused, unless a client is given | `cargo test -p truso-client --no-default-features --lib`, 120 passed | `src/transport.rs`, `without_rustls_an_https_url_is_refused_unless_a_client_is_given` |
+| Without `last_seq`, or on a type, nothing reports what was made before the first connection | read in the code | `src/stream.rs`, `Live::next` |
+| Python's `timeout` is per wait, not per attempt | read in the code, not run | `sdks/python/src/truso/client.py`, `_core.py` |
+| Python sends `.` and `..` as `%2E` and `%2E%2E` | read in the code; the request `httpx` 0.29.0 builds has that path | `sdks/python/src/truso/_core.py`, `path` |
 | No redirect is followed | test | `a_redirect_is_not_followed_and_its_location_is_not_kept` |
 | `follow` yields each output once and in order over gateway restarts and gaps | test against a real gateway | `tests/streams.rs`, `follow_is_complete_under_restart_and_gap` |
 | A dropped stream or `follow` closes its connection | tests | `tests/streams.rs`, `a_dropped_..._closes_its_connection_and_asks_nothing` |

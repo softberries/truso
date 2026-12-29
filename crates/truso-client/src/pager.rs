@@ -13,6 +13,7 @@ use crate::models::{DeadLetter, DeadLetterPage, Output, OutputPage, Record, Reco
 
 /// One page of a listing. Its `Debug` shows `more` only.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Page<T> {
     /// What the page holds.
     pub items: Vec<T>,

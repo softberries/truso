@@ -17,6 +17,7 @@ use crate::models::ErrorCode;
 
 /// What a call fails with.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The gateway answered with an error.
     #[error(transparent)]
@@ -56,14 +57,15 @@ impl Error {
         }
     }
 
-    /// Whether the last attempt made no connection. It says nothing of earlier
-    /// attempts of the same call: after a retried `send` or `reply` the command
-    /// may be stored although this is true. For `erase` and `regenerate` it
-    /// does mean nothing was stored, as those are repeated only after
-    /// `not_ready` or `overloaded`. With no retries it means nothing was sent.
+    /// Whether no attempt of the call made a connection: nothing of it was
+    /// sent. False does not say that one was made. For a stream it speaks of
+    /// the last attempt only, and earlier connections may have been made.
     /// [`Self::maybe_stored`] does not take this into account.
     pub fn is_connect(&self) -> bool {
-        matches!(self, Self::Transport(e) if e.kind == TransportKind::Connect)
+        matches!(
+            self,
+            Self::Transport(e) if e.kind == TransportKind::Connect && !e.connected_before
+        )
     }
 
     /// The HTTP status of the answer, if there was one.
@@ -82,6 +84,13 @@ impl Error {
             Self::Unexpected(e) => e.maybe_stored = true,
             // Nothing was sent.
             Self::Invalid(_) => {}
+        }
+    }
+
+    /// An earlier attempt of the call did not fail to connect.
+    pub(crate) fn set_connected_before(&mut self) {
+        if let Self::Transport(e) = self {
+            e.connected_before = true;
         }
     }
 
@@ -277,9 +286,10 @@ impl TransportKind {
 #[derive(Clone, thiserror::Error)]
 #[error("{}", kind.sentence())]
 pub struct TransportError {
-    /// What kept the answer from arriving.
+    /// What kept the answer of the last attempt from arriving.
     pub kind: TransportKind,
     maybe_stored: bool,
+    connected_before: bool,
     key: Option<String>,
 }
 
@@ -288,6 +298,7 @@ impl TransportError {
         Self {
             kind,
             maybe_stored,
+            connected_before: false,
             key: None,
         }
     }

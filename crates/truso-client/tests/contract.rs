@@ -481,10 +481,8 @@ fn debug_shows_harmless_fields_only_as_plain_words() {
     let code = ErrorCode::Other("new_code".to_owned());
     assert!(format!("{code:?}").contains("new_code"));
     for text in ["see /v1/SECRETMARKER", &"A".repeat(65)] {
-        let error = ErrorBody {
-            code: ErrorCode::Other(text.to_owned()),
-            message: text.to_owned(),
-        };
+        let error: ErrorBody =
+            serde_json::from_value(json!({"code": text, "message": text})).expect("an error body");
         let shown = format!("{error:?}");
         assert!(!shown.contains(text), "{shown}");
         let code = RejectionCode::Other(text.to_owned());

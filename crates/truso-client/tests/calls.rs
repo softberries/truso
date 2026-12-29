@@ -93,7 +93,7 @@ async fn ready() {
     let env = shared().await;
     let anonymous = Client::new(&env.base_url, None).expect("a client");
 
-    assert!(bounded(anonymous.ready()).await.expect("an answer"));
+    assert!(bounded(anonymous.ready()).await);
 }
 
 #[tokio::test]
@@ -668,7 +668,7 @@ async fn an_attempt_that_takes_too_long_is_a_timeout_and_is_retried() {
 
     tap.restore();
     let patient = Client::new(&tap.url, Some(&env.tokens.all)).expect("a client");
-    assert!(bounded(patient.ready()).await.expect("an answer"));
+    assert!(bounded(patient.ready()).await);
     // The requests of the attempts given up may arrive late too: that they can
     // is why the send may have been stored.
     assert!(tap.requests() >= 1);
@@ -758,7 +758,7 @@ async fn a_gateway_or_a_node_that_is_away() {
     assert!(refused.is_connect(), "{refused:?}");
     assert!(refused.maybe_stored());
     assert_eq!(refused.idempotency_key(), None);
-    assert!(!bounded(direct.ready()).await.expect("false"));
+    assert!(!bounded(direct.ready()).await);
 
     // One attempt of the erase, one of `ready`, one of a send without retries.
     let once = through(0);
@@ -767,7 +767,7 @@ async fn a_gateway_or_a_node_that_is_away() {
         .await
         .expect_err("no gateway");
     assert_eq!(tap.connections(), 1);
-    assert!(!bounded(once.ready()).await.expect("false"));
+    assert!(!bounded(once.ready()).await);
     assert_eq!(tap.connections(), 2);
     let again = once.agent(&info.types.counter, &unique());
     let failed = send(&again, add_2(), SendOptions::default()).await;

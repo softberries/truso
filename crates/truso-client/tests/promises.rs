@@ -468,6 +468,7 @@ impl Seen {
                 self.printed(invalid);
                 "Invalid".to_owned()
             }
+            other => panic!("{expected}: {other:?}"),
         };
         // `Transport` stands for whichever kind a cut connection is.
         let transport = expected == "Transport" && name.starts_with("Transport");
@@ -963,6 +964,9 @@ async fn token_never_appears() {
     let mut all = credentials.clone();
     all.extend([&id, AGENT, &wait_id, WAIT, CURSOR, MARKER, MESSAGE]);
     all.extend(cursors.iter().map(String::as_str));
+    // A derived `Debug` prints bytes as their numbers.
+    let bytes = format!("{:?}", MARKER.as_bytes());
+    all.push(bytes.trim_matches(['[', ']']));
     for (what, texts, secrets) in [
         ("printed", &seen.texts, all),
         ("wire data as JSON", &seen.wire_json, credentials),

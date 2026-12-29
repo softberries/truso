@@ -120,6 +120,7 @@ macro_rules! codes {
         $(#[$doc])*
         #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(from = "String", into = "String")]
+        #[non_exhaustive]
         pub enum $name {
             $(
                 #[doc = concat!("`", $wire, "`")]
@@ -204,6 +205,7 @@ pub enum Wait {
 
 /// The body of an error answer; the document's `Error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ErrorResponse {
     /// What went wrong.
     pub error: ErrorBody,
@@ -211,6 +213,7 @@ pub struct ErrorResponse {
 
 /// The code and message of an error.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ErrorBody {
     /// The kind of error.
     pub code: ErrorCode,
@@ -228,6 +231,7 @@ impl fmt::Debug for ErrorBody {
 
 /// The code and message of a rejection.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RejectionBody {
     /// The kind of rejection.
     pub code: RejectionCode,
@@ -245,6 +249,7 @@ impl fmt::Debug for RejectionBody {
 
 /// The command is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Stored {
     /// `stored`.
     pub status: StoredStatus,
@@ -257,6 +262,7 @@ pub struct Stored {
 /// The command is stored, and the wait ended without the output the caller
 /// asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Pending {
     /// `pending`.
     pub status: PendingStatus,
@@ -272,6 +278,7 @@ pub struct Pending {
 
 /// The agent accepted the command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Accepted {
     /// `accepted`.
     pub status: AcceptedStatus,
@@ -288,6 +295,7 @@ pub struct Accepted {
 
 /// The agent had already accepted a command with this `Idempotency-Key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Duplicate {
     /// `duplicate`.
     pub status: DuplicateStatus,
@@ -299,6 +307,7 @@ pub struct Duplicate {
 
 /// The command was rejected.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Rejected {
     /// `rejected`.
     pub status: RejectedStatus,
@@ -360,6 +369,7 @@ pub enum CommandStored {
 
 /// One output of an agent.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Output {
     /// The agent that put it out.
     pub agent_id: String,
@@ -395,6 +405,7 @@ impl fmt::Debug for Output {
 
 /// Where the command that caused a record is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Cause {
     /// The partition of the command.
     pub partition: i32,
@@ -404,6 +415,7 @@ pub struct Cause {
 
 /// The other agent of a message or reply.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Peer {
     /// Its agent type.
     #[serde(rename = "type")]
@@ -426,6 +438,7 @@ impl fmt::Debug for Peer {
 
 /// A payload held in the blob store.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Blob {
     /// Lowercase hex.
     pub hash: String,
@@ -443,6 +456,7 @@ impl fmt::Debug for Blob {
 
 /// One record of an agent's journal.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Record {
     /// Its sequence number in the agent's journal.
     pub seq: u64,
@@ -493,6 +507,7 @@ impl fmt::Debug for Record {
 
 /// A command that was set aside as unprocessable.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DeadLetter {
     /// The partition of the command.
     pub partition: i32,
@@ -530,6 +545,7 @@ impl fmt::Debug for DeadLetter {
 
 /// The node that last announced to own a partition.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Owner {
     /// The partition.
     pub partition: i32,
@@ -552,6 +568,7 @@ impl fmt::Debug for Owner {
 
 /// The partitions of an agent type and who has announced to own them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Owners {
     /// How many the agent type has.
     pub partitions: i32,
@@ -565,6 +582,7 @@ macro_rules! pages {
         $(
             $(#[$doc])*
             #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+            #[non_exhaustive]
             pub struct $name {
                 /// What the page holds.
                 pub items: Vec<$item>,
@@ -597,4 +615,5 @@ pages! {
 
 /// The data of a stream's `gap` event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Gap {}
