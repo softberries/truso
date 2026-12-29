@@ -43,8 +43,8 @@ export TRUSO_TYPE='<types.counter>'
 node sdks/typescript/examples/quickstart.ts
 ```
 
-The example is TypeScript and Node runs it directly: that needs a Node that strips types (22.18 or
-later; run here on 24.18.0 only) and a built package.
+The example is TypeScript and Node runs it directly. That needs a built package and a Node that strips
+types without a flag: 22.18.0 or later on the 22 line, or 23.6.0 or later (run here on 24.18.0 only).
 
 [`examples/quickstart.ts`](examples/quickstart.ts) sends three `Add` commands to one counter and
 follows three outputs. It printed this:
@@ -78,7 +78,7 @@ const agent = client.agent(counter, "acct-1");
 ```
 
 `new Client(baseUrl, token, options?)`. The token may be `undefined` for a gateway without
-authentication. The base URL is `http://` or `https://`, a host and optionally a path. One with an `@`
+authentication; `null` from untyped code is the same. The base URL is `http://` or `https://`, a host and optionally a path. One with an `@`
 anywhere, a query, a fragment, a backslash or whitespace is refused with `RangeError`. There is nothing
 to close except the streams you open.
 
@@ -251,9 +251,24 @@ out.** Read them by name.
 
 ## Errors
 
-Errors of a failed call derive from `TrusoError`. Misuse of the API (an empty type or id, an id of `.`
-or `..`, a payload that is not JSON, a bad base URL, token, key or option) throws `RangeError` or
-`TypeError` before anything is sent. A caller's abort throws the signal's reason, not a `TrusoError`.
+Errors of a failed call derive from `TrusoError`. A caller's abort throws the signal's reason, not a
+`TrusoError`.
+
+The client itself checks the following. It throws `TypeError` or `RangeError`, whose message does not
+quote the value, before anything is sent:
+
+- an agent type, agent id or wait id that is not a string, is empty, is `.` or `..`, or is not valid
+  Unicode;
+- the base URL, the token, and the options `timeoutMs`, `idleTimeoutMs`, `maxRetries` and
+  `maxReconnects` of a client;
+- a payload or reply body that cannot be encoded (see [send](#send));
+- an `idempotencyKey` that is not a string of 1 to 256 visible ASCII characters, with spaces only inside;
+- a `waitTimeoutMs` that is not an integer or is negative;
+- a `lastSeq` that is not an integer from 0 to 2^53 - 1.
+
+`limit`, `cursor`, `generator`, `wait` and the upper bound of `waitTimeoutMs` are not checked: they are
+sent as given, and the gateway answers a value it does not take with `BadRequest`. A `generator` that
+the agent does not have is `Rejected`, if you wait for the agent's decision.
 
 | Class | When |
 |---|---|
@@ -271,8 +286,8 @@ or `..`, a payload that is not JSON, a bad base URL, token, key or option) throw
 | `TransportError` | no answer: the connection failed or timed out. `causeType` |
 | `UnexpectedResponse` | an answer the client cannot read, from the gateway or a proxy. `status` |
 
-`ApiError` has `status`, `code`, `gatewayMessage`, `retryAfterMs` and `maybeStored`.
-`TransportError` and `UnexpectedResponse` have `maybeStored`. All have `idempotencyKey`.
+Every `TrusoError` has `maybeStored` and `idempotencyKey`. `ApiError` also has `status`, `code`,
+`gatewayMessage` and `retryAfterMs`.
 
 **`TransportError` has no `cause`.** `causeType` is the `name` of what `fetch` threw, such as
 `TypeError` or `TimeoutError`. The error itself may hold the URL or headers, so it is not kept, and the
@@ -292,13 +307,13 @@ client made; `undefined` for every other call. To repeat the command, send it wi
 it, the repeat is a second command, and both may be applied.
 
 ```ts
-import { StorageUnavailable, TransportError } from "truso";
+import { TrusoError } from "truso";
 
 const command = { Add: { amount: 1 } };
 try {
   await agent.send(command);
 } catch (error) {
-  if (!(error instanceof TransportError || error instanceof StorageUnavailable)) throw error;
+  if (!(error instanceof TrusoError && error.maybeStored)) throw error;
   if (error.idempotencyKey === undefined) throw error;
   await agent.send(command, { idempotencyKey: error.idempotencyKey });
 }
@@ -392,8 +407,13 @@ A stream connects when it is first read, so outputs made before that are not in 
 event (for `follow()`, without an event or a page). An answer that a retry cannot help, such as 401,
 403, 404 or 500, ends the stream at once.
 
-A stream stays open until the loop is left (`break`, `return()`), its `signal` aborts, or it fails.
-One that is merely dropped, after calls of `next()`, is not closed.
+With `maxReconnects` set, a quiet stream that a proxy closes regularly fails once the limit is reached,
+unless the gateway answers a reconnect with a gap: a gap is an event, and the gateway's heartbeat
+comments are not.
+
+`stream()` and `follow()` return an `ItemStream<T>`: an async iterator that always has `return()`, so
+`await stream.return()` closes it. A stream stays open until the loop is left (`break`, `return()`), its
+`signal` aborts, or it fails. One that is merely dropped, after calls of `next()`, is not closed.
 
 ## Cancelling
 
@@ -520,34 +540,40 @@ Transport and errors:
 
 ## What was verified
 
-Local runs on 2026-12-29 on one macOS machine with Node 24.18.0 and pnpm 10.28.2, at commit `b2fe0fc`
-plus this file and `examples/quickstart.ts`. No CI run exists. The probes are throwaway scripts that are
-not in the repository.
+Local runs on 2026-12-29 on one macOS machine with Node 24.18.0 and pnpm 10.28.2, at commit `a270a18`
+plus this file. Rows marked (1) were run at the earlier commit `b2fe0fc` and not repeated. No CI run
+exists. The probes are throwaway scripts that are not in the repository.
 
 | Claim | How | Where |
 |---|---|---|
-| The whole suite passes: 578 tests | `pnpm test` (integration tests on Kafka), 48 s | `tests/` |
-| The integration tests pass on both backends: 52 tests each | `TRUSO_TEST_STORAGE=postgres pnpm test:integration`, 17 s; `=kafka`, 45 s | `tests/integration/` |
-| Types, formatting and the build | `pnpm typecheck`, `pnpm format:check`, `pnpm build` | |
-| `pnpm add` and `npm install` of the directory give an importable package | run into two empty projects, `--offline` | a probe |
-| The quickstart's output | run on PostgreSQL and on Kafka, once with the commands of this file (port 18080); the output above is from that run, on Kafka; no token in it | `examples/quickstart.ts` |
+| The whole suite passes: 619 tests | `pnpm test` (integration tests on Kafka), 45 s | `tests/` |
+| The integration tests pass on both backends: 52 tests each | `TRUSO_TEST_STORAGE=postgres pnpm test:integration`, 17 s; `=kafka`, 46 s | `tests/integration/` |
+| Types (the tests included), formatting and the build | `pnpm typecheck`, `pnpm format:check`, `pnpm build` | |
+| `pnpm add` and `npm install` of the directory give an importable package | run into two empty projects, `--offline` (1) | a probe |
+| The quickstart's output | run on PostgreSQL and on Kafka; once with the commands of this file (port 18080), on Kafka, which gave the output above (1) | `examples/quickstart.ts` |
 | The code examples of this README type-check and run | the `ts` blocks joined in order, `tsc --strict`, then run on both backends; `watch` was called by the harness | this file |
+| Which Node runs TypeScript without a flag | the change history in Node's `doc/api/typescript.md`: "enabled by default" since v22.18.0 and v23.6.0; only 24.18.0 was run | [Node documentation](https://github.com/nodejs/node/blob/main/doc/api/typescript.md) |
+| What the client checks before sending | unit tests | `tests/unit/core.test.ts`, `client.test.ts`, `stream_client.test.ts` |
+| `BadRequest` for a bad `limit`, `cursor`, `wait`, an empty `generator`, a `waitTimeoutMs` of 0 or 120001; an unknown `generator` is `Rejected` with `wait: "processed"` and `stored` without | probe against the test environment, both backends | a probe |
+| `stream()` and `follow()` return an `ItemStream`; the item types; every error has `maybeStored` | type tests, checked by `pnpm typecheck` | `tests/unit/types.test.ts`, `errors.test.ts` |
+| Repeating a command by `maybeStored`, as in the example | unit test | `a command that may be stored can be repeated by maybeStored` |
+| With `maxReconnects`, a quiet stream that is closed again and again fails, and a gap restarts the count | unit tests; when the gateway answers with a gap was read in its code | `tests/unit/stream_client.test.ts`, `truso-gateway/src/hub.rs` |
 | Every operation of the gateway's document has a method; generated types match it | tests | `tests/contract.test.ts` |
 | Send with each wait mode, reply, pagers, owners, dead letters, the roles tried | tests against a real gateway and node | `tests/integration/calls.test.ts` |
 | Sends with retries through gateway and node restarts are applied once | 8 agents, 50 increments each; answers cut in a `fetch` wrapper, not on the socket | `sends with retries through restarts are applied once` |
 | `erase` and `regenerate` are not repeated after a cut answer; a repeated reply raises `WaitNotOpen` with `afterRetry` | tests | `tests/integration/promises.test.ts` |
 | What is retried, backoff, `Retry-After`, proxy 502/503/504, `maybeStored`, the key on errors | unit tests | `tests/unit/retry.test.ts`, `client.test.ts`, `errors.test.ts` |
-| `follow()` yields each output once, in order, across restarts and gaps | test against a real gateway with a window of 5 records; it detects a missing `Last-Event-ID` in most runs, not every one (9 of 10 on PostgreSQL, 8 of 10 on Kafka, measured when the test was written) | `follow is complete under restart and gap` |
+| `follow()` yields each output once, in order, across restarts and gaps | test against a real gateway with a window of 5 records; with a bug planted at the hand-over from pages to stream (no `Last-Event-ID`), this integration test failed in 9 of 10 runs on PostgreSQL and 8 of 10 on Kafka, measured when it was written; a unit test pins the same case in every run | `follow is complete under restart and gap`; unit: `follow pages, then streams, and drops repeats` |
 | `stream()` resumes or reports a gap | tests against a real gateway | `tests/integration/streams.test.ts` |
 | Idle timeout, reconnects, closing and aborting streams | unit tests | `tests/unit/stream_client.test.ts` |
 | No token, payload, id or key in errors and SDK objects, over the cases the test provokes | test | `token never appears` |
-| What printing and copying the handed-out data shows | unit tests; `getters`, `showHidden` and `customInspect` by a probe | `tests/unit/printing.test.ts` |
-| What is refused or silently altered in a payload; integers above 2^53 - 1; `.` and `..`; refused base URLs; port 10080; no key on an abort | unit tests and probes | `tests/unit/core.test.ts`, `client.test.ts` |
-| A custom `fetch` that ignores its signal hangs a call and a stream; a wrong host is retried without an error | probe: still pending after 3 s and 4 s | a probe |
-| `NODE_DEBUG=fetch` and `=undici` print the URL with the agent id | probe against the test environment (PostgreSQL) | a probe |
+| What printing and copying the handed-out data shows | unit tests; `getters`, `showHidden` and `customInspect` by a probe (1) | `tests/unit/printing.test.ts` |
+| What is refused or silently altered in a payload; integers above 2^53 - 1; `.` and `..`; refused base URLs; port 10080; no key on an abort | unit tests, and probes (1) | `tests/unit/core.test.ts`, `client.test.ts` |
+| A custom `fetch` that ignores its signal hangs a call and a stream; a wrong host is retried without an error | probe: still pending after 3 s and 4 s (1) | a probe |
+| `NODE_DEBUG=fetch` and `=undici` print the URL with the agent id | probe against the test environment (PostgreSQL) (1) | a probe |
 | 110 open streams do not block a `send` | test against a stand-in server | `open streams do not block a send` |
-| A large body can lose its 413 | 20 sends each, `maxRetries: 0`, one run. Kafka: 2 MiB, 7 `TransportError`; 4 MiB, 10. PostgreSQL: 17 MiB, 0; 24 MiB, 5; 64 MiB, 3. The rest were `PayloadTooLarge` | a probe |
-| The undici crash | seen in the runs of the Task 4 work, not in the runs of this table | `follow is complete under restart and gap` |
+| A large body can lose its 413 | 20 sends each, `maxRetries: 0`, one run (1). Kafka: 2 MiB, 7 `TransportError`; 4 MiB, 10. PostgreSQL: 17 MiB, 0; 24 MiB, 5; 64 MiB, 3. The rest were `PayloadTooLarge` | a probe |
+| The undici crash | in earlier runs of this test on this branch, 2 of 20 on Kafka, and in none of the runs of the first two rows | `follow is complete under restart and gap` |
 | Roles of each route; `timeoutMs` range of the gateway; gateway defaults (window, page limits); no CORS; plain HTTP | read in the code | `truso-gateway/src/` |
 | Dedupe window defaults; rejected commands are not remembered; a gateway restart empties the window | read in the code, not tested by this package | `truso-core/src/agent.rs`, `truso-gateway/src/hub.rs` |
 | Kafka retention of outputs; 500 on Kafka listings; repeat in `follow({ cursor })` | read in the code, not observed | `truso-kafka/src/`, `src/follow.ts` |
