@@ -79,7 +79,7 @@ fn is_header_value(value: &str) -> bool {
 
 /// A bearer token, which is never printed.
 #[derive(Clone)]
-struct Token(String);
+pub struct Token(pub String);
 
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -285,18 +285,35 @@ fn headers(options: &Options, accept: &str) -> Vec<(&'static str, String)> {
     headers
 }
 
-/// `request`, if its URL is not too long to be sent.
-fn sendable(request: Request, options: &Options) -> Result<Request, Error> {
-    let refused = || InvalidInput::new("the URL of the request is too long");
-    let mut url =
-        Url::parse(&format!("{}{}", options.base_url, request.path)).map_err(|_| refused())?;
+/// Where `request` is sent: its path and query below `base_url`.
+pub fn url_of(base_url: &str, request: &Request) -> Option<Url> {
+    let mut url = Url::parse(&format!("{base_url}{}", request.path)).ok()?;
     if !request.query.is_empty() {
         url.query_pairs_mut().extend_pairs(&request.query);
     }
-    if url.as_str().len() > MAX_URL {
-        return Err(refused().into());
+    Some(url)
+}
+
+/// `request`, if its URL is not too long to be sent.
+fn sendable(request: Request, options: &Options) -> Result<Request, Error> {
+    match url_of(&options.base_url, &request) {
+        Some(url) if url.as_str().len() <= MAX_URL => Ok(request),
+        _ => Err(InvalidInput::new("the URL of the request is too long").into()),
     }
-    Ok(request)
+}
+
+/// `GET /readyz`, which needs no token.
+pub fn ready_request(options: &Options) -> Request {
+    Request {
+        method: "GET",
+        path: "/readyz".to_owned(),
+        query: Vec::new(),
+        headers: vec![("User-Agent", options.user_agent.to_owned())],
+        body: None,
+        timeout: options.timeout,
+        mutating: false,
+        keyed: false,
+    }
 }
 
 /// How a command or an order is waited for.
@@ -1440,10 +1457,10 @@ pub(crate) mod tests {
         }
         let error = parse_owners(200, None, b"[4,[]]").expect_err("owners");
         assert_unexpected(&error, 200, false);
-        let output = r#"["a", 1, "json", 0, 0]"#;
+        let output = r#"["a",1,"json",0,0,7,null]"#;
         for body in [
             format!(r#"{{"status": "accepted", "seq": 1, "output": {output}, {PLACE}}}"#),
-            r#"["stored", 3, 41]"#.to_owned(),
+            r#"["stored",3,41,null,null]"#.to_owned(),
         ] {
             let status = if body.starts_with('[') { 202 } else { 200 };
             let error = answer(status, &body, 0).expect_err(&body);

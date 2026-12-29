@@ -4447,9 +4447,13 @@ dependencies = [
 name = "truso-client"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "truso-testkit",
  "url",
  "uuid",
 ]
