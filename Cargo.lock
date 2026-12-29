@@ -931,6 +931,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispute-agent"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "truso-core",
+ "truso-effects",
+ "truso-runtime",
+ "truso-storage",
+ "truso-testkit",
+ "url",
+]
+
+[[package]]
 name = "docker_credential"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
