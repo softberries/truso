@@ -160,7 +160,7 @@ async def first_of(stream: Any) -> Any:
     """The first item of either stream, which is then closed."""
     item = await within(pull(stream), 10)
     if hasattr(stream, "__anext__"):
-        await stream.aclose()
+        await within(stream.aclose(), 10)
     else:
         stream.close()
     return item

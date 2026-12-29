@@ -380,7 +380,7 @@ async def test_the_async_client_does_not_block_the_loop(monkeypatch: pytest.Monk
     script = Script(error(503, "overloaded", **{"Retry-After": "1"}), stored())
     agent = Kind("async").client(script).agent("t", "a")
 
-    sending = asyncio.create_task(agent.send(1))
+    sending = asyncio.create_task(call(agent.send, 1))
     ticks = 0
     while not sending.done():
         await asyncio.sleep(0.05)

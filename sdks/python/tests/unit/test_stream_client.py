@@ -147,7 +147,7 @@ async def pull(stream: Any) -> Any:
 
 async def close(stream: Any) -> None:
     if hasattr(stream, "aclose"):
-        await stream.aclose()
+        await within(stream.aclose(), SECONDS)
     else:
         stream.close()
 
@@ -350,9 +350,12 @@ async def test_a_stream_is_a_context_manager(kind: str) -> None:
     script.steps = [script.events(output(1))]
     stream = client(kind, script).agent("t", "a").stream()
 
-    if kind == "async":
+    async def used() -> None:
         async with stream as entered:
             assert await take(entered, 1) == [1]
+
+    if kind == "async":
+        await within(used(), SECONDS)
     else:
         with stream as entered:
             assert await take(entered, 1) == [1]
@@ -476,4 +479,4 @@ async def test_silence_for_the_idle_timeout_reconnects(kind: str) -> None:
         server.close()
         closing = silent.close()
         if inspect.isawaitable(closing):
-            await closing
+            await within(closing, SECONDS)

@@ -8,7 +8,7 @@ that yields nothing fails its test (see ``tests/bounded.py``).
 import asyncio
 import itertools
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from typing import Any
 
@@ -81,9 +81,25 @@ async def take(stream: Any, count: int) -> list[Any]:
     return [await within(pull(stream)) for _ in range(count)]
 
 
+async def read_until(stream: Any, done: Callable[[Any], bool], pending: Any = None) -> list[Any]:
+    """The items up to the first that is ``done``, all of them within one bound."""
+
+    async def read() -> list[Any]:
+        got = [await (pending or pull(stream))]
+        while not done(got[-1]):
+            got.append(await pull(stream))
+        return got
+
+    return list(await within(read()))
+
+
+def output_from(seq: int) -> Callable[[Any], bool]:
+    return lambda item: isinstance(item, truso.Output) and item.seq >= seq
+
+
 async def close(stream: Any) -> None:
     if hasattr(stream, "aclose"):
-        await stream.aclose()
+        await within(stream.aclose())
     else:
         stream.close()
 
@@ -164,17 +180,11 @@ async def test_stream_resumes_after_gateway_restart_without_loss_or_repeat(
             last = await add(agent)
         else:
             await asyncio.sleep(0.05)
-    while True:
-        item = await within(pending)
-        got.append(item)
-        if isinstance(item, truso.Output) and item.seq >= last:
-            break
-        pending = pull(stream)
+    got += await read_until(stream, output_from(last), pending)
     # And two more, so that there are neighbours after the reconnect.
     for _ in range(2):
         last = await add(agent)
-    while not (isinstance(got[-1], truso.Output) and got[-1].seq >= last):
-        got.append(await within(pull(stream)))
+    got += await read_until(stream, output_from(last))
 
     outputs = [item for item in got if isinstance(item, truso.Output)]
     seqs = [out.seq for out in outputs]
@@ -211,17 +221,16 @@ async def test_type_stream_yields_gap_after_reconnect(
     await restart_gateway(env)
 
     # Outputs of the type from before the restart may come first.
-    while not isinstance(await within(pending), truso.Gap):
-        pending = pull(stream)
+    await read_until(stream, lambda item: isinstance(item, truso.Gap), pending)
     pending = pull(stream)
     await watch.opened(2)
     sent = await add(counter(clients, agent_id))
-    while True:
-        item = await within(pending)
-        if isinstance(item, truso.Output) and item.agent_id == agent_id:
-            assert item.seq == sent
-            break
-        pending = pull(stream)
+    mine = await read_until(
+        stream,
+        lambda item: isinstance(item, truso.Output) and item.agent_id == agent_id,
+        pending,
+    )
+    assert mine[-1].seq == sent
     await close(stream)
 
 
@@ -420,9 +429,7 @@ async def test_stream_replays_what_it_missed_when_only_its_connection_is_cut(
     await watch.opened(2)
     missed.append(await add(agent))
 
-    got.append(await within(pending))
-    while isinstance(got[-1], truso.Gap) or got[-1].seq < missed[-1]:
-        got.append(await within(pull(stream)))
+    got += await read_until(stream, output_from(missed[-1]), pending)
 
     # No gap, nothing lost and nothing twice.
     assert values(got) == [1, 2, 3, 4, 5, 6]
