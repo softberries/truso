@@ -25,15 +25,23 @@ import {
   WaitNotOpen,
 } from "./errors.js";
 import type { Output, Owners, Wait } from "./models.js";
-import { Accepted, Duplicate, Pending, type SendOutcome, Stored } from "./outcomes.js";
+import {
+  Accepted,
+  Duplicate,
+  GAP,
+  type Gap,
+  Pending,
+  type SendOutcome,
+  Stored,
+} from "./outcomes.js";
 import { redact } from "./redact.js";
+import type { SseEvent } from "./sse.js";
 
 // The gateway's request timeout, which storing a waiting command is given, its default wait, and
 // a margin, so that it answers before the client gives up.
 const STORE_MS = 30_000;
 const DEFAULT_WAIT_MS = 30_000;
 const MARGIN_MS = 5_000;
-const STREAM_IDLE_MS = 45_000;
 
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_CAP_MS = 5_000;
@@ -88,6 +96,8 @@ export interface Options {
   baseUrl: string;
   /** The longest an attempt of an ordinary call takes. A waiting command is given more. */
   timeoutMs: number;
+  /** The longest a stream is silent, a comment being enough to break the silence. */
+  idleTimeoutMs: number;
   maxRetries: number;
   /** Of a stream; `undefined` for no limit. */
   maxReconnects: number | undefined;
@@ -98,6 +108,7 @@ export interface Options {
 /** The options a client has unless it is given others. */
 export const DEFAULTS: Readonly<Omit<Options, "baseUrl" | "token">> = Object.freeze({
   timeoutMs: 30_000,
+  idleTimeoutMs: 45_000,
   maxRetries: 3,
   maxReconnects: undefined,
   userAgent: "truso-typescript/0.0.0",
@@ -492,7 +503,7 @@ export function streamRequest(
     query: {},
     headers,
     body: undefined,
-    timeoutMs: STREAM_IDLE_MS,
+    timeoutMs: options.idleTimeoutMs,
     mutating: false,
     keyed: false,
   });
@@ -661,6 +672,40 @@ export function parsePage<T>(status: number, headers: Headers, body: Uint8Array)
     throw unexpected(status, false);
   }
   return redact({ items: items as T[], next, more }, "Page", "Item");
+}
+
+/** As {@link parsePage}, for a page of outputs whose every item has to be one. */
+export function parseOutputsPage(status: number, headers: Headers, body: Uint8Array): Page<Output> {
+  const page = parsePage<Output>(status, headers, body);
+  // Skipped or passed on, an item that is not an output would break the order.
+  if (!page.items.every(isOutput)) throw unexpected(status, false);
+  return page;
+}
+
+/** The gateway, or something in between, ended a stream. */
+export class StreamEnded extends Error {
+  static {
+    Object.defineProperty(this.prototype, "name", { value: "StreamEnded" });
+  }
+}
+
+/** Whether an answer is the stream that was asked for. */
+export function isEventStream(status: number, headers: Headers): boolean {
+  const essence = headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
+  return status === 200 && essence === "text/event-stream";
+}
+
+/**
+ * What an event of an output stream says; `undefined` for a kind not known here. Throws
+ * {@link UnexpectedResponse} for an output that cannot be read.
+ */
+export function parseEvent(event: SseEvent): Output | Gap | undefined {
+  if (event.event === "gap") return GAP;
+  if (event.event !== "output") return undefined;
+  const value = objectOf(new TextEncoder().encode(event.data));
+  // Skipped, it would be missing without a word.
+  if (!isOutput(value)) throw unexpected(200, false);
+  return redact(value, "Output");
 }
 
 /** The answer of `owners`. Printing in Node is cut; `JSON.stringify` and a browser console are not. */

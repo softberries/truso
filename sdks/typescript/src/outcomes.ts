@@ -94,3 +94,16 @@ export class Pending extends Outcome {
 
 /** What `send`, `reply`, `erase` and `regenerate` resolve to. */
 export type SendOutcome = Stored | Accepted | Duplicate | Pending;
+
+/** In a stream: outputs may have been left out here. */
+export interface Gap {
+  readonly kind: "gap";
+}
+
+/** The {@link Gap} that the streams yield. */
+export const GAP: Gap = Object.freeze({ kind: "gap" });
+
+/** Tells a {@link Gap} from an output, which has no `kind`. */
+export function isGap(item: Output | Gap): item is Gap {
+  return "kind" in item && item.kind === "gap";
+}

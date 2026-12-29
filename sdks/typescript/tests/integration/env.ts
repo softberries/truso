@@ -174,12 +174,20 @@ export async function startEnv(args: string[] = []): Promise<Env> {
     throw error;
   }
 
-  // One command at a time: each is answered by the next line.
+  // One command at a time: each is answered by the next line. After a failure the answer that
+  // was due may still come, and would be read as that of the next command.
+  let broken: unknown;
   const tell = async (command: string, expected: string): Promise<void> => {
-    child.stdin.write(`${command}\n`);
-    const answer = await lines.next(COMMAND_MS);
-    if (answer["event"] !== expected) {
-      throw new Error(`${command} was answered ${JSON.stringify(answer)}`);
+    if (broken !== undefined) throw broken;
+    try {
+      child.stdin.write(`${command}\n`);
+      const answer = await lines.next(COMMAND_MS);
+      if (answer["event"] !== expected) {
+        throw new Error(`${command} was answered ${JSON.stringify(answer)}`);
+      }
+    } catch (error) {
+      broken = error;
+      throw error;
     }
   };
 

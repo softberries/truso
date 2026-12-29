@@ -348,6 +348,7 @@ describe("requests", () => {
       timeoutMs: 30_000,
       maxRetries: 3,
       maxReconnects: undefined,
+      idleTimeoutMs: 45_000,
       userAgent: "truso-typescript/0.0.0",
     });
   });

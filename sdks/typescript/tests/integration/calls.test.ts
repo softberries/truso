@@ -428,8 +428,8 @@ describe.skipIf(BINARY === undefined)("calls", { timeout: TEST_MS }, () => {
     const agent = all.agent(env.types.counter, randomUUID());
     let done = false;
     let sending: Promise<SendOutcome> | undefined;
-    await env.stopGateway();
     try {
+      await env.stopGateway();
       sending = agent.send(ADD_2, { signal: AbortSignal.timeout(TEST_MS - 30_000) });
       void sending.then(
         () => (done = true),
@@ -448,8 +448,8 @@ describe.skipIf(BINARY === undefined)("calls", { timeout: TEST_MS }, () => {
     const { client: all, requests } = counted();
     const agent = all.agent(env.types.sealed, randomUUID());
     let failure: TransportError | undefined;
-    await env.stopGateway();
     try {
+      await env.stopGateway();
       failure = await failureOf(agent.erase(), TransportError);
       expect(await all.ready()).toBe(false);
     } finally {
@@ -467,8 +467,8 @@ describe.skipIf(BINARY === undefined)("calls", { timeout: TEST_MS }, () => {
     const { client: all, requests } = counted("all", { maxRetries: 0 });
     const agent = all.agent(env.types.counter, randomUUID());
     let failure: TransportError | undefined;
-    await env.stopGateway();
     try {
+      await env.stopGateway();
       failure = await failureOf(agent.send(ADD_2), TransportError);
     } finally {
       await env.startGateway();

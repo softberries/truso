@@ -81,8 +81,7 @@ test("error examples have the documented shape", () => {
   }
 });
 
-// Fails until the client exists: the task that completes `COVERED` removes the mark.
-test.fails("every operation is covered", async () => {
+test("every operation is covered", async () => {
   // Not literals, so that a module that does not exist yet fails this test and nothing else.
   const operationsModule = "../src/operations.ts";
   const indexModule = "../src/index.ts";

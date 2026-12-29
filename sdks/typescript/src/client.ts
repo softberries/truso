@@ -25,7 +25,8 @@ import {
 } from "./core.js";
 import type { DeadLetter, JournalRecord, Output, Owners } from "./models.js";
 import { TransportError } from "./errors.js";
-import type { SendOutcome } from "./outcomes.js";
+import type { Gap, SendOutcome } from "./outcomes.js";
+import { agentStream, followStream, typeStream } from "./streams.js";
 import { MAX_TIMER_MS, Transport } from "./transport.js";
 
 export type { Page } from "./core.js";
@@ -34,12 +35,27 @@ export type { Page } from "./core.js";
 export interface ClientOptions {
   /**
    * The longest an attempt of a call takes, its answer's body included; 30 000. A command that
-   * is waited for is given longer than its wait, and never less than this.
+   * is waited for is given longer than its wait, and never less than this. It does not apply to
+   * a stream.
+   *
+   * Node's `fetch` has limits of its own, of 300 000 ms each, for the wait for the headers and
+   * between two pieces of a body: a longer `timeoutMs` or `idleTimeoutMs` needs a `fetch` that
+   * allows it. The gateway sends a comment on a silent stream, every 15 s unless it is set up
+   * otherwise, so a healthy stream does not reach it.
    */
   timeoutMs?: number | undefined;
+  /**
+   * The longest a stream is silent before it connects again; 45 000. A comment of the gateway
+   * breaks the silence.
+   */
+  idleTimeoutMs?: number | undefined;
   /** How often a call is tried again; 3. */
   maxRetries?: number | undefined;
-  /** How often in a row a stream tries again without hearing anything; no limit by default. */
+  /**
+   * How often in a row a stream, or a page read of `follow`, tries again without hearing
+   * anything; no limit by default. Without a limit a wrong host is retried for ever, and
+   * without a word.
+   */
   maxReconnects?: number | undefined;
   /**
    * What is called instead of the global `fetch`. It has to honour `init.signal`, which is how
@@ -64,6 +80,16 @@ export type SendOptions = KeyedParams & CallOptions;
 export type EraseOptions = WaitParams & CallOptions;
 /** How `regenerate` is waited for, and with which generator. */
 export type RegenerateOptions = RegenerateParams & CallOptions;
+
+/** After what the stream of an agent starts. */
+export interface StreamOptions extends CallOptions {
+  lastSeq?: number | undefined;
+}
+
+/** Where `follow` starts. */
+export interface FollowOptions extends CallOptions {
+  cursor?: string | undefined;
+}
 
 /** Where a listing starts, and the items of one page. */
 export interface PageOptions extends CallOptions {
@@ -205,6 +231,37 @@ export class Agent {
     return pagerOf(this.#transport, "outputs", this.#type, this.#id, options);
   }
 
+  /**
+   * The agent's outputs as they are made. With `lastSeq` it first replays the later ones, but
+   * only if the gateway still holds an output of the agent at or below `lastSeq`; otherwise it
+   * yields a {@link Gap} and replays nothing. It reconnects after the last output it yielded. A
+   * `Gap` says that outputs may have been left out; `follow` reads those.
+   *
+   * It connects when it is first read and ends only when it fails: leave the loop, call
+   * `return()` or abort `signal` to close it, which a stream that is merely dropped is not. It
+   * reconnects without limit, and without a word, unless the client has `maxReconnects`: with a
+   * wrong host it waits for ever.
+   */
+  stream(options: StreamOptions = {}): AsyncIterableIterator<Output | Gap> {
+    const { lastSeq, signal } = options;
+    return agentStream(this.#transport, this.#type, this.#id, lastSeq, signal);
+  }
+
+  /**
+   * Every output the gateway still holds after `cursor`, and then each new one: each once, in
+   * the order of its `seq`. It pages through what is stored, reads the stream, and pages again
+   * after a gap.
+   *
+   * It ends only when it fails, and is closed as {@link stream} is. It reconnects without limit,
+   * and without a word, unless the client has `maxReconnects`: with a wrong host it waits for
+   * ever. That limit, not `maxRetries`, is also the one of its page reads. A 500 or a 4xx ends
+   * it.
+   */
+  follow(options: FollowOptions = {}): AsyncIterableIterator<Output> {
+    const { cursor, signal } = options;
+    return followStream(this.#transport, this.#type, this.#id, cursor, signal);
+  }
+
   /** The agent's journal; `limit` is of one page. */
   journal(options: PageOptions = {}): Pager<JournalRecord> {
     return pagerOf(this.#transport, "journal", this.#type, this.#id, options);
@@ -220,6 +277,16 @@ export class AgentType {
     path(type);
     this.#transport = transport;
     this.#type = type;
+  }
+
+  /**
+   * The outputs of every agent of the type as they are made. It cannot be resumed: after a
+   * reconnect it yields a {@link Gap}, for outputs may have been left out. It is closed, fails
+   * and reconnects as {@link Agent.stream} does: without limit, and without a word, unless the
+   * client has `maxReconnects`.
+   */
+  stream(options: CallOptions = {}): AsyncIterableIterator<Output | Gap> {
+    return typeStream(this.#transport, this.#type, options.signal);
   }
 
   /** The type's dead letters; `limit` is of one page. */
@@ -238,7 +305,8 @@ export class AgentType {
 }
 
 /**
- * A client of one gateway. It holds nothing between calls, so there is nothing to close.
+ * A client of one gateway. It holds nothing between calls, so there is nothing to close but the
+ * streams it was asked for.
  */
 export class Client {
   #transport: Transport;
@@ -248,9 +316,15 @@ export class Client {
    * for an option out of range.
    */
   constructor(base: string, token: string | undefined, options: ClientOptions = {}) {
-    const { timeoutMs = DEFAULTS.timeoutMs, maxReconnects } = options;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) {
-      throw new RangeError(`timeoutMs is an integer from 1 to ${MAX_TIMER_MS}`);
+    const {
+      timeoutMs = DEFAULTS.timeoutMs,
+      idleTimeoutMs = DEFAULTS.idleTimeoutMs,
+      maxReconnects,
+    } = options;
+    for (const [name, ms] of Object.entries({ timeoutMs, idleTimeoutMs })) {
+      if (!Number.isInteger(ms) || ms < 1 || ms > MAX_TIMER_MS) {
+        throw new RangeError(`${name} is an integer from 1 to ${MAX_TIMER_MS}`);
+      }
     }
     if (maxReconnects !== undefined && !(Number.isInteger(maxReconnects) && maxReconnects >= 0)) {
       throw new RangeError("maxReconnects is a non-negative integer");
@@ -260,6 +334,7 @@ export class Client {
       {
         baseUrl: baseUrl(base),
         timeoutMs,
+        idleTimeoutMs,
         maxRetries: options.maxRetries ?? DEFAULTS.maxRetries,
         maxReconnects,
         userAgent: DEFAULTS.userAgent,

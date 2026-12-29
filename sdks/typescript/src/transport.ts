@@ -1,8 +1,16 @@
 /**
- * What moves the bytes of a client's calls, and waits: one attempt with its timeout, and the one
- * retry loop. What is retried and how an answer is read is decided in `core.ts`.
+ * What moves the bytes of a client's calls, and waits: one attempt with its timeout, the one retry
+ * loop, and the connection of a stream. What is retried and how an answer is read is decided in
+ * `core.ts`.
  */
-import { carryMaybeStored, type Options, type Request, RetryPolicy } from "./core.js";
+import {
+  carryMaybeStored,
+  isEventStream,
+  type Options,
+  parseError,
+  type Request,
+  RetryPolicy,
+} from "./core.js";
 import { TransportError, TrusoError } from "./errors.js";
 
 /** The longest a timer holds; a longer one fires at once. */
@@ -18,8 +26,18 @@ export interface Answer {
 /** Makes what a call returns of the answer of its attempt, counted from 0, or throws. */
 export type Read<T> = (answer: Answer, attempt: number) => T;
 
+/** The body of a stream's answer, read under the idle timeout. */
+export interface Connection {
+  /** The next bytes, or `undefined` at the end. Rejects as {@link Transport.open} does. */
+  read(): Promise<Uint8Array | undefined>;
+  /** Cancels the body and aborts the request. It may be called again. */
+  close(): void;
+}
+
+const timeoutError = (): DOMException => new DOMException("the attempt timed out", "TimeoutError");
+
 /** Waits, unless `signal` aborts, which rejects with its reason. */
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason);
@@ -50,6 +68,11 @@ export class Transport {
     this.#fetch = fetchImpl;
   }
 
+  #url(request: Request): string {
+    const query = new URLSearchParams(request.query).toString();
+    return this.options.baseUrl + request.path + (query === "" ? "" : `?${query}`);
+  }
+
   /**
    * One attempt. Rejects with a {@link TransportError} if there is no answer within the request's
    * time, and with the reason of `signal`, as it is, if that aborts.
@@ -58,7 +81,6 @@ export class Transport {
     signal?.throwIfAborted();
     // Not `this.#fetch(...)`: a browser's `fetch` refuses to be called on another object.
     const send = this.#fetch;
-    const query = new URLSearchParams(request.query).toString();
     const attempt = new AbortController();
     let timedOut = false;
     const timer = setTimeout(
@@ -71,27 +93,77 @@ export class Transport {
     const abort = (): void => attempt.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const response = await send(
-        this.options.baseUrl + request.path + (query === "" ? "" : `?${query}`),
-        {
-          method: request.method,
-          headers: request.headers,
-          body: (request.body as Uint8Array<ArrayBuffer> | undefined) ?? null,
-          // A redirect is an answer that is not the gateway's; nothing is sent after it.
-          redirect: "manual",
-          signal: attempt.signal,
-        },
-      );
+      const response = await send(this.#url(request), initOf(request, attempt.signal));
       const body = new Uint8Array(await response.arrayBuffer());
       return { status: response.status, headers: response.headers, body };
     } catch (cause) {
       signal?.throwIfAborted();
-      const why = timedOut ? new DOMException("the attempt timed out", "TimeoutError") : cause;
+      const why = timedOut ? timeoutError() : cause;
       throw new TransportError(why, { maybeStored: request.mutating });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
     }
+  }
+
+  /**
+   * Asks for a stream, once. `request.timeoutMs` is the longest it is waited for without hearing
+   * anything: for the headers, and then for each read. No time passes while nothing is being read.
+   *
+   * Rejects with the error of an answer that is not a stream, with a {@link TransportError} if
+   * there is none, and with the reason of `signal`, as it is, if that aborts. Aborting `signal`
+   * closes the connection at once, read or not. Nothing is left behind when it rejects.
+   */
+  async open(request: Request, signal: AbortSignal): Promise<Connection> {
+    signal.throwIfAborted();
+    const send = this.#fetch;
+    const attempt = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const close = (): void => {
+      signal.removeEventListener("abort", close);
+      // The body of a `fetch` of the caller's own may not listen to the signal.
+      void reader?.cancel().catch(() => {});
+      attempt.abort();
+    };
+    const heard = async <T>(wait: () => Promise<T>): Promise<T> => {
+      let timedOut = false;
+      const timer = setTimeout(
+        () => {
+          timedOut = true;
+          close();
+        },
+        Math.min(request.timeoutMs, MAX_TIMER_MS),
+      );
+      try {
+        const value = await wait();
+        // A read that `close` ended says the body is over.
+        signal.throwIfAborted();
+        if (timedOut) throw timeoutError();
+        return value;
+      } catch (cause) {
+        close();
+        signal.throwIfAborted();
+        throw new TransportError(timedOut ? timeoutError() : cause, { maybeStored: false });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    signal.addEventListener("abort", close, { once: true });
+    const response = await heard(() => send(this.#url(request), initOf(request, attempt.signal)));
+    if (!isEventStream(response.status, response.headers)) {
+      const body = await heard(async () => new Uint8Array(await response.arrayBuffer()));
+      close();
+      throw parseError(response.status, response.headers, body, { mutating: false });
+    }
+    reader = response.body?.getReader();
+    return {
+      read: async () => {
+        const chunk = reader === undefined ? undefined : await heard(() => reader!.read());
+        return chunk?.value;
+      },
+      close,
+    };
   }
 
   /** Attempts until `read` returns or the failure is not one to retry. */
@@ -129,6 +201,18 @@ export class Transport {
   }
 }
 
-function isReason(error: unknown, signal: AbortSignal | undefined): boolean {
-  return signal !== undefined && signal.aborted && error === signal.reason;
+/** Whether `error` is what the caller aborted with. A `signal` of `null` is none. */
+export function isReason(error: unknown, signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && error === signal.reason;
+}
+
+function initOf(request: Request, signal: AbortSignal): RequestInit {
+  return {
+    method: request.method,
+    headers: request.headers,
+    body: (request.body as Uint8Array<ArrayBuffer> | undefined) ?? null,
+    // A redirect is an answer that is not the gateway's; nothing is sent after it.
+    redirect: "manual",
+    signal,
+  };
 }
