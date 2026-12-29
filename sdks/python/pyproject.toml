@@ -2,9 +2,12 @@
 name = "truso"
 version = "0.0.0"
 description = "Python client for the Truso gateway"
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
-    "httpx",
+    # Both ends are tested. Ids are kept out of its log line by its internals (_wire.py).
+    "httpx>=0.26,<0.30",
     "pydantic>=2",
 ]
 
