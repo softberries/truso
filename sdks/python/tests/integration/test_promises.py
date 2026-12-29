@@ -20,7 +20,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 import pytest_asyncio
-from bounded import SECONDS, call, items, pull, within
+from bounded import SECONDS, call, close, items, pull, within
 from conftest import Clients, Env, body_limit
 from forwarding import Tap, until
 
@@ -179,20 +179,23 @@ async def test_sends_with_retries_through_restarts_are_applied_once(
         nonlocal sent
         for number in range(COMMANDS):
             faults.drops = drops_for(number)
-            first = len(faults.keys)
             key: str | None = None
             while True:
+                lost_before = len(faults.lost)
                 try:
                     # The first call has the key the SDK makes.
                     await call(agent.send, ADD_1, idempotency_key=key)
                     break
                 except (truso.TransportError, truso.ApiError) as error:
-                    # Only these say that nothing was stored.
-                    assert error.maybe_stored or isinstance(
-                        error, truso.NotReady | truso.Overloaded
+                    # Only these say that nothing was stored, and not if an earlier
+                    # attempt of the call lost the answer to a stored command.
+                    assert error.maybe_stored or (
+                        isinstance(error, truso.NotReady | truso.Overloaded)
+                        and len(faults.lost) == lost_before
                     ), error
                     raised.append(error)
-                    key = key or faults.keys[first]
+                    assert error.idempotency_key is not None
+                    key = error.idempotency_key
                     await asyncio.sleep(0.05)
             sent += 1
 
@@ -228,7 +231,10 @@ async def test_sends_with_retries_through_restarts_are_applied_once(
         f"{len(raised)} calls raised, restarts at {restarted_at}"
     )
     # Every planned cut was made, on a command the gateway said it had stored.
-    assert lost == [202] * (WORKERS * sum(drops_for(n) for n in range(COMMANDS)))
+    cuts = WORKERS * sum(drops_for(n) for n in range(COMMANDS))
+    assert lost == [202] * cuts
+    # One attempt for each command and one for each cut; the rest met a restart.
+    assert attempts > WORKERS * COMMANDS + cuts, "no restart disrupted a request"
     assert max(restarted_at) < WORKERS * COMMANDS
 
     finals = []
@@ -316,6 +322,8 @@ class Seen:
     def __init__(self) -> None:
         self.texts: list[str] = []
         self.errors: set[type[BaseException]] = set()
+        self.keys: set[str] = set()
+        """The idempotency keys the errors hold."""
 
     def value(self, *values: Any) -> None:
         for value in values:
@@ -329,7 +337,10 @@ class Seen:
         except expected as raised:
             assert type(raised) is expected
             self.value(raised)
-            self.texts.append("".join(traceback.format_exception(raised)))
+            self.texts += ["".join(traceback.format_exception(raised)), repr(raised.args)]
+            key = getattr(raised, "idempotency_key", None)
+            if key is not None:
+                self.keys.add(key)
             self.errors.add(expected)
             return raised
         raise AssertionError(f"{expected.__name__} was not raised")
@@ -337,13 +348,6 @@ class Seen:
 
 async def first_item(stream: Any) -> Any:
     return await within(pull(stream))
-
-
-async def close(stream: Any) -> None:
-    if hasattr(stream, "aclose"):
-        await within(stream.aclose())
-    else:
-        stream.close()
 
 
 def subclasses(of: type[truso.TrusoError]) -> set[type[BaseException]]:
@@ -500,7 +504,8 @@ async def test_token_never_appears(
     requests = [request for one in made for request in one.requests]
     assert any("Last-Event-ID" in request.headers for request in requests)
     keys = [key for one in made for key in one.keys]
-    assert keys
+    # The errors do hold keys, as attributes only.
+    assert seen.keys and seen.keys <= set(keys)
     secrets = [*env.tokens.values(), STRANGER, agent_id, wait_id, WAIT, CURSOR, *cursors]
     secrets += [*keys, MARKER, MESSAGE]
     assert len(env.tokens) == 4

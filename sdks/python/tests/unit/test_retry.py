@@ -99,6 +99,8 @@ def test_backoff_of_a_huge_attempt_stays_at_the_cap() -> None:
         ("", None),
         ("soon", None),
         ("-1", None),
+        ("1.5", None),
+        ("1, 1", None),
         ("nan", None),
         ("inf", None),
         ("1e999", None),

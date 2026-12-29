@@ -349,7 +349,7 @@ async def until(condition: Any) -> None:
     raise AssertionError("it did not happen")
 
 
-async def test_not_ready_is_retried_until_the_gateway_is_back(
+async def test_a_refused_connection_is_retried_until_the_gateway_is_back(
     clients: Clients, env: Env, agent_id: str
 ) -> None:
     agent = clients(counted=True, max_retries=1_000).agent(env.types["counter"], agent_id)

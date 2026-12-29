@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from bounded import SECONDS, call, items, pull, within
+from bounded import SECONDS, call, close, items, pull, within
 from conftest import Clients, Env
 from forwarding import Tap, Watch, until
 
@@ -50,13 +50,6 @@ async def read_until(stream: Any, done: Callable[[Any], bool], pending: Any = No
 
 def output_from(seq: int) -> Callable[[Any], bool]:
     return lambda item: isinstance(item, truso.Output) and item.seq >= seq
-
-
-async def close(stream: Any) -> None:
-    if hasattr(stream, "aclose"):
-        await within(stream.aclose())
-    else:
-        stream.close()
 
 
 async def add(agent: Any) -> int:
@@ -224,16 +217,19 @@ RESTART_AT = (60, 130)
 
 
 async def test_follow_is_complete_under_restart_and_gap(
-    clients: Clients, small_env: Env, agent_id: str
+    clients: Clients, watch: Watch, small_env: Env, agent_id: str
 ) -> None:
     env = small_env
     writer = counter(clients, agent_id, env=env)
-    stream = counter(clients, agent_id, env=env).follow()
+    stream = counter(clients, agent_id, env=env, http=watch.http).follow()
     sent = 0
 
     async def write() -> None:
         nonlocal sent
         for number in range(COMMANDS):
+            if number == COMMANDS - 1:
+                # So that the end is not read from a page before the last reconnect.
+                await watch.opened(1 + len(RESTART_AT))
             while True:
                 try:
                     await call(writer.send, ADD_1, idempotency_key=f"add-{number}")
@@ -243,8 +239,10 @@ async def test_follow_is_complete_under_restart_and_gap(
             sent = number + 1
 
     async def restart() -> None:
-        for at in RESTART_AT:
+        for streams, at in enumerate(RESTART_AT, 1):
             await until(lambda at=at: sent >= at)
+            # Each restart ends an open stream.
+            await watch.opened(streams)
             await restart_gateway(env)
 
     async def read() -> list[int]:
@@ -264,6 +262,7 @@ async def test_follow_is_complete_under_restart_and_gap(
             task.cancel()
     await close(stream)
 
+    assert watch.streams >= 1 + len(RESTART_AT), "it did not reconnect after each restart"
     listed = [out.seq for out in await items(writer.outputs())]
     assert len(listed) == COMMANDS
     assert all(earlier < later for earlier, later in itertools.pairwise(seqs))

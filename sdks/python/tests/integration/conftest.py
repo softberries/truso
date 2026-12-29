@@ -4,6 +4,7 @@ Build it with ``cargo build -p truso-sdk-env``, or name it in ``TRUSO_SDK_ENV``.
 It needs Docker, and ``TRUSO_TEST_STORAGE`` selects the storage backend.
 """
 
+import itertools
 import json
 import os
 import queue
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import IO, Any
 
@@ -29,11 +31,21 @@ DEFAULT_BINARY = PACKAGE.parent.parent / "target" / "debug" / "truso-sdk-env"
 LINE_SECONDS = 300.0
 
 
+_ports = itertools.count(os.getpid())
+
+
 def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port: int = probe.getsockname()[1]
-        return port
+    """A port free now, outside the range outgoing connections are given ports from.
+
+    A restart frees the port for a moment, and one of those could then take it. As
+    ``free_address`` in ``crates/truso-testkit/src/net.rs``.
+    """
+    for number in itertools.islice(_ports, 20_000):
+        port = 10_000 + number % 20_000
+        with socket.socket() as probe, suppress(OSError):
+            probe.bind(("127.0.0.1", port))
+            return port
+    raise AssertionError("no free port")
 
 
 __all__ = ["Clients", "Env", "body_limit", "call", "items", "pages"]
@@ -116,8 +128,11 @@ class Env:
 
 
 def running_env(*flags: str) -> Iterator[Env]:
-    binary = Path(os.environ.get("TRUSO_SDK_ENV") or DEFAULT_BINARY)
+    named = os.environ.get("TRUSO_SDK_ENV")
+    binary = Path(named or DEFAULT_BINARY)
     if not binary.is_file():
+        if named:
+            pytest.fail(f"TRUSO_SDK_ENV names {binary}, which is not a file", pytrace=False)
         pytest.skip(f"{binary} is missing: run `cargo build -p truso-sdk-env`")
     with tempfile.TemporaryFile("w+") as log:
         running = Env(binary, log, *flags)
