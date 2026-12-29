@@ -250,7 +250,7 @@ when a later attempt of the same call fails differently. It is always false for 
 
 `False` does not mean that nothing was stored. The command of a `Rejected` was stored, and so was the reply
 of a `WaitNotOpen`: the agent decided on them, and the error says so by its class. `maybe_stored` is false
-on both unless an earlier attempt of the call failed without an answer.
+on both unless an earlier attempt of the call may have stored it.
 
 **`idempotency_key` is the key of the `send` or `reply` that failed**, the one you gave or the one the
 client made; `None` for every other call. To repeat the command, send it with that key: without it, the
