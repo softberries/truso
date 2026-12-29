@@ -13,21 +13,32 @@ workspace = true
 ## Build the dispute agent at schema version 2: its state gains `risk_band`.
 v2 = []
 
+[[bin]]
+name = "dispute-node"
+path = "src/bin/node.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 truso-core = { version = "0.0.0", path = "../../crates/truso-core" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 tracing = "0.1.44"
+truso-backends = { version = "0.0.0", path = "../../crates/truso-backends" }
+truso-blob = { version = "0.0.0", path = "../../crates/truso-blob" }
+truso-client = { version = "0.0.0", path = "../../crates/truso-client" }
+truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
 url = "2.5.9"
 
 [dev-dependencies]
+futures-util = "0.3"
 reqwest = { version = "0.13.5", default-features = false }
-truso-runtime = { path = "../../crates/truso-runtime" }
+truso-gateway = { path = "../../crates/truso-gateway" }
 truso-storage = { path = "../../crates/truso-storage" }
 truso-testkit = { path = "../../crates/truso-testkit" }

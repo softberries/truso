@@ -38,7 +38,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::tools::{MAX_FRAUD_SCORE, TOOL_TIMEOUT};
-use crate::{ASSESS, Decision, NetworkAnswer};
+use crate::{ASSESS, Decision, NetworkAnswer, amount_cents};
 
 /// Length in bytes of the proof-of-delivery document of every shipment,
 /// above the runtime's blob threshold of 64 KiB.
@@ -562,7 +562,7 @@ async fn order(State(world): State<World>, headers: HeaderMap, body: Bytes) -> R
     lookup(&world, Route::Order, &headers, &body, |dispute| {
         let hash = hash(dispute);
         let item = ["headphones", "keyboard", "monitor", "chair"][(hash % 4) as usize];
-        json!({"item": item, "amount_cents": 1_000 + hash % 200_000})
+        json!({"item": item, "amount_cents": amount_cents(dispute)})
     })
     .await
 }

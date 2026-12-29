@@ -59,6 +59,38 @@ impl Default for AppConfig {
     }
 }
 
+/// The disputed amount, in cents, of the chargeback `dispute_id`. The feeder
+/// builds events with it and `world` answers `/order` with it, so that the
+/// evidence agrees with the case.
+///
+/// The number the id ends in, modulo 10, picks the class; the amount within
+/// the class varies with the whole id. With the scripted model and the default
+/// [`AppConfig::wait_threshold_cents`]:
+///
+/// - 0 and 1: 1000 to 2499, under the threshold; the model says to accept;
+/// - 2 to 5: 2500 to 50000, under the threshold; fought directly;
+/// - 6 to 9: 50001 to 200000, over it; the merchant is asked.
+///
+/// An id that ends in no number takes its class from its hash.
+pub fn amount_cents(dispute_id: &str) -> u64 {
+    // FNV-1a.
+    let hash = dispute_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let stem = dispute_id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &dispute_id[stem.len()..];
+    let class = number.parse::<u64>().unwrap_or(hash) % 10;
+    let threshold = AppConfig::default().wait_threshold_cents;
+    let (low, high) = match class {
+        0 | 1 => (1_000, world::ACCEPT_BELOW_CENTS - 1),
+        2..=5 => (world::ACCEPT_BELOW_CENTS, threshold),
+        _ => (threshold + 1, 200_000),
+    };
+    low + hash % (high - low + 1)
+}
+
 static CONFIG: OnceLock<AppConfig> = OnceLock::new();
 static DEFAULT_CONFIG: LazyLock<AppConfig> = LazyLock::new(AppConfig::default);
 

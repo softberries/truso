@@ -7,7 +7,7 @@ use std::time::Duration;
 use dispute_agent::world::World;
 use dispute_agent::{
     ASSESS, ChargebackEvent, Dispute, DisputeCommand, FRAUD, ORDER, Outcome, SHIPMENT, SUBMIT,
-    Stage, tools,
+    Stage, amount_cents, tools,
 };
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
@@ -826,4 +826,30 @@ async fn the_app_accepts_what_world_answers() {
     );
     assert_eq!(server.counts(SUBMIT, "d-1").await, (1, 1, 0));
     assert!(!ledger.to_string().contains("CARDHOLDER"));
+}
+
+/// The feeder and `world` take a chargeback's amount from the same function,
+/// and ids numbered from 0 fall into fixed classes: of every ten, two the
+/// scripted model accepts, four it fights directly and four that wait.
+#[tokio::test]
+async fn an_order_holds_the_disputes_amount_in_a_known_mix() {
+    let server = Server::start().await;
+    let mut classes = [0; 3];
+    for n in 0..20 {
+        let dispute = format!("cb-3-{n}");
+        let amount = amount_cents(&dispute);
+        let body = json!({"dispute_id": dispute, "order_id": "o"});
+        assert_eq!(server.ok("/order", body).await["amount_cents"], amount);
+        let (class, expected) = match amount {
+            ..2_500 => (0, 0..=1),
+            2_500..=50_000 => (1, 2..=5),
+            _ => (2, 6..=9),
+        };
+        assert!(expected.contains(&(n % 10)), "{dispute}: {amount}");
+        assert!((1_000..=200_000).contains(&amount), "{dispute}: {amount}");
+        classes[class] += 1;
+    }
+    assert_eq!(classes, [4, 8, 8]);
+    // An id with no number at its end still has a fixed amount.
+    assert_eq!(amount_cents("odd"), amount_cents("odd"));
 }
