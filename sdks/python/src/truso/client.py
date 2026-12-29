@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import builtins
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 import httpx
 
 from truso import _core, _models, _wire, errors, outcomes
+from truso._sse import SseParser
 
 if TYPE_CHECKING:
     # 3.10 has no typing.Self; only the type checker reads this.
@@ -24,6 +25,7 @@ _T = TypeVar("_T")
 _Wait = Literal["stored", "processed", "output"]
 # Status, headers, body and the number of the attempt, from 0.
 _Read = Callable[[int, Mapping[str, str], bytes, int], _T]
+_Item = _models.Output | outcomes.Gap
 
 
 class Pager(Generic[_T]):
@@ -56,6 +58,35 @@ class Pager(Generic[_T]):
     def __iter__(self) -> Iterator[_T]:
         for page in self.pages():
             yield from page.items
+
+
+class Stream(Iterator[_T]):
+    """A stream that is read with ``for``; it ends only when it is closed or fails.
+
+    It connects when it is first read. Close it, or use it in a ``with`` block.
+    ``close`` is not for another thread than the one that reads.
+    """
+
+    def __init__(self, items: Generator[_T, None, None]) -> None:
+        self._items = items
+
+    def __next__(self) -> _T:
+        return next(self._items)
+
+    def close(self) -> None:
+        """Closes the connection. Nothing is asked of the gateway afterwards."""
+        self._items.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 class Client:
@@ -119,7 +150,7 @@ class Client:
         """An agent type. Nothing is asked of the gateway."""
         return AgentType(self, type)
 
-    def _once(self, request: _core.Request) -> tuple[int, Mapping[str, str], bytes]:
+    def _build(self, request: _core.Request) -> httpx.Request:
         sent = self._http.build_request(
             request.method,
             self._options.base_url + request.path,
@@ -128,7 +159,10 @@ class Client:
             content=request.content,
             timeout=request.timeout,
         )
-        _wire.redact_in_logs(sent)
+        return _wire.redact_in_logs(sent)
+
+    def _once(self, request: _core.Request) -> tuple[int, Mapping[str, str], bytes]:
+        sent = self._build(request)
         try:
             response = self._http.send(sent, follow_redirects=False)
         except httpx.RequestError as cause:
@@ -180,6 +214,133 @@ class Client:
             )
 
         return Pager(fetch, cursor)
+
+    def _open(self, request: _core.Request) -> httpx.Response:
+        """The response of a stream, its body unread. The caller closes it."""
+        sent = self._build(request)
+        try:
+            response = self._http.send(sent, stream=True, follow_redirects=False)
+            if _core.is_event_stream(response.status_code, response.headers):
+                return response
+            try:
+                body = response.read()
+            finally:
+                response.close()
+        except httpx.RequestError as cause:
+            failure: errors.TrusoError = errors.TransportError(cause, maybe_stored=False)
+        else:
+            failure = _core.parse_error(
+                response.status_code, response.headers, body, mutating=False
+            )
+        raise failure
+
+    def _live(
+        self,
+        reconnects: _core.Reconnects,
+        request_for: Callable[[bool], _core.Request],
+        *,
+        gap_on_reconnect: bool = False,
+    ) -> Generator[_Item, None, None]:
+        """What a stream says, over as many connections as it takes.
+
+        ``request_for`` is told whether a connection was open before.
+        """
+        connected = False
+        while True:
+            request = request_for(connected)
+            response = None
+            try:
+                response = self._open(request)
+                if connected and gap_on_reconnect:
+                    yield outcomes.Gap()
+                connected = True
+                parser = SseParser()
+                for chunk in response.iter_bytes():
+                    for event in parser.feed(chunk):
+                        reconnects.received()
+                        item = _core.parse_event(event)
+                        if item is not None:
+                            yield item
+                failure: errors.TrusoError = errors.TransportError(
+                    _core.StreamEnded(), maybe_stored=False
+                )
+            except httpx.RequestError as cause:
+                failure = errors.TransportError(cause, maybe_stored=False)
+            except errors.TrusoError as error:
+                failure = error
+            finally:
+                if response is not None:
+                    response.close()
+            delay = reconnects.next_delay(request, failure)
+            if delay is None:
+                raise failure
+            time.sleep(delay)
+
+    def _agent_stream(
+        self, type: str, id: str, last_seq: int | None
+    ) -> Generator[_Item, None, None]:
+        def request_for(connected: bool) -> _core.Request:
+            after = _core.resume_after(last_seq, connected)
+            return _core.stream_request(type, id, after, options=self._options)
+
+        live = self._live(_core.Reconnects(self._options.max_reconnects), request_for)
+        try:
+            for item in live:
+                if isinstance(item, _models.Output):
+                    last_seq = item.seq
+                yield item
+        finally:
+            live.close()
+
+    def _type_stream(self, type: str) -> Generator[_Item, None, None]:
+        def request_for(connected: bool) -> _core.Request:
+            return _core.stream_request(type, None, None, options=self._options)
+
+        reconnects = _core.Reconnects(self._options.max_reconnects)
+        return self._live(reconnects, request_for, gap_on_reconnect=True)
+
+    def _outputs_page(
+        self, reconnects: _core.Reconnects, type: str, id: str, cursor: str | None
+    ) -> _models.OutputPage:
+        """A page for a ``follow``, which waits out what a stream would."""
+        request = _core.page_request("outputs", type, id, cursor, None, options=self._options)
+        while True:
+            try:
+                status, headers, body = self._once(request)
+                page = _core.parse_page(_models.OutputPage, status, headers, body)
+            except errors.TrusoError as error:
+                failure = error
+            else:
+                reconnects.received()
+                return page
+            delay = reconnects.next_delay(request, failure)
+            if delay is None:
+                raise failure
+            time.sleep(delay)
+
+    def _follow(
+        self, type: str, id: str, cursor: str | None
+    ) -> Generator[_models.Output, None, None]:
+        state = _core.FollowState(cursor)
+        reconnects = _core.Reconnects(self._options.max_reconnects)
+
+        def request_for(connected: bool) -> _core.Request:
+            return _core.stream_request(type, id, state.last_event_id, options=self._options)
+
+        # Opened when first read, after the first pages.
+        live = self._live(reconnects, request_for)
+        try:
+            while True:
+                while state.paging:
+                    page = self._outputs_page(reconnects, type, id, state.cursor)
+                    yield from state.paged(page)
+                item = next(live)
+                if isinstance(item, outcomes.Gap):
+                    state.gap()
+                elif state.take(item):
+                    yield item
+        finally:
+            live.close()
 
 
 class Agent:
@@ -276,6 +437,22 @@ class Agent:
             _models.OutputPage, "outputs", self._type, self._id, cursor, limit
         )
 
+    def stream(self, *, last_seq: int | None = None) -> Stream[_models.Output | outcomes.Gap]:
+        """The agent's outputs as they are made, after ``last_seq`` if it is given.
+
+        It reconnects after the last output it yielded. A
+        :class:`~truso.outcomes.Gap` says that outputs may have been left out;
+        ``follow`` reads those.
+        """
+        return Stream(self._client._agent_stream(self._type, self._id, last_seq))
+
+    def follow(self, *, cursor: str | None = None) -> Stream[_models.Output]:
+        """Every output the gateway still holds after ``cursor``, and then each new one.
+
+        Each comes once, in the order of its ``seq``.
+        """
+        return Stream(self._client._follow(self._type, self._id, cursor))
+
     def journal(
         self, *, cursor: str | None = None, limit: int | None = None
     ) -> Pager[_models.Record]:
@@ -292,6 +469,14 @@ class AgentType:
         _core.path(type)
         self._client = client
         self._type = type
+
+    def stream(self) -> Stream[_models.Output | outcomes.Gap]:
+        """The outputs of every agent of the type as they are made.
+
+        It cannot be resumed: after a reconnect it yields a
+        :class:`~truso.outcomes.Gap`, for outputs may have been left out.
+        """
+        return Stream(self._client._type_stream(self._type))
 
     def dead(
         self, *, cursor: str | None = None, limit: int | None = None

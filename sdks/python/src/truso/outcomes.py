@@ -50,4 +50,9 @@ class Pending(_Outcome):
     """Set if the command was accepted and only an output after it is missing."""
 
 
+@dataclass(frozen=True)
+class Gap:
+    """In a stream: outputs may have been left out here."""
+
+
 SendOutcome = Stored | Accepted | Duplicate | Pending

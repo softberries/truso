@@ -66,11 +66,6 @@ def test_models_accept_the_documents_examples() -> None:
         assert parsed.error.message == value["error"]["message"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the client methods arrive in later M4d-2a tasks (up to Task 6)",
-)
 def test_every_operation_is_covered() -> None:
     covered: dict[str, str] = importlib.import_module("truso._operations").COVERED
 
@@ -80,17 +75,3 @@ def test_every_operation_is_covered() -> None:
         owner = getattr(truso, class_name, None)
         assert class_name in ("Client", "Agent", "AgentType"), operation_id
         assert callable(getattr(owner, method, None)), f"{operation_id}: {dotted} is not a method"
-
-
-def test_every_operation_but_the_type_stream_is_covered() -> None:
-    covered: dict[str, str] = importlib.import_module("truso._operations").COVERED
-    resolved = [
-        dotted
-        for dotted in covered.values()
-        if callable(
-            getattr(getattr(truso, dotted.partition(".")[0], None), dotted.partition(".")[2], None)
-        )
-    ]
-
-    assert sorted(resolved) == sorted(set(covered.values()) - {"AgentType.stream"})
-    assert len(resolved) == 8

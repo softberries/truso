@@ -13,8 +13,8 @@ from truso._models import (
     Record,
     RecordPage,
 )
-from truso.aclient import AsyncAgent, AsyncAgentType, AsyncClient, AsyncPager
-from truso.client import Agent, AgentType, Client, Pager
+from truso.aclient import AsyncAgent, AsyncAgentType, AsyncClient, AsyncPager, AsyncStream
+from truso.client import Agent, AgentType, Client, Pager, Stream
 from truso.errors import (
     ApiError,
     BadRequest,
@@ -32,7 +32,7 @@ from truso.errors import (
     UnexpectedResponse,
     WaitNotOpen,
 )
-from truso.outcomes import Accepted, Duplicate, Pending, SendOutcome, Stored
+from truso.outcomes import Accepted, Duplicate, Gap, Pending, SendOutcome, Stored
 
 __all__ = [
     "Accepted",
@@ -43,6 +43,7 @@ __all__ = [
     "AsyncAgentType",
     "AsyncClient",
     "AsyncPager",
+    "AsyncStream",
     "BadRequest",
     "Blob",
     "Cause",
@@ -51,6 +52,7 @@ __all__ = [
     "DeadLetterPage",
     "Duplicate",
     "Forbidden",
+    "Gap",
     "NotFound",
     "NotReady",
     "Output",
@@ -69,6 +71,7 @@ __all__ = [
     "StorageFailed",
     "StorageUnavailable",
     "Stored",
+    "Stream",
     "TransportError",
     "TrusoError",
     "Unauthorized",

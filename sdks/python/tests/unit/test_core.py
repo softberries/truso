@@ -410,3 +410,38 @@ def test_parse_page_raises_the_error_of_an_error_status() -> None:
     assert not raised.value.maybe_stored
     with pytest.raises(errors.UnexpectedResponse):
         _core.parse_page(_models.OutputPage, 202, {}, json.dumps(PAGE).encode())
+
+
+def output(seq: int) -> Any:
+    return _models.Output.model_validate(
+        {"agent_id": "a", "codec": "json", "partition": 0, "offset": seq, "seq": seq}
+    )
+
+
+def test_follow_state_drops_repeats_and_orders() -> None:
+    state = _core.FollowState("start")
+    assert (state.paging, state.cursor, state.last_event_id) == (True, "start", 0)
+
+    first = _models.OutputPage.model_validate({"items": [], "more": True, "next": "c1"})
+    first.items = [output(3), output(5)]
+    assert [out.seq for out in state.paged(first)] == [3, 5]
+    assert (state.paging, state.cursor, state.last_event_id) == (True, "c1", 5)
+
+    second = _models.OutputPage.model_validate({"items": [], "more": False, "next": "c2"})
+    second.items = [output(5), output(8)]
+    assert [out.seq for out in state.paged(second)] == [8]
+    assert (state.paging, state.cursor, state.last_event_id) == (False, "c2", 8)
+
+    # Live: what was paged already is dropped.
+    assert [state.take(output(seq)) for seq in (5, 8, 9, 9, 4, 12)] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+
+    # A gap: page again from the cursor.
+    state.gap()
+    assert (state.paging, state.cursor, state.last_event_id) == (True, "c2", 12)

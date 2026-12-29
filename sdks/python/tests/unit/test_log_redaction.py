@@ -33,6 +33,12 @@ SENT = [
 ]
 
 
+EVENT = (
+    b'event: output\ndata: {"agent_type":"t","agent_id":"a","seq":5,"partition":0,'
+    b'"offset":1,"codec":"json","payload":1}\n\n'
+)
+
+
 class Handler(BaseHTTPRequestHandler):
     """A gateway, or a forward proxy to one, that remembers what it was asked for."""
 
@@ -45,11 +51,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         status, body = 202, b'{"status":"stored","partition":0,"offset":1}'
-        if "/outputs" in self.path:
+        if self.headers.get("accept") == "text/event-stream":
+            status, body = 200, EVENT
+        elif "/outputs" in self.path:
             status, body = 200, b'{"items":[],"more":false,"next":"n"}'
         if "/journal" in self.path:
             status, body = 400, b'{"error":{"code":"bad_request","message":"m"}}'
         self.send_response(status)
+        if body == EVENT:
+            self.send_header("content-type", "text/event-stream")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -159,3 +169,50 @@ async def test_a_transport_that_reads_the_url_as_text_sees_all_of_it(kind: str) 
     await call(agent.regenerate, generator=GENERATOR)
 
     assert seen == [f"http://g/p{AGENTS}/regenerate?wait=stored&generator={GENERATOR}"]
+
+
+async def first_of(stream: Any) -> Any:
+    """The first item of either stream, which is then closed."""
+    if hasattr(stream, "__anext__"):
+        item = await asyncio.wait_for(stream.__anext__(), 10)
+        await stream.aclose()
+    else:
+        item = await asyncio.wait_for(asyncio.to_thread(next, stream), 10)
+        stream.close()
+    return item
+
+
+async def every_stream(client: Any) -> None:
+    agent = client.agent("t", AGENT)
+    assert (await first_of(agent.stream(last_seq=4))).seq == 5
+    assert (await first_of(client.type(AGENT).stream())).seq == 5
+    assert (await first_of(agent.follow(cursor=CURSOR))).seq == 5
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+async def test_no_log_line_of_a_stream_holds_an_id_a_cursor_or_a_token(
+    kind: str, server: tuple[str, list[str]], caplog: pytest.LogCaptureFixture
+) -> None:
+    base_url, paths = server
+    for name in (None, "httpx", "httpcore"):
+        caplog.set_level(logging.DEBUG, logger=name)
+
+    if kind == "sync":
+        with httpx.Client(trust_env=False) as sync:
+            await every_stream(truso.Client(base_url, TOKEN, http=sync))
+    else:
+        async with httpx.AsyncClient(trust_env=False) as other:
+            await every_stream(truso.AsyncClient(base_url, TOKEN, http=other))
+
+    lines = [record.getMessage() for record in caplog.records]
+    assert sum(line.startswith("HTTP Request:") for line in lines) == 4
+    assert any(record.name.startswith("httpcore") for record in caplog.records)
+    assert not [line for line in lines if "SENTINEL" in line]
+    assert "SENTINEL" not in caplog.text
+    assert "SENTINEL" not in "".join(repr(record.args) for record in caplog.records)
+    assert paths == [
+        f"{AGENTS}/outputs",
+        f"/v1/types/{AGENT}/outputs",
+        f"{AGENTS}/outputs?cursor={CURSOR}",
+        f"{AGENTS}/outputs",
+    ]

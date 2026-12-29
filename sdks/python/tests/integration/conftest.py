@@ -40,10 +40,10 @@ def free_port() -> int:
 class Env:
     """The running environment."""
 
-    def __init__(self, binary: Path, log: IO[str]) -> None:
+    def __init__(self, binary: Path, log: IO[str], *flags: str) -> None:
         self._log = log
         self._child = subprocess.Popen(
-            [str(binary), "--listen", f"127.0.0.1:{free_port()}"],
+            [str(binary), "--listen", f"127.0.0.1:{free_port()}", *flags],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log,
@@ -107,17 +107,27 @@ class Env:
             self._child.wait()
 
 
-@pytest.fixture(scope="session")
-def env() -> Iterator[Env]:
+def running_env(*flags: str) -> Iterator[Env]:
     binary = Path(os.environ.get("TRUSO_SDK_ENV") or DEFAULT_BINARY)
     if not binary.is_file():
         pytest.skip(f"{binary} is missing: run `cargo build -p truso-sdk-env`")
     with tempfile.TemporaryFile("w+") as log:
-        running = Env(binary, log)
+        running = Env(binary, log, *flags)
         try:
             yield running
         finally:
             running.close()
+
+
+@pytest.fixture(scope="session")
+def env() -> Iterator[Env]:
+    yield from running_env()
+
+
+@pytest.fixture(scope="session")
+def small_env() -> Iterator[Env]:
+    """One whose gateway keeps so few records that resuming a stream finds a gap."""
+    yield from running_env("--window-records", "5")
 
 
 async def call(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -152,9 +162,20 @@ class Clients:
         """Requests begun by the clients made with ``counted=True``."""
         self._made: list[tuple[Any, Any]] = []
 
-    def __call__(self, token: str | None = "all", *, counted: bool = False, **kwargs: Any) -> Any:
-        """A client with the environment's token of that name."""
-        secret = None if token is None else self.env.tokens[token]
+    def __call__(
+        self,
+        token: str | None = "all",
+        *,
+        counted: bool = False,
+        env: Env | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """A client with the environment's token of that name.
+
+        An ``http`` client that is passed in is for the caller to close.
+        """
+        env = env or self.env
+        secret = None if token is None else env.tokens[token]
         http: Any = None
         if counted:
 
@@ -170,7 +191,7 @@ class Clients:
                 http = httpx.AsyncClient(event_hooks={"request": [count_async]})
             kwargs["http"] = http
         made: Any = truso.Client if self.kind == "sync" else truso.AsyncClient
-        client = made(self.env.base_url, secret, **kwargs)
+        client = made(env.base_url, secret, **kwargs)
         self._made.append((client, http))
         return client
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from pydantic import ValidationError
 
 from truso import _models, errors, outcomes
 from truso._base import RedactedModel
+from truso._sse import SseEvent
 
 _USER_AGENT = "truso-python/0.0.0"
 
@@ -104,6 +106,8 @@ class Options:
     max_retries: int = 3
     max_reconnects: int | None = None
     """Of a stream; ``None`` for no limit."""
+    idle_timeout: float = _STREAM_IDLE_SECONDS
+    """Seconds without a byte after which a stream reconnects."""
     user_agent: str = _USER_AGENT
     token: Token | None = None
 
@@ -377,7 +381,7 @@ def stream_request(
         query={},
         headers=headers,
         content=None,
-        timeout=_STREAM_IDLE_SECONDS,
+        timeout=options.idle_timeout,
         mutating=False,
         keyed=False,
     )
@@ -607,3 +611,99 @@ class RetryPolicy:
         if retry_after is not None:
             return min(retry_after, _RETRY_AFTER_CAP)
         return backoff(attempt, self._random)
+
+
+class StreamEnded(Exception):
+    """The gateway, or something in between, ended a stream."""
+
+
+def is_event_stream(status: int, headers: Mapping[str, str]) -> bool:
+    """Whether an answer is the stream that was asked for."""
+    for name, value in headers.items():
+        if name.lower() == "content-type":
+            essence = value.partition(";")[0].strip().lower()
+            return status == 200 and essence == "text/event-stream"
+    return False
+
+
+def parse_event(event: SseEvent) -> _models.Output | outcomes.Gap | None:
+    """What an event of an output stream says; ``None`` for a kind not known here."""
+    if event.event == "gap":
+        return outcomes.Gap()
+    if event.event != "output":
+        return None
+    value = _object(event.data.encode())
+    output = None if value is None else _model(_models.Output, value)
+    if output is None:
+        # Skipped, it would be missing without a word.
+        raise _unexpected(200, mutating=False) from None
+    return output
+
+
+def resume_after(last_seq: int | None, connected: bool) -> int | None:
+    """The ``Last-Event-ID`` to open an agent's stream with.
+
+    With no output to resume after, a stream that was open before asks from 0,
+    which the gateway answers with a gap.
+    """
+    return 0 if last_seq is None and connected else last_seq
+
+
+class Reconnects:
+    """When a stream connects again, and how often without hearing anything."""
+
+    def __init__(self, max_reconnects: int | None, rng: random.Random | None = None) -> None:
+        self._max = max_reconnects
+        # What a read is retried on, without its limit.
+        self._rules = RetryPolicy(sys.maxsize, rng)
+        self._attempts = 0
+
+    def received(self) -> None:
+        """Something arrived, so the next failure is the first one again."""
+        self._attempts = 0
+
+    def next_delay(self, request: Request, failure: errors.TrusoError) -> float | None:
+        """Seconds to wait before connecting again, or ``None`` to give up."""
+        if self._max is not None and self._attempts >= self._max:
+            return None
+        delay = self._rules.next_delay(request, self._attempts, failure)
+        if delay is not None:
+            self._attempts += 1
+        return delay
+
+
+class FollowState:
+    """Where a ``follow`` is: paging through what is stored, or reading the stream.
+
+    It pages until there is no more, then reads the stream. A gap in the stream
+    makes it page again, after which it reads on from the same stream. No output
+    is passed on whose seq is not above the last one that was.
+    """
+
+    def __init__(self, cursor: str | None) -> None:
+        self.cursor = cursor
+        """Where the next page is read from."""
+        self.paging = True
+        """Whether a page is to be read before the stream is."""
+        self._last_seq: int | None = None
+
+    @property
+    def last_event_id(self) -> int:
+        """What the stream is opened after: 0, which finds a gap, with nothing seen."""
+        return 0 if self._last_seq is None else self._last_seq
+
+    def take(self, output: _models.Output) -> bool:
+        """Whether ``output`` is new, and so to be passed on."""
+        if self._last_seq is not None and output.seq <= self._last_seq:
+            return False
+        self._last_seq = output.seq
+        return True
+
+    def paged(self, page: Page[_models.Output]) -> list[_models.Output]:
+        """Moves past a page that was read; returns its new outputs."""
+        self.cursor, self.paging = page.next, page.more
+        return [output for output in page.items if self.take(output)]
+
+    def gap(self) -> None:
+        """The stream may have left something out."""
+        self.paging = True
