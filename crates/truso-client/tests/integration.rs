@@ -2,5 +2,6 @@
 //! so that the tests share an environment.
 
 mod calls;
+mod promises;
 mod streams;
 mod support;

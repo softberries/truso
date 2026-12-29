@@ -1,6 +1,6 @@
 //! A loopback TCP forwarder between a client and the gateway, which can cut
-//! its connections, lose answers, hold a request for a stream, and count what
-//! came through.
+//! its connections, lose answers, hold a request for a stream or an answer, and
+//! tell what came through.
 //!
 //! It reads one request and one answer at a time, as HTTP/1.1 without
 //! pipelining sends them.
@@ -36,10 +36,18 @@ struct State {
     /// Event streams that were answered.
     streams: AtomicUsize,
     closed_by_client: AtomicUsize,
+    /// Connections closed because the gateway did not take one.
+    refused: AtomicUsize,
     /// Answers still to lose.
     losses: Mutex<usize>,
+    /// The statuses of the answers that were lost.
+    lost: Mutex<Vec<u16>>,
+    /// The head of every request that was written to the gateway.
+    heads: Mutex<Vec<String>>,
     /// For the next request for a stream.
     hold: Mutex<Option<Hold>>,
+    /// For the next answer.
+    hold_answer: Mutex<Option<Hold>>,
     open: Mutex<Vec<AbortHandle>>,
 }
 
@@ -48,14 +56,16 @@ struct Hold {
     released: oneshot::Receiver<()>,
 }
 
-/// A request for a stream that is not forwarded until it is released.
+/// A request for a stream that is not forwarded, or an answer that is not
+/// relayed, until it is released.
 pub struct Held {
     arrived: oneshot::Receiver<()>,
     release: oneshot::Sender<()>,
 }
 
 impl Held {
-    /// Waits until the request has arrived; the caller bounds it.
+    /// Waits until the request or the answer has arrived; the caller bounds
+    /// it.
     pub async fn arrived(&mut self) {
         (&mut self.arrived).await.expect("the request was given up");
     }
@@ -83,8 +93,12 @@ impl Tap {
             requests: AtomicUsize::new(0),
             streams: AtomicUsize::new(0),
             closed_by_client: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
             hold: Mutex::new(None),
+            hold_answer: Mutex::new(None),
             losses: Mutex::new(0),
+            lost: Mutex::new(Vec::new()),
+            heads: Mutex::new(Vec::new()),
             open: Mutex::new(Vec::new()),
         });
         let shared = state.clone();
@@ -117,20 +131,35 @@ impl Tap {
     }
 
     /// Forwards each of the next `n` requests, reads its answer and closes the
-    /// connection without relaying it.
+    /// connection without relaying it. An answer of 500 and above is relayed
+    /// and does not count.
     pub fn lose_next_answers(&self, n: usize) {
         *self.state.losses.lock().expect("lock") = n;
     }
 
     /// Holds the next request for a stream.
     pub fn hold_next_stream(&self) -> Held {
-        let (tell_arrived, arrived) = oneshot::channel();
-        let (release, released) = oneshot::channel();
-        *self.state.hold.lock().expect("lock") = Some(Hold {
-            arrived: tell_arrived,
-            released,
-        });
-        Held { arrived, release }
+        hold(&self.state.hold)
+    }
+
+    /// Holds the next answer: it has arrived once it is all there.
+    pub fn hold_next_answer(&self) -> Held {
+        hold(&self.state.hold_answer)
+    }
+
+    /// The statuses of the answers that were lost.
+    pub fn lost(&self) -> Vec<u16> {
+        self.state.lost.lock().expect("lock").clone()
+    }
+
+    /// The head of every request that was written to the gateway.
+    pub fn heads(&self) -> Vec<String> {
+        self.state.heads.lock().expect("lock").clone()
+    }
+
+    /// The connections closed because the gateway did not take one.
+    pub fn refused(&self) -> usize {
+        self.state.refused.load(Ordering::SeqCst)
     }
 
     /// The event streams that were answered: a refused request is not one.
@@ -168,6 +197,16 @@ impl Drop for Tap {
     }
 }
 
+fn hold(slot: &Mutex<Option<Hold>>) -> Held {
+    let (tell_arrived, arrived) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *slot.lock().expect("lock") = Some(Hold {
+        arrived: tell_arrived,
+        released,
+    });
+    Held { arrived, release }
+}
+
 async fn serve(state: Arc<State>, client: TcpStream) {
     let mut passing = state.passing.subscribe();
     if passing.wait_for(|passing| *passing).await.is_err() {
@@ -175,6 +214,7 @@ async fn serve(state: Arc<State>, client: TcpStream) {
     }
     // Refused while the gateway is stopped: the client's connection is closed.
     let Ok(upstream) = TcpStream::connect(&state.upstream).await else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
         return;
     };
     let (from_client, to_client) = client.into_split();
@@ -199,14 +239,13 @@ async fn requests(
     let mut chunk = vec![0; 65536];
     loop {
         while let Some(length) = message_length(&buffer) {
-            let lose = {
-                let mut left = state.losses.lock().expect("lock");
-                let lose = *left > 0;
-                *left = left.saturating_sub(1);
-                lose
-            };
-            let head = String::from_utf8_lossy(&buffer[..length]).to_ascii_lowercase();
-            if head.contains("\r\naccept: text/event-stream\r\n") {
+            let lose = *state.losses.lock().expect("lock") > 0;
+            let text = String::from_utf8_lossy(&buffer[..length]);
+            let head = text.split("\r\n\r\n").next().expect("a head").to_owned() + "\r\n";
+            if head
+                .to_ascii_lowercase()
+                .contains("\r\naccept: text/event-stream\r\n")
+            {
                 let hold = state.hold.lock().expect("lock").take();
                 if let Some(hold) = hold {
                     let _ = hold.arrived.send(());
@@ -219,6 +258,7 @@ async fn requests(
             if to.write_all(&buffer[..length]).await.is_err() {
                 return;
             }
+            state.heads.lock().expect("lock").push(head);
             state.requests.fetch_add(1, Ordering::SeqCst);
             buffer.drain(..length);
         }
@@ -239,7 +279,9 @@ async fn answers(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
 ) {
-    let mut lost = Vec::new();
+    // An answer that is read whole before anything is done with it.
+    let mut whole = Vec::new();
+    let mut held = None;
     // What was relayed of the answer to a request for a stream, up to its head.
     let mut opening = Vec::new();
     let mut chunk = vec![0; 65536];
@@ -248,11 +290,25 @@ async fn answers(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        if losing.load(Ordering::SeqCst) {
-            lost.extend_from_slice(&chunk[..n]);
-            if message_length(&lost).is_some() {
+        if held.is_none() {
+            held = state.hold_answer.lock().expect("lock").take();
+        }
+        if losing.load(Ordering::SeqCst) || held.is_some() {
+            whole.extend_from_slice(&chunk[..n]);
+            if message_length(&whole).is_none() {
+                continue;
+            }
+            if let Some(hold) = held.take() {
+                let _ = hold.arrived.send(());
+                let _ = hold.released.await;
+            }
+            if losing.swap(false, Ordering::SeqCst) && lose(state, &whole) {
                 return;
             }
+            if to.write_all(&whole).await.is_err() {
+                return;
+            }
+            whole.clear();
             continue;
         }
         if to.write_all(&chunk[..n]).await.is_err() {
@@ -272,9 +328,22 @@ async fn answers(
     }
 }
 
+/// Whether this answer is one to lose; counts it if so.
+fn lose(state: &State, answer: &[u8]) -> bool {
+    let status = String::from_utf8_lossy(answer.get(9..12).expect("a status line"));
+    let status: u16 = status.parse().expect("a status");
+    let mut left = state.losses.lock().expect("lock");
+    if status >= 500 || *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    state.lost.lock().expect("lock").push(status);
+    true
+}
+
 /// The length of the HTTP message `buffer` starts with, once it is all there:
 /// its head and the body of its `Content-Length`.
-fn message_length(buffer: &[u8]) -> Option<usize> {
+pub fn message_length(buffer: &[u8]) -> Option<usize> {
     let head = buffer.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let text = String::from_utf8_lossy(&buffer[..head]).to_ascii_lowercase();
     let body = text
