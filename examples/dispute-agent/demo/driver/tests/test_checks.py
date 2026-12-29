@@ -190,7 +190,7 @@ class Openings(unittest.TestCase):
         self.assertTrue(one_opening([self.taken, self.repeat]))
 
     def test_the_app_refused_it_or_took_it_or_it_never_came(self) -> None:
-        self.assertFalse(one_opening([self.taken, record(2, "InputRejected", reason="rejected")]))
+        self.assertFalse(one_opening([self.taken, record(2, "InputRejected", reason="agent")]))
         self.assertFalse(one_opening([self.taken, self.taken, self.repeat]))
         self.assertFalse(one_opening([self.taken]))
 
@@ -205,8 +205,8 @@ class Messages(unittest.TestCase):
         ]
         taken = {("d", "DisputeOpened"): 1, ("d", "DisputeClosed"): 1}
         self.assertEqual(messages({"m": journal}), (taken, []))
-        journal.append(record(5, "InputRejected", peer="d", reason="rejected"))
-        self.assertEqual(messages({"m": journal}), (taken, ["d: rejected"]))
+        journal.append(record(5, "InputRejected", peer="d", reason="agent"))
+        self.assertEqual(messages({"m": journal}), (taken, ["d: agent"]))
 
 
 class Waits(unittest.TestCase):
