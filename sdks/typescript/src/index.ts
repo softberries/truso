@@ -43,3 +43,4 @@ export {
   Stored,
 } from "./outcomes.js";
 export type * from "./models.js";
+export type { ItemStream } from "./streams.js";

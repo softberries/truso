@@ -11,6 +11,7 @@ import {
   GAP,
   type Gap,
   isGap,
+  type ItemStream,
   NotFound,
   NotReady,
   type Output,
@@ -174,6 +175,32 @@ describe("streams", { timeout: TEST_MS }, () => {
     await close(stream);
   });
 
+  test.each([
+    [Number.NaN, TypeError],
+    [Infinity, TypeError],
+    [1.5, TypeError],
+    ["5", TypeError],
+    [null, TypeError],
+    [-1, RangeError],
+    [2 ** 53, RangeError],
+  ])("a lastSeq of %s is refused before anything is sent", (lastSeq, cls) => {
+    const gateway = script(events([]));
+    const agent = made(gateway.fetcher).agent("t", "a");
+
+    expect(() => agent.stream({ lastSeq: lastSeq as number })).toThrow(cls);
+    expect(gateway.sent).toHaveLength(0);
+  });
+
+  test.each([0, Number.MAX_SAFE_INTEGER])("a lastSeq of %i is sent", async (lastSeq) => {
+    const gateway = script(events([output(1)], { stays: true }));
+    const stream = made(gateway.fetcher).agent("t", "a").stream({ lastSeq });
+
+    await next(stream);
+
+    expect(gateway.resumedAfter()).toEqual([String(lastSeq)]);
+    await close(stream);
+  });
+
   test("a type stream yields a gap after a reconnect only", async () => {
     // The first attempt gets no answer: nothing was followed, so nothing was missed.
     const gateway = script(unreachable, events([output(1)]), events([output(2)], { stays: true }));
@@ -313,6 +340,23 @@ describe("streams", { timeout: TEST_MS }, () => {
 
     expect(await takeSeqs(stream, 2)).toEqual([1, 2]);
     expect(await failureOf(stream)).toBeInstanceOf(TransportError);
+  });
+
+  test("a quiet stream that is closed again and again reaches maxReconnects", async () => {
+    const gateway = script(events([": heartbeat\n\n"]));
+    const stream = made(gateway.fetcher, { maxReconnects: 2 }).type("t").stream();
+
+    expect(await takeSeqs(stream, 2)).toEqual(["gap", "gap"]);
+    expect(await failureOf(stream)).toBeInstanceOf(TransportError);
+    expect(gateway.sent).toHaveLength(3);
+  });
+
+  test("a gap of the gateway starts the count of reconnects again", async () => {
+    const gateway = script(events([": heartbeat\n\n", GAP_EVENT]));
+    const stream = made(gateway.fetcher, { maxReconnects: 1 }).agent("t", "a").stream();
+
+    expect(await takeSeqs(stream, 4)).toEqual(["gap", "gap", "gap", "gap"]);
+    await close(stream);
   });
 
   test("follow pages, then streams, and drops repeats", async () => {
@@ -586,7 +630,7 @@ describe("a caller who stops early", { timeout: TEST_MS }, () => {
   /** The request in flight is given up: nothing is asked after it and nothing is left. */
   async function expectGivenUp(
     gateway: ReturnType<typeof script>,
-    stream: AsyncIterator<unknown>,
+    stream: ItemStream<unknown>,
     requests: number,
     how: string,
     caller: AbortController,

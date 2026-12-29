@@ -56,7 +56,7 @@ export function resumeAfter(lastSeq: number | undefined, connected: boolean): nu
   return lastSeq === undefined && connected ? 0 : lastSeq;
 }
 
-/** When a stream connects again, and how often without hearing anything. */
+/** When a stream connects again, and how often without an event or a page. */
 export class Reconnects {
   #max: number | undefined;
   // What a read is retried on, without its limit.
@@ -68,7 +68,7 @@ export class Reconnects {
     this.#rules = new RetryPolicy(Number.MAX_SAFE_INTEGER, random);
   }
 
-  /** Something arrived, so the next failure is the first one again. */
+  /** An event or a page arrived, so the next failure is the first one again. */
   received(): void {
     this.#attempts = 0;
   }

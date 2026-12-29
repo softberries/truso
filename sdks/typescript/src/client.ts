@@ -26,7 +26,7 @@ import {
 import type { DeadLetter, JournalRecord, Output, Owners } from "./models.js";
 import { TransportError } from "./errors.js";
 import type { Gap, SendOutcome } from "./outcomes.js";
-import { agentStream, followStream, typeStream } from "./streams.js";
+import { agentStream, followStream, type ItemStream, typeStream } from "./streams.js";
 import { MAX_TIMER_MS, Transport } from "./transport.js";
 
 export type { Page } from "./core.js";
@@ -52,9 +52,11 @@ export interface ClientOptions {
   /** How often a call is tried again; 3. */
   maxRetries?: number | undefined;
   /**
-   * How often in a row a stream, or a page read of `follow`, tries again without hearing
-   * anything; no limit by default. Without a limit a wrong host is retried for ever, and
-   * without a word.
+   * How often in a row a stream tries again without an event, and a `follow` without an event or
+   * a page; no limit by default. Without a limit a wrong host is retried for ever, and without a
+   * word. With one, a quiet stream that a proxy closes regularly fails once the limit is reached,
+   * unless the gateway answers a reconnect with a gap: that is an event, and the comments it sends
+   * on a silent stream are none.
    */
   maxReconnects?: number | undefined;
   /**
@@ -83,6 +85,7 @@ export type RegenerateOptions = RegenerateParams & CallOptions;
 
 /** After what the stream of an agent starts. */
 export interface StreamOptions extends CallOptions {
+  /** The `seq` of an output: an integer from 0 to 2^53 - 1, or `stream` throws. */
   lastSeq?: number | undefined;
 }
 
@@ -242,7 +245,7 @@ export class Agent {
    * reconnects without limit, and without a word, unless the client has `maxReconnects`: with a
    * wrong host it waits for ever.
    */
-  stream(options: StreamOptions = {}): AsyncIterableIterator<Output | Gap> {
+  stream(options: StreamOptions = {}): ItemStream<Output | Gap> {
     const { lastSeq, signal } = options;
     return agentStream(this.#transport, this.#type, this.#id, lastSeq, signal);
   }
@@ -257,7 +260,7 @@ export class Agent {
    * ever. That limit, not `maxRetries`, is also the one of its page reads. A 500 or a 4xx ends
    * it.
    */
-  follow(options: FollowOptions = {}): AsyncIterableIterator<Output> {
+  follow(options: FollowOptions = {}): ItemStream<Output> {
     const { cursor, signal } = options;
     return followStream(this.#transport, this.#type, this.#id, cursor, signal);
   }
@@ -285,7 +288,7 @@ export class AgentType {
    * and reconnects as {@link Agent.stream} does: without limit, and without a word, unless the
    * client has `maxReconnects`.
    */
-  stream(options: CallOptions = {}): AsyncIterableIterator<Output | Gap> {
+  stream(options: CallOptions = {}): ItemStream<Output | Gap> {
     return typeStream(this.#transport, this.#type, options.signal);
   }
 

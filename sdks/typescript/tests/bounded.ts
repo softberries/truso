@@ -1,4 +1,5 @@
 // Waits that fail a test instead of hanging it.
+import type { ItemStream } from "../src/index.js";
 
 export const WAIT_MS = 60_000;
 
@@ -30,8 +31,8 @@ export async function take<T>(items: AsyncIterator<T>, count: number): Promise<T
   return got;
 }
 
-export async function close(items: AsyncIterator<unknown>): Promise<void> {
-  await within(Promise.resolve(items.return?.()), WAIT_MS, "closing a stream");
+export async function close(items: ItemStream<unknown>): Promise<void> {
+  await within(items.return(), WAIT_MS, "closing a stream");
 }
 
 export const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));

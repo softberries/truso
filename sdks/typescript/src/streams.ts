@@ -20,6 +20,17 @@ import { type Connection, isReason, sleep, type Transport } from "./transport.js
 
 type Item = Output | Gap;
 
+/**
+ * The items of a stream, read with `for await` or `next()`. Leaving the loop closes it, and so
+ * does `return()`, also while a `next()` is waiting.
+ */
+export interface ItemStream<T> {
+  next(): Promise<IteratorResult<T, undefined>>;
+  /** Closes the connection. Nothing is asked of the gateway afterwards. */
+  return(): Promise<IteratorResult<T, undefined>>;
+  [Symbol.asyncIterator](): this;
+}
+
 /** What `return()` aborts with: the end that the caller asked for, and no failure. */
 const RETURNED = Symbol("returned");
 const DONE = { done: true, value: undefined } as const;
@@ -30,7 +41,7 @@ const DONE = { done: true, value: undefined } as const;
  * A generator alone would take a `return()` only after the `next()` in flight, which may wait for
  * ever. Its state is private, so that printing it shows nothing.
  */
-class Stream<T> implements AsyncIterableIterator<T> {
+class Stream<T> implements ItemStream<T> {
   #items: AsyncGenerator<T, void, void>;
   #stop = new AbortController();
   #caller: AbortSignal | undefined;
@@ -154,13 +165,23 @@ async function outputsPage(
   }
 }
 
+/** Throws, without quoting it, `TypeError` or `RangeError` for what no output's `seq` can be. */
+function checkLastSeq(lastSeq: number): void {
+  if (!Number.isInteger(lastSeq)) throw new TypeError("lastSeq is an integer");
+  if (lastSeq < 0 || !Number.isSafeInteger(lastSeq)) {
+    throw new RangeError(`lastSeq is from 0 to ${Number.MAX_SAFE_INTEGER}`);
+  }
+}
+
 export function agentStream(
   transport: Transport,
   type: string,
   id: string,
   lastSeq: number | undefined,
   caller: AbortSignal | undefined,
-): AsyncIterableIterator<Item> {
+): ItemStream<Item> {
+  // Now and not when it is first read: what is wrong is the call.
+  if (lastSeq !== undefined) checkLastSeq(lastSeq);
   return new Stream<Item>(async function* (signal) {
     let last = lastSeq;
     const requestFor = (connected: boolean): Request =>
@@ -177,7 +198,7 @@ export function typeStream(
   transport: Transport,
   type: string,
   caller: AbortSignal | undefined,
-): AsyncIterableIterator<Item> {
+): ItemStream<Item> {
   const requestFor = (): Request => streamRequest(type, undefined, undefined, transport.options);
   return new Stream<Item>(
     (signal) =>
@@ -192,7 +213,7 @@ export function followStream(
   id: string,
   cursor: string | undefined,
   caller: AbortSignal | undefined,
-): AsyncIterableIterator<Output> {
+): ItemStream<Output> {
   return new Stream<Output>(async function* (signal) {
     const state = new FollowState(cursor);
     const reconnects = new Reconnects(transport.options.maxReconnects);
