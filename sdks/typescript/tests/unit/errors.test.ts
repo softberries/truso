@@ -252,6 +252,24 @@ describe("error answers", () => {
     }
   });
 
+  test("every class has maybeStored, false unless it is said", () => {
+    const place = { reason: "r", partition: 0, offset: 0 };
+    const classes: ((init: { maybeStored: boolean } | undefined) => TrusoError)[] = [
+      ...[ApiError, ...CODES.map(([, , cls]) => cls)].map(
+        (cls) => (init: { maybeStored: boolean } | undefined) =>
+          new cls(400, "c", "m", { ...place, ...init }),
+      ),
+      (init) => new UnexpectedResponse(502, init),
+      (init) => new TransportError(new Error(), init ?? { maybeStored: false }),
+    ];
+
+    for (const make of classes) {
+      expect(make(undefined).maybeStored).toBe(false);
+      expect(make({ maybeStored: true }).maybeStored).toBe(true);
+    }
+    expect(new TrusoError().maybeStored).toBe(false);
+  });
+
   const SENTINELS = "SENTINEL-SECRET";
   const init = { retryAfterMs: 1_500, maybeStored: true };
 

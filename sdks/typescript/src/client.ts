@@ -313,7 +313,8 @@ export class Client {
 
   /**
    * Throws `RangeError`, which quotes neither, for a base URL or a token that cannot be used, and
-   * for an option out of range.
+   * for an option out of range, and `TypeError` for a token that is not a string. `null` is no
+   * token, as `undefined` is.
    */
   constructor(base: string, token: string | undefined, options: ClientOptions = {}) {
     const {
@@ -338,7 +339,7 @@ export class Client {
         maxRetries: options.maxRetries ?? DEFAULTS.maxRetries,
         maxReconnects,
         userAgent: DEFAULTS.userAgent,
-        token: token === undefined ? undefined : new Token(token),
+        token: token === undefined || token === null ? undefined : new Token(token),
       },
       send,
     );

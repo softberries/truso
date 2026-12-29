@@ -79,6 +79,16 @@ describe("path", () => {
     expect(() => path("types", "", "owners")).toThrow(RangeError);
   });
 
+  test.each([undefined, null, 7, { toString: () => "SENTINEL" }, Symbol("SENTINEL")])(
+    "a segment that is not a string is refused without showing it: case %#",
+    (segment) => {
+      const error = caught(() => path("types", "counter", "agents", segment as string));
+
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.message).toBe("an agent type, an agent id and a wait id are strings");
+    },
+  );
+
   test("a segment that is not valid Unicode is refused without showing it", () => {
     const error = caught(() => path("types", "counter", "agents", "SENTINEL\ud800"));
 
@@ -252,6 +262,16 @@ describe("requests", () => {
 
       expect(error).toBeInstanceOf(RangeError);
       expect(error.message).not.toContain("SENTINEL");
+    },
+  );
+
+  test.each([null, 7, ["SENTINEL"], Symbol("SENTINEL")])(
+    "a key that is not a string is refused without showing it: case %#",
+    (key) => {
+      const error = caught(() => send(null, { idempotencyKey: key }));
+
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.message).toBe("an idempotency key is a string");
     },
   );
 

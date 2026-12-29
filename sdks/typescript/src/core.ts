@@ -73,8 +73,12 @@ const ERRORS = new Map<string, typeof ApiError>([
 export class Token {
   #value: string;
 
-  /** Throws `RangeError`, which does not quote it, for what cannot be a header value. */
+  /**
+   * Throws, without quoting it, `TypeError` for what is not a string and `RangeError` for what
+   * cannot be a header value.
+   */
   constructor(value: string) {
+    if (typeof value !== "string") throw new TypeError("the token is a string");
     if (!HEADER_VALUE.test(value)) {
       throw new RangeError("the token must be visible ASCII, without surrounding spaces");
     }
@@ -169,6 +173,10 @@ class BuiltRequest implements Request {
 }
 
 function encodeSegment(segment: string): string {
+  // Untyped code: `undefined` would address an agent of that name.
+  if (typeof segment !== "string") {
+    throw new TypeError("an agent type, an agent id and a wait id are strings");
+  }
   if (segment === "") {
     throw new RangeError("an agent type, an agent id and a wait id may not be empty");
   }
@@ -306,6 +314,7 @@ function commandRequest(command: Command, params: WaitParams, options: Options):
 
 function keyOf(given: string | undefined): string {
   if (given === undefined) return crypto.randomUUID();
+  if (typeof given !== "string") throw new TypeError("an idempotency key is a string");
   if (given.length > 256 || !HEADER_VALUE.test(given)) {
     throw new RangeError(
       "an idempotency key is 1 to 256 visible ASCII characters, with spaces only inside",
@@ -442,15 +451,8 @@ export function readyRequest(options: Options): Request {
  * attempt up to this one was.
  */
 export function carryMaybeStored(failure: TrusoError, earlier: boolean): boolean {
-  if (
-    failure instanceof ApiError ||
-    failure instanceof TransportError ||
-    failure instanceof UnexpectedResponse
-  ) {
-    failure.maybeStored ||= earlier;
-    return failure.maybeStored;
-  }
-  return earlier;
+  failure.maybeStored ||= earlier;
+  return failure.maybeStored;
 }
 
 /** A page of `outputs` or `journal` of an agent, or of `dead` of a type. */

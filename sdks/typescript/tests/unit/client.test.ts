@@ -592,6 +592,69 @@ describe("requests and answers", () => {
     expect(script.requests).toHaveLength(0);
   });
 
+  // The example of the README's "Errors".
+  test.each([
+    ["no answer", refused, true],
+    ["a 500", error(500, "storage_error"), true],
+    ["a 503 storage_unavailable", now(503, "storage_unavailable"), true],
+    ["a proxy's 502", answer(502, "<html>"), true],
+    ["an unreadable 200", answer(200, "?"), true],
+    ["a 400", error(400, "bad_request"), false],
+    ["a 503 not_ready", now(503, "not_ready"), false],
+  ])("a command that may be stored can be repeated by maybeStored: %s", async (_, step, again) => {
+    const script = new Script(step, stored);
+    const agent = script.client({ maxRetries: 0 }).agent("t", "a");
+
+    try {
+      await agent.send(1);
+    } catch (failure) {
+      if (failure instanceof TrusoError && failure.maybeStored && failure.idempotencyKey) {
+        await agent.send(1, { idempotencyKey: failure.idempotencyKey });
+      }
+    }
+
+    expect(script.requests).toHaveLength(again ? 2 : 1);
+    const keys = script.requests.map((request) => request.headers.get("Idempotency-Key"));
+    expect(new Set(keys).size).toBe(1);
+  });
+
+  test.each([undefined, null, 7, ["SENTINEL"]])(
+    "a type, id or wait id that is not a string is refused without quoting it: case %#",
+    async (value) => {
+      const script = new Script(stored);
+      const client = script.client();
+      const wrong = value as unknown as string;
+
+      for (const call of [
+        async () => client.agent(wrong, "a"),
+        async () => client.agent("t", wrong),
+        async () => client.type(wrong),
+        () => client.agent("t", "a").reply(wrong, 1),
+      ]) {
+        const failure = await failureOf(call());
+        expect(failure).toBeInstanceOf(TypeError);
+        expect((failure as Error).message).toBe(
+          "an agent type, an agent id and a wait id are strings",
+        );
+      }
+      expect(script.requests).toHaveLength(0);
+    },
+  );
+
+  // The gateway answers these, as it does for the Python SDK.
+  test("a limit, a cursor, a generator and a wait are sent as they are given", async () => {
+    const script = new Script(emptyPage, stored);
+    const agent = script.client().agent("t", "a");
+
+    await drain(agent.outputs({ cursor: "?", limit: 1.5 }));
+    await agent.regenerate({ generator: "", wait: "later" as "stored" });
+
+    expect(script.requests.map((request) => new URL(request.url).search)).toEqual([
+      "?cursor=%3F&limit=1.5",
+      "?wait=later&generator=",
+    ]);
+  });
+
   for (const [value, cls] of [
     [-1, RangeError],
     [1.5, TypeError],
@@ -676,6 +739,30 @@ describe("the constructor", () => {
   test("a token that cannot be a header value is refused without quoting it", () => {
     expect(() => new Client("http://g", "SENTINEL\n")).toThrow(RangeError);
     expect(() => new Client("http://g", "")).toThrow(RangeError);
+  });
+
+  test.each([7, true, ["SENTINEL"], { SENTINEL: 1 }, Symbol("SENTINEL")])(
+    "a token that is not a string is refused without quoting it: case %#",
+    (token) => {
+      let failure: unknown;
+      try {
+        new Client("http://g", token as unknown as string);
+      } catch (thrown) {
+        failure = thrown;
+      }
+
+      expect(failure).toBeInstanceOf(TypeError);
+      expect((failure as Error).message).toBe("the token is a string");
+    },
+  );
+
+  test("a token of null is no token, as None is to the Python SDK", async () => {
+    const script = new Script(stored);
+    const client = new Client("http://g", null as unknown as undefined, { fetch: script.fetch });
+
+    await client.agent("t", "a").send(1);
+
+    expect(script.requests[0]!.headers.has("Authorization")).toBe(false);
   });
 });
 

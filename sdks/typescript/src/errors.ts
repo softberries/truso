@@ -28,6 +28,8 @@ export class TrusoError extends Error {
     named(this, "TrusoError");
   }
 
+  /** Whether it is unknown if the command was stored (see the module's text). */
+  maybeStored = false;
   // Private, so that no way of printing the error shows it.
   #idempotencyKey: string | undefined;
 
@@ -68,8 +70,6 @@ export class ApiError extends TrusoError {
   readonly status: number;
   /** The `Retry-After` header in milliseconds, if it held a number of seconds. */
   readonly retryAfterMs: number | undefined;
-  /** Whether it is unknown if the command was stored (see the module's text). */
-  maybeStored: boolean;
   #code: string;
   #gatewayMessage: string;
 
@@ -223,8 +223,6 @@ export class TransportError extends TrusoError {
    * not kept: it may hold the request's URL or headers.
    */
   readonly causeType: string;
-  /** Whether it is unknown if the command was stored (see the module's text). */
-  maybeStored: boolean;
 
   constructor(cause: unknown, init: { maybeStored: boolean }) {
     const causeType = kindOf(cause);
@@ -242,8 +240,6 @@ export class UnexpectedResponse extends TrusoError {
 
   /** The HTTP status. */
   readonly status: number;
-  /** Whether it is unknown if the command was stored (see the module's text). */
-  maybeStored: boolean;
 
   constructor(status: number, init: { maybeStored?: boolean | undefined } = {}) {
     super(`status ${status}`);
