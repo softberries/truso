@@ -7,7 +7,9 @@
 use std::fmt;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use url::Url;
 use uuid::Uuid;
@@ -15,7 +17,7 @@ use uuid::Uuid;
 use crate::error::{
     ApiError, ApiErrorKind, Error, InvalidInput, TransportError, TransportKind, UnexpectedResponse,
 };
-use crate::models::{ErrorCode, Output, Owners, RejectionCode, Wait};
+use crate::models::{ErrorCode, Output, Owners, Wait};
 use crate::outcome::{
     AcceptedOutcome, DuplicateOutcome, PendingOutcome, SendOutcome, StoredOutcome,
 };
@@ -623,7 +625,7 @@ fn api_error(
         ErrorCode::WaitNotOpen => ApiErrorKind::WaitNotOpen { after_retry: false },
         ErrorCode::PayloadTooLarge => ApiErrorKind::PayloadTooLarge,
         ErrorCode::Rejected => ApiErrorKind::Rejected {
-            reason: RejectionCode::from(value.get("reason")?.as_str()?.to_owned()),
+            reason: value.get("reason")?.as_str()?.to_owned(),
             partition: partition_of(&value)?,
             offset: value.get("offset")?.as_i64()?,
         },
@@ -655,18 +657,37 @@ pub fn parse_error(status: u16, retry_after: Option<&str>, body: &[u8], mutating
     }
 }
 
+/// Whether `json` starts as an object. A derived `Deserialize` takes an array
+/// for a struct too, which the gateway never sends.
+fn is_object(json: &[u8]) -> bool {
+    json.iter().find(|b| !b" \t\r\n".contains(b)) == Some(&b'{')
+}
+
+/// What is read of a 200 or 202. The output is kept as text, for its payload.
+#[derive(Deserialize)]
+struct Envelope {
+    status: String,
+    partition: i32,
+    offset: i64,
+    seq: Option<u64>,
+    output: Option<Box<RawValue>>,
+}
+
 /// The outcome of a 200 or 202, or `None` if it cannot be read.
 fn outcome(status: u16, body: &[u8], key: Option<&str>, attempt: u32) -> Option<SendOutcome> {
-    let mut value = object(body)?;
-    let partition = partition_of(&value)?;
-    let offset = value.get("offset")?.as_i64()?;
-    let seq = match value.get("seq") {
-        None | Some(Value::Null) => None,
-        Some(seq) => Some(seq.as_u64()?),
-    };
+    if !is_object(body) {
+        return None;
+    }
+    // The error of the parser is dropped: it can quote the body.
+    let Envelope {
+        status: kind,
+        partition,
+        offset,
+        seq,
+        output,
+    } = serde_json::from_slice(body).ok()?;
     let key = key.map(str::to_owned);
-    let output = value.remove("output");
-    Some(match (status, value.get("status")?.as_str()?) {
+    Some(match (status, kind.as_str()) {
         (202, "stored") => SendOutcome::Stored(StoredOutcome {
             partition,
             offset,
@@ -689,8 +710,11 @@ fn outcome(status: u16, body: &[u8], key: Option<&str>, attempt: u32) -> Option<
             offset,
             seq: seq?,
             output: match output {
-                None | Some(Value::Null) => None,
-                Some(output) => Some(serde_json::from_value::<Output>(output).ok()?),
+                None => None,
+                Some(output) if is_object(output.get().as_bytes()) => {
+                    Some(serde_json::from_str::<Output>(output.get()).ok()?)
+                }
+                Some(_) => return None,
             },
             key,
         }),
@@ -728,6 +752,9 @@ pub fn parse_page<T: DeserializeOwned>(
     if status != 200 {
         return Err(parse_error(status, retry_after, body, false));
     }
+    if !is_object(body) {
+        return Err(unexpected(status, false));
+    }
     // The error of the parser is dropped: it can quote the body.
     serde_json::from_slice(body).map_err(|_| unexpected(status, false))
 }
@@ -746,7 +773,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::error::{Error, TransportKind};
-    use crate::models::{DeadLetterPage, OutputPage, RecordPage, Wait};
+    use crate::models::{DeadLetterPage, Json, OutputPage, RecordPage, Wait};
     use crate::outcome::SendOutcome;
 
     pub(crate) fn options() -> Options {
@@ -1240,7 +1267,8 @@ pub(crate) mod tests {
             SendOutcome::Accepted(accepted) => {
                 let output = accepted.output.expect("an output");
                 assert_eq!(output.seq, 9);
-                assert_eq!(output.payload, Some(json!({"v": "SENTINELBODY"})));
+                let payload = output.payload.expect("a payload");
+                assert_eq!(payload.as_str(), r#"{"v": "SENTINELBODY"}"#);
             }
             other => panic!("{other:?}"),
         }
@@ -1324,23 +1352,103 @@ pub(crate) mod tests {
             br#"["SENTINEL"]"#.to_vec(),
             b"\xff\xfeSENTINEL".to_vec(),
             vec![b'['; 100_000],
-            // A payload past the parser's depth.
-            format!(
-                r#"{{"items": [{}], "next": "SENTINEL", "more": false}}"#,
-                deep_output()
-            )
-            .into_bytes(),
         ]
     }
 
-    /// An output whose payload is nested past the depth `serde_json` reads.
-    fn deep_output() -> String {
-        format!(
-            r#"{{"agent_id": "SENTINEL", "codec": "json", "seq": 1, "partition": 0,
-                "offset": 0, "payload": {}{}}}"#,
-            "[".repeat(200),
-            "]".repeat(200)
-        )
+    fn nested(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    /// The payload of each place a payload is read from, holding `payload`.
+    fn read_back(payload: &str) -> [Json; 4] {
+        let item = |fields: &str| format!(r#"{{{fields}, "codec": "json", "payload": {payload}}}"#);
+        let page = |item: String| format!(r#"{{"items": [{item}], "next": "n", "more": false}}"#);
+        let output = item(r#""agent_id": "a", "seq": 1, "partition": 0, "offset": 0"#);
+        let record = item(r#""seq": 1, "kind": "Event", "encrypted": false, "time": null"#);
+        let dead = format!(
+            r#"{{"partition": 0, "offset": 0, "reason": "r", "key_present": false,
+                "payload_bytes": 1, "payload": {payload}}}"#
+        );
+        let outputs: OutputPage =
+            parse_page(200, None, page(output.clone()).as_bytes()).expect("outputs");
+        let records: RecordPage =
+            parse_page(200, None, page(record).as_bytes()).expect("a journal");
+        let dead: DeadLetterPage =
+            parse_page(200, None, page(dead).as_bytes()).expect("dead letters");
+        let body = format!(r#"{{"status": "accepted", "seq": 1, "output": {output}, {PLACE}}}"#);
+        let SendOutcome::Accepted(accepted) = answer(200, &body, 0).expect("an outcome") else {
+            panic!("not accepted");
+        };
+        let accepted = accepted.output.expect("an output").payload;
+        [
+            outputs.items.into_iter().next().and_then(|i| i.payload),
+            records.items.into_iter().next().and_then(|i| i.payload),
+            dead.items.into_iter().next().and_then(|i| i.payload),
+            accepted,
+        ]
+        .map(|payload| payload.expect("a payload"))
+    }
+
+    #[test]
+    fn a_payload_is_the_text_the_gateway_sent() {
+        let deepest = nested(127);
+        for sent in [
+            deepest.as_str(),
+            &nested(10_000),
+            "1e400",
+            "123456789012345678901234567890",
+            r#"{"b": 1.50, "a":"\u0041"}"#,
+            "null",
+        ] {
+            for payload in read_back(sent) {
+                assert_eq!(payload.as_str(), sent);
+                assert_eq!(format!("{payload:?}"), "Json(..)");
+                assert_eq!(serde_json::to_string(&payload).expect("written"), sent);
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_is_parsed_within_the_limits_of_serde_json() {
+        let [deepest, ..] = read_back(&nested(127));
+        let mut value = &deepest.to_value().expect("127 levels");
+        let mut levels = 1;
+        while let Some(inner) = value.get(0) {
+            (value, levels) = (inner, levels + 1);
+        }
+        assert_eq!(levels, 127);
+        for refused in [nested(128), "1e400".to_owned(), r#""SENTINEL""#.to_owned()] {
+            let [payload, ..] = read_back(&refused);
+            let error = payload.parse::<u64>().expect_err("not a u64");
+            assert!(!format!("{error} {error:?}").contains("SENTINEL"));
+        }
+        for refused in [nested(128), "1e400".to_owned()] {
+            let [payload, ..] = read_back(&refused);
+            assert!(payload.to_value().is_err());
+        }
+        let [small, ..] = read_back(r#"{"v": 7}"#);
+        assert_eq!(small.to_value().expect("a value"), json!({"v": 7}));
+        let parsed: std::collections::HashMap<String, u8> = small.parse().expect("a map");
+        assert_eq!(parsed["v"], 7);
+    }
+
+    #[test]
+    fn an_array_is_not_read_as_an_object() {
+        for body in [r#"[[],"n",false]"#, " \n[[],\"n\",false]"] {
+            let error = parse_page::<OutputPage>(200, None, body.as_bytes()).expect_err(body);
+            assert_unexpected(&error, 200, false);
+        }
+        let error = parse_owners(200, None, b"[4,[]]").expect_err("owners");
+        assert_unexpected(&error, 200, false);
+        let output = r#"["a", 1, "json", 0, 0]"#;
+        for body in [
+            format!(r#"{{"status": "accepted", "seq": 1, "output": {output}, {PLACE}}}"#),
+            r#"["stored", 3, 41]"#.to_owned(),
+        ] {
+            let status = if body.starts_with('[') { 202 } else { 200 };
+            let error = answer(status, &body, 0).expect_err(&body);
+            assert_unexpected(&error, status, true);
+        }
     }
 
     #[test]
@@ -1379,12 +1487,6 @@ pub(crate) mod tests {
             let error = parse_send(200, None, &body, None, 0).expect_err("an outcome");
             assert_unexpected(&error, 200, true);
         }
-        let body = format!(
-            r#"{{"status": "accepted", "seq": 1, "output": {}, {PLACE}}}"#,
-            deep_output()
-        );
-        let error = answer(200, &body, 0).expect_err("too deep");
-        assert_unexpected(&error, 200, true);
     }
 
     #[test]

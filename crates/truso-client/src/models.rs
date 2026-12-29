@@ -8,11 +8,18 @@
 //! [`Owner`], the value of a [`Wait`], and a record's `kind`, an error code and
 //! a rejection code where they are 1 to 64 ASCII letters or underscores (`..`
 //! otherwise). The fields are public and `Serialize` writes them in full.
+//!
+//! A payload is held as [`Json`], the text the gateway sent, so it is read
+//! whatever its depth and the size of its numbers.
 
 use std::fmt;
 
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
+
+use crate::error::JsonError;
 
 /// A string of the gateway that is printed only if it is 1 to 64 ASCII letters
 /// or underscores, and as `..` otherwise. That keeps out a URL or a path; an id
@@ -27,9 +34,55 @@ impl fmt::Debug for Word<'_> {
     }
 }
 
+/// Any JSON value, as the text it was written in: digits, key order and spaces
+/// inside it are kept, and reading it has no limit of depth or of the size of a
+/// number. Two are equal if their text is.
+///
+/// It is made and written by `serde_json`; another serializer or deserializer
+/// does not know it. `serde_json` cannot read it through `#[serde(flatten)]`,
+/// an untagged enum or an internally tagged one, and can write it into a
+/// [`serde_json::Value`] only within the limits of [`Self::to_value`].
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Json(Box<RawValue>);
+
+impl Json {
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    /// The text read as a [`serde_json::Value`], which fails past 127 levels of
+    /// arrays and objects and for a number such as `1e400`. A number that is
+    /// not an integer of 64 bits is kept as an `f64`, so digits may be lost.
+    pub fn to_value(&self) -> Result<Value, JsonError> {
+        self.parse()
+    }
+
+    /// The text read as a `T`, within the limits of `serde_json`.
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T, JsonError> {
+        // The error of the parser is dropped: it can quote the text.
+        serde_json::from_str(self.as_str()).map_err(|_| JsonError)
+    }
+}
+
+impl PartialEq for Json {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Json {}
+
+impl fmt::Debug for Json {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Json(..)")
+    }
+}
+
 /// A payload that is there, `null` included.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Json>, D::Error> {
+    Json::deserialize(deserializer).map(Some)
 }
 
 /// Declares the `status` of an answer, which has one value.
@@ -271,14 +324,28 @@ impl fmt::Debug for Rejected {
     }
 }
 
-/// The answer to a command once the agent has decided on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The answer to a command once the agent has decided on it. Read by
+/// `serde_json` only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum CommandDecided {
     /// The agent accepted it.
     Accepted(Accepted),
     /// The agent had already accepted it.
     Duplicate(Duplicate),
+}
+
+impl<'de> Deserialize<'de> for CommandDecided {
+    /// Not derived: an untagged enum buffers what it reads, and the payload of
+    /// an output cannot be read from that.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let answer = Json::deserialize(deserializer)?;
+        answer
+            .parse()
+            .map(Self::Accepted)
+            .or_else(|_| answer.parse().map(Self::Duplicate))
+            .map_err(|_| D::Error::custom("not an accepted or duplicate command"))
+    }
 }
 
 /// The answer to a command that is stored and not decided on.
@@ -310,7 +377,7 @@ pub struct Output {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub payload: Option<Value>,
+    pub payload: Option<Json>,
     /// In place of `payload`: the bytes of any other one, in base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
@@ -406,7 +473,7 @@ pub struct Record {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub payload: Option<Value>,
+    pub payload: Option<Json>,
     /// In place of `payload`: the bytes of any other one, in base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
@@ -446,7 +513,7 @@ pub struct DeadLetter {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub payload: Option<Value>,
+    pub payload: Option<Json>,
     /// In place of `payload`: the bytes of any other one, in base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,

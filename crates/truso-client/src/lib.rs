@@ -8,9 +8,10 @@ mod retry;
 
 pub use crate::core::Payload;
 pub use crate::error::{
-    ApiError, ApiErrorKind, Error, InvalidInput, TransportError, TransportKind, UnexpectedResponse,
+    ApiError, ApiErrorKind, Error, InvalidInput, JsonError, TransportError, TransportKind,
+    UnexpectedResponse,
 };
-pub use crate::models::Wait;
+pub use crate::models::{Json, Wait};
 pub use crate::outcome::{
     AcceptedOutcome, DuplicateOutcome, PendingOutcome, SendOutcome, StoredOutcome,
 };

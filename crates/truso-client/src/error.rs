@@ -13,7 +13,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::models::{ErrorCode, RejectionCode};
+use crate::models::ErrorCode;
 
 /// What a call fails with.
 #[derive(Debug, thiserror::Error)]
@@ -43,8 +43,9 @@ impl Error {
         }
     }
 
-    /// The key of the `send` or `reply` that failed; `None` for every other
-    /// call, and if nothing was sent. Sent again with it, the command is the
+    /// The key of the `send` or `reply` that failed: every error after its
+    /// request was built has it. [`Error::Invalid`] has none, as nothing was
+    /// sent, and no other call has one. Sent again with it, the command is the
     /// same one and not a second, within the agent's dedupe window.
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
@@ -114,7 +115,7 @@ pub enum ApiErrorKind {
     Rejected {
         /// The runtime's code for why; `agent` if the agent rejected it or
         /// failed on it.
-        reason: RejectionCode,
+        reason: String,
         /// The partition the command is stored in.
         partition: i32,
         /// The command's offset in the partition.
@@ -327,6 +328,12 @@ impl fmt::Debug for UnexpectedResponse {
     }
 }
 
+/// The JSON of a [`Json`](crate::models::Json) cannot be read as what was
+/// asked for. Nothing of it is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the JSON cannot be read as the type asked for")]
+pub struct JsonError;
+
 /// What the client refuses before sending: a bad id, option or payload. The
 /// value is not kept.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -349,7 +356,7 @@ mod tests {
 
     use super::*;
     use crate::core::{parse_error, parse_send};
-    use crate::models::{ErrorCode, RejectionCode};
+    use crate::models::ErrorCode;
 
     const CODES: [(&str, u16); 11] = [
         ("bad_request", 400),
@@ -396,7 +403,7 @@ mod tests {
             "wait_not_open" => ApiErrorKind::WaitNotOpen { after_retry: false },
             "payload_too_large" => ApiErrorKind::PayloadTooLarge,
             "rejected" => ApiErrorKind::Rejected {
-                reason: RejectionCode::Other("agent".to_owned()),
+                reason: "agent".to_owned(),
                 partition: 2,
                 offset: 5,
             },
@@ -477,6 +484,20 @@ mod tests {
         assert_eq!(error.status(), Some(422));
         assert!(!error.maybe_stored());
         assert_eq!(api(error).kind, kind_of("rejected"));
+    }
+
+    #[test]
+    fn a_reason_is_any_string_of_the_runtime() {
+        for reason in ["sealed", "unknown", "wait_not_open", "over-limit 3"] {
+            let mut value = body("rejected", "m");
+            value["reason"] = json!(reason);
+            let kind = api(parse(422, &value, true)).kind;
+            assert!(
+                matches!(&kind, ApiErrorKind::Rejected { reason: read, .. } if read == reason),
+                "{reason}"
+            );
+            assert!(!format!("{kind:?}").contains(reason));
+        }
     }
 
     #[test]

@@ -271,6 +271,26 @@ fn integers_keep_their_width() {
 }
 
 #[test]
+fn a_decided_command_keeps_the_text_of_its_payload() {
+    // An untagged enum buffers what it reads, which raw JSON cannot be read from.
+    let payload = format!(
+        "{}123456789012345678901234567890{}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    let text = format!(
+        r#"{{"status": "accepted", "partition": 0, "offset": 0, "seq": 1, "output": {{
+            "agent_id": "a", "seq": 2, "codec": "json", "partition": 0, "offset": 1,
+            "payload": {payload}}}}}"#
+    );
+    let CommandDecided::Accepted(accepted) = serde_json::from_str(&text).expect("decided") else {
+        panic!("not accepted");
+    };
+    let kept = accepted.output.and_then(|output| output.payload);
+    assert_eq!(kept.as_ref().map(Json::as_str), Some(payload.as_str()));
+}
+
+#[test]
 fn integers_keep_their_width_in_listings() {
     let output: Output = round_trip(
         "Output",
