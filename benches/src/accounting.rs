@@ -96,8 +96,8 @@ struct Account {
 /// input about other markers or agents is ignored.
 ///
 /// Losses and repeats are counted per command as far as the completions tell
-/// them: three completions of one command are two repeats. A value adds what they do not show, without counting the same thing
-/// twice:
+/// them: three completions of one command are two repeats. A value adds what
+/// they do not show, without counting the same thing twice:
 ///
 /// - a value below the number of completed commands: the difference is lost;
 /// - a value above the number of completions: a repeat the caller never saw,

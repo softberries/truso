@@ -16,7 +16,8 @@
 //! adds to the counter. The outside calls are made before the update, so no
 //! transaction is open while they run. Nothing records them: a service killed
 //! between a call and the update forgets the call, and a repeated request
-//! makes it again (the tool is sent no `Idempotency-Key`). Nothing is logged.
+//! makes it again (the tool is sent no `Idempotency-Key`). A failed statement is
+//! logged on stderr by its kind and SQLSTATE; nothing else is.
 //!
 //! The outside calls go to the [stub](crate::stub).
 
@@ -38,9 +39,10 @@ use sqlx::{AssertSqlSafe, PgPool};
 use tokio::net::TcpListener;
 
 use crate::agent::{MAX_TOKENS, MODEL, TOOL};
+use crate::sizes;
 
 /// Connections of the PostgreSQL pool.
-const POOL_SIZE: u32 = 16;
+pub(crate) const POOL_SIZE: u32 = 16;
 /// How long one outside call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest identifier PostgreSQL keeps; it cuts a longer one, so that two
@@ -123,7 +125,7 @@ impl Store {
                 .bind(id)
                 .fetch_one(pool)
                 .await
-                .map_err(|_| Failure::Store),
+                .map_err(|e| failed_statement(&e)),
             Store::Memory(counters) => {
                 let mut counters = counters.lock().unwrap_or_else(PoisonError::into_inner);
                 let n = counters.entry(id.to_owned()).or_default();
@@ -140,7 +142,7 @@ impl Store {
                 .fetch_optional(pool)
                 .await
                 .map(Option::unwrap_or_default)
-                .map_err(|_| Failure::Store),
+                .map_err(|e| failed_statement(&e)),
             Store::Memory(counters) => Ok(counters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -224,6 +226,13 @@ enum Failure {
     Request,
     Outside,
     Store,
+}
+
+/// Logs why a statement failed, in words that hold neither the URL nor the
+/// agent id.
+fn failed_statement(error: &sqlx::Error) -> Failure {
+    eprintln!("a statement failed: {}", sizes::kind(error));
+    Failure::Store
 }
 
 impl IntoResponse for Failure {

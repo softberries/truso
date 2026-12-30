@@ -112,35 +112,42 @@ async fn the_llm_delay_is_honoured() {
 /// A delay of 0 must not wait for tokio's next timer tick, which would add
 /// about a millisecond to every LLM call. The chat route is compared with
 /// `/healthz`, which never waits: the requests of the two alternate, so a busy
-/// machine slows both, and the medians ignore the odd stall. The bound of
-/// 0.7 ms is above what parsing and answering add and below what a tick adds.
+/// machine slows both. The bound of 0.7 ms is above what parsing and answering
+/// add and below what a tick adds, which it would in every repetition: the
+/// best one counts.
 #[tokio::test]
 async fn a_delay_of_zero_adds_no_wait() {
+    const BOUND: Duration = Duration::from_micros(700);
     let stub = Stub::start(Duration::ZERO).await;
+    let mut least = Duration::MAX;
+    for _ in 0..10 {
+        let (chat, health) = medians(&stub).await;
+        least = least.min(chat.saturating_sub(health));
+        if least < BOUND {
+            return;
+        }
+    }
+    panic!("in the best of 10 repetitions the chat route takes {least:?} longer");
+}
+
+/// The median times of a chat request and of a `/healthz` request.
+async fn medians(stub: &Stub) -> (Duration, Duration) {
     let mut chat = Vec::new();
     let mut health = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..100 {
         let started = Instant::now();
         assert_eq!(stub.llm("bench a 1").await.0, 200);
         chat.push(started.elapsed());
 
         let started = Instant::now();
-        let response = stub
-            .client
-            .get(format!("{}/healthz", stub.base))
-            .send()
-            .await
-            .unwrap();
+        let url = format!("{}/healthz", stub.base);
+        let response = stub.client.get(url).send().await.unwrap();
         response.bytes().await.unwrap();
         health.push(started.elapsed());
     }
     chat.sort();
     health.sort();
-    let (chat, health) = (chat[100], health[100]);
-    assert!(
-        chat < health + Duration::from_micros(700),
-        "chat p50 {chat:?}, healthz p50 {health:?}"
-    );
+    (chat[50], health[50])
 }
 
 #[tokio::test]
@@ -203,17 +210,6 @@ async fn the_ledger_holds_under_concurrent_requests() {
     assert_eq!(ledger.llm["c 1"], 300);
     assert_eq!(ledger.tool_requests["c"], 300);
     assert_eq!(ledger.tool_effects["c"], 10);
-}
-
-#[tokio::test]
-async fn reset_empties_the_ledger_and_forgets_keys() {
-    let stub = Stub::start(Duration::ZERO).await;
-    stub.llm("bench a 1").await;
-    stub.charge(Some("k"), "a").await;
-    assert_eq!(stub.post("/reset", None, "").await.0, 200);
-    assert_eq!(stub.ledger().await, Ledger::default());
-    stub.charge(Some("k"), "a").await;
-    assert_eq!(stub.ledger().await.tool_effects["a"], 1);
 }
 
 #[tokio::test]

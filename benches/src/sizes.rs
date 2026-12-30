@@ -1,8 +1,8 @@
 //! How much room what a variant stored takes: on disk, in PostgreSQL, in
 //! Kafka. A size that cannot be told is an error or `None`, never 0.
 
-use std::fs;
-use std::io::{ErrorKind, Read};
+use std::fs::{self, DirEntry};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -22,28 +22,41 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 const STDERR_CHARS: usize = 300;
 
 /// The sum of the lengths of the files under `path`, which may be in use: a
-/// file that is gone by the time it is looked at does not count. Links are
-/// not followed.
+/// file or directory below it that is gone by the time it is looked at does
+/// not count. Links are not followed.
 ///
 /// # Errors
 ///
 /// If `path` or a directory below it cannot be read.
 pub fn dir_bytes(path: &Path) -> anyhow::Result<u64> {
-    let listing = || format!("cannot read {}", path.display());
+    tree_bytes(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn tree_bytes(path: &Path) -> io::Result<u64> {
     let mut bytes = 0;
-    for entry in fs::read_dir(path).with_context(listing)? {
-        let entry = entry.with_context(listing)?;
-        let metadata = match entry.metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            metadata => metadata.with_context(listing)?,
-        };
-        if metadata.is_dir() {
-            bytes += dir_bytes(&entry.path())?;
-        } else if metadata.is_file() {
-            bytes += metadata.len();
-        }
+    for entry in fs::read_dir(path)? {
+        bytes += unless_gone(entry_bytes(&entry?))?;
     }
     Ok(bytes)
+}
+
+fn entry_bytes(entry: &DirEntry) -> io::Result<u64> {
+    let metadata = entry.metadata()?;
+    if metadata.is_dir() {
+        tree_bytes(&entry.path())
+    } else if metadata.is_file() {
+        Ok(metadata.len())
+    } else {
+        Ok(0)
+    }
+}
+
+/// 0 for what is not there any more.
+fn unless_gone(bytes: io::Result<u64>) -> io::Result<u64> {
+    match bytes {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+        bytes => bytes,
+    }
 }
 
 /// Which tables [`postgres_bytes`] measures.
@@ -93,7 +106,7 @@ pub async fn postgres_bytes(url: &str, schema_or_table: PgScope) -> anyhow::Resu
 }
 
 /// What went wrong with PostgreSQL, in words that hold nothing of the URL.
-fn kind(error: &sqlx::Error) -> String {
+pub(crate) fn kind(error: &sqlx::Error) -> String {
     match error {
         sqlx::Error::Database(refusal) => {
             let code = refusal.code().unwrap_or_default();
@@ -101,6 +114,7 @@ fn kind(error: &sqlx::Error) -> String {
         }
         sqlx::Error::Io(_) => "the connection failed".to_owned(),
         sqlx::Error::Tls(_) => "TLS failed".to_owned(),
+        sqlx::Error::PoolTimedOut => "no connection of the pool was free in time".to_owned(),
         _ => "the client failed".to_owned(),
     }
 }
@@ -129,7 +143,7 @@ pub fn kafka_bytes(container: &str, topic_prefix: &str) -> anyhow::Result<Option
 
 /// Reads `pipe` to its end on a thread of its own, so that the command never
 /// waits for room in it.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (done, read) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -312,6 +326,21 @@ mod tests {
     #[test]
     fn no_known_container_is_no_size() -> anyhow::Result<()> {
         assert_eq!(kafka_bytes("", "truso.")?, None);
+        Ok(())
+    }
+
+    /// An entry is listed, and its directory is removed before it is read.
+    #[test]
+    fn a_directory_that_vanishes_below_does_not_count() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::create_dir(tmp.path().join("gone"))?;
+        let entry = fs::read_dir(tmp.path())?.next().context("no entry")??;
+        fs::remove_dir(entry.path())?;
+        assert_eq!(unless_gone(entry_bytes(&entry))?, 0);
+        // What `dir_bytes` meets when it goes between the two looks.
+        assert_eq!(unless_gone(tree_bytes(&entry.path()))?, 0);
+        let refused = Err(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(unless_gone(refused).is_err());
         Ok(())
     }
 

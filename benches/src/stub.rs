@@ -7,7 +7,6 @@
 //! | `POST /v1/chat/completions` | OpenAI-compatible. The last user message is `bench <marker> <position>`; after the delay the answer's content is `ok <marker> <position>`. |
 //! | `POST /tool/charge` | Body `{"marker": "<m>"}`. With an `Idempotency-Key` the first request of a key carries out the effect and a repeat answers the stored result; without one every request carries it out. |
 //! | `GET /ledger` | The [`Ledger`]. |
-//! | `POST /reset` | Empties the ledger and forgets the keys. |
 //! | `GET /healthz` | `200`. |
 //!
 //! A request is counted when it arrives, so one whose caller dies during the
@@ -30,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-/// What reached the stub since its start or its last reset.
+/// What reached the stub since its start.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ledger {
     /// LLM requests by `"<marker> <position>"`.
@@ -78,7 +77,6 @@ pub fn serve(
         .route("/v1/chat/completions", post(completions))
         .route("/tool/charge", post(charge))
         .route("/ledger", get(ledger))
-        .route("/reset", post(reset))
         .route("/healthz", get(|| async { StatusCode::OK }))
         .with_state(stub);
     async move { Ok(axum::serve(listener, router).await?) }
@@ -174,9 +172,4 @@ async fn charge(State(stub): State<Stub>, headers: HeaderMap, body: Bytes) -> Re
 
 async fn ledger(State(stub): State<Stub>) -> Json<Ledger> {
     Json(stub.memory().ledger.clone())
-}
-
-async fn reset(State(stub): State<Stub>) -> StatusCode {
-    *stub.memory() = Memory::default();
-    StatusCode::OK
 }

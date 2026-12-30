@@ -1,7 +1,7 @@
 //! The naive service: what it counts, what it calls outside, and that its
 //! PostgreSQL row outlives the process.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -349,4 +349,38 @@ async fn a_restarted_service_keeps_the_value() {
     let (_second, service) = spawn_binary(fixture.url(), &table).await;
     assert_eq!(service.value("a").await, 2);
     assert_eq!(service.run("a", "step", "m").await.1["value"], 3);
+}
+
+#[tokio::test]
+async fn a_failed_statement_is_logged_by_its_code_without_the_url() {
+    let fixture = postgres().await;
+    let table = fixture.unique_name("naive");
+    let mut child = Reap(
+        Command::new(env!("CARGO_BIN_EXE_bench-naive"))
+            .args(["--listen", "127.0.0.1:0", "--state", "postgres"])
+            .args(["--postgres-url", fixture.url(), "--table", &table])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (stdout, stderr) = (child.0.stdout.take(), child.0.stderr.take());
+    let line = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        let mut stdout = BufReader::new(stdout.unwrap());
+        stdout.read_line(&mut line).unwrap();
+        line
+    });
+    let line = line.await.unwrap();
+    let service = Server::at(line.trim_end().strip_prefix("listening ").unwrap());
+    fixture.psql(&format!("DROP TABLE \"{table}\""), &[]);
+    assert_eq!(service.run("secret-agent", "step", "m").await.0, 500);
+    drop(child);
+    let mut logged = String::new();
+    stderr.unwrap().read_to_string(&mut logged).unwrap();
+    // `undefined_table`
+    assert!(logged.contains("42P01"), "{logged}");
+    for private in ["postgres://", "secret-agent", &table] {
+        assert!(!logged.contains(private), "{private} in {logged}");
+    }
 }
