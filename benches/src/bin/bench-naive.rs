@@ -18,8 +18,14 @@ struct Args {
     /// Where the counters are kept.
     #[arg(long)]
     state: Kind,
-    /// PostgreSQL connection URL.
-    #[arg(long, required_if_eq("state", "postgres"))]
+    /// PostgreSQL connection URL; the variable keeps its password out of the
+    /// process list.
+    #[arg(
+        long,
+        env = "BENCH_POSTGRES_URL",
+        hide_env_values = true,
+        required_if_eq("state", "postgres")
+    )]
     postgres_url: Option<String>,
     /// Table of the counters, created if absent.
     #[arg(long, required_if_eq("state", "postgres"))]
@@ -37,6 +43,7 @@ enum Kind {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    truso_bench::procs::exit_with_parent();
     let args = Args::parse();
     let state = match args.state {
         Kind::Memory => State::Memory,

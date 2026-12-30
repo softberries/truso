@@ -9,6 +9,9 @@
 //! `redb`, or `rocksdb` if built with that feature) and `TRUSO_STATE_DIR`
 //! choose the local state store; without `TRUSO_STORE` the library default
 //! applies: redb with a state directory, memory without.
+//!
+//! It logs one JSON object per line, for the harness to read
+//! ([`truso_bench::procs::Stack::recovered_lines`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +20,7 @@ use anyhow::Context;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use truso_bench::agent::{BenchAgent, TOOL, charge_tool};
+use truso_bench::procs;
 use truso_effects::OpenAiProvider;
 use truso_runtime::{AgentOptions, Node, StoreKind};
 
@@ -44,7 +48,9 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    procs::exit_with_parent();
     tracing_subscriber::fmt()
+        .json()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();

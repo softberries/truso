@@ -21,6 +21,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    truso_bench::procs::exit_with_parent();
     let args = Args::parse();
     let listener = TcpListener::bind(args.listen)
         .await
