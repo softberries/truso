@@ -9,7 +9,10 @@ their raw files; none is committed yet.
 
 ## Run
 
-Needs Rust, Docker with Compose, and `ps` and `kill` (the harness uses both).
+Needs Rust, Docker with Compose, `git` and `ps`. Commit first and then build:
+the commit is compiled into the binaries, and only results of binaries built
+from the checked-out commit without changes can be published. The harness starts
+the other binaries from its own directory, so build them all together.
 
 ```sh
 cargo build --release -p truso-bench       # every binary; the harness starts the others
@@ -27,8 +30,17 @@ target/release/truso-bench down            # removes the servers and their data
   that holds its results already, `all` one that holds any.
 - `report <dir>` writes `<dir>/report.md` again from the files and prints it.
   `report <dir> --publish <file>` also writes it to `<file>`; it refuses quick
-  results, a tree with changed tracked files, an unknown commit, a debug build,
-  and results in which Truso lost or repeated work.
+  results, changed tracked files (at the run or at the build), an unknown commit,
+  binaries built from another commit than the checkout's, a debug build, and
+  results in which Truso lost or repeated work. It also refuses a set with a
+  missing or incomplete cell or a crash run that stopped early;
+  `--allow-incomplete` publishes that with a banner that names what is missing.
+- A failed run is added to `failures.log` in the results directory with its cell,
+  variant, run and error; the report lists them. `machine.json` there holds the
+  machine's 1-minute load average at the start and end of each scenario.
+- Result files, `failures.log` and the report hold no path under a home
+  directory, no absolute `--out` and no server address of the command line. The
+  logs in `work/` may: do not publish those.
 - `recovery` and `all` exit with code 3 if Truso lost or repeated work. `all`
   goes on after a failed scenario, lists what failed and exits non-zero.
 - `--seed` (`recovery`, `all`) repeats the moments of the kills.
@@ -42,10 +54,10 @@ The duration of a full run has not been measured yet.
 
 | Scenario | Load | Figures and what they mean |
 |---|---|---|
-| `step` (overhead per step) | A plain step, and a step with one LLM call answered after 100 ms or at once. Paced: 200 commands/s for 30 s over 1000 agents. Peak: 20 000 commands over 1000 agents, unpaced | Paced: p50, p99 and max latency, counted from when a command was due; throughput; sends that started late. Peak: throughput only |
+| `step` (overhead per step) | A plain step, and a step with one LLM call answered after 100 ms or at once. Paced: 200 commands/s for 30 s over 1000 agents. Peak: 20 000 commands over 1000 agents, unpaced | Paced: p50, p99 and max latency, counted from when a command was due; sends that started late. Peak: throughput only |
 | `agents` (agents per node) | 10 000, 100 000 and 1 000 000 agents, each created by one step and then stepped once more | Peak resident memory of the node or service; size of the state file and of what the server stores; throughput of each pass |
 | `recovery`, time | Journals of 10 000, 100 000 and 1 000 000 records over 100 agents; SIGKILL, replacement started at once | Time from the kill to the first output; for Truso also the wait until the new node owns the partitions, and the recovery itself. Truso with its old state directory and with an empty one |
-| `recovery`, crash cost | 200 flows/s (LLM call, tool call with a side effect, LLM call) over 1000 agents; 20 kills | Commands lost or applied twice, side effects and LLM calls repeated, counted per command from the outputs and the tool's ledger |
+| `recovery`, crash cost | 200 flows/s (LLM call, tool call with a side effect, LLM call) over 1000 agents; 20 kills | Commands lost or applied twice, side effects and LLM calls repeated, counted per command from the outputs and the tool's ledger; for Truso also acknowledged commands that completed only after they were sent again |
 
 Each cell has one discarded warm-up run and then 3 (paced) or 5 measured runs;
 cells of 1 000 000 have 3 and no warm-up; the crash part is one run of each
@@ -89,6 +101,12 @@ storage and writes the result to an output stream.
 - Memory is that of the node or service process, not of the servers. Byte counts
   leave out write-ahead logs, Kafka indexes and Kafka's internal topics, and
   differ in what they count between variants.
+- A command whose send failed is sent again, as a client does, so a request the
+  baselines refused during an outage is not a loss. A command that Truso's storage
+  acknowledged is sent again only after 60 s without any completion on a node that
+  is ready; if it completes only then, that is counted as damage
+  (`acked_completed_only_after_resend`). One that completes by itself after such a
+  time cannot be told apart and would be counted too.
 - The crash part waits after each kill until the backlog is worked off. It does
   not measure repeated crashes under a growing backlog, which overloaded Truso
   in a probe during development.
@@ -113,6 +131,12 @@ the compose servers, "read" a reading of the source.
 | A full run completes | Not verified: no full run yet |
 | Quick results are marked, bannered and refused by `--publish`; so are changed tracked files, a debug build and damage to Truso | Test |
 | `--publish` refuses an unknown commit | Read (`src/report.rs`) |
+| It refuses binaries of another commit or built with changes, and an incomplete set without `--allow-incomplete`, which adds the banner | Test |
+| The commit is compiled in | Read (`build.rs`), and run: `machine.json` of the quick run |
+| `failures.log` gets a failed run, and the report lists it | Test (a crash run whose database is taken away; the list from given lines) |
+| Load averages at the start and end of each scenario | Test, and run |
+| No home path, absolute `--out` or server address in what is written | Test, and a search of the quick run's directory |
+| An acknowledged command that completes only when sent again is damage; late outputs are not | Test with a fake target on a paused clock |
 | `--variants`, `--seed`, single scenarios | Read (`src/bin/truso-bench.rs`); single scenarios are also run by tests through the library |
 | A scenario refuses a directory that holds its results | Read (`src/scenario/mod.rs`) |
 | Exit code 3 and `all` going on after a failure | Test of the exit code and the collected failures; the going on: read |
@@ -128,7 +152,7 @@ the compose servers, "read" a reading of the source.
 | Byte counts leave out what is listed | Read (`src/sizes.rs`) |
 | Overload without the wait between kills | Not reproduced by this harness: a probe made during development |
 | `truso-load` and the `store` bench | Read; not run for this README |
-| `ps` and `kill` are needed | Read (`src/procs.rs`): memory is sampled with `ps`, a child is stopped with `kill`; not tried without them |
+| `git` and `ps` are needed | Read (`build.rs`, `src/machine.rs`, `src/procs.rs`): the commit is read with `git`, memory is sampled with `ps`; not tried without them |
 | The LLM and the tool are the local stub, no real provider | Read (`src/procs.rs`, `src/stub.rs`): the node and the services are given the stub's address; network traffic was not observed |
 | The default `--out` is under `results/scratch/`, ignored by git | Read (`src/bin/truso-bench.rs`, `.gitignore`); the run used `--out` |
 | `--out` chooses the directory | Run |
