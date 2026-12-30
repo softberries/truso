@@ -11,11 +11,15 @@ workspace = true
 
 [features]
 ## Also benchmark the RocksDB state store.
-rocksdb = ["truso-state/rocksdb"]
+rocksdb = ["truso-runtime/rocksdb", "truso-state/rocksdb"]
 
 [lib]
 name = "truso_bench"
 path = "src/lib.rs"
+
+[[bin]]
+name = "bench-node"
+path = "src/bin/bench-node.rs"
 
 [[bin]]
 name = "bench-stub"
@@ -42,13 +46,16 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 time = "0.3.55"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 truso-backends = { version = "0.0.0", path = "../crates/truso-backends" }
+truso-core = { version = "0.0.0", path = "../crates/truso-core" }
+truso-effects = { version = "0.0.0", path = "../crates/truso-effects" }
+truso-runtime = { version = "0.0.0", path = "../crates/truso-runtime" }
 truso-storage = { version = "0.0.0", path = "../crates/truso-storage" }
 
 [dev-dependencies]
 criterion = "0.8.2"
 reqwest = { version = "0.13.5", default-features = false }
 tempfile = "3.27.0"
-truso-core = { version = "0.0.0", path = "../crates/truso-core" }
-truso-effects = { version = "0.0.0", path = "../crates/truso-effects" }
 truso-state = { version = "0.0.0", path = "../crates/truso-state" }
+truso-testkit = { path = "../crates/truso-testkit" }

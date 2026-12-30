@@ -4477,11 +4477,14 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tracing-subscriber",
  "truso-backends",
  "truso-core",
  "truso-effects",
+ "truso-runtime",
  "truso-state",
  "truso-storage",
+ "truso-testkit",
 ]
 
 [[package]]
