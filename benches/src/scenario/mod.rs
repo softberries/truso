@@ -142,8 +142,13 @@ fn raised(limit: Rlimit, needed: u64) -> anyhow::Result<Option<Rlimit>> {
 }
 
 /// Raises the soft limit on open files, which the children inherit. The
-/// default of macOS, 256, is too low for the load.
-fn raise_open_files() -> anyhow::Result<()> {
+/// default of macOS, 256, is too low for the load. Every scenario does this;
+/// a caller that writes before it runs one does it first.
+///
+/// # Errors
+///
+/// If the hard limit is too low, or the limit cannot be set.
+pub fn raise_open_files() -> anyhow::Result<()> {
     if let Some(limit) = raised(getrlimit(Resource::Nofile), OPEN_FILES)? {
         setrlimit(Resource::Nofile, limit).with_context(|| {
             format!("cannot raise the open-file limit to {OPEN_FILES} (see ulimit -n)")

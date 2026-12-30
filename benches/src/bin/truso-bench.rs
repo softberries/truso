@@ -225,11 +225,18 @@ fn outcome(parts: Vec<(&str, anyhow::Result<()>)>) -> anyhow::Result<()> {
     })
 }
 
+/// Writes `machine.json` for a run about to start. The limit the scenario
+/// needs is raised first: a run that cannot start writes nothing.
+async fn describe(ctx: &Ctx) -> anyhow::Result<()> {
+    scenario::raise_open_files()?;
+    machine::record(&ctx.out, &ctx.servers).await
+}
+
 /// The three scenarios, each whether or not the earlier ones failed, and the
 /// report of what they measured.
 async fn all(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
     ensure_unused(&ctx.out)?;
-    machine::record(&ctx.out, &ctx.servers).await?;
+    describe(ctx).await?;
     let mut parts = Vec::new();
     parts.push(("step", scenario::step::run(ctx).await));
     parts.push(("agents", scenario::agents::run(ctx).await));
@@ -280,7 +287,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Step { variants } => {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
-            machine::record(&ctx.out, &ctx.servers).await?;
+            describe(&ctx).await?;
             scenario::step::run(&ctx).await?;
         }
         Command::Agents {
@@ -290,13 +297,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let kafka_container = kafka_container.or_else(servers::kafka_container);
             let ctx = ctx(variants, kafka_container);
             println!("results go to {}", ctx.out.display());
-            machine::record(&ctx.out, &ctx.servers).await?;
+            describe(&ctx).await?;
             scenario::agents::run(&ctx).await?;
         }
         Command::Recovery { variants, seed } => {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
-            machine::record(&ctx.out, &ctx.servers).await?;
+            describe(&ctx).await?;
             scenario::recovery::run(&ctx, seed).await?;
         }
     }
