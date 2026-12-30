@@ -8,7 +8,7 @@ use truso_bench::result::{self, RunResult, Variant};
 use truso_bench::scenario::{self, Ctx};
 use truso_bench::servers::Servers;
 use truso_bench::sizes::{self, PgScope};
-use truso_testkit::{Backend, PostgresFixture, StorageFixture};
+use truso_testkit::{Backend, KafkaFixture, PostgresFixture, StorageFixture};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_size_of_a_schema_and_of_a_table_grows_with_their_rows() {
@@ -42,6 +42,14 @@ async fn the_size_of_a_schema_and_of_a_table_grows_with_their_rows() {
     assert!(table("sized.one").await.unwrap() > one + 100_000);
     assert!(schema().await.unwrap() > empty + 100_000);
     assert_eq!(table("sized.two").await.unwrap(), two);
+
+    // What the server says of a refusal names the user: only its code is told.
+    let wrong = url.replacen('@', "x@", 1);
+    let refused = sizes::postgres_bytes(&wrong, PgScope::Table("sized.one".to_owned())).await;
+    assert_eq!(
+        format!("{:#}", refused.unwrap_err()),
+        "cannot connect to PostgreSQL: the server refused (SQLSTATE 28P01)"
+    );
 
     // What is not there is not 0 bytes.
     assert!(table("sized.three").await.is_err());
@@ -128,4 +136,36 @@ async fn every_variant_gets_one_quick_result() {
     // Results of an earlier run are not mixed with new ones.
     let error = scenario::agents::run(&ctx).await.unwrap_err();
     assert!(format!("{error:#}").contains("already"), "{error:#}");
+}
+
+/// The run is measured already when the sizes are read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_that_cannot_be_read_does_not_lose_the_run() {
+    let kafka = KafkaFixture::start().await;
+    let out = tempfile::tempdir().unwrap();
+    let ctx = Ctx {
+        servers: Servers {
+            kafka_bootstrap: kafka.config().bootstrap_servers,
+            postgres_url: "postgres://127.0.0.1:1/unused".to_owned(),
+        },
+        out: out.path().to_owned(),
+        quick: true,
+        variants: vec![Variant::TrusoKafka],
+        command_line: vec!["truso-bench".to_owned(), "agents".to_owned()],
+        kafka_container: Some("truso-bench-no-such-container".to_owned()),
+    };
+    // No failed run, so the variant was not taken out of the cell.
+    scenario::agents::run(&ctx).await.unwrap();
+    let results = result::read_dir(out.path()).unwrap();
+    assert_eq!(results.len(), 1);
+    let r = &results[0];
+    for name in ["server_bytes", "bytes_per_agent", "bytes_per_step"] {
+        assert!(!r.metrics.contains_key(name), "{name}");
+    }
+    assert!(r.metrics["commands_per_s"] > 0.0);
+    assert!(r.metrics["state_dir_bytes"] > 0.0);
+    let note = r.notes.iter().find(|n| n.starts_with("server_bytes"));
+    let note = note.unwrap();
+    assert!(note.starts_with("server_bytes not measured: "), "{note}");
+    assert!(note.contains("No such container"), "{note}");
 }

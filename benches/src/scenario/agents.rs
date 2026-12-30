@@ -142,8 +142,10 @@ async fn one_run(
         );
     }
     let server = server_bytes(ctx, &stack, variant).await;
-    match server.with_context(measuring)? {
-        Some((bytes, what)) => {
+    match server {
+        // The run is measured: it is kept without the size.
+        Err(e) => notes.push(format!("server_bytes not measured: {e:#}")),
+        Ok(Some((bytes, what))) => {
             let agents = size.agents as f64;
             for (name, value) in [
                 ("server_bytes", bytes as f64),
@@ -154,10 +156,10 @@ async fn one_run(
             }
             notes.push(format!("server_bytes is {what}"));
         }
-        None if variant == Variant::TrusoKafka => notes.push(
+        Ok(None) if variant == Variant::TrusoKafka => notes.push(
             "server_bytes not measured: no Kafka container holding the topics is known".to_owned(),
         ),
-        None => {}
+        Ok(None) => {}
     }
     notes.extend(outcome.notes);
 

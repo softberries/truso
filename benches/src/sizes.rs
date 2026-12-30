@@ -2,17 +2,24 @@
 //! Kafka. A size that cannot be told is an error or `None`, never 0.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 
 /// Where the broker of `benches/compose.yml` listens inside its container.
 const BROKER_IN_CONTAINER: &str = "localhost:29092";
+/// How long `kafka-log-dirs.sh` may take.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of what a failed command wrote to stderr its error holds.
+const STDERR_CHARS: usize = 300;
 
 /// The sum of the lengths of the files under `path`, which may be in use: a
 /// file that is gone by the time it is looked at does not count. Links are
@@ -55,7 +62,8 @@ pub enum PgScope {
 /// # Errors
 ///
 /// If the server cannot be asked, or there is no such table, or the schema
-/// holds none. No message holds the URL.
+/// holds none. No message holds the URL or any part of it: what the client
+/// and the server say of a failure, which may, is not passed on.
 pub async fn postgres_bytes(url: &str, schema_or_table: PgScope) -> anyhow::Result<u64> {
     let (query, name) = match &schema_or_table {
         PgScope::Schema(name) => (
@@ -72,16 +80,29 @@ pub async fn postgres_bytes(url: &str, schema_or_table: PgScope) -> anyhow::Resu
     let mut connection = options
         .connect()
         .await
-        .context("cannot connect to PostgreSQL")?;
+        .map_err(|e| anyhow!("cannot connect to PostgreSQL: {}", kind(&e)))?;
     let bytes: Option<i64> = sqlx::query_scalar(query)
         .bind(name)
         .fetch_one(&mut connection)
         .await
-        .context("cannot measure the tables")?;
+        .map_err(|e| anyhow!("cannot measure the tables: {}", kind(&e)))?;
     // The answer is there; how the connection ends does not matter.
     let _ = connection.close().await;
     let bytes = bytes.with_context(|| format!("there are no tables to measure in {name}"))?;
     u64::try_from(bytes).context("a negative size")
+}
+
+/// What went wrong with PostgreSQL, in words that hold nothing of the URL.
+fn kind(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(refusal) => {
+            let code = refusal.code().unwrap_or_default();
+            format!("the server refused (SQLSTATE {code})")
+        }
+        sqlx::Error::Io(_) => "the connection failed".to_owned(),
+        sqlx::Error::Tls(_) => "TLS failed".to_owned(),
+        _ => "the client failed".to_owned(),
+    }
 }
 
 /// What the partitions of the topics starting with `topic_prefix` take on the
@@ -92,23 +113,68 @@ pub async fn postgres_bytes(url: &str, schema_or_table: PgScope) -> anyhow::Resu
 ///
 /// # Errors
 ///
-/// If the script cannot be run or its output not read.
+/// If the script cannot be run, fails or does not end within 60 s, or its
+/// output cannot be read.
 pub fn kafka_bytes(container: &str, topic_prefix: &str) -> anyhow::Result<Option<u64>> {
     if container.is_empty() {
         return Ok(None);
     }
-    let output = Command::new("docker")
+    let mut command = Command::new("docker");
+    command
         .args(["exec", container, "/opt/kafka/bin/kafka-log-dirs.sh"])
-        .args(["--bootstrap-server", BROKER_IN_CONTAINER, "--describe"])
-        .stderr(Stdio::null())
-        .output()
-        .context("cannot run docker")?;
-    ensure!(
-        output.status.success(),
-        "kafka-log-dirs.sh failed: {}",
-        output.status
-    );
-    topic_bytes(&String::from_utf8_lossy(&output.stdout), topic_prefix)
+        .args(["--bootstrap-server", BROKER_IN_CONTAINER, "--describe"]);
+    let output = stdout_within(command, SCRIPT_TIMEOUT).context("kafka-log-dirs.sh")?;
+    topic_bytes(&String::from_utf8_lossy(&output), topic_prefix)
+}
+
+/// Reads `pipe` to its end on a thread of its own, so that the command never
+/// waits for room in it.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (done, read) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let ended = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        // Nobody listens any more if the command was given up.
+        let _ = done.send(ended.map(|_| bytes));
+    });
+    read
+}
+
+/// What `command` writes to stdout. It is killed if it does not end `within`
+/// that long; a failure holds the start of its stderr.
+fn stdout_within(mut command: Command, within: Duration) -> anyhow::Result<Vec<u8>> {
+    let deadline = Instant::now() + within;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let late = || format!("no answer within {within:?}");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot run the command")?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !left().is_zero() => thread::sleep(Duration::from_millis(20)),
+            ended => {
+                // Both fail only if it has ended meanwhile.
+                let _ = child.kill();
+                let _ = child.wait();
+                ended.context("cannot wait for the command")?;
+                bail!(late());
+            }
+        }
+    };
+    // What it started may hold a pipe open after it: not waited for either.
+    let stderr = stderr.recv_timeout(left()).with_context(late)??;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let start: String = stderr.trim().chars().take(STDERR_CHARS).collect();
+        bail!("failed ({status}): {start}");
+    }
+    Ok(stdout.recv_timeout(left()).with_context(late)??)
 }
 
 #[derive(Deserialize)]
@@ -159,6 +225,8 @@ fn topic_bytes(output: &str, topic_prefix: &str) -> anyhow::Result<Option<u64>> 
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     /// Captured from `apache/kafka:4.4.0` and cut down; a second log
@@ -196,6 +264,49 @@ mod tests {
         for output in ["", "Querying brokers\n", "{\"brokers\":1}", &failed] {
             assert!(topic_bytes(output, "truso.").is_err(), "{output}");
         }
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn a_command_that_does_not_answer_in_time_is_given_up() {
+        // The second has a child of its own, which holds the pipes open.
+        for script in ["exec sleep 30", "sleep 5 & wait"] {
+            let started = Instant::now();
+            let error = stdout_within(sh(script), Duration::from_millis(200)).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(4), "{script}");
+            assert!(error.to_string().contains("no answer within"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_fails_is_told_with_the_start_of_its_stderr() -> anyhow::Result<()> {
+        let script = "printf 'no such thing %0400d' 0 >&2; exit 3";
+        let error = stdout_within(sh(script), Duration::from_secs(30)).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("exit status: 3"), "{error}");
+        assert!(error.contains("no such thing 000"), "{error}");
+        let zeros = error.chars().filter(|c| *c == '0').count();
+        assert!((280..300).contains(&zeros), "{zeros}: {error}");
+        // More than a pipe holds is read while the command runs.
+        let script = "head -c 1000000 /dev/zero";
+        assert_eq!(
+            stdout_within(sh(script), Duration::from_secs(30))?.len(),
+            1_000_000
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_database_is_told_without_its_url() {
+        let url = "postgres://someone:hunter2@127.0.0.1:1/somewhere";
+        let error = postgres_bytes(url, PgScope::Table("t".to_owned())).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert_eq!(error, "cannot connect to PostgreSQL: the connection failed");
     }
 
     #[test]
