@@ -56,7 +56,7 @@ def attempt(
     try:
         frozen = {c.seq for c in world.holding("order", target.disputes)}
         world.release()
-        # No longer than this: an answer older than the lookup's timeout is not taken any more.
+        # No longer than this: past the lookup's timeout of 10 s an answer may be dropped.
         seconds = wait_moved(stack, target, paused)
     finally:
         stack.unpause(target.node)
@@ -93,8 +93,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     while not any(a.late for a in attempts) and len(attempts) < ATTEMPTS:
         if attempts:
             report.note(
-                "No late answer was taken this time: a lookup gives up 10 s after it began, and the "
-                f"node has to wake before that. The fault is repeated, attempt {len(attempts) + 1} of at most {ATTEMPTS}."
+                "No late answer was taken this time. A lookup gives up 10 s after it began, and the "
+                f"node may have woken after that. The fault is repeated, attempt {len(attempts) + 1} of at most {ATTEMPTS}."
             )
         fed, made = attempt(len(attempts) + 1, stack, world, clients, report)
         ids += fed
