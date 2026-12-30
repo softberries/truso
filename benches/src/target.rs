@@ -53,6 +53,12 @@ pub trait Target: Send + Sync {
     /// The agent's counter, or `None` if the target has no such query.
     fn value(&self, agent: &str) -> BoxFuture<'_, anyhow::Result<Option<i64>>>;
 
+    /// Whether a send succeeds only once its command has completed; the
+    /// completion may then still be on its way through the channel.
+    fn completes_on_send(&self) -> bool {
+        false
+    }
+
     /// What went wrong other than a send, since the target was made.
     fn notes(&self) -> Vec<String> {
         Vec::new()
@@ -270,6 +276,10 @@ impl Target for HttpTarget {
         let (tx, rx) = mpsc::channel(BUFFER);
         *lock(&self.completions) = Some(tx);
         Box::pin(async move { Ok(rx) })
+    }
+
+    fn completes_on_send(&self) -> bool {
+        true
     }
 
     fn value(&self, agent: &str) -> BoxFuture<'_, anyhow::Result<Option<i64>>> {

@@ -11,12 +11,17 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::stats::percentile_ms;
 use crate::target::{Done, Kind, Target};
 
 /// Longest wait for the next completion before a run fails.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
 /// A send that starts more than this after it was due is late.
 const LATE: Duration = Duration::from_millis(10);
+/// How long before a command is due the sender wakes. The timer fires up to
+/// some milliseconds late, which would be measured as latency of the target;
+/// what remains until the due time is spent yielding.
+const WAKE_EARLY: Duration = Duration::from_millis(3);
 
 /// The load of one run.
 #[derive(Clone, Debug)]
@@ -82,6 +87,12 @@ pub struct Outcome {
     pub latencies: Vec<Duration>,
     /// Sends that started more than 10 ms after they were due.
     pub late_sends: u64,
+    /// The driver's own error if paced: the median, in milliseconds, of how
+    /// long after it was due each send started. It is part of the latencies.
+    /// 0 if not paced.
+    pub send_lag_p50_ms: f64,
+    /// The 99th percentile of the same.
+    pub send_lag_p99_ms: f64,
     /// Every completion of the load's commands, in order of arrival,
     /// repeated ones included. A run ends with its last command's first
     /// completion and does not wait for repeats.
@@ -94,6 +105,10 @@ pub struct Outcome {
 struct Sent {
     since: Instant,
     latency: Option<Duration>,
+    /// A send of it has not ended yet.
+    sending: bool,
+    /// A send of it succeeded.
+    accepted: bool,
 }
 
 /// The state of a load.
@@ -105,6 +120,8 @@ struct Book {
     epoch: Instant,
     epoch_first: usize,
     late_sends: u64,
+    /// How long after it was due each send started, if paced.
+    lags: Vec<Duration>,
     completions: Vec<Done>,
     latencies: Vec<Duration>,
     last_completion: Option<Instant>,
@@ -112,6 +129,37 @@ struct Book {
     first_failure: Option<String>,
     /// The target reports no more completions.
     ended: bool,
+}
+
+/// A send in progress; it ends when dropped, also when it is cancelled.
+struct Sending<'a> {
+    shared: &'a Shared,
+    n: usize,
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.shared.book().sent[self.n].sending = false;
+    }
+}
+
+/// Waits until `due` more exactly than the timer does: it sleeps until
+/// shortly before, then yields to other tasks until the time has come.
+async fn until(due: Instant) {
+    let left = due.saturating_duration_since(Instant::now());
+    if left > WAKE_EARLY {
+        tokio::time::sleep_until(due - WAKE_EARLY).await;
+    }
+    // Measured on the system's clock: tokio's stands still while a test that
+    // paused it does not sleep, and this loop would not end.
+    let left = due.saturating_duration_since(Instant::now());
+    let yielding = std::time::Instant::now();
+    while yielding.elapsed() < left {
+        tokio::task::yield_now().await;
+    }
+    if Instant::now() < due {
+        tokio::time::sleep_until(due).await;
+    }
 }
 
 /// What a load's tasks share.
@@ -146,33 +194,70 @@ impl Shared {
 
     /// Enters the next command as sent now and returns its number; `None` if
     /// none is due, because the load was paused in the meantime.
-    fn begin(&self) -> Option<u64> {
+    fn begin(&self) -> Option<usize> {
         let mut book = self.book();
         let (now, due) = (Instant::now(), self.next_due(&book)?);
         if due > now {
             return None;
         }
-        let paced = self.plan.rate > 0;
-        if paced && now - due > LATE {
-            book.late_sends += 1;
-        }
         book.sent.push(Sent {
-            since: if paced { due } else { now },
+            since: if self.plan.rate > 0 { due } else { now },
             latency: None,
+            sending: true,
+            accepted: false,
         });
-        Some(book.sent.len() as u64 - 1)
+        Some(book.sent.len() - 1)
     }
 
-    /// Sends command `n`, also again, and enters a failure.
-    async fn send(&self, n: u64) -> bool {
-        let agent = format!("load-{}", n % self.plan.agents);
-        let marker = self.plan.marker(n);
+    /// Whether a command may be sent again: it has no completion, no send of
+    /// it is in progress, and none succeeded that already means completion.
+    fn lost(&self, sent: &Sent) -> bool {
+        let answered = sent.accepted && self.target.completes_on_send();
+        sent.latency.is_none() && !sent.sending && !answered
+    }
+
+    /// Enters command `n` as being sent again, if it may be.
+    fn begin_again(&self, n: usize) -> bool {
+        let mut book = self.book();
+        let lost = self.lost(&book.sent[n]);
+        if lost {
+            book.sent[n].sending = true;
+        }
+        lost
+    }
+
+    /// Enters how late the first send of command `n` starts, if paced.
+    fn enter_lag(&self, n: usize) {
+        if self.plan.rate == 0 {
+            return;
+        }
+        let mut book = self.book();
+        let lag = Instant::now() - book.sent[n].since;
+        book.lags.push(lag);
+        if lag > LATE {
+            book.late_sends += 1;
+        }
+    }
+
+    /// Sends command `n`, which is entered as being sent, and enters how
+    /// that ended.
+    async fn send(&self, n: usize) -> bool {
+        let sending = Sending { shared: self, n };
+        let agent = format!("load-{}", n as u64 % self.plan.agents);
+        let marker = self.plan.marker(n as u64);
         let sent = self.target.send(&agent, self.plan.kind, &marker).await;
-        if let Err(e) = &sent {
+        {
             let mut book = self.book();
-            book.failed_sends += 1;
-            book.first_failure.get_or_insert_with(|| format!("{e:#}"));
-            drop(book);
+            match &sent {
+                Ok(()) => book.sent[n].accepted = true,
+                Err(e) => {
+                    book.failed_sends += 1;
+                    book.first_failure.get_or_insert_with(|| format!("{e:#}"));
+                }
+            }
+        }
+        drop(sending);
+        if sent.is_err() {
             self.changed.notify_waiters();
         }
         sent.is_ok()
@@ -193,7 +278,7 @@ impl Shared {
                 self.resumed.notified().await;
                 continue;
             };
-            tokio::time::sleep_until(due).await;
+            until(due).await;
             // Never closed, so never refused.
             let Ok(slot) = Arc::clone(&self.slots).acquire_owned().await else {
                 break;
@@ -201,6 +286,7 @@ impl Shared {
             let Some(n) = self.begin() else { continue };
             let shared = Arc::clone(&self);
             sends.spawn(async move {
+                shared.enter_lag(n);
                 shared.send(n).await;
                 drop(slot);
             });
@@ -291,6 +377,7 @@ impl Session {
                 epoch: started,
                 epoch_first: 0,
                 late_sends: 0,
+                lags: Vec::new(),
                 completions: Vec::new(),
                 latencies: Vec::new(),
                 last_completion: None,
@@ -360,34 +447,52 @@ impl Session {
         self.shared.book().failed_sends
     }
 
-    /// Sends every command that has no completion yet again, with the same
-    /// marker, and returns how many those were. The sends count against the
-    /// in-flight cap; their latency still counts from the first send.
+    /// Sends again, with the same marker, what an HTTP client would: every
+    /// command that has no completion and no send in progress. Returns how
+    /// many it sent.
+    ///
+    /// - On the baseline that is a command whose request failed or whose
+    ///   connection died. One still waiting for its response is in progress
+    ///   and is not sent again; the baseline would carry it out twice.
+    /// - On Truso it is a command whose send failed, or was acknowledged and
+    ///   has no output yet. Repeating the latter is safe: the marker is the
+    ///   command id, by which the runtime drops repeats.
+    ///
+    /// Each command is checked again just before it is sent, once the
+    /// in-flight cap allows. A send in progress that fails later is left to
+    /// the next call. Latency still counts from the first send.
     ///
     /// # Errors
     ///
     /// If one of the sends failed; all were tried.
     pub async fn resend_unanswered(&self) -> anyhow::Result<u64> {
-        let unanswered: Vec<u64> = {
+        let lost: Vec<usize> = {
             let book = self.shared.book();
-            let numbered = (0..).zip(&book.sent);
-            numbered
-                .filter(|(_, sent)| sent.latency.is_none())
+            let sent = book.sent.iter().enumerate();
+            sent.filter(|(_, sent)| self.shared.lost(sent))
                 .map(|(n, _)| n)
                 .collect()
         };
-        let count = unanswered.len() as u64;
+        let mut count = 0;
         let mut sends = JoinSet::new();
-        for n in unanswered {
+        for n in lost {
             let slot = Arc::clone(&self.shared.slots).acquire_owned().await?;
             let shared = Arc::clone(&self.shared);
             sends.spawn(async move {
-                let sent = shared.send(n).await;
+                let sent = if shared.begin_again(n) {
+                    Some(shared.send(n).await)
+                } else {
+                    None
+                };
                 drop(slot);
                 sent
             });
         }
-        let failed = sends.join_all().await.iter().filter(|sent| !**sent).count();
+        let mut failed = 0;
+        for sent in sends.join_all().await.into_iter().flatten() {
+            count += 1;
+            failed += u64::from(!sent);
+        }
         ensure!(
             failed == 0,
             "{failed} of {count} commands sent again failed"
@@ -418,6 +523,12 @@ impl Session {
         let mut book = self.shared.book();
         let mut latencies = std::mem::take(&mut book.latencies);
         latencies.sort_unstable();
+        book.lags.sort_unstable();
+        let lag = |p| match book.lags.as_slice() {
+            [] => 0.0,
+            lags => percentile_ms(lags, p),
+        };
+        let (send_lag_p50_ms, send_lag_p99_ms) = (lag(50), lag(99));
         Outcome {
             sent: book.sent.len() as u64,
             completed: latencies.len() as u64,
@@ -426,6 +537,8 @@ impl Session {
                 .map_or(Duration::ZERO, |last| last - self.shared.started),
             latencies,
             late_sends: book.late_sends,
+            send_lag_p50_ms,
+            send_lag_p99_ms,
             completions: std::mem::take(&mut book.completions),
             notes: self.shared.target.notes(),
         }

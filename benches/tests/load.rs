@@ -28,6 +28,7 @@ type Answers = Box<dyn Fn(u64) -> bool + Send + Sync>;
 struct Fake {
     delay: Duration,
     answers: Answers,
+    completes_on_send: bool,
     completions: Mutex<Option<mpsc::Sender<Done>>>,
     sends: Mutex<Vec<(String, String)>>,
     busy: AtomicUsize,
@@ -36,14 +37,19 @@ struct Fake {
 
 impl Fake {
     fn new(delay: Duration, answers: impl Fn(u64) -> bool + Send + Sync + 'static) -> Arc<Fake> {
-        Arc::new(Fake {
+        Arc::new(Fake::with(delay, answers))
+    }
+
+    fn with(delay: Duration, answers: impl Fn(u64) -> bool + Send + Sync + 'static) -> Fake {
+        Fake {
             delay,
             answers: Box::new(answers),
+            completes_on_send: false,
             completions: Mutex::default(),
             sends: Mutex::default(),
             busy: AtomicUsize::new(0),
             most_busy: AtomicUsize::new(0),
-        })
+        }
     }
 
     fn markers(&self) -> Vec<String> {
@@ -70,7 +76,10 @@ impl Target for Fake {
             };
             let busy = self.busy.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_busy.fetch_max(busy, Ordering::SeqCst);
-            tokio::time::sleep(self.delay).await;
+            // Even a sleep of zero waits for the next timer tick.
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             self.busy.fetch_sub(1, Ordering::SeqCst);
             if (self.answers)(n) {
                 self.complete(&marker).await;
@@ -83,6 +92,10 @@ impl Target for Fake {
         let (tx, rx) = mpsc::channel(16);
         *self.completions.lock().unwrap() = Some(tx);
         Box::pin(async move { Ok(rx) })
+    }
+
+    fn completes_on_send(&self) -> bool {
+        self.completes_on_send
     }
 
     fn value(&self, _: &str) -> BoxFuture<'_, anyhow::Result<Option<i64>>> {
@@ -134,6 +147,9 @@ async fn late_sends_are_counted_and_timed_from_when_they_were_due() {
     let outcome = load::run(fake, &plan(100, 1000, 1)).await.unwrap();
     // Command 0 is on time; command 1 already starts 49 ms late.
     assert_eq!(outcome.late_sends, 99);
+    // Command 98 starts about 98 * 49 ms after it was due.
+    let lag = outcome.send_lag_p99_ms;
+    assert!((4790.0..=4910.0).contains(&lag), "{lag}");
     assert!(outcome.latencies.is_sorted());
     let (first, last) = (outcome.latencies[0], outcome.latencies[99]);
     assert!((50..=55).contains(&first.as_millis()), "{first:?}");
@@ -252,6 +268,37 @@ async fn a_session_resends_exactly_the_unanswered_markers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_command_whose_send_is_in_progress_is_not_sent_again() {
+    let fake = Fake::new(Duration::from_secs(1), |_| true);
+    let session = Session::start(fake.clone(), &plan(5, 0, 100))
+        .await
+        .unwrap();
+    session.all_sent().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(session.unanswered(), 5);
+    assert_eq!(session.resend_unanswered().await.unwrap(), 0);
+    session.drain(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(fake.markers(), markers(0..5));
+    assert_eq!(session.finish().completions.len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_completes_while_its_resend_waits_is_not_sent_again() {
+    // One send at a time; the first three are never answered.
+    let fake = Fake::new(Duration::from_millis(50), |n| n >= 3);
+    let session = Session::start(fake.clone(), &plan(3, 0, 1)).await.unwrap();
+    session.all_sent().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (resent, ()) = tokio::join!(session.resend_unanswered(), async {
+        // Command 0 is being sent again; 1 and 2 wait for its slot.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        fake.complete("m-1").await;
+    });
+    assert_eq!(resent.unwrap(), 2);
+    assert_eq!(fake.markers().split_off(3), markers([0, 2]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_paused_session_sends_nothing_and_resumes_at_its_rate() {
     let fake = Fake::new(Duration::ZERO, |_| true);
     let session = Session::start(fake.clone(), &plan(1000, 100, 100))
@@ -276,6 +323,40 @@ async fn a_paused_session_sends_nothing_and_resumes_at_its_rate() {
     assert_eq!(outcome.completed, (sent + more) as u64);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_answered_request_is_not_sent_again_before_its_completion_is_read() {
+    // Its completions never arrive: as if they stayed in the channel.
+    let fake = Arc::new(Fake {
+        completes_on_send: true,
+        ..Fake::with(Duration::ZERO, |_| false)
+    });
+    let session = Session::start(fake.clone(), &plan(5, 0, 100))
+        .await
+        .unwrap();
+    session.all_sent().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(session.unanswered(), 5);
+    assert_eq!(session.resend_unanswered().await.unwrap(), 0);
+    assert_eq!(fake.markers().len(), 5);
+}
+
+/// On real time: the paused clock has no error to measure.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_timer_of_the_driver_is_not_part_of_the_latency() {
+    let fake = Fake::new(Duration::ZERO, |_| true);
+    let outcome = load::run(fake, &plan(300, 200, 1000)).await.unwrap();
+    let median = outcome.latencies[150];
+    println!(
+        "latency p50 {median:?} p99 {:?}, late {}",
+        outcome.latencies[296], outcome.late_sends
+    );
+    assert!(median < Duration::from_micros(500), "{median:?}");
+    let (p50, p99) = (outcome.send_lag_p50_ms, outcome.send_lag_p99_ms);
+    println!("send lag p50 {p50} ms, p99 {p99} ms");
+    assert!(p50 > 0.0 && p50 <= p99, "{p50} {p99}");
+    assert!(p50 < 0.5, "{p50}");
+}
+
 /// Whether process `pid` exists (a reaped process does not).
 fn exists(pid: u32) -> bool {
     Command::new("kill")
@@ -296,11 +377,22 @@ fn wait_gone(pid: u32) {
 }
 
 fn spawn_stub(dir: &Path) -> Proc {
-    let args = ["--listen", "127.0.0.1:0", "--llm-delay-ms", "0"].map(str::to_owned);
-    let binary = procs::bin("bench-stub").unwrap();
-    let stub = Proc::spawn(&binary, &args, &[], &dir.join("stub.log")).unwrap();
-    stub.wait_line("listening", T).unwrap();
-    stub
+    spawn_listening(
+        "bench-stub",
+        &["--llm-delay-ms", "0"],
+        &dir.join("stub.log"),
+    )
+}
+
+fn spawn_listening(name: &str, args: &[&str], log: &Path) -> Proc {
+    let args: Vec<String> = ["--listen", "127.0.0.1:0"]
+        .iter()
+        .chain(args)
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    let proc = Proc::spawn(&procs::bin(name).unwrap(), &args, &[], log).unwrap();
+    proc.wait_line("listening", T).unwrap();
+    proc
 }
 
 #[test]
@@ -387,8 +479,14 @@ fn the_driver_that_is_killed() {
     let Ok(dir) = std::env::var(DRIVER_DIR) else {
         return;
     };
-    let stub = spawn_stub(Path::new(&dir));
-    println!("\nchild {}", stub.pid());
+    let dir = Path::new(&dir);
+    let stub = spawn_stub(dir);
+    let naive = spawn_listening(
+        "bench-naive",
+        &["--state", "memory"],
+        &dir.join("naive.log"),
+    );
+    println!("\nchildren {} {}", stub.pid(), naive.pid());
     std::thread::sleep(Duration::from_secs(600));
 }
 
@@ -403,11 +501,15 @@ fn a_driver_that_is_killed_leaves_no_child() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let child = BufReader::new(driver.stdout.take().unwrap())
+        let children: Vec<u32> = BufReader::new(driver.stdout.take().unwrap())
             .lines()
-            .find_map(|line| line.unwrap().strip_prefix("child ")?.parse().ok())
-            .expect("the driver starts a child");
-        assert!(exists(child));
+            .find_map(|line| Some(line.unwrap().strip_prefix("children ")?.to_owned()))
+            .expect("the driver starts its children")
+            .split(' ')
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().all(|pid| exists(*pid)));
         // To the driver alone, not to its process group as a terminal would.
         let sent = Command::new("kill")
             .args([format!("-{signal}"), driver.id().to_string()])
@@ -415,7 +517,7 @@ fn a_driver_that_is_killed_leaves_no_child() {
             .unwrap();
         assert!(sent.success());
         driver.wait().unwrap();
-        wait_gone(child);
+        children.into_iter().for_each(wait_gone);
     }
 }
 
@@ -576,6 +678,8 @@ async fn a_stack_that_cannot_start_names_the_variant_and_not_the_password() {
         assert!(error.contains(variant.name()), "{error}");
         assert!(error.contains("checking that the names are new"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+        // Nothing is left that would hide the cause from a retry.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
     let dir = tempfile::tempdir().unwrap();
     for run_id in ["", "a-b", "A", "a;b", &"a".repeat(58)] {

@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -95,44 +94,49 @@ fn rss(pid: u32) -> anyhow::Result<u64> {
     }
 }
 
-/// The thread that samples a child's memory.
-struct Sampler {
-    /// Dropped to stop the thread.
-    stop: mpsc::Sender<()>,
-    thread: JoinHandle<()>,
+/// A child and whether it was reaped. From then on its pid may be another
+/// process's.
+struct Held {
+    child: Child,
+    reaped: bool,
 }
 
-impl Sampler {
-    fn start(pid: u32, peak: Arc<AtomicU64>) -> Sampler {
-        let (stop, stopped) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            loop {
-                if let Ok(bytes) = rss(pid) {
-                    peak.fetch_max(bytes, Ordering::Relaxed);
-                }
-                let waited = stopped.recv_timeout(SAMPLE_EVERY);
-                if waited != Err(mpsc::RecvTimeoutError::Timeout) {
-                    break;
-                }
-            }
-        });
-        Sampler { stop, thread }
-    }
+type Shared = Arc<Mutex<Held>>;
 
-    fn stop(self) {
-        drop(self.stop);
-        let _ = self.thread.join();
-    }
+fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Samples the memory of `held`, process `pid`, into `peak` in a thread that
+/// ends once the child was reaped or the returned sender is dropped.
+fn sample(pid: u32, held: Shared, peak: Arc<AtomicU64>) -> mpsc::Sender<()> {
+    let (stop, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        while !lock(&held).reaped {
+            let bytes = rss(pid);
+            // Reaped meanwhile: the sample may be of another process. The
+            // lock is not held during `ps`, which would delay a kill.
+            if lock(&held).reaped {
+                break;
+            }
+            peak.fetch_max(bytes.unwrap_or_default(), Ordering::Relaxed);
+            let waited = stopped.recv_timeout(SAMPLE_EVERY);
+            if waited != Err(mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+    });
+    stop
 }
 
 /// A child process, killed and reaped when dropped.
 pub struct Proc {
     pid: u32,
-    child: Mutex<Child>,
+    held: Shared,
     log: PathBuf,
     peak: Arc<AtomicU64>,
-    /// Absent once the child was killed.
-    sampler: Option<Sampler>,
+    /// Dropped to stop the sampler.
+    _sampler: mpsc::Sender<()>,
 }
 
 impl Proc {
@@ -174,17 +178,17 @@ impl Proc {
             .spawn()
             .with_context(|| format!("cannot start {}", binary.display()))?;
         let (pid, peak) = (child.id(), Arc::default());
+        let held = Arc::new(Mutex::new(Held {
+            child,
+            reaped: false,
+        }));
         Ok(Proc {
             pid,
-            child: Mutex::new(child),
             log: log.to_owned(),
-            sampler: Some(Sampler::start(pid, Arc::clone(&peak))),
+            _sampler: sample(pid, Arc::clone(&held), Arc::clone(&peak)),
+            held,
             peak,
         })
-    }
-
-    fn child(&self) -> MutexGuard<'_, Child> {
-        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The process id.
@@ -198,7 +202,10 @@ impl Proc {
     ///
     /// If the process cannot be checked.
     pub fn exited(&self) -> anyhow::Result<Option<ExitStatus>> {
-        self.child().try_wait().context("cannot check the process")
+        let mut held = lock(&self.held);
+        let status = held.child.try_wait().context("cannot check the process")?;
+        held.reaped |= status.is_some();
+        Ok(status)
     }
 
     /// The complete lines written so far.
@@ -258,16 +265,11 @@ impl Proc {
     /// Kills the process with SIGKILL and reaps it. Does nothing if it was
     /// reaped already.
     pub fn kill9(&mut self) {
-        // The signal first and the sampler after it, so that stopping the
-        // sampler does not delay the kill; reaping last, so that the sampler
-        // never reads a process that got the pid next.
-        // Fails only if the process ended already.
-        let _ = self.child().kill();
-        if let Some(sampler) = self.sampler.take() {
-            sampler.stop();
-        }
-        // Fails only if the process was reaped already.
-        let _ = self.child().wait();
+        let mut held = lock(&self.held);
+        // These fail only if the process ended, or was reaped, already.
+        let _ = held.child.kill();
+        let _ = held.child.wait();
+        held.reaped = true;
     }
 
     /// Asks the process to stop with SIGTERM, and kills it if it still runs
@@ -469,20 +471,16 @@ async fn ensure_absent(
 const SCHEMA_EXISTS: &str = "SELECT to_regnamespace($1) IS NOT NULL";
 const TABLE_EXISTS: &str = "SELECT to_regclass($1) IS NOT NULL";
 
-/// Makes the directory of a run.
-fn new_dir(opts: &StackOpts, variant: Variant) -> anyhow::Result<PathBuf> {
-    fs::create_dir_all(&opts.work_dir)
-        .with_context(|| format!("cannot create {}", opts.work_dir.display()))?;
-    let dir = opts
-        .work_dir
-        .join(format!("{}-{}", opts.run_id, variant.name()));
-    match fs::create_dir(&dir) {
+/// Makes the directory `dir` of a run in the work directory.
+fn new_dir(work_dir: &Path, dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(work_dir)
+        .with_context(|| format!("cannot create {}", work_dir.display()))?;
+    match fs::create_dir(dir) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             bail!("{} already exists: use a new run id", dir.display())
         }
-        made => made.with_context(|| format!("cannot create {}", dir.display()))?,
+        made => made.with_context(|| format!("cannot create {}", dir.display())),
     }
-    Ok(dir)
 }
 
 /// The storage settings of a Truso variant: for the node's environment and
@@ -554,7 +552,9 @@ impl Stack {
             new_names()
         );
         let relation = format!("bench_{}", opts.run_id);
-        let dir = new_dir(opts, variant).with_context(new_names)?;
+        let dir = opts
+            .work_dir
+            .join(format!("{}-{}", opts.run_id, variant.name()));
 
         // The names before any process: the subject creates what is missing
         // and would silently go on with what an earlier run left.
@@ -593,6 +593,9 @@ impl Stack {
             }
             Variant::Floor => Subject::Http(Arc::new(HttpTarget::new(String::new())?)),
         };
+
+        // Last of the names, so that a failed check leaves nothing behind.
+        new_dir(&opts.work_dir, &dir).with_context(new_names)?;
 
         let starting_stub = || doing("starting the stub");
         let delay = opts.llm_delay.as_millis().to_string();
@@ -790,6 +793,24 @@ impl Subject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sampler_ends_once_an_exit_was_seen() {
+        let log = std::env::temp_dir().join(format!("truso-bench-procs-{}", std::process::id()));
+        let proc = Proc::spawn(Path::new("/usr/bin/true"), &[], &[], &log);
+        let proc = proc.unwrap_or_else(|e| panic!("{e:#}"));
+        let _ = fs::remove_file(&log);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(proc.exited(), Ok(Some(_))) {
+            assert!(Instant::now() < deadline, "still running");
+            std::thread::sleep(POLL);
+        }
+        // The sampler's thread holds the other reference.
+        while Arc::strong_count(&proc.held) > 1 {
+            assert!(Instant::now() < deadline, "still sampling");
+            std::thread::sleep(POLL);
+        }
+    }
 
     #[test]
     fn a_recovery_is_read_from_the_json_log() {
