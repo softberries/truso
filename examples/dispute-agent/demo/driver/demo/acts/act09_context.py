@@ -3,7 +3,7 @@
 import textwrap
 from typing import Any, NamedTuple
 
-from demo.checks import Look, NotSeen, Report, wait_until
+from demo.checks import Look, NotLanded, NotSeen, Report, scaled, wait_until
 from demo.clients import LISTING, Clients, at_rest
 from demo.journal import JOURNAL, Record, read
 from demo.stack import Stack
@@ -29,6 +29,8 @@ NOTES = (
 LAST = "Remind me: what did we say about a refund?"
 #: DEMO_MAX_TURNS in compose.yml.
 MOST = 6
+#: Why the order was not carried out, when it was the model: no answer, or no summary.
+MODEL_FAILED = ("provider_failed", "summary_unusable")
 #: How the checks name this evidence, when the LLM is a real one.
 INTENT = f"{JOURNAL}: Truso's own record of the request, not independent"
 
@@ -106,7 +108,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         f"app lets a request carry {MOST} turns; what is older goes into a rolling summary."
     )
     for note in NOTES:
-        clients.note(dispute, note)
+        clients.note(dispute, note, report.note)
     records = read(stack, [dispute])[dispute]
     made = views(records)
     report.note(f"The conversation has {len(turns(records))} turns; summaries made: {len(made)}.")
@@ -128,6 +130,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         outcome = wait_until(look, "the outcome of the order", 60, JOURNAL, 1)
     except NotSeen as missed:
         outcome = f"nothing in {missed.timeout:.0f} s"
+    if not scripted and any(code in outcome for code in MODEL_FAILED):
+        raise NotLanded("a summary from the model", outcome, JOURNAL, scaled(60))
     rebuilt = views(read(stack, [dispute])[dispute])
     old, new = (made[-1] if made else None), (rebuilt[-1] if rebuilt else None)
     again = bool(old and new and new["version"] == old["version"] + 1)
@@ -164,7 +168,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.doing("The merchant writes once more.")
     seen = len(world.llm(dispute))
     ordered = read(stack, [dispute])[dispute][-1].seq
-    clients.note(dispute, LAST)
+    clients.note(dispute, LAST, report.note)
     records = read(stack, [dispute])[dispute]
     summary = new["summary"] if new else ""
     everything = turns(records)

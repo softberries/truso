@@ -56,6 +56,23 @@ def scaled(seconds: float) -> float:
     return seconds * time_factor()
 
 
+#: The shortest wait for something the model has a part in, before the time factor.
+MODEL_WAIT = 60
+#: What such a wait must leave beside one LLM call: for the lookups before it.
+BESIDE_MODEL = 20
+
+
+def patient() -> None:
+    """Fails unless the driver waits longer than the nodes let an LLM call take. Else a slow model
+    would look like a lost case."""
+    limit = float(os.environ.get("DEMO_LLM_TIMEOUT_S") or 20)
+    if limit + BESIDE_MODEL > scaled(MODEL_WAIT):
+        raise ValueError(
+            f"DEMO_LLM_TIMEOUT_S={limit:g} needs a DEMO_TIME_FACTOR of at least "
+            f"{(limit + BESIDE_MODEL) / MODEL_WAIT:.1f}, not {time_factor():g}"
+        )
+
+
 class Look(NamedTuple, Generic[T]):
     """One look at the evidence: whether it is what was waited for, and what it showed."""
 

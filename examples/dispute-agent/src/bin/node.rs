@@ -14,6 +14,7 @@
 //! | `TRUSO_NODE_ID` | `<hostname>-<pid>` | |
 //! | `TRUSO_LLM` | `scripted` | `scripted`, `anthropic` or `openai` |
 //! | `TRUSO_MODEL` | `claude-opus-5-5` | required for `openai`, unused by `scripted` |
+//! | `DEMO_LLM_TIMEOUT_S` | `60` | an LLM call without an answer by then, retries included, has failed |
 //! | `WORLD_URL` | required | the tools, and the scripted LLM |
 //! | `DEMO_MERCHANT_DEADLINE_S` | `604800` | how long a merchant has to reply |
 //! | `DEMO_DIGEST_EVERY_S` | `86400` | time between a merchant's digests |
@@ -38,7 +39,7 @@ use axum::Router;
 use axum::routing::get;
 use clap::{Parser, ValueEnum};
 use dispute_agent::{
-    AppConfig, Dispute, FRAUD, Merchant, ORDER, SHIPMENT, SUBMIT, configure, tools,
+    AppConfig, Bounded, Dispute, FRAUD, Merchant, ORDER, SHIPMENT, SUBMIT, configure, tools,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::net::TcpListener;
@@ -75,6 +76,9 @@ struct Args {
     model: Option<String>,
     #[arg(long, env = "OPENAI_BASE_URL", hide_env_values = true)]
     openai_base_url: Option<String>,
+    #[arg(long, env = "DEMO_LLM_TIMEOUT_S", default_value_t = 60,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    llm_timeout_s: u64,
     #[arg(long, env = "WORLD_URL", hide_env_values = true)]
     world_url: Url,
     #[arg(long, env = "TRUSO_PARTITIONS")]
@@ -208,7 +212,10 @@ async fn main() -> anyhow::Result<()> {
     let mut builder = Node::builder()
         .storage(truso_backends::from_env().await?)
         .blob_store(Arc::new(blobs))
-        .llm(llm);
+        .llm(Arc::new(Bounded::new(
+            llm,
+            Duration::from_secs(args.llm_timeout_s),
+        )));
     for tool in tools(&args.world_url).context("WORLD_URL")? {
         builder = builder.tool(Arc::new(tool));
     }

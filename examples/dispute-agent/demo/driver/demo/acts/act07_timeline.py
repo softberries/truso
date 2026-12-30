@@ -4,8 +4,8 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from demo.checks import EvidenceError, Report
-from demo.clients import ASKED, FOUGHT, LISTING, Clients, at_rest
+from demo.checks import Report
+from demo.clients import ASKED, FOUGHT, LISTING, Clients
 from demo.journal import JOURNAL, lines, parsed
 from demo.stack import Stack
 from demo.timeline import (
@@ -35,11 +35,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.doing(
         f"{COUNT} new chargebacks. One merchant replies 'fight', so that one case has every step."
     )
-    ids = clients.open(70, COUNT)
-    steps = clients.wait_steps(ids, at_rest, "every dispute to end or to ask its merchant", 60)
+    _, steps = clients.open_waiting(70, COUNT, report.note)
     waiting = [i for i, s in steps.items() if s == ASKED]
-    if not waiting:
-        raise EvidenceError("no dispute asked its merchant: nothing to show")
     [dispute] = clients.reply(waiting, 1, "fight")
     way = (*ASKED, "merchant_replied", *FOUGHT)
     clients.wait_steps([dispute], lambda s: s == way, "the replied dispute to be submitted", 60)

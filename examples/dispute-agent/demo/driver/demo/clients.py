@@ -1,21 +1,30 @@
 """The clients of the demo: the Rust feeder, the TypeScript portal and the Python SDK."""
 
 import os
+import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 import truso
 
-from demo.checks import EvidenceError, Look, scaled, wait_until
+from demo.checks import MODEL_WAIT, EvidenceError, Look, NotLanded, scaled, wait_until
 from demo.stack import Stack, StackError, json_lines
 
 T = TypeVar("T")
 
+#: How often a note is written that a real model does not answer.
+NOTE_TRIES = 3
+#: Seconds before it is written again: over all tries, longer than a rate limit of a minute.
+NOTE_PAUSE = 35
 #: How the checks name this evidence.
 LISTING = "the gateway's listing of each dispute's outputs"
 #: Outputs that answer a question rather than mark a step.
 ANSWERS = ("report", "note_answered")
+#: An act that needs cases that wait for their merchant takes them only if the first of them asked
+#: at most this many seconds ago: they expire after 60 s.
+FRESH = 15
+BATCHES = 3
 #: Every way through a dispute, to its end.
 FOUGHT = ("decided:fight", "submitted")
 ACCEPTED = ("decided:accept",)
@@ -120,6 +129,44 @@ class Clients:
             raise EvidenceError(f"the feeder's chargebacks were not all accepted: {outcomes}")
         return ids
 
+    def open_waiting(
+        self, batch: int, count: int, say: Callable[[str], None]
+    ) -> tuple[list[str], dict[str, tuple[str, ...]]]:
+        """Feeds ``batch`` and waits until each dispute has ended or waits for its merchant;
+        returns the disputes and their steps. If one that the model was slow to answer has kept
+        the others waiting for long, or if none waits, another batch is sent, up to ``BATCHES``.
+        They are numbered ``batch``, then ``batch`` + 5 and on."""
+        aged = "none"
+        for n in range(BATCHES):
+            ids = self.open(batch + (4 + n if n else 0), count)
+            asked: list[float] = []
+
+            def look(ids: list[str] = ids, asked: list[float] = asked) -> Look[dict]:
+                steps = self.steps(ids)
+                if not asked and ASKED in steps.values():
+                    asked.append(time.monotonic())
+                behind = {i: " ".join(s) for i, s in steps.items() if not at_rest(s)}
+                return Look(not behind, behind or steps)
+
+            what = "every dispute to end or to ask its merchant"
+            steps = wait_until(look, what, MODEL_WAIT, LISTING)
+            if ASKED in steps.values() and time.monotonic() - asked[0] <= FRESH:
+                return ids, steps
+            aged = (
+                f"the first asked {time.monotonic() - asked[0]:.0f} s before the last case was "
+                "assessed"
+                if asked
+                else "none asked its merchant"
+            )
+            if n + 1 < BATCHES:
+                say(f"No use for this act: {aged}. Another {count} chargebacks are sent.")
+        raise NotLanded(
+            f"cases that wait for their merchant, the first for at most {FRESH} s",
+            f"in the last of {BATCHES} batches, {aged}",
+            LISTING,
+            scaled(MODEL_WAIT),
+        )
+
     def merchants(self, ids: Iterable[str]) -> dict[str, str]:
         """The merchant of each dispute, as the feeder sent it. One fed by an earlier run on a
         kept stack is asked for it."""
@@ -166,13 +213,28 @@ class Clients:
 
         return wait_until(look, what, timeout, LISTING)
 
-    def note(self, dispute: str, text: str, tries: int = 3) -> None:
+    def note(self, dispute: str, text: str, say: Callable[[str], None]) -> None:
         """Writes the merchant's note to the dispute and waits for the model's answer to it. A real
-        model may give none; the app then drops the note, and it is written again."""
-        for _ in range(tries):
+        model may give none; the app then drops the note, and it is written again. The scripted
+        one always answers: if there is none, something is wrong."""
+        if self._answer_to(dispute, text) is not None:
+            return
+        if self.scripted:
+            raise EvidenceError(f"{dispute} got no answer to a note, and the script gives one")
+        for attempt in range(2, NOTE_TRIES + 1):
+            say(
+                f"The model gave no answer to a note. It is written again in {NOTE_PAUSE} s, "
+                f"try {attempt}."
+            )
+            time.sleep(NOTE_PAUSE)
             if self._answer_to(dispute, text) is not None:
                 return
-        raise EvidenceError(f"the model did not answer a note to {dispute} in {tries} tries")
+        raise NotLanded(
+            f"an answer of the model to a note to {dispute}",
+            f"none in {NOTE_TRIES} tries",
+            LISTING,
+            scaled(90),
+        )
 
     def _answer_to(self, dispute: str, text: str) -> str | None:
         answered = len(self._answers(dispute))

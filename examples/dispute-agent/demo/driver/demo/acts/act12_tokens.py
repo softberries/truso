@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping
 import truso
 
 from demo.acts.act07_timeline import OUT
-from demo.checks import EvidenceError, Report
+from demo.checks import Report
 from demo.clients import ASKED, FOUGHT, LISTING, Clients, at_rest
 from demo.journal import JOURNAL, read
 from demo.stack import NODES, Stack
@@ -62,11 +62,8 @@ def all_read(texts: Mapping[str, str], names: Iterable[str]) -> bool:
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Uses the back office's token for what it is for, and then for what it is not."""
-    ids = clients.open(120, DISPUTES)
-    steps = clients.wait_steps(ids, at_rest, "every dispute to end or to ask its merchant", 60)
+    _, steps = clients.open_waiting(120, DISPUTES, report.note)
     waiting = [i for i, s in steps.items() if s == ASKED]
-    if not waiting:
-        raise EvidenceError("no dispute asked its merchant: nothing to show")
     dispute = waiting[0]
     [wait] = [
         o.payload["wait_id"]

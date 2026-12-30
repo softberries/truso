@@ -32,8 +32,7 @@ def total(stack: Stack, name: str) -> int:
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Brings every dispute into memory, leaves all of them alone, and asks them again."""
     report.doing(f"{COUNT} new chargebacks, so that some cases wait for their merchant.")
-    new = clients.open(80, COUNT)
-    steps = clients.wait_steps(new, at_rest, "every dispute to end or to ask its merchant", 60)
+    _, steps = clients.open_waiting(80, COUNT, report.note)
     waiting = [i for i, s in steps.items() if s == ASKED]
     ids = sorted(world.disputes() | set(clients.fed))
     clients.wait_steps(ids, at_rest, "every dispute so far to end or to ask its merchant", 90)

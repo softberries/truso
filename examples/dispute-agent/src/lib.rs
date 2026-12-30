@@ -8,6 +8,7 @@
 //! Built with the feature `v2`, the dispute agent is at schema version 2:
 //! its state holds a risk band, and it reads what version 1 wrote.
 
+mod bounded;
 mod dispute;
 mod merchant;
 mod tools;
@@ -16,6 +17,7 @@ pub mod world;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
+pub use bounded::Bounded;
 #[cfg(feature = "v2")]
 pub use dispute::RiskBand;
 pub use dispute::{

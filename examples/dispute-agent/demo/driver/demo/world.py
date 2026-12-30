@@ -12,6 +12,9 @@ from demo.stack import Stack
 
 #: How the checks name this evidence.
 LEDGER = "world's ledger of the requests it received"
+#: How a dispute ends whose assessment came too late, or was no assessment.
+TOO_LATE = "needs_human:assessment_failed"
+UNUSABLE = "needs_human:assessment_unusable"
 LOOKUPS = ("order", "shipment", "fraud")
 
 
@@ -60,11 +63,15 @@ class World:
         or ``summary``), ``system`` and ``messages``."""
         return [call for call in self._stack.ledger()["llm"] if call["dispute"] == dispute]
 
-    def unusable(self) -> set[str]:
-        """The disputes whose assessment was answered with nothing the app can use: only the
-        scripted LLM does so, and only when told to."""
+    def unusable(self) -> dict[str, str]:
+        """The disputes whose assessment was answered with nothing the app can use, or too late,
+        and how it must have ended: only the scripted LLM does so, and only when told to."""
         calls = self._stack.ledger()["llm"]
-        return {c["dispute"] for c in calls if c["kind"] == "assess" and c["answer"] != "usable"}
+        return {
+            c["dispute"]: TOO_LATE if c["answer"] == "too_late" else UNUSABLE
+            for c in calls
+            if c["kind"] == "assess" and c["answer"] != "usable"
+        }
 
     def disputes(self) -> set[str]:
         """Every dispute that looked anything up."""

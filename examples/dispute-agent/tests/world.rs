@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dispute_agent::world::World;
 use dispute_agent::{
-    ASSESS, ChargebackEvent, Dispute, DisputeCommand, FRAUD, ORDER, Outcome, SHIPMENT, SUBMIT,
-    Stage, amount_cents, tools,
+    ASSESS, Bounded, ChargebackEvent, Dispute, DisputeCommand, FRAUD, ORDER, Outcome, SHIPMENT,
+    SUBMIT, Stage, amount_cents, tools,
 };
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
@@ -16,7 +16,9 @@ use truso_core::{
     Block, ConversationPolicy, LlmOutput, LlmRequest, Message, Role, RollingSummariser, StopReason,
     Summariser, ToolSpec,
 };
-use truso_effects::{HttpTool, LlmProvider, OpenAiProvider, Tool, ToolCall, ToolError, ToolStatus};
+use truso_effects::{
+    HttpTool, LlmError, LlmProvider, OpenAiProvider, Tool, ToolCall, ToolError, ToolStatus,
+};
 use truso_testkit::AgentHarness;
 use url::Url;
 
@@ -682,27 +684,27 @@ async fn llm_modes() {
 async fn mixed_answers_go_by_the_dispute() {
     let server = Server::start().await;
     server.ok("/control/llm", json!({"mode": "mixed"})).await;
-    for (dispute, stop, answer, late) in [
-        ("cb-1-0", StopReason::EndTurn, "off_shape", false),
-        ("cb-1-1", StopReason::ToolUse, "usable", false),
-        ("cb-1-13", StopReason::Refusal, "refused", false),
-        ("cb-1-6", StopReason::EndTurn, "off_shape", true),
-        ("cb-1-8", StopReason::ToolUse, "usable", true),
+    for (dispute, stop, answer, delay) in [
+        ("cb-1-0", StopReason::EndTurn, "off_shape", 0),
+        ("cb-1-12", StopReason::ToolUse, "usable", 0),
+        ("cb-1-13", StopReason::Refusal, "refused", 0),
+        ("cb-1-6", StopReason::EndTurn, "off_shape", 3),
+        ("cb-1-8", StopReason::ToolUse, "usable", 3),
     ] {
         let before = Instant::now();
         let output = complete(&server, &assess_request(dispute, 9000)).await;
         assert_eq!(output.stop, stop, "{dispute}");
         assert_eq!(
             before.elapsed() >= Duration::from_secs(2),
-            late,
+            delay > 0,
             "{dispute}"
         );
         let ledger = server.ledger().await;
         let last = ledger["llm"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(last["dispute"], dispute);
         assert_eq!(
-            (&last["answer"], &last["late"]),
-            (&json!(answer), &json!(late))
+            (&last["answer"], &last["delay_s"]),
+            (&json!(answer), &json!(delay))
         );
     }
     let note = format!("You answer.\n{}", case_file("cb-1-0", 9000));
@@ -713,6 +715,24 @@ async fn mixed_answers_go_by_the_dispute() {
     .await;
     assert_eq!(output.stop, StopReason::EndTurn);
     assert!(output.message.text().contains("noted"));
+}
+
+/// An answer that takes too long is a failed call, which the caller has left.
+#[tokio::test]
+async fn an_answer_that_comes_too_late_is_a_failed_call() {
+    let server = Server::start().await;
+    server.ok("/control/llm", json!({"mode": "mixed"})).await;
+    let llm = OpenAiProvider::new(format!("{}/v1", server.url), None).unwrap();
+    let llm = Bounded::new(Arc::new(llm), Duration::from_millis(500));
+    let request = assess_request("cb-1-1", 9000);
+    let failed = timeout(T, llm.complete(&request)).await.unwrap();
+    assert!(
+        matches!(&failed, Err(LlmError::Permanent(why)) if why.contains("no answer within")),
+        "{failed:?}"
+    );
+    server.until_outcome("llm:abandoned").await;
+    let ledger = server.ledger().await;
+    assert_eq!(ledger["llm"][0]["answer"], "too_late");
 }
 
 #[tokio::test]

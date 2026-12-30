@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
-from demo.checks import Look, NotLanded, NotSeen, wait_until
+from demo.checks import EvidenceError, Look, NotLanded, NotSeen, wait_until
 from demo.clients import Clients
 from demo.stack import NODES, PARTITIONS, TYPES, Stack
 from demo.world import LEDGER, Call, World
@@ -52,7 +52,12 @@ def wait_settled(stack: Stack) -> dict[int, str]:
 
     def look() -> Look[dict[int, str]]:
         nonlocal owners, since
-        now = stack.owners("dispute")
+        try:
+            now = stack.owners("dispute")
+        except EvidenceError:
+            # Nobody saw what they were in this time: the count starts again.
+            owners = {}
+            raise
         if now != owners:
             owners, since = now, time.monotonic()
         settled = len(now) == PARTITIONS and time.monotonic() - since >= STEADY

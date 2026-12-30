@@ -3,8 +3,8 @@
 from collections import Counter
 from datetime import UTC, datetime
 
-from demo.checks import EvidenceError, Look, NotSeen, Report, wait_until
-from demo.clients import ACCEPTED, ASKED, FOUGHT, LISTING, Clients, at_rest, ended
+from demo.checks import Look, NotSeen, Report, wait_until
+from demo.clients import ACCEPTED, ASKED, FOUGHT, LISTING, Clients, ended
 from demo.journal import DUPLICATE, JOURNAL, Record, read
 from demo.stack import NODES, Stack
 from demo.world import World
@@ -25,13 +25,7 @@ REPLIES = 3
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Restarts every node while disputes wait, has the portal answer some, lets the rest run out."""
     report.doing(f"{COUNT} new chargebacks; the ones over 500.00 wait for their merchant.")
-    ids = clients.open(50, COUNT)
-    clients.wait_steps(
-        ids,
-        at_rest,
-        "every dispute to end or to ask its merchant",
-        60,
-    )
+    ids, _ = clients.open_waiting(50, COUNT, report.note)
     listings = clients.outputs("dispute", ids)
     asked = {
         i: o.payload
@@ -39,8 +33,6 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         for o in listed
         if o.payload.get("type") == "needs_merchant"
     }
-    if not asked:
-        raise EvidenceError("no dispute asked its merchant: nothing to show")
     deadline = max(payload["deadline_s"] for payload in asked.values())
     report.note(
         f"{len(asked)} disputes wait. The deadline that is 7 days in the story is {deadline} s "

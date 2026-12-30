@@ -31,7 +31,7 @@ def chosen() -> list[int]:
 
 def mixed(llm: str) -> bool:
     """``DEMO_LLM_MIXED``: whether the scripted LLM is to give some answers the app cannot use."""
-    wanted = bool(os.environ.get("DEMO_LLM_MIXED"))
+    wanted = os.environ.get("DEMO_LLM_MIXED") == "1"
     if wanted and llm != "scripted":
         raise ValueError("DEMO_LLM_MIXED is for the scripted LLM only")
     return wanted
@@ -39,7 +39,7 @@ def mixed(llm: str) -> bool:
 
 def planned(acts: list[int], size: int) -> int:
     """How many chargebacks the acts send, ``size`` of them act 1: more if act 3 has to repeat its
-    fault, or if act 6 has no earlier act's to work on."""
+    fault, an act its batch (``Clients.open_waiting``), or if act 6 has no earlier act's to use."""
     return sum(size if act == 1 else ACTS[act].DISPUTES for act in acts)
 
 
@@ -79,14 +79,16 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     clients = Clients(stack, llm, big)
     narrator.note(
         f"Model: {stack.model()}. The {len(acts)} acts send {planned(acts, clients.size)} "
-        "chargebacks. Each takes an LLM call, or more after a fault; act 9 adds some of its own."
+        "chargebacks, or more if a fault or a batch has to be repeated. Each takes an LLM call, or "
+        "more after a fault; act 9 adds some of its own."
     )
     if not clients.scripted:
         narrator.note(
             "The model is a real one, so what it answers is not known beforehand: how many "
             "disputes are fought is its choice, and a case it gives no usable answer for is left "
-            "to a person. Its calls are not counted by anybody outside Truso; checks that rest on "
-            "Truso's own record of them say so."
+            "to a person. So is one it does not answer in time, slow or over its rate "
+            "limit. Its calls are not counted by anybody outside Truso; checks that rest on Truso's "
+            "own record of them say so."
         )
     started = time.monotonic()
     try:
@@ -94,7 +96,8 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
             stack.control("llm", {"mode": "mixed"})
             narrator.note(
                 "Test: by the last digit of its number, the model answers a dispute's assessment "
-                "with text (0), a refusal (3), text 3 s late (6), or 3 s late (8)."
+                "with text (0), 90 s late, which is too late (1), with a refusal (3), "
+                "with text after 3 s (6), or after 3 s (8)."
             )
         for number in acts:
             act = ACTS[number]
@@ -110,7 +113,7 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
         clients.close()
         tidy(stack, world, narrator)
     seconds = time.monotonic() - started
-    report.table(f"Checks on {stack.backend}, LLM: {llm}")
+    report.table(f"Checks on {stack.backend}, LLM: {llm}{', mixed' if mixed(llm) else ''}")
     narrator.note(f"{len(acts)} acts in {seconds:.0f} s, without starting and removing the stack")
     narrator.note(f"{len(clients.fed)} chargebacks sent{asked(world, clients)}")
     if len(acts) < len(ACTS):

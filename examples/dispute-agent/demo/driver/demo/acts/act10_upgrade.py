@@ -71,11 +71,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.doing(
         f"{COUNT} new chargebacks: some cases will wait for their merchant during the upgrade."
     )
-    asked = clients.open(100, COUNT)
-    steps = clients.wait_steps(asked, at_rest, "every dispute to end or to ask its merchant", 60)
+    _, steps = clients.open_waiting(100, COUNT, report.note)
     waiting = [i for i, s in steps.items() if s == ASKED]
-    if not waiting:
-        raise EvidenceError("no dispute asked its merchant: nothing to show")
     ids = sorted(world.disputes() | set(clients.fed))
     clients.wait_steps(ids, at_rest, "every dispute so far to end or to ask its merchant", 90)
     report.doing(f"Each of the {len(ids)} disputes is asked for its report by version 1.")

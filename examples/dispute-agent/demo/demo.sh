@@ -12,8 +12,16 @@
 # --llm anthropic needs ANTHROPIC_API_KEY; TRUSO_MODEL replaces the app's
 # default model. --llm openai needs OPENAI_API_KEY, OPENAI_BASE_URL (such as
 # https://api.openai.com/v1, as seen from a container) and TRUSO_MODEL. They
-# are read from the environment, passed to the nodes by name, and never
-# printed or written to a file. The calls are billed to the key's owner.
+# are read from the environment and passed to the nodes by name. The demo
+# prints none of the values but the model, and writes the key to no file of its
+# own. Docker keeps it, though: it is part of the node containers' settings,
+# on Docker's disk and in "docker inspect", until the containers are removed,
+# which is at the end of the run, or with --keep at "./demo.sh down".
+# The calls are billed to the key's owner.
+#
+# An LLM call without an answer after DEMO_LLM_TIMEOUT_S seconds, retries
+# included, has failed, and its case is left to a person: 60 with a real LLM,
+# 20 with the scripted one.
 #
 # For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead;
 # DEMO_LLM_MIXED=1 has the scripted LLM give some answers the app cannot use.
@@ -159,11 +167,26 @@ esac
 # The nodes get the chosen provider's key and no other.
 [ "$llm" = anthropic ] || unset ANTHROPIC_API_KEY
 [ "$llm" = openai ] || unset OPENAI_API_KEY OPENAI_BASE_URL
-if [ "$llm" != scripted ]; then
-  [ -z "${DEMO_LLM_MIXED:-}" ] || {
-    echo "demo: DEMO_LLM_MIXED is for the scripted LLM only; nothing was started" >&2
+case ${DEMO_LLM_MIXED:-0} in
+  0) unset DEMO_LLM_MIXED ;;
+  1)
+    [ "$llm" = scripted ] || {
+      echo "demo: DEMO_LLM_MIXED is for the scripted LLM only; nothing was started" >&2
+      exit 1
+    }
+    echo "demo: a test run: the scripted LLM gives some answers the app cannot use"
+    ;;
+  *)
+    echo "demo: DEMO_LLM_MIXED must be 1 or 0; nothing was started" >&2
     exit 1
-  }
+    ;;
+esac
+if [ "$llm" = scripted ]; then
+  # Short with late answers on purpose, so that no case has to wait for them.
+  [ -z "${DEMO_LLM_MIXED:-}" ] || export DEMO_LLM_TIMEOUT_S=${DEMO_LLM_TIMEOUT_S:-10}
+  export DEMO_LLM_TIMEOUT_S=${DEMO_LLM_TIMEOUT_S:-20}
+else
+  export DEMO_LLM_TIMEOUT_S=${DEMO_LLM_TIMEOUT_S:-60}
   # A real model takes seconds where the script takes none.
   export DEMO_TIME_FACTOR=${DEMO_TIME_FACTOR:-2}
   echo "demo: a real LLM: $llm, model ${TRUSO_MODEL:-the default of the app}"
@@ -187,6 +210,9 @@ cleanup() {
   trap - EXIT
   if [ "$keep" -eq 1 ]; then
     echo "demo: --keep: the stack is left as it is. Remove it with:  $0 down"
+    if [ "$llm" != scripted ]; then
+      echo "demo: until then the API key stays in the settings of its containers"
+    fi
   else
     echo "demo: removing the stack"
     # In a process group of its own (set -m): Ctrl-C does not reach it, and

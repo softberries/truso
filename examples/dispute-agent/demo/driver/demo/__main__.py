@@ -3,7 +3,7 @@
 import argparse
 import sys
 
-from demo.checks import EvidenceError, time_factor
+from demo.checks import EvidenceError, patient
 from demo.narrate import Narrator
 from demo.run import chosen, mixed, run_acts
 from demo.stack import BACKENDS, Stack
@@ -31,7 +31,7 @@ def arguments() -> argparse.Namespace:
 def main() -> int:
     args = arguments()
     # A bad value is refused before anything is started.
-    time_factor()
+    patient()
     chosen()
     mixed(args.llm)
     narrator = Narrator(args.auto)

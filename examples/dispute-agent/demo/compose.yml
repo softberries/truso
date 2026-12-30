@@ -28,6 +28,7 @@ x-node-env: &node-env
   # set there, and is otherwise absent. Keys are in no file.
   TRUSO_LLM: ${TRUSO_LLM:-scripted}
   TRUSO_MODEL:
+  DEMO_LLM_TIMEOUT_S: ${DEMO_LLM_TIMEOUT_S:-20}
   ANTHROPIC_API_KEY:
   OPENAI_API_KEY:
   OPENAI_BASE_URL:
@@ -188,6 +189,8 @@ services:
       TRUSO_LLM: ${TRUSO_LLM:-scripted}
       # For testing: some answers of the scripted LLM are of no use to the app.
       DEMO_LLM_MIXED: ${DEMO_LLM_MIXED:-}
+      # As for the nodes: the driver has to wait longer than they do.
+      DEMO_LLM_TIMEOUT_S: ${DEMO_LLM_TIMEOUT_S:-20}
       # Multiplies every deadline of the driver, for a slow machine.
       DEMO_TIME_FACTOR: ${DEMO_TIME_FACTOR:-1}
       # For developing: the acts to run (2,4), and a number that gives a kept

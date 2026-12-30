@@ -37,8 +37,17 @@ from demo.acts.act09_context import (
 from demo.acts.act10_upgrade import REFUSAL, VERSION, scored, upgraded
 from demo.acts.act11_erasure import dead_letters, found
 from demo.acts.act12_tokens import all_read, leaks
-from demo.checks import EvidenceError, Look, NotLanded, NotSeen, Report, scaled, wait_until
-from demo.clients import CLOSED_PATHS, Clients, at_rest, ended, steps_of
+from demo.checks import (
+    EvidenceError,
+    Look,
+    NotLanded,
+    NotSeen,
+    Report,
+    patient,
+    scaled,
+    wait_until,
+)
+from demo.clients import ASKED, CLOSED_PATHS, Clients, at_rest, ended, steps_of
 from demo.faults import PARTITIONS, Target, wait_settled
 from demo.journal import Record, ignored, llm_calls, parsed, problems
 from demo.narrate import Narrator
@@ -265,6 +274,27 @@ class Settled(unittest.TestCase):
         while not (seen := look()).done:
             pass
         return seen.seen
+
+    def test_a_read_that_failed_starts_the_count_again(self) -> None:
+        owners = dict.fromkeys(range(PARTITIONS), "node-1")
+        away = StackError("no answer")
+        stack = mock.Mock(**{"owners.side_effect": [owners, away, owners, owners, owners]})
+        now = [0.0]
+
+        def until_done(look: Callable[[], Look[object]], *_: object) -> object:
+            while True:
+                with contextlib.suppress(EvidenceError):
+                    if (seen := look()).done:
+                        return seen.seen
+                now[0] += 3
+
+        with (
+            mock.patch("demo.faults.time.monotonic", side_effect=lambda: now[0]),
+            mock.patch("demo.faults.wait_until", side_effect=until_done),
+        ):
+            wait_settled(stack)
+        # Without the failed read the third look, 6 s after the first, would have been the last.
+        self.assertEqual(stack.owners.call_count, 5)
 
 
 class Submissions(unittest.TestCase):
@@ -580,14 +610,19 @@ class ByLlm(Quiet):
                 answered("a", "usable"),
                 answered("b", "off_shape"),
                 answered("c", "refused"),
+                answered("e", "too_late"),
                 answered("a", "refused", "note"),
             ]
         }
         fine, person = ("decided:accept",), ("needs_human:assessment_unusable",)
+        failed = ("needs_human:assessment_failed",)
+        right = {"a": fine, "b": person, "c": person, "e": failed}
         for steps, passed in (
-            ({"a": fine, "b": person, "c": person}, True),
-            ({"a": person, "b": person, "c": person}, False),
-            ({"a": fine, "b": fine, "c": person}, False),
+            (right, True),
+            ({**right, "a": person}, False),
+            ({**right, "b": fine}, False),
+            ({**right, "e": person}, False),
+            ({**right, "e": fine}, False),
         ):
             made = report(6)
             left_to_a_person(World(stack), made, steps)
@@ -605,8 +640,9 @@ class ByLlm(Quiet):
         )
 
     def test_unusable_answers_are_only_asked_of_the_script(self) -> None:
-        with mock.patch.dict(os.environ, {"DEMO_LLM_MIXED": ""}):
-            self.assertFalse(mixed("openai"))
+        for off in ("", "0", "true"):
+            with mock.patch.dict(os.environ, {"DEMO_LLM_MIXED": off}):
+                self.assertFalse(mixed("openai"))
         with mock.patch.dict(os.environ, {"DEMO_LLM_MIXED": "1"}):
             self.assertTrue(mixed("scripted"))
             self.assertRaises(ValueError, mixed, "anthropic")
@@ -616,15 +652,87 @@ class ByLlm(Quiet):
         self.assertEqual(MODEL.findall(log), ["scripted"])
 
     def test_a_note_without_an_answer_is_written_again(self) -> None:
-        clients = self.clients("openai")
+        clients, said = self.clients("openai"), []
+        pause = mock.patch("demo.clients.time.sleep")
+        slept = pause.start()
+        self.addCleanup(pause.stop)
         with mock.patch.object(Clients, "_answer_to", side_effect=[None, "yes"]) as wrote:
-            clients.note("d", "why?")
-        self.assertEqual(wrote.call_count, 2)
+            clients.note("d", "why?", said.append)
+        self.assertEqual((wrote.call_count, len(said)), (2, 1))
         with (
             mock.patch.object(Clients, "_answer_to", return_value=None),
-            self.assertRaises(EvidenceError),
+            self.assertRaises(NotLanded),
         ):
-            clients.note("d", "why?")
+            clients.note("d", "why?", said.append)
+        # The two pauses of a note that is given up outlast a rate limit of a minute.
+        self.assertGreater(sum(c.args[0] for c in slept.call_args_list[1:]), 60)
+
+    def test_a_note_the_script_does_not_answer_is_a_fault(self) -> None:
+        said: list[str] = []
+        with (
+            mock.patch.object(Clients, "_answer_to", return_value=None) as wrote,
+            self.assertRaises(EvidenceError) as raised,
+        ):
+            self.clients("scripted").note("d", "why?", said.append)
+        self.assertNotIsInstance(raised.exception, NotLanded)
+        self.assertEqual((wrote.call_count, said), (1, []))
+
+    def batches(self, *ages: float | None) -> tuple[Clients, list[int], list[str]]:
+        """Clients whose batches come to rest so long after the first case asked its merchant;
+        ``None`` if none does. Also the batches sent, and what was said."""
+        clients, sent, said = self.clients("openai"), [], []
+        now, left = [0.0], list(ages)
+
+        def opened(batch: int, count: int) -> list[str]:
+            sent.append(batch)
+            return ["a", "b"]
+
+        looks: list[dict[str, tuple[str, ...]]] = []
+
+        def steps(_: object) -> dict[str, tuple[str, ...]]:
+            if not looks:
+                age = left.pop(0)
+                end = ("opened", "evidence_gathered", "needs_human:assessment_failed")
+                first = ASKED if age is not None else end
+                looks.extend([{"a": first, "b": ("opened",)}, {"a": first, "b": end}])
+                self.age = age or 0
+                return looks.pop(0)
+            now[0] += self.age
+            return looks.pop(0)
+
+        for name, stand_in in (("open", opened), ("steps", steps)):
+            patch = mock.patch.object(clients, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+        clock = mock.patch("demo.clients.time.monotonic", lambda: now[0])
+        clock.start()
+        self.addCleanup(clock.stop)
+        pause = mock.patch("demo.checks.time.sleep")
+        pause.start()
+        self.addCleanup(pause.stop)
+        return clients, sent, said
+
+    def test_cases_that_waited_too_long_already_are_not_used(self) -> None:
+        for ages, batches in (((1,), [70]), ((40, 1), [70, 75]), ((None, 40, 1), [70, 75, 76])):
+            clients, sent, said = self.batches(*ages)
+            ids, steps = clients.open_waiting(70, 2, said.append)
+            self.assertEqual((ids, steps["a"]), (["a", "b"], ASKED))
+            self.assertEqual((sent, len(said)), (batches, len(batches) - 1))
+
+    def test_after_the_last_batch_the_act_is_not_exercised(self) -> None:
+        clients, sent, said = self.batches(40, None, 40)
+        with self.assertRaises(NotLanded):
+            clients.open_waiting(70, 2, said.append)
+        self.assertEqual(len(sent), 3)
+
+    def test_the_driver_waits_longer_than_a_node_lets_a_call_take(self) -> None:
+        for limit, factor, good in (("20", "1", True), ("60", "2", True), ("60", "1", False)):
+            given = {"DEMO_LLM_TIMEOUT_S": limit, "DEMO_TIME_FACTOR": factor}
+            with mock.patch.dict(os.environ, given):
+                if good:
+                    patient()
+                else:
+                    self.assertRaises(ValueError, patient)
 
 
 SCRIPT = Path(__file__).resolve().parent.parent.parent / "demo.sh"
@@ -694,6 +802,12 @@ class Refusal(unittest.TestCase):
             self.assertEqual((code, called), (1, True), printed)
             self.assertIn("the Docker daemon does not answer", printed)
             self.assertNotIn("placeholder", printed)
+
+    def test_the_test_flag_is_1_or_nothing(self) -> None:
+        for flag, called in (("0", True), ("1", True), ("yes", False)):
+            code, printed, docker = self.start("scripted", DEMO_LLM_MIXED=flag)
+            self.assertEqual((code, docker), (1, called), printed)
+            self.assertEqual("a test run" in printed, flag == "1")
 
     def test_unusable_answers_are_not_asked_of_a_real_model(self) -> None:
         code, printed, called = self.start(

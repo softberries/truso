@@ -51,6 +51,10 @@ pub const ACCEPT_BELOW_CENTS: u64 = 2_500;
 /// The delay of a late LLM answer: every one in mode `slow`.
 pub const SLOW_DELAY: Duration = Duration::from_secs(3);
 
+/// The delay of an LLM answer meant to come when nobody waits for it any
+/// more.
+pub const TOO_LATE_DELAY: Duration = Duration::from_secs(90);
+
 /// The longest a request is held without a release.
 const MAX_HOLD: Duration = Duration::from_secs(120);
 
@@ -142,8 +146,8 @@ struct LlmCall {
     system: Option<String>,
     messages: Vec<Value>,
     answer: LlmAnswer,
-    /// Whether the answer came [`SLOW_DELAY`] late.
-    late: bool,
+    /// How late the answer is sent, in seconds.
+    delay_s: u64,
 }
 
 /// What an LLM request was answered with.
@@ -156,6 +160,8 @@ enum LlmAnswer {
     OffShape,
     /// A refusal.
     Refused,
+    /// What was asked for, [`TOO_LATE_DELAY`] late.
+    TooLate,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,28 +198,30 @@ enum LlmMode {
     Refuse,
     Slow,
     /// Assessments only, by the number the dispute's id ends in, modulo 10:
-    /// 0 off shape, 3 refused, 6 off shape and late, 8 late. Every other
-    /// request as in `Normal`.
+    /// 0 off shape, 1 too late, 3 refused, 6 off shape and slow, 8 slow.
+    /// Every other request as in `Normal`.
     Mixed,
 }
 
 impl LlmMode {
-    /// How a request is answered, and whether late.
-    fn answer(self, kind: LlmKind, dispute: &str) -> (LlmAnswer, bool) {
+    /// How a request is answered, and how late.
+    fn answer(self, kind: LlmKind, dispute: &str) -> (LlmAnswer, Duration) {
+        const NOW: Duration = Duration::ZERO;
         match self {
-            LlmMode::Normal => (LlmAnswer::Usable, false),
-            LlmMode::OffShape if kind == LlmKind::Assess => (LlmAnswer::OffShape, false),
-            LlmMode::OffShape => (LlmAnswer::Usable, false),
-            LlmMode::Refuse => (LlmAnswer::Refused, false),
-            LlmMode::Slow => (LlmAnswer::Usable, true),
+            LlmMode::Normal => (LlmAnswer::Usable, NOW),
+            LlmMode::OffShape if kind == LlmKind::Assess => (LlmAnswer::OffShape, NOW),
+            LlmMode::OffShape => (LlmAnswer::Usable, NOW),
+            LlmMode::Refuse => (LlmAnswer::Refused, NOW),
+            LlmMode::Slow => (LlmAnswer::Usable, SLOW_DELAY),
             LlmMode::Mixed if kind == LlmKind::Assess => match dispute.chars().last() {
-                Some('0') => (LlmAnswer::OffShape, false),
-                Some('3') => (LlmAnswer::Refused, false),
-                Some('6') => (LlmAnswer::OffShape, true),
-                Some('8') => (LlmAnswer::Usable, true),
-                _ => (LlmAnswer::Usable, false),
+                Some('0') => (LlmAnswer::OffShape, NOW),
+                Some('1') => (LlmAnswer::TooLate, TOO_LATE_DELAY),
+                Some('3') => (LlmAnswer::Refused, NOW),
+                Some('6') => (LlmAnswer::OffShape, SLOW_DELAY),
+                Some('8') => (LlmAnswer::Usable, SLOW_DELAY),
+                _ => (LlmAnswer::Usable, NOW),
             },
-            LlmMode::Mixed => (LlmAnswer::Usable, false),
+            LlmMode::Mixed => (LlmAnswer::Usable, NOW),
         }
     }
 }
@@ -693,11 +701,7 @@ async fn completions(State(world): State<World>, body: Bytes) -> Response {
     let Some((request, answer)) = script(&body, mode) else {
         return world.refuse(Route::Llm, "", None);
     };
-    let delay = if request.late {
-        SLOW_DELAY
-    } else {
-        Duration::ZERO
-    };
+    let delay = Duration::from_secs(request.delay_s);
     let dispute = request.dispute.clone();
     let work = Work::Answer(answer);
     world
@@ -774,9 +778,9 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
             (dispute, message, finish)
         }
     };
-    let (answer, late) = mode.answer(kind, &dispute);
+    let (answer, delay) = mode.answer(kind, &dispute);
     let (message, finish) = match answer {
-        LlmAnswer::Usable => (message, finish),
+        LlmAnswer::Usable | LlmAnswer::TooLate => (message, finish),
         LlmAnswer::OffShape => said("I would rather discuss this case than decide it."),
         LlmAnswer::Refused => (
             json!({"role": "assistant", "content": null,
@@ -805,7 +809,7 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
         system,
         messages,
         answer,
-        late,
+        delay_s: delay.as_secs(),
     };
     Some((record, body))
 }

@@ -36,13 +36,18 @@ def left_to_a_person(world: World, report: Report, steps: dict[str, tuple[str, .
     """Holds the cases that ended with a person against what the scripted model answered. A real
     model's answers are seen by nobody else, so this is for the scripted one."""
     due = world.unusable()
-    left = {i for i, s in steps.items() if s[-1] in NO_ASSESSMENT}
-    odd = sorted(due ^ left)
+    left = {i: s[-1] for i, s in steps.items() if s[-1] in NO_ASSESSMENT}
+    odd = {
+        i: f"{left.get(i, 'not left')}, not {due.get(i, 'left')}"
+        for i in sorted(due.keys() | left.keys())
+        if due.get(i) != left.get(i)
+    }
     report.check(
-        "the cases left to a person are those the model gave no usable answer for",
+        "the cases left to a person are those the model gave no usable answer for, or none in time",
         source=f"{LEDGER} (what the model answered), against {LISTING}",
-        expected=f"{len(due)} of {len(steps)} disputes",
-        seen=f"{len(left)}" + (f"; one without the other: {odd}" if odd else ", the same"),
+        expected=f"{len(due)} of {len(steps)} disputes: {dict(Counter(due.values()))}",
+        seen=f"{len(left)}: {dict(Counter(left.values()))}"
+        + (f"; not as answered: {odd}" if odd else ", the same ones"),
         passed=not odd,
         exercised=bool(steps),
     )
