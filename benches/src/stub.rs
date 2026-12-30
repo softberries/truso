@@ -11,8 +11,9 @@
 //! | `GET /healthz` | `200`. |
 //!
 //! A request is counted when it arrives, so one whose caller dies during the
-//! delay is in the ledger. A body that cannot be read is `400` and changes
-//! nothing. Nothing is logged.
+//! delay is in the ledger. A body that cannot be read, or an empty or
+//! non-ASCII `Idempotency-Key`, is `400` and changes nothing. Nothing is
+//! logged.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -113,7 +114,10 @@ async fn completions(State(stub): State<Stub>, body: Bytes) -> Response {
     let request = format!("{marker} {position}");
     let content = format!("ok {request}");
     *stub.memory().ledger.llm.entry(request).or_default() += 1;
-    tokio::time::sleep(stub.llm_delay).await;
+    // Even a sleep of zero waits for the next timer tick, about 1 ms.
+    if !stub.llm_delay.is_zero() {
+        tokio::time::sleep(stub.llm_delay).await;
+    }
     Json(json!({
         "id": "chatcmpl-bench",
         "object": "chat.completion",
@@ -140,8 +144,9 @@ async fn charge(State(stub): State<Stub>, headers: HeaderMap, body: Bytes) -> Re
         .map(|key| key.to_str())
         .transpose()
     {
+        // An empty key would deduplicate unrelated requests with each other.
+        Ok(Some("")) | Err(_) => return refused(),
         Ok(key) => key,
-        Err(_) => return refused(),
     };
     // One lock over the look-up and the effect, so that of concurrent
     // requests with one key exactly one carries it out.

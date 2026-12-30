@@ -109,6 +109,47 @@ async fn the_llm_delay_is_honoured() {
     assert!(started.elapsed() < delay);
 }
 
+/// A delay of 0 must not wait for tokio's next timer tick, which would add
+/// about a millisecond to every LLM call. The chat route is compared with
+/// `/healthz`, which never waits: the requests of the two alternate, so a busy
+/// machine slows both, and the medians ignore the odd stall. The bound of
+/// 0.7 ms is above what parsing and answering add and below what a tick adds.
+#[tokio::test]
+async fn a_delay_of_zero_adds_no_wait() {
+    let stub = Stub::start(Duration::ZERO).await;
+    let mut chat = Vec::new();
+    let mut health = Vec::new();
+    for _ in 0..200 {
+        let started = Instant::now();
+        assert_eq!(stub.llm("bench a 1").await.0, 200);
+        chat.push(started.elapsed());
+
+        let started = Instant::now();
+        let response = stub
+            .client
+            .get(format!("{}/healthz", stub.base))
+            .send()
+            .await
+            .unwrap();
+        response.bytes().await.unwrap();
+        health.push(started.elapsed());
+    }
+    chat.sort();
+    health.sort();
+    let (chat, health) = (chat[100], health[100]);
+    assert!(
+        chat < health + Duration::from_micros(700),
+        "chat p50 {chat:?}, healthz p50 {health:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_idempotency_key_is_refused_and_changes_nothing() {
+    let stub = Stub::start(Duration::ZERO).await;
+    assert_eq!(stub.charge(Some(""), "a").await.0, 400);
+    assert_eq!(stub.ledger().await, Ledger::default());
+}
+
 #[tokio::test]
 async fn a_request_whose_caller_leaves_during_the_delay_is_counted() {
     let stub = Stub::start(Duration::from_secs(60)).await;
