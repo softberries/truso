@@ -17,7 +17,8 @@
 //! `merchant_id`, `amount_cents` and `outcome` (`accepted`, `duplicate`,
 //! `pending`, `stored` or `error`). An `error` line also has `error`, a text,
 //! and `maybe_stored`: whether the command may have been stored although the
-//! send failed. The exit code is 0 only if every send ended `accepted` or
+//! send failed. `false` does not mean that nothing was: a command that was
+//! rejected is stored too. The exit code is 0 only if every send ended `accepted` or
 //! `duplicate`. After five sends in a row ended `error` the run stops.
 
 use std::time::Duration;

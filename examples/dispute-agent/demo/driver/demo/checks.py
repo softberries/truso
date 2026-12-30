@@ -1,7 +1,7 @@
 """Checks: what the demo claims, what the evidence showed, and what the run is worth.
 
-A check passes only against evidence, and counts only if the act's fault landed where it was aimed
-(``exercised``). The run's exit code is 0 only if every planned act finished with at least one
+A check passes only against evidence, and counts only if the situation it is about did come about,
+such as a fault that landed where it was aimed (``exercised``). The run's exit code is 0 only if every planned act finished with at least one
 check, and every check passed and was exercised.
 """
 
@@ -36,7 +36,8 @@ class NotSeen(EvidenceError):
 
 
 class NotLanded(NotSeen):
-    """A fault that did not land where it was aimed, so the act shows nothing."""
+    """The situation an act needs did not come about, so the act shows nothing: a fault did not land
+    where it was aimed, or the model was too slow."""
 
 
 def time_factor() -> float:
@@ -186,11 +187,11 @@ class Report:
 
     def abort(self, error: BaseException) -> None:
         """Records that the act could not go on: as a failed check, or as one not exercised if
-        its fault missed. Either fails the run."""
+        the situation it needs did not come about. Either fails the run."""
         if isinstance(error, NotSeen):
             missed = isinstance(error, NotLanded)
             self.check(
-                "the fault landed where it was aimed" if missed else "the act ran to its end",
+                "the situation the act needs came about" if missed else "the act ran to its end",
                 source=error.source,
                 expected=f"{error.what}, within {error.timeout:.0f} s",
                 seen=error.seen,

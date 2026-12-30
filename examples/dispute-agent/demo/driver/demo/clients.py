@@ -154,7 +154,7 @@ class Clients:
                 return ids, steps
             aged = (
                 f"the first asked {time.monotonic() - asked[0]:.0f} s before the last case was "
-                "assessed"
+                "assessed, and its merchant's deadline (60 s in the demo) was running"
                 if asked
                 else "none asked its merchant"
             )

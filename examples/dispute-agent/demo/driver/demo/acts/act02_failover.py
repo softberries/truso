@@ -2,7 +2,7 @@
 
 import time
 
-from demo.checks import Look, Report
+from demo.checks import Look, NotSeen, Report
 from demo.clients import GATHERED, LISTING, Clients
 from demo.faults import OWNERS, aim, must_land, wait_owners
 from demo.stack import TYPES, Stack
@@ -41,12 +41,19 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         must_land(hung_up, "the killed node's calls to be cut off", 5)
     finally:
         world.release()
-    seconds = wait_owners(stack, target.survivors, killed)
-    report.note(
-        f"Takeover: {seconds:.1f} s after the kill the other two nodes owned every partition "
-        "(liveness timeout 6 s)."
-    )
-    after = {agent_type: stack.owners(agent_type) for agent_type in TYPES}
+    unfinished = None
+    try:
+        seconds = wait_owners(stack, target.survivors, killed)
+        report.note(
+            f"Takeover: {seconds:.1f} s after the kill the other two nodes owned every partition "
+            "(liveness timeout 6 s)."
+        )
+        after = {agent_type: stack.owners(agent_type) for agent_type in TYPES}
+    except NotSeen as missed:
+        # The check below says how many moved; then the act ends here. A last look that failed
+        # saw no owners, only its error.
+        unfinished = missed
+        after = missed.seen if isinstance(missed.seen, dict) else {t: {} for t in TYPES}
     moved = [
         (agent_type, partition)
         for agent_type in TYPES
@@ -62,6 +69,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=len(moved) == lost,
         exercised=landed and lost > 0,
     )
+    if unfinished:
+        raise unfinished
     steps = clients.wait_steps(
         ids, lambda s: "evidence_gathered" in s, "every dispute to complete its evidence", 60
     )

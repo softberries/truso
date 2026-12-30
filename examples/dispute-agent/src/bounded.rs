@@ -23,6 +23,9 @@ const BACKOFF: Duration = Duration::from_millis(200);
 /// provider makes the attempts itself, and reports a call that failed or ran
 /// out of time as [`LlmError::Permanent`], which the runtime does not retry.
 /// A call run again after a crash starts with the whole time.
+///
+/// It logs each retry with its number and the wait before it, and never the
+/// reason: a provider's error text may quote the request.
 pub struct Bounded {
     inner: Arc<dyn LlmProvider>,
     total: Duration,
@@ -62,6 +65,7 @@ impl Bounded {
             if wait >= deadline.saturating_duration_since(Instant::now()) {
                 return Err(gave_up(&last));
             }
+            tracing::warn!(attempt, ?wait, "LLM call failed in passing; retrying");
             sleep(wait).await;
             pause *= 2;
         }

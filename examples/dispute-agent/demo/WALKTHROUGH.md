@@ -189,7 +189,7 @@ erasure, not confidentiality: the keys lie beside the data.
 
 **Appears.** All 46 checks with their sources, and `every check passed`.
 
-> We sent duplicates, killed a node twice, froze one twice, stopped all of them, wiped a disk and shipped a new
+> We sent duplicates, killed nodes twice, froze them twice, stopped all of them, wiped a disk and shipped a new
 > version. Acts 4, 6 and 10 counted the filings: one for each case that was fought. The agent's code has nothing in
 > it about nodes dying. It says what to do next, which calls may be repeated, and what to do when an outcome is
 > unknown.

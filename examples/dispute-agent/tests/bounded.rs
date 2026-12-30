@@ -2,9 +2,10 @@
 //! runtime is not told to retry it.
 
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dispute_agent::Bounded;
@@ -99,6 +100,42 @@ async fn a_failure_in_passing_is_retried() {
         (result.unwrap().message.text().as_str(), calls),
         ("fine", 3)
     );
+}
+
+/// The lines a subscriber wrote.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs on one thread, which the subscriber is set for.
+#[tokio::test]
+async fn a_retry_is_logged_without_its_reason() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let (result, calls, _) = call(2, None, false, Duration::from_secs(20)).await;
+    drop(guard);
+    assert!(result.is_ok());
+    assert_eq!(calls, 3);
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert!(log.contains("attempt=1 wait=200ms"), "{log}");
+    assert!(log.contains("attempt=2 wait=400ms"), "{log}");
+    assert!(!log.contains("busy") && !log.contains("429"), "{log}");
 }
 
 #[tokio::test]

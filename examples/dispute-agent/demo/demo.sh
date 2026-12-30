@@ -9,6 +9,9 @@
 # timeline of act 7 in out/, which holds no cardholder data. The exit code is
 # the driver's. It refuses to start over an earlier run's leftovers.
 #
+# The model is scripted unless --llm says otherwise. TRUSO_LLM in the caller's
+# environment is ignored: a real model costs money, so only --llm chooses one.
+#
 # --llm anthropic needs ANTHROPIC_API_KEY; TRUSO_MODEL replaces the app's
 # default model. --llm openai needs OPENAI_API_KEY, OPENAI_BASE_URL (such as
 # https://api.openai.com/v1, as seen from a container) and TRUSO_MODEL. They
@@ -27,8 +30,8 @@
 # DEMO_LLM_MIXED=1 has the scripted LLM give some answers the app cannot use.
 
 set -euo pipefail
-# An inherited value could start both backends.
-unset COMPOSE_PROFILES
+# An inherited value could start both backends, or call a real, billed model.
+unset COMPOSE_PROFILES TRUSO_LLM
 
 here=$(cd "$(dirname "$0")" && pwd)
 readonly here
@@ -131,7 +134,7 @@ backend=$command
 auto=0
 big=0
 keep=0
-llm=
+llm=scripted
 while [ $# -gt 0 ]; do
   case $1 in
     --auto) auto=1 ;;
@@ -146,7 +149,6 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-llm=${llm:-${TRUSO_LLM:-scripted}}
 case $llm in
   scripted | anthropic | openai) ;;
   *) usage ;;

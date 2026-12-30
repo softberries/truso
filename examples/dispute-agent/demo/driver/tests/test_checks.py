@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from demo.acts import act02_failover
 from demo.acts.act01_duplicates import one_opening
 from demo.acts.act04_once import doubled_or_missing, filed_once, history, sent_blind
 from demo.acts.act05_waits import closings, messages, on_time
@@ -30,6 +31,7 @@ from demo.acts.act09_context import (
     carries,
     covered,
     intended,
+    ordered_outcome,
     received,
     turns,
     views,
@@ -52,7 +54,7 @@ from demo.faults import PARTITIONS, Target, wait_settled
 from demo.journal import Record, ignored, llm_calls, parsed, problems
 from demo.narrate import Narrator
 from demo.run import mixed, planned, tidy
-from demo.stack import MODEL, RawRecord, Stack, StackError, snapshot_head
+from demo.stack import MODEL, TYPES, RawRecord, Stack, StackError, snapshot_head
 from demo.timeline import FOUGHT_AFTER_ASKING, exported, milestones, out_of_place, told
 from demo.world import LEDGER, Call, World
 
@@ -117,11 +119,13 @@ class ExitCode(Quiet):
         self.assertEqual(check.expected, "a late result, within 20 s")
         self.assertEqual((check.seen, check.source), ("none", "the journal"))
 
-    def test_a_fault_that_missed_is_not_exercised(self) -> None:
+    def test_a_situation_that_did_not_come_about_is_not_exercised(self) -> None:
         made = report(2)
         made.begin(2, "t", "p")
         made.abort(NotLanded("a held call", 0, "the ledger", 60))
         self.assertEqual(made.checks[0].result, "NOT EXERCISED")
+        # A slow model ends an act this way too, and nobody aimed that.
+        self.assertEqual(made.checks[0].claim, "the situation the act needs came about")
         self.assertEqual(made.exit_code(), 1)
 
     def test_the_table_says_what_is_missing(self) -> None:
@@ -297,6 +301,37 @@ class Settled(unittest.TestCase):
         self.assertEqual(stack.owners.call_count, 5)
 
 
+class Failover(Quiet):
+    """Act 2, when the partitions of the killed node are not taken over."""
+
+    def moved(self, seen: object) -> Report:
+        before = {t: {0: "node-1", 1: "node-2", 2: "node-3"} for t in TYPES}
+        call = mock.Mock(seq=1, outcome="abandoned")
+        world = mock.Mock(**{"holding.return_value": [call], "calls.return_value": [call]})
+        stack = mock.Mock(**{"owners.side_effect": before.get})
+        target = Target("node-1", ("node-2", "node-3"), (0,), (call,))
+        made = report(2)
+        made.begin(2, "t", "p")
+        missed = NotSeen("every partition owned", seen, "owners", 60)
+        with (
+            mock.patch.object(act02_failover, "aim", return_value=target),
+            mock.patch.object(act02_failover, "wait_owners", side_effect=missed),
+            self.assertRaises(NotSeen) as raised,
+        ):
+            act02_failover.run(stack, world, mock.Mock(), made)
+        self.assertIs(raised.exception, missed)
+        return made
+
+    def test_partitions_that_stay_with_the_dead_node_fail_the_check_on_them(self) -> None:
+        stayed = {t: {0: "node-1", 1: "node-2", 2: "node-3"} for t in TYPES}
+        one = {**stayed, "merchant": {**stayed["merchant"], 0: "node-2"}}
+        for seen, count in ((stayed, 0), (one, 1), ("StackError: no answer", 0)):
+            made = self.moved(seen)
+            self.assertEqual([check.result for check in made.checks], ["FAIL"])
+            self.assertIn("partitions moved to the nodes that are left", made.checks[0].claim)
+            self.assertEqual(made.checks[0].seen, f"{count} moved")
+
+
 class Submissions(unittest.TestCase):
     def network(self, *calls: tuple[str, str, bool, str]) -> list[Call]:
         return [
@@ -461,6 +496,26 @@ class Context(unittest.TestCase):
         self.assertFalse(carries(Request("case. S.", ["a", "b", "c"]), "S.", ["b", "c"]))
         self.assertFalse(carries(Request("case.", ["b"]), "", ["b"]))
         self.assertFalse(carries(None, "S.", []))
+
+    def outcome(self, seen: str | None, scripted: bool) -> str:
+        """What the wait makes of ``seen``, or of nothing at all until its end."""
+        with mock.patch.dict(os.environ, {"DEMO_TIME_FACTOR": "0.0001"}):
+            return ordered_outcome(lambda: Look(seen is not None, seen or ""), scripted)
+
+    def test_a_real_model_too_slow_for_a_summary_leaves_the_act_not_exercised(self) -> None:
+        with mock.patch("demo.checks.time.sleep"):
+            with self.assertRaises(NotLanded) as raised:
+                self.outcome(None, scripted=False)
+            self.assertIn("nothing in", str(raised.exception.seen))
+            # The scripted one is never slow: the check on the summary then fails.
+            self.assertIn("nothing in", self.outcome(None, scripted=True))
+
+    def test_a_real_model_that_gave_no_summary(self) -> None:
+        failed = "InputRejected provider_failed"
+        self.assertRaises(NotLanded, self.outcome, failed, scripted=False)
+        self.assertEqual(self.outcome(failed, scripted=True), failed)
+        done = "ContextViewUpdated"
+        self.assertEqual(self.outcome(done, scripted=False), done)
 
 
 class Upgrade(unittest.TestCase):
@@ -627,6 +682,27 @@ class ByLlm(Quiet):
             made = report(6)
             left_to_a_person(World(stack), made, steps)
             self.assertEqual(made.checks[0].passed, passed, steps)
+            self.assertIn("are those the model gave no usable answer for", made.checks[0].claim)
+
+    def test_nobody_was_left_to_a_person(self) -> None:
+        answered = {"dispute": "a", "kind": "assess", "answer": "usable"}
+        world = World(mock.Mock(**{"ledger.return_value": {"llm": [answered]}}))
+        for step, passed in (
+            ("decided:accept", True),
+            ("needs_human:assessment_failed", False),
+            # Not for want of an answer, but left to a person all the same.
+            ("needs_human:evidence_unavailable", False),
+        ):
+            made = report(6)
+            left_to_a_person(world, made, {"a": ("opened", step)})
+            check = made.checks[0]
+            self.assertEqual(
+                check.claim,
+                "no case was left to a person: the model gave a usable answer for every one",
+            )
+            self.assertEqual((check.passed, check.exercised), (passed, True), step)
+            self.assertEqual(check.expected, "none of 1 disputes left to a person")
+            self.assertEqual(check.seen == "none", passed, check.seen)
 
     def test_a_request_as_world_received_it_and_as_the_journal_has_it(self) -> None:
         plain = {"system": "s", "messages": [{"role": "user", "content": "a"}]}
@@ -771,6 +847,41 @@ class Refusal(unittest.TestCase):
             self.assertEqual((code, called), (1, False), printed)
             self.assertIn(f"--llm {llm} needs {named} in the environment", printed)
             self.assertNotIn("placeholder", printed)
+
+    def test_an_inherited_choice_of_a_real_model_is_ignored(self) -> None:
+        """Runs up to the build, with a docker that notes what compose would be given."""
+        key = {"ANTHROPIC_API_KEY": "placeholder"}
+        for options, given, seen in (
+            ([], key, "llm=scripted key="),
+            ([], {}, "llm=scripted key="),
+            (["--llm", "scripted"], key, "llm=scripted key="),
+            (["--llm", "anthropic"], key, "llm=anthropic key=set"),
+        ):
+            with tempfile.TemporaryDirectory() as folder:
+                fake, noted = Path(folder) / "docker", Path(folder) / "noted"
+                fake.write_text(
+                    "#!/bin/sh\n"
+                    'case "$*" in\n'
+                    '  "compose version --short") echo 5.0.0 ;;\n'
+                    '  *" build")\n'
+                    f"    echo \"llm=$TRUSO_LLM key=${{ANTHROPIC_API_KEY:+set}}\" >'{noted}'\n"
+                    "    exit 1 ;;\n"
+                    "esac\n"
+                )
+                fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+                done = subprocess.run(
+                    ["bash", SCRIPT, "postgres", "--auto", *options],
+                    env={"PATH": f"{folder}:/usr/bin:/bin", "TRUSO_LLM": "anthropic", **given},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                printed = done.stdout + done.stderr
+                self.assertTrue(noted.exists(), printed)
+                self.assertEqual(noted.read_text().strip(), seen, printed)
+                self.assertEqual("a real LLM" in printed, "anthropic" in options, printed)
+                self.assertNotIn("placeholder", printed)
 
     def test_a_url_with_a_secret_or_of_no_use_is_refused_and_not_shown(self) -> None:
         for url in (

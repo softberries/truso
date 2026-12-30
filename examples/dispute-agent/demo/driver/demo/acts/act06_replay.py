@@ -33,21 +33,26 @@ def model_calls(stack: Stack, world: World, clients: Clients, ids: list[str]) ->
 
 
 def left_to_a_person(world: World, report: Report, steps: dict[str, tuple[str, ...]]) -> None:
-    """Holds the cases that ended with a person against what the scripted model answered. A real
-    model's answers are seen by nobody else, so this is for the scripted one."""
+    """Holds the cases that ended with a person, for whatever reason, against what the scripted
+    model answered. A real model's answers are seen by nobody else, so this is for the scripted
+    one."""
     due = world.unusable()
-    left = {i: s[-1] for i, s in steps.items() if s[-1] in NO_ASSESSMENT}
+    left = {i: s[-1] for i, s in steps.items() if s[-1].startswith("needs_human:")}
     odd = {
         i: f"{left.get(i, 'not left')}, not {due.get(i, 'left')}"
         for i in sorted(due.keys() | left.keys())
         if due.get(i) != left.get(i)
     }
     report.check(
-        "the cases left to a person are those the model gave no usable answer for, or none in time",
+        "the cases left to a person are those the model gave no usable answer for, or none in time"
+        if due
+        else "no case was left to a person: the model gave a usable answer for every one",
         source=f"{LEDGER} (what the model answered), against {LISTING}",
-        expected=f"{len(due)} of {len(steps)} disputes: {dict(Counter(due.values()))}",
-        seen=f"{len(left)}: {dict(Counter(left.values()))}"
-        + (f"; not as answered: {odd}" if odd else ", the same ones"),
+        expected=f"{len(due)} of {len(steps)} disputes: {dict(Counter(due.values()))}"
+        if due
+        else f"none of {len(steps)} disputes left to a person",
+        seen=(f"{len(left)}: {dict(Counter(left.values()))}" if left else "none")
+        + (f"; not as answered: {odd}" if odd else ", the same ones" if due else ""),
         passed=not odd,
         exercised=bool(steps),
     )

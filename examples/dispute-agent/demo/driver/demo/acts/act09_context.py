@@ -1,6 +1,7 @@
 """Act 9: a long conversation outgrows the context."""
 
 import textwrap
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from demo.checks import Look, NotLanded, NotSeen, Report, scaled, wait_until
@@ -97,6 +98,21 @@ def carries(request: Request | None, summary: str, recent: list[str]) -> bool:
     )
 
 
+def ordered_outcome(look: Callable[[], Look[str]], scripted: bool) -> str:
+    """Waits for what became of the order to write the summary again. Raises :class:`NotLanded` if
+    a real model gave no summary. That includes one that is merely slow: the order takes several
+    calls one after the other, and this one wait is for all of them."""
+    try:
+        outcome = wait_until(look, "the outcome of the order", 60, JOURNAL, 1)
+    except NotSeen as missed:
+        outcome = f"nothing in {missed.timeout:.0f} s"
+        if not scripted:
+            raise NotLanded("a summary from the model", outcome, JOURNAL, missed.timeout) from None
+    if not scripted and any(code in outcome for code in MODEL_FAILED):
+        raise NotLanded("a summary from the model", outcome, JOURNAL, scaled(60))
+    return outcome
+
+
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Writes notes until the conversation is compacted, rebuilds the summary, writes another."""
     ids = clients.open(90, DISPUTES)
@@ -126,12 +142,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         ends = [r for r in new if r.kind in ("ContextViewUpdated", "InputRejected", "LlmFailed")]
         return Look(bool(ends), " ".join(f"{r.kind} {r.reason or ''}".strip() for r in ends))
 
-    try:
-        outcome = wait_until(look, "the outcome of the order", 60, JOURNAL, 1)
-    except NotSeen as missed:
-        outcome = f"nothing in {missed.timeout:.0f} s"
-    if not scripted and any(code in outcome for code in MODEL_FAILED):
-        raise NotLanded("a summary from the model", outcome, JOURNAL, scaled(60))
+    outcome = ordered_outcome(look, scripted)
     rebuilt = views(read(stack, [dispute])[dispute])
     old, new = (made[-1] if made else None), (rebuilt[-1] if rebuilt else None)
     again = bool(old and new and new["version"] == old["version"] + 1)

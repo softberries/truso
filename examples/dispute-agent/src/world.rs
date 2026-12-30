@@ -98,7 +98,8 @@ enum Outcome {
     Holding,
     /// The caller left while it waited.
     Abandoned,
-    /// Held, then its status was answered `not_done`: never performed.
+    /// Held before it was performed, then its status was answered `not_done`
+    /// within the commit window: never performed.
     Voided,
     /// Held past the commit window: never performed.
     Expired,
@@ -128,8 +129,8 @@ struct Call {
     arrived: Instant,
 }
 
-/// Whether a held submission's status was asked while it could still have
-/// been performed (`early`) or after its commit window (`late`).
+/// Whether a held submission's status was first asked within its commit window
+/// (`early`) or after it (`late`), also if it was performed before that.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Asked {

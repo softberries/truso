@@ -154,7 +154,11 @@ pub enum HumanReason {
     AssessmentUnusable,
     /// The assessment call failed for good.
     AssessmentFailed,
-    /// The card network refused the submission, or it could not be sent.
+    /// The submission was reported as failed: the card network refused it, it
+    /// could not be sent, or its answer could not be taken, such as one that is
+    /// too large. In the last case the response may have been filed, and the
+    /// reason alone does not tell the cases apart: ask the network before
+    /// sending again.
     SubmissionFailed,
     /// Whether the submission was performed is not known, or its answer has
     /// another shape.
@@ -219,7 +223,9 @@ pub struct DisputeState {
     pub submission: Option<NetworkAnswer>,
     /// How the dispute ended.
     pub outcome: Option<Outcome>,
-    /// Why it was left to a person, if it was.
+    /// Why it was left to a person, if it was; a late failure turns
+    /// [`HumanReason::SubmissionUnknown`] into
+    /// [`HumanReason::SubmissionFailed`].
     pub human_reason: Option<HumanReason>,
     /// The pending call that answers a merchant's note.
     pub note_call: Option<CallId>,
@@ -309,7 +315,7 @@ pub enum DisputeEvent {
         /// The answer.
         answer: NetworkAnswer,
     },
-    /// A submission reported unknown turned out to have failed. The dispute
+    /// A submission reported unknown was later reported as failed. The dispute
     /// stays with its person.
     RefusedLate,
     /// The model was asked to answer a merchant's note.
@@ -380,7 +386,9 @@ pub struct DisputeReport {
     pub stage: Stage,
     /// How it ended.
     pub outcome: Option<Outcome>,
-    /// Why it was left to a person, if it was.
+    /// Why it was left to a person, if it was; a late failure turns
+    /// [`HumanReason::SubmissionUnknown`] into
+    /// [`HumanReason::SubmissionFailed`].
     pub human_reason: Option<HumanReason>,
     /// The lookups that answered, by tool name.
     pub evidence: Vec<String>,
@@ -872,7 +880,8 @@ fn decide(
     events
 }
 
-/// Takes the outcome of the submission.
+/// Takes the outcome of the submission. A failure does not prove that nothing
+/// was filed: see [`HumanReason::SubmissionFailed`].
 fn submitted(case: &ChargebackEvent, outcome: ToolOutcome, ctx: &mut Ctx) -> Decided<DisputeEvent> {
     if matches!(outcome, ToolOutcome::Failed(_) | ToolOutcome::Rejected(_)) {
         return hand_over(case, HumanReason::SubmissionFailed, ctx);
