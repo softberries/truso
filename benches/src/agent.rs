@@ -26,7 +26,7 @@ pub const MODEL: &str = "bench";
 /// Name of the tool a [`Cmd::Flow`] calls.
 pub const TOOL: &str = "charge";
 /// Most tokens of one answer; the stub's answers are a few words.
-const MAX_TOKENS: u32 = 64;
+pub(crate) const MAX_TOKENS: u32 = 64;
 
 /// The tool [`TOOL`] served by the stub at `stub_url`, as an
 /// [`Semantics::Idempotent`] tool.
