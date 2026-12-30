@@ -9,6 +9,8 @@ use anyhow::{Context, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::redact;
+
 /// Version of the [`RunResult`] format.
 pub const SCHEMA: u32 = 1;
 
@@ -71,35 +73,10 @@ struct Version {
     schema: u32,
 }
 
-/// The option whose value is a credential.
-const SECRET_OPTION: &str = "--postgres-url";
-const REDACTED: &str = "<redacted>";
-
-/// `command_line` with the value of `--postgres-url`, in either form, replaced:
-/// it holds the password.
-fn redacted(command_line: &[String]) -> Vec<String> {
-    let mut secret = false;
-    command_line
-        .iter()
-        .map(|arg| {
-            if std::mem::take(&mut secret) {
-                return REDACTED.to_owned();
-            }
-            secret = arg == SECRET_OPTION;
-            let value = arg
-                .strip_prefix(SECRET_OPTION)
-                .and_then(|rest| rest.strip_prefix('='));
-            match value {
-                Some(_) => format!("{SECRET_OPTION}={REDACTED}"),
-                None => arg.clone(),
-            }
-        })
-        .collect()
-}
-
 /// Writes `r` into `dir` (created if missing) as
-/// `<scenario>__<cell>__<variant>__<run>.json` and returns the path. The value
-/// of `--postgres-url` in the command line is not written.
+/// `<scenario>__<cell>__<variant>__<run>.json` and returns the path. Server
+/// addresses in the command line, and paths of the machine in it and in the
+/// notes, are not written; a note is written on one line.
 ///
 /// Fails if that file exists, or if a metric is not finite (JSON cannot
 /// hold it).
@@ -109,7 +86,10 @@ pub fn write(dir: &Path, r: &RunResult) -> anyhow::Result<PathBuf> {
         "a metric of the result is not a finite number"
     );
     let mut r = r.clone();
-    r.command_line = redacted(&r.command_line);
+    r.command_line = redact::command_line(&r.command_line);
+    for note in &mut r.notes {
+        *note = redact::published_text(note);
+    }
     let json = serde_json::to_vec_pretty(&r)?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!(
@@ -143,6 +123,43 @@ fn write_new(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io:
 /// The file of a results directory that describes the machine; it is not a
 /// result.
 pub const MACHINE_FILE: &str = "machine.json";
+
+/// The file of a results directory that lists the runs that failed, one on
+/// each line. It is there once one has.
+pub const FAILURES_FILE: &str = "failures.log";
+
+/// Appends to [`FAILURES_FILE`] of `dir` (created if missing) that `what`
+/// failed at `utc`, without paths of the machine and database URLs.
+///
+/// # Errors
+///
+/// If the file cannot be written.
+pub fn log_failure(dir: &Path, utc: &str, what: &str, error: &anyhow::Error) -> anyhow::Result<()> {
+    let path = dir.join(FAILURES_FILE);
+    let line = redact::published_text(&format!("{utc} {what}: {error:#}"));
+    let append = || {
+        fs::create_dir_all(dir)?;
+        let mut file = File::options().create(true).append(true).open(&path)?;
+        file.write_all(format!("{line}\n").as_bytes())
+    };
+    append().with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The lines of [`FAILURES_FILE`] of `dir`; none if it is not there.
+///
+/// # Errors
+///
+/// If the file is there and cannot be read.
+pub fn read_failures(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let path = dir.join(FAILURES_FILE);
+    match fs::read_to_string(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        text => {
+            let text = text.with_context(|| format!("cannot read {}", path.display()))?;
+            Ok(text.lines().map(str::to_owned).collect())
+        }
+    }
+}
 
 /// Reads every `.json` file of `dir` but [`MACHINE_FILE`], in file name order.
 ///
@@ -293,6 +310,46 @@ mod tests {
                 "--quick",
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_path_of_the_machine_is_written() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut r = sample(1);
+        let out = "/Users/someone/x y/z";
+        r.command_line = ["b", "--out", out, "all"].map(str::to_owned).into();
+        r.notes = vec![format!(
+            "server_bytes not measured: failed: cannot connect\nto unix://{out}\nretry"
+        )];
+        let json = fs::read_to_string(write(tmp.path(), &r)?)?;
+        for private in ["/Users/", "someone", "x y", "y/z"] {
+            assert!(!json.contains(private), "{private} in {json}");
+        }
+        let read = &read_dir(tmp.path())?[0];
+        assert_eq!(read.command_line[2], "<path>");
+        assert_eq!(
+            read.notes,
+            ["server_bytes not measured: failed: cannot connect to unix://<path> retry"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failures_are_appended_and_read_back_without_paths() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(read_failures(tmp.path())?, Vec::<String>::new());
+        let dir = tmp.path().join("not/yet/there");
+        let error = anyhow::anyhow!("no\nserver").context("open /Users/someone/x y/z");
+        log_failure(&dir, "T1", "step step-paced naive run 2", &error)?;
+        log_failure(&dir, "T2", "agents", &anyhow::anyhow!("gone"))?;
+        let expected = [
+            "T1 step step-paced naive run 2: open <path>: no server",
+            "T2 agents: gone",
+        ];
+        assert_eq!(read_failures(&dir)?, expected);
+        // It is not taken for a result.
+        assert_eq!(read_dir(&dir)?, vec![]);
         Ok(())
     }
 
