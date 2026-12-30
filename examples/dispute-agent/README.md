@@ -20,9 +20,9 @@ The model is scripted by default, so no key is needed and nothing is billed.
 | Act | The problem | What the demo does | What is checked |
 |---|---|---|---|
 | 1 | The upstream delivers events twice | Sends 20 chargebacks twice each, shuffled | Each repeat is recognised by its idempotency key before the app's code runs; 20 cases, not 40 |
-| 2 | A node dies in the middle of a call | `kill -9` while the carrier has not answered | Another node takes the partitions over and makes the lost lookups again; each case completes once |
+| 2 | A node dies in the middle of a call | `kill -9` while the carrier has not answered | Another node takes the partitions over and makes the lost lookups again; each case completes its evidence once |
 | 3 | A frozen node wakes up and carries on | `docker pause`, takeover, `docker unpause` | No journal gap or doubled step; the old owner's late results are recorded and ignored |
-| 4 | A response must not be filed twice | Kills one node after the card network filed the response and before the answer; freezes another before anything was filed | The new owner asks the network's status endpoint first: what was filed is not sent again, what was not is sent once |
+| 4 | A response must not be filed twice | Kills one node after the card network filed the response and before the answer; then freezes a node before anything was filed | The new owner asks the network's status endpoint first: what was filed is not sent again, what was not is sent once |
 | 5 | People answer late, or never | Stops and starts every node while cases wait for their merchant | Replies are taken, silent cases expire once, none early, none lost |
 | 6 | A rebuild must not redo work | Wipes one node's disk | The state comes back from snapshots and the journal; the model, the carrier and the network are not called |
 | 7 | Show me exactly what happened | Prints one case from its journal | Every step is there, once and in order, and agrees with what the outside received |
@@ -41,9 +41,9 @@ witness outside Truso: `world`, the program that plays the carrier, the card net
 ledger of every request it receives. Where the only source is Truso's own journal, or the app's own account of
 itself, the output says so.
 
-A check ends as `PASS`, `FAIL` or `NOT EXERCISED`. The last means that the fault did not land where it was aimed, so
-nothing was proved. The exit code is 0 only if every act ran and every check passed: 46 checks with the scripted
-model, 45 with a real one.
+A check ends as `PASS`, `FAIL` or `NOT EXERCISED`. The last means that the situation the check is about did not come
+about, so nothing was proved. The exit code is 0 only if every act that was asked for ran to its end and every check
+passed. All 12 acts make 46 checks with the scripted model and 45 with a real one.
 
 ## Running it
 
@@ -69,7 +69,7 @@ killed with `kill -9`, the stack stays; the next run refuses to start over it an
 |---|---|
 | First build | 81 s, with the base images downloaded during it; expect more on a slower machine or connection |
 | Whole run, `--auto` | 4 to 5 min on PostgreSQL, about 7 min on Kafka |
-| Disk | images 212, 212 and 250 MB, plus 476 MB for PostgreSQL or 461 MB for Kafka; the build cache grew by about 2.8 GB |
+| Disk | images 212, 212 and 250 MB, plus 476 MB for PostgreSQL or 461 MB for Kafka; the build cache grew by about 2.8 GB, which may include other builds on the machine |
 
 ## The app
 
@@ -113,13 +113,17 @@ demo at all.
 
 - `TRUSO_MODEL` is optional for `anthropic`; the app's default is `claude-opus-5-5`. For `openai` it is required.
   `OPENAI_BASE_URL` is opened from inside a container, so `localhost` is not your machine.
-- A run sends 122 chargebacks. That is about 138 model calls (derived from the 148 counted in a scripted run, which
-  sends 10 more), and more if calls are retried. They are billed to the key's owner.
+- A run sends at least 122 chargebacks. That is about 138 model calls (derived from the 148 counted in a scripted
+  run, which sends 10 more chargebacks). These add to it: `--big` (90 more chargebacks); act 3, which sends 10 more
+  each time it repeats its fault, up to twice; acts 5, 7, 8, 10 and 12, which send their batch up to three times if
+  the model is slow or no case waits for its merchant; notes that act 9 writes again; retries, up to 5 attempts per
+  call; and calls made again after a takeover. All calls are billed to the key's owner.
 - A call that has no answer after 60 s, retries included, has failed, and its case goes to a person
   (`DEMO_LLM_TIMEOUT_S` changes the bound).
-- Many refused or slow calls can stop the run at act 4 or 5 as `NOT EXERCISED`, with exit code 1: too few cases are
-  left to aim the fault at, or they reach their merchant too late for the 60 s deadline. In act 9 a model that is
-  slow on every call can end in `FAIL`.
+- Refused or slow calls can end the run as `NOT EXERCISED`, with exit code 1. Act 4 needs cases that are fought, so
+  a wrong key, or a model that fights few cases, ends the run there. Acts 5, 7, 8, 10 and 12 need cases that wait
+  for their merchant, assessed close enough together for the 60 s deadline. In act 9 a model that is slow on every
+  call can end in `FAIL` (read in the code, not observed).
 - Cases that go to a person do not fail the run. Their number is printed.
 - What the model was sent can then be read only from Truso's own journal, so the checks on it in acts 6 and 9 are
   marked "not independent".
@@ -167,7 +171,9 @@ They start their own containers, so Docker must run.
 ## What was verified
 
 Local runs, the last on 2026-12-30, on one Mac (Apple Silicon, Docker 29.8.1, Compose 5.5.1), at commit `fca472d`,
-unless a row says otherwise. There was no CI run.
+unless a row says otherwise. "Just before `fca472d`" means that two small edits to the driver came after the run: a
+pause before a note is written again, with a real model only, and the line wrapping of two texts. There was no CI
+run.
 
 | Claim | How | Where |
 |---|---|---|
@@ -175,12 +181,14 @@ unless a row says otherwise. There was no CI run.
 | All 12 acts pass on Kafka, 46 checks | `./demo.sh kafka --auto`: exit 0, 438 s | `demo/` |
 | `--big` works | `./demo.sh postgres --auto --big`: 46 checks passed, 212 chargebacks, 228 model calls, 289 s. Not run on Kafka | `demo/` |
 | Nothing of the stack is left afterwards | Containers, volumes and networks with the project's label counted after the runs above: 0 | |
-| A check fails when what it checks is broken | Faults planted during development, such as a new key per send, `Idempotent` instead of `Queryable`, an unencrypted type or a broken upcast. Many were run on PostgreSQL only. For two checks of act 2 no failure was shown | not in the repository |
-| The `openai` path works end to end | Against `world` with a placeholder key: 45 checks passed on PostgreSQL. On Kafka too, but at commit `4aeb775`, not since | `demo/` |
-| A slow or rate-limited model | A proxy before `world`, PostgreSQL only. 10% of calls refused for 60 s: exit 0, 7 cases to a person. With a further 20% late: exit 1, act 5 `NOT EXERCISED`. All refused: exit 1, act 4 `NOT EXERCISED` | not in the repository |
+| A check fails when what it checks is broken | Faults planted during development, such as a new key per send, `Idempotent` instead of `Queryable`, an unencrypted type or a broken upcast. Many were run on PostgreSQL only. Six of the 46 checks have no recorded `FAIL`: act 2: the partitions moved, the lookups were made again; act 3: a late result was ignored (its plant ended `NOT EXERCISED`); act 6: every dispute ended in one of the app's ways, the cases left to a person are the right ones, one submission per fought dispute over the whole run | not in the repository |
+| The `openai` path works end to end | Against `world` with a placeholder key: 45 checks passed on PostgreSQL, just before `fca472d`; on Kafka at commit `4aeb775`, not since | `demo/` |
+| A slow or rate-limited model | A proxy before `world`, PostgreSQL only. 10% of calls refused for 60 s: exit 0, 7 cases to a person. Just before `fca472d`: with a further 20% late, exit 1, act 5 `NOT EXERCISED`; all refused, exit 1, act 4 `NOT EXERCISED` | not in the repository |
 | 132 chargebacks and 148 model calls in a scripted run | Counted by the driver and by `world` | end of the output |
 | Semantics of the tools, the defaults, what the model is sent | Read in the code; the tests of the app | `src/`, `tests/app.rs` |
 | The app's tests pass on both backends | `cargo test -p dispute-agent`: 56 passed, 1 ignored, on each | `tests/` |
-| Build time, image sizes, cache | Measured once, while the demo was built | `demo/Dockerfile` |
+| Build time, image sizes, cache | Measured once, at commit `6450024`; the sizes of the three built images were the same at `fca472d` | `demo/Dockerfile` |
+| Ctrl-C removes the stack, also when pressed again during the removal | Ctrl-C typed in a pseudo-terminal, and SIGINT to the process group: exit 130, nothing left. At `6450024` and `2ac403b`, not repeated | `demo/demo.sh` |
+| After `kill -9` the next run refuses, and `down` removes the stack | SIGKILL of the process group during a run. At `6450024` and `2ac403b`, not repeated | `demo/demo.sh` |
 | Limits of Truso listed above | Read in the code; those the demo touches are printed by it | acts 1, 3, 4, 6, 10, 11, 12 |
 | **Not run** | A real model provider; Linux or amd64; rootless Docker | |

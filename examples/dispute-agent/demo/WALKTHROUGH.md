@@ -1,7 +1,8 @@
 # Walkthrough
 
-A script for presenting the demo, about ten minutes. The acts themselves take about five on PostgreSQL; the rest is
-talking. For what each check proves and what it does not, see the [README](../README.md).
+A script for presenting the demo. The acts themselves took just under five minutes on PostgreSQL. With the talking,
+plan for about ten; that is an estimate, nobody has rehearsed it. For what each check proves and what it does not,
+see the [README](../README.md).
 
 ## Before
 
@@ -16,8 +17,10 @@ cd examples/dispute-agent/demo
 - The run stops after each act and waits for Enter. Talk then, not over the output.
 - Leave the model scripted. No real provider has been tried with this demo.
 
-Times below are from one run on PostgreSQL on an Apple Silicon Mac. Where the acts wait, they wait for real: for a
-node to be declared dead (6 s), a merchant's deadline (60 s), an agent to be idle (20 s).
+The times, counts and node names below are from one run on PostgreSQL on an Apple Silicon Mac. Yours will differ:
+how many calls a node waits for when it is hit, how many late results come, how long a takeover takes. Act 3 may
+also repeat its fault, up to three attempts in all, and says so. Where the acts wait, they wait for real: for a node
+to be declared dead (6 s), a merchant's deadline (60 s), an agent to be idle (20 s).
 
 ## Opening, 30 seconds
 
@@ -186,9 +189,10 @@ erasure, not confidentiality: the keys lie beside the data.
 
 **Appears.** All 46 checks with their sources, and `every check passed`.
 
-> We sent duplicates, killed two nodes, froze two, stopped all of them, wiped a disk and shipped a new version. Acts
-> 4, 6 and 10 counted the filings: one for each case that was fought. The agent's code has nothing in it about nodes
-> dying. It says what to do next, which calls may be repeated, and what to do when an outcome is unknown.
+> We sent duplicates, killed a node twice, froze one twice, stopped all of them, wiped a disk and shipped a new
+> version. Acts 4, 6 and 10 counted the filings: one for each case that was fought. The agent's code has nothing in
+> it about nodes dying. It says what to do next, which calls may be repeated, and what to do when an outcome is
+> unknown.
 
 Then show `src/dispute.rs` and `src/tools.rs`.
 
@@ -207,10 +211,12 @@ Then show `src/dispute.rs` and `src/tools.rs`.
 
 | You see | Do |
 |---|---|
-| `NOT EXERCISED` | The fault missed its aim, so nothing was proved, and nothing was shown to be broken. The run will end with exit code 1. Run it again |
+| `NOT EXERCISED` | What the check is about did not come about, so nothing was proved, and nothing was shown to be broken. The run will end with exit code 1. Run it again, unless you left out act 7 (below) |
 | `FAIL` | Read "expected" and "seen" aloud. The run may go on, but it will end with exit code 1. Do not explain it away |
 | `the compose project truso-demo already exists` | `./demo.sh down`, then start again |
 | You must stop | Ctrl-C removes the stack |
 
 To show only some acts, set `DEMO_ACTS`, for example `DEMO_ACTS=1,4,6 ./demo.sh postgres`. It is meant for
-developing the demo; this selection was run once, and most others were not.
+developing the demo; this selection was run once, and most others were not. Act 12 needs act 7 in the same run,
+because it searches the file that act 7 writes. Without it, its last check is always `NOT EXERCISED`, and the exit
+code is 1.
