@@ -6,6 +6,7 @@ Its ledger is the demo's independent witness: it lists every request that arrive
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any
 
 from demo.stack import Stack
 
@@ -53,6 +54,11 @@ class World:
     def counts(self) -> dict[str, int]:
         """How many requests each route has received."""
         return dict(sorted(Counter(call.route for call in self.calls()).items()))
+
+    def llm(self, dispute: str) -> list[dict[str, Any]]:
+        """The LLM requests about ``dispute`` in order of arrival: ``kind`` (``assess``, ``note``
+        or ``summary``), ``system`` and ``messages``."""
+        return [call for call in self._stack.ledger()["llm"] if call["dispute"] == dispute]
 
     def disputes(self) -> set[str]:
         """Every dispute that looked anything up."""

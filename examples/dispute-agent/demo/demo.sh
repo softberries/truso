@@ -5,8 +5,9 @@
 #   ./demo.sh down
 #
 # A run builds the images, makes its tokens, starts the stack, runs the driver
-# and removes everything it created (not the images and the build cache). The
-# exit code is the driver's. It refuses to start over an earlier run's leftovers.
+# and removes everything it created but the images, the build cache and the
+# timeline of act 7 in out/, which holds no cardholder data. The exit code is
+# the driver's. It refuses to start over an earlier run's leftovers.
 #
 # For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead.
 
@@ -151,6 +152,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Made here so that it is the caller's, not root's.
+mkdir -p "$here/out"
 echo "demo: making this run's tokens"
 compose --progress quiet run --rm --no-deps -T driver python -m demo.tokens
 

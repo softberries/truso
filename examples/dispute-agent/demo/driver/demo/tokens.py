@@ -13,6 +13,8 @@ from pathlib import Path
 EXAMPLE = Path(__file__).resolve().parent.parent / "tokens.example.json"
 GATEWAY_FILE = Path("/run/gateway-tokens/tokens.toml")
 CLIENT_DIR = Path("/run/client-tokens")
+#: The tokens of ``tokens.example.json``.
+NAMES = ("admin", "feeder", "back-office")
 
 
 def main() -> None:

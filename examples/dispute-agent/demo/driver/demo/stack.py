@@ -320,6 +320,12 @@ class Stack:
         service = node if node in ("gateway", "world") else self._service(node, version)
         return self._logs_of(service)
 
+    def all_logs(self) -> dict[str, str]:
+        """Everything each container of the stack has logged, by service."""
+        nodes = [*NODES, *(f"{node}-v2" for node in NODES)]
+        services = [*nodes, "gateway", "world", "tools", "portal", self.backend]
+        return {service: self._logs_of(service) for service in services}
+
     def recoveries(self, node: str) -> dict[tuple[str, int], dict[str, str]]:
         """What the node logged when it first took over each partition since its
         container was last started: the fields of its "partition recovered"
@@ -350,6 +356,13 @@ class Stack:
         response.raise_for_status()
         return response.json()
 
+    def ask_world(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Asks ``world`` directly, as a tool of the app does. It is in the ledger,
+        without a call id."""
+        response = httpx.post(f"{WORLD_URL}/{route}", json=body, timeout=scaled(10))
+        response.raise_for_status()
+        return response.json()
+
     def control(self, name: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """``POST /control/<name>`` on ``world``: hold, release, fail, llm,
         submit, reset."""
@@ -357,13 +370,13 @@ class Stack:
         response.raise_for_status()
         return response.json()
 
-    def cli(self, *args: str, timeout: float = 60) -> str:
+    def cli(self, *args: str, timeout: float = 60, blobs: bool = True) -> str:
         """The ``truso`` CLI of the image, against this backend, with the shared
-        blob store. ``journal`` prints decrypted payloads, the cardholder marker
-        among them: do not print its output as it is."""
-        return self._exec(
-            "tools", "truso", f"--blob-dir={BLOB_DIR}", *args, timeout=timeout
-        ).decode()
+        blob store unless ``blobs`` is false. ``journal`` prints decrypted
+        payloads, the cardholder marker among them: do not print its output as
+        it is."""
+        store = [f"--blob-dir={BLOB_DIR}"] if blobs else []
+        return self._exec("tools", "truso", *store, *args, timeout=timeout).decode()
 
     def owners(self, agent_type: str) -> dict[int, str]:
         """Partition to node id, as ``truso owners`` lists them."""
@@ -419,6 +432,28 @@ class Stack:
                 return records
             previous = records
         raise StackError(f"{reads} reads of {topic} never agreed: is it still being written?")
+
+    def has_key(self, agent_type: str, agent_id: str) -> bool:
+        """Whether the backend holds an encryption key of the agent, read with its
+        own tools. On Kafka: whether the latest record of the agent in the keys
+        topic is a key and not a deletion."""
+        for name in (agent_type, agent_id):
+            if not re.fullmatch(r"[a-z0-9_-]+", name):
+                raise ValueError(f"not a name: {name!r}")
+        if self.backend == "kafka":
+            field = f"\t{agent_id}\t".encode()
+            records = self._kafka_records(f"truso.{agent_type}.keys")
+            values = [r.partition(field)[2] for r in records if field in r]
+            # The consumer prints a deletion, which has no value, as "null".
+            return bool(values) and values[-1] != b"null"
+        out = self._exec(
+            "postgres",
+            *("psql", "--username=truso", "--dbname=truso", "--no-psqlrc"),
+            *("--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1"),
+            f"--command=SELECT count(*) FROM truso.keys WHERE agent_type = '{agent_type}' "
+            f"AND agent_id = '{agent_id}'",
+        )
+        return int(out) > 0
 
     def _postgres_records(self, agent_type: str, store: str) -> list[bytes]:
         column = "envelope" if store == "journal" else "record"

@@ -2,7 +2,10 @@
 
 import os
 import sys
+import time
 import traceback
+from collections.abc import Callable
+from typing import TypeVar
 
 import httpx
 
@@ -12,6 +15,8 @@ from demo.clients import Clients
 from demo.narrate import Narrator
 from demo.stack import Stack
 from demo.world import World
+
+T = TypeVar("T")
 
 
 def chosen() -> list[int]:
@@ -26,12 +31,17 @@ def chosen() -> list[int]:
 
 def tidy(stack: Stack, world: World, narrator: Narrator) -> None:
     """Undoes the faults an act left when it was cut short, for whoever looks into the stack."""
-    try:
-        released = world.release()
-        mended = stack.mend()
-    except (EvidenceError, httpx.HTTPError) as error:
-        narrator.note(f"the stack could not be put right again: {error}")
-        return
+
+    def attempt(what: str, undo: Callable[[], T], nothing: T) -> T:
+        try:
+            return undo()
+        except (EvidenceError, httpx.HTTPError) as error:
+            narrator.note(f"{what} could not be put right again: {error}")
+            return nothing
+
+    # One that fails does not keep the other from being tried.
+    released = attempt("the held calls", world.release, 0)
+    mended = attempt("the nodes", stack.mend, [])
     if released or mended:
         narrator.note(f"put right again: {released} held calls, nodes {mended or 'none'}")
 
@@ -43,6 +53,7 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     report = Report(narrator, acts)
     world = World(stack)
     clients = Clients(stack, llm, big)
+    started = time.monotonic()
     try:
         for number in acts:
             act = ACTS[number]
@@ -57,7 +68,9 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     finally:
         clients.close()
         tidy(stack, world, narrator)
+    seconds = time.monotonic() - started
     report.table(f"Checks on {stack.backend}, LLM: {llm}")
+    narrator.note(f"{len(acts)} acts in {seconds:.0f} s, without starting and removing the stack")
     if len(acts) < len(ACTS):
         narrator.note(f"only these acts were asked for: {acts}")
     return report

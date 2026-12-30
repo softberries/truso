@@ -139,6 +139,14 @@ class Report:
         """Says something that is not a check: a measurement or a limit."""
         self.narrator.note(text)
 
+    def lines(self, lines: Sequence[str]) -> None:
+        """Shows lines as they are."""
+        self.narrator.lines(lines)
+
+    def printed(self) -> str:
+        """Everything the run has printed so far."""
+        return "\n".join(self.narrator.printed)
+
     def check(
         self,
         claim: str,

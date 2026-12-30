@@ -199,6 +199,8 @@ services:
       # to kill, pause and restart the containers of this project (label
       # com.docker.compose.project=truso-demo) and to read their logs.
       - /var/run/docker.sock:/var/run/docker.sock
+      # What a run leaves for its reader: the timeline of act 7.
+      - ./out:/out
       - client-tokens:/run/client-tokens
       - gateway-tokens:/run/gateway-tokens
 

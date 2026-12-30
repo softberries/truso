@@ -16,6 +16,8 @@ from demo.stack import Stack
 
 #: How the checks name this evidence.
 JOURNAL = "truso journal --json, read from the backend by the CLI"
+#: What the CLI shows in place of the payload of an erased agent.
+ERASED = "<erased>"
 #: The reason of an input rejected because its idempotency key was seen before.
 DUPLICATE = "duplicate_command"
 INTENTS = {"ToolIntent", "LlmIntent"}
@@ -42,28 +44,37 @@ class Record:
     reason: str | None = None
     #: The id of the agent whose message this is.
     peer: str | None = None
+    #: The input whose handling wrote this; the records of one input are written together.
+    cause: tuple[int, int] | None = None
 
     def json(self) -> Any:
         """The payload of a record of the runtime's own, such as ``WaitOpened``, or of an input."""
         return json.loads(self.payload or "{}")
 
     def command(self) -> str:
-        """The name of the command an input holds."""
+        """The name of the command an input holds, empty if the agent was erased."""
+        if self.payload == ERASED:
+            return ""
         body = self.json()
         return body if isinstance(body, str) else next(iter(body), "")
 
 
+def lines(
+    stack: Stack, agent_id: str, agent_type: str = "dispute", blobs: bool = True
+) -> list[dict[str, Any]]:
+    """The lines of ``truso journal --json``. Without ``blobs`` a payload in the blob store is
+    left as its reference."""
+
+    def look() -> Look[list[dict[str, Any]]]:
+        out = stack.cli("journal", agent_type, agent_id, "--json", blobs=blobs)
+        return Look(True, [json.loads(line) for line in out.splitlines()])
+
+    return wait_until(look, f"the journal of {agent_id}", 60, JOURNAL)
+
+
 def read(stack: Stack, ids: Iterable[str], agent_type: str = "dispute") -> dict[str, list[Record]]:
     """The journal of each agent, in order of ``seq``."""
-
-    def one(agent_id: str) -> list[Record]:
-        def look() -> Look[list[Record]]:
-            lines = stack.cli("journal", agent_type, agent_id, "--json").splitlines()
-            return Look(True, [parsed(json.loads(line)) for line in lines])
-
-        return wait_until(look, f"the journal of {agent_id}", 60, JOURNAL)
-
-    return each(ids, one)
+    return each(ids, lambda agent_id: [parsed(x) for x in lines(stack, agent_id, agent_type)])
 
 
 def parsed(line: dict[str, Any]) -> Record:
@@ -76,6 +87,7 @@ def parsed(line: dict[str, Any]) -> Record:
         payload=line["payload"],
         reason=line["reason"],
         peer=line["peer"] and line["peer"]["id"],
+        cause=line["cause"] and (line["cause"]["partition"], line["cause"]["offset"]),
     )
 
 

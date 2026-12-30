@@ -20,11 +20,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from demo.acts.act01_duplicates import one_opening
 from demo.acts.act04_once import doubled_or_missing, history, sent_blind
 from demo.acts.act05_waits import closings, messages, on_time
+from demo.acts.act09_context import Request, carries, covered, turns, views
+from demo.acts.act10_upgrade import REFUSAL, VERSION, upgraded
+from demo.acts.act11_erasure import dead_letters, found
+from demo.acts.act12_tokens import leaks
 from demo.checks import EvidenceError, Look, NotLanded, NotSeen, Report, scaled, wait_until
 from demo.clients import CLOSED_PATHS, at_rest, ended, steps_of
 from demo.faults import Target
-from demo.journal import Record, ignored, llm_calls, problems
+from demo.journal import Record, ignored, llm_calls, parsed, problems
 from demo.narrate import Narrator
+from demo.run import tidy
+from demo.stack import RawRecord
+from demo.timeline import FOUGHT_AFTER_ASKING, exported, milestones, out_of_place, told
 from demo.world import Call
 
 
@@ -316,6 +323,146 @@ class Steps(unittest.TestCase):
         self.assertIn(path("assessment_failed"), CLOSED_PATHS)
         self.assertNotIn(path("evidence_unavailable"), CLOSED_PATHS)
         self.assertTrue(ended(path("evidence_unavailable")))
+
+
+def line(seq: int, kind: str, payload: object = None, call: str | None = None) -> dict:
+    """A line of ``truso journal --json``."""
+    return {
+        "seq": seq,
+        "kind": kind,
+        "call": call,
+        "time": "2026-01-01T00:00:00.500Z",
+        "cause": {"partition": 0, "offset": 1},
+        "payload": "" if payload is None else json.dumps(payload),
+        "reason": None,
+        "peer": None,
+        "blob": None,
+    }
+
+
+class Timeline(unittest.TestCase):
+    score: ClassVar = {"score": 5, "cardholder": "CARDHOLDER-d"}
+    lines: ClassVar = [
+        line(1, "ToolIntent", {"tool": "fraud", "args": {}}, "d:1"),
+        line(2, "InputReceived", None, "d:1"),
+        line(3, "ToolResult", score, "d:1"),
+        line(4, "Event", {"FraudScored": {"call_id": "d:1", "report": score}}),
+        line(5, "Event", {"Decided": {"decision": "fight"}}),
+        line(6, "MessageSent", {"to": {"type": "merchant", "id": "m"}, "body": {"Closed": {}}}),
+        line(7, "ToolFailed", None, "d:1"),
+    ]
+
+    def test_steps_and_what_is_not_known(self) -> None:
+        names = [name for name, _ in milestones([parsed(x) for x in self.lines])]
+        expected = ["asked fraud", "fraud answered", "decided fight", "told merchant Closed"]
+        self.assertEqual(names, [*expected, "ToolFailed"])
+
+    def test_neither_the_text_nor_the_export_names_the_cardholder(self) -> None:
+        self.assertNotIn("CARDHOLDER-", "".join(told([parsed(x) for x in self.lines], {})))
+        export = exported("d", self.lines)
+        self.assertNotIn("CARDHOLDER-", export)
+        self.assertEqual(json.loads(export)["records"][2]["payload"]["score"], 5)
+        elsewhere = line(1, "Event", {"Opened": {"note": "for CARDHOLDER-d"}})
+        self.assertNotIn("CARDHOLDER-", exported("d", [elsewhere]))
+
+    def test_order(self) -> None:
+        way = [name for stage in FOUGHT_AFTER_ASKING for name in sorted(stage)]
+        self.assertEqual(out_of_place(way, FOUGHT_AFTER_ASKING), [])
+        for n in range(len(way)):
+            self.assertTrue(out_of_place(way[:n] + way[n + 1 :], FOUGHT_AFTER_ASKING), way[n])
+            self.assertTrue(out_of_place([*way[: n + 1], *way[n:]], FOUGHT_AFTER_ASKING), way[n])
+        model = way.index("asked the model")
+        way[model], way[model + 1] = way[model + 1], way[model]
+        self.assertTrue(out_of_place(way, FOUGHT_AFTER_ASKING))
+
+
+class Context(unittest.TestCase):
+    def said(self, seq: int, text: str) -> Record:
+        message = {"role": "user", "content": [{"type": "text", "text": text}]}
+        return record(seq, "ConversationChanged", payload={"append": message})
+
+    def test_turns_and_what_a_summary_covers(self) -> None:
+        usage = record(3, "ConversationChanged", payload={"usage": 7})
+        view = record(5, "ContextViewUpdated", payload={"version": 1})
+        journal = [self.said(1, "a"), self.said(2, "b"), usage, self.said(4, "c"), view]
+        self.assertEqual(turns(journal), ["a", "b", "c"])
+        self.assertEqual(covered(journal, 3), ["a", "b"])
+        self.assertEqual(views(journal), [{"version": 1}])
+
+    def test_a_request_carries_the_summary_and_only_the_recent(self) -> None:
+        self.assertTrue(carries(Request("case. S.", ["b", "c"]), "S.", ["b", "c"]))
+        self.assertFalse(carries(Request("case.", ["b", "c"]), "S.", ["b", "c"]))
+        self.assertFalse(carries(Request("case. S.", ["a", "b", "c"]), "S.", ["b", "c"]))
+        self.assertFalse(carries(Request("case.", ["b"]), "", ["b"]))
+        self.assertFalse(carries(None, "S.", []))
+
+
+class Upgrade(unittest.TestCase):
+    def test_a_report_gains_the_right_band_and_nothing_else(self) -> None:
+        for score, band in ((None, None), (0, "low"), (30, "medium"), (69, "medium"), (70, "high")):
+            old = {"stage": "closed", "fraud_score": score}
+            self.assertTrue(upgraded(old, {**old, "risk_band": band}), score)
+            self.assertFalse(upgraded(old, old), score)
+            self.assertFalse(upgraded(old, {**old, "stage": "new", "risk_band": band}), score)
+        self.assertFalse(upgraded({"fraud_score": 70}, {"fraud_score": 70, "risk_band": "medium"}))
+
+    def test_what_a_node_logs(self) -> None:
+        log = 'INFO node starting llm=Scripted model="scripted" state_version=2\nERROR x'
+        self.assertEqual(VERSION.findall(log), ["2"])
+        self.assertEqual(REFUSAL.findall(log), [])
+        refusal = "format 9, newer than this node's schema version 1"
+        self.assertEqual(REFUSAL.findall(f"{log}\n{refusal}"), [refusal])
+
+
+class Erasure(unittest.TestCase):
+    def test_the_marker_is_found_where_it_is(self) -> None:
+        records = [
+            RawRecord("journal", b"cb-1-2\t\x00sealed"),
+            RawRecord("journal", b"cb-1-3\t\x00CARDHOLDER-cb-1-3\xff"),
+            RawRecord("snapshots", b"cb-1-2\tsealed"),
+        ]
+        expected = {"journal": (2, 1, 1), "snapshots": (1, 1, 0)}
+        self.assertEqual(found(records, "cb-1-2"), expected)
+
+    def test_dead_letters_of_one_dispute_without_their_payload(self) -> None:
+        out = (
+            'partition=1 offset=2 reason=erased key="cb-1-2" payload=0 bytes truncated=8\n'
+            'partition=1 offset=3 reason=agent_panic key="cb-1-2" payload=9 bytes decrypted="x"\n'
+            'partition=1 offset=4 reason=erased key="cb-1-20" payload=0 bytes\n'
+        )
+        letters = dead_letters(out, "cb-1-2")
+        self.assertEqual(len(letters), 2)
+        self.assertNotIn("decrypted", "".join(letters))
+
+
+class ErasedCommand(unittest.TestCase):
+    def test_an_erased_input_names_no_command(self) -> None:
+        erased = line(1, "InputReceived") | {"payload": "<erased>"}
+        self.assertEqual(parsed(erased).command(), "")
+        self.assertEqual(parsed(line(1, "InputReceived", "Report")).command(), "Report")
+
+
+class Leaks(unittest.TestCase):
+    def test_found_by_kind_and_never_shown(self) -> None:
+        other = "truso_" + "0a" * 32
+        texts = {"a": "x secret y", "b": f"x {other}", "c": "CARDHOLDER-d", "d": "truso_dispute"}
+        shown = leaks(texts, ["secret"])
+        expected = {"a": ["a token"], "b": ["a token"], "c": ["cardholder data"]}
+        self.assertEqual(shown, expected)
+
+
+class Tidy(Quiet):
+    def test_one_failure_does_not_keep_the_other_from_being_tried(self) -> None:
+        world, stack = mock.Mock(), mock.Mock()
+        world.release.side_effect = EvidenceError("world is away")
+        stack.mend.return_value = ["node-1"]
+        tidy(stack, world, Narrator(auto=True))
+        self.assertIn("world is away", self.printed.getvalue())
+        self.assertIn("node-1", self.printed.getvalue())
+        world.release.side_effect, world.release.return_value = None, 3
+        stack.mend.side_effect = EvidenceError("no docker")
+        tidy(stack, world, Narrator(auto=True))
+        self.assertIn("3 held calls", self.printed.getvalue())
 
 
 if __name__ == "__main__":

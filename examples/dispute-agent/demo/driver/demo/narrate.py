@@ -23,8 +23,11 @@ class Narrator:
     def __init__(self, auto: bool) -> None:
         self.auto = auto
         self._started = False
+        #: Everything printed so far.
+        self.printed: list[str] = []
 
     def _print(self, text: str) -> None:
+        self.printed.append(text)
         print(text, flush=True)
 
     def _pause(self) -> None:
@@ -56,6 +59,11 @@ class Narrator:
     def note(self, text: str) -> None:
         """Prints a measurement or a limit."""
         self._print(_wrap(text, "  - ", "    "))
+
+    def lines(self, lines: Sequence[str]) -> None:
+        """Prints lines as they are, indented."""
+        for line in lines:
+            self._print(f"    {line}")
 
     def check(self, result: str, claim: str, expected: str, seen: str, source: str) -> None:
         """Prints one check."""

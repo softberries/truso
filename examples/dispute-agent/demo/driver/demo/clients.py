@@ -87,6 +87,10 @@ class Clients:
         """Closes the gateway client."""
         self._client.close()
 
+    def as_token(self, name: str) -> truso.Client:
+        """A gateway client with the token ``name``; the caller closes it."""
+        return self._stack.client(name)
+
     def ids(self, batch: int, count: int) -> list[str]:
         """The disputes of ``batch``, which the feeder numbers from 0."""
         return [f"cb-{self._base + batch}-{n}" for n in range(count)]
@@ -159,6 +163,38 @@ class Clients:
             return Look(not behind, behind or steps)
 
         return wait_until(look, what, timeout, LISTING)
+
+    def note(self, dispute: str, text: str) -> None:
+        """Writes the merchant's note to the dispute and waits for the model's answer to it."""
+        answered = self._answers(dispute)
+        outcome = self._client.agent("dispute", dispute).send(
+            {"MerchantNote": {"text": text}}, wait="processed", timeout_ms=60_000
+        )
+        if not isinstance(outcome, truso.Accepted):
+            raise EvidenceError(f"{dispute} did not take the note: {outcome}")
+
+        def look() -> Look[int]:
+            count = self._answers(dispute)
+            return Look(count > answered, count)
+
+        wait_until(look, f"{dispute} to answer a note", 90, LISTING, 0.2)
+
+    def _answers(self, dispute: str) -> int:
+        outputs = self._client.agent("dispute", dispute).outputs()
+        return sum(o.payload.get("type") == "note_answered" for o in outputs)
+
+    def late_event(self, dispute: str) -> None:
+        """Sends the dispute another payment event, and does not wait for what becomes of it."""
+        event = {
+            "event_id": f"evt-late-{dispute}",
+            "dispute_id": dispute,
+            "merchant_id": self._merchants[dispute],
+            "order_id": f"order-{dispute}",
+            "amount_cents": 1_000,
+            "currency": "EUR",
+            "reason": "13.1",
+        }
+        self._client.agent("dispute", dispute).send({"Open": event})
 
     def partitions(self, ids: Iterable[str]) -> dict[str, int]:
         """The partition of each dispute that has put anything out."""

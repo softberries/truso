@@ -104,14 +104,15 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     # Read after the zombie is back and its results are in, so that what it broke would show.
     steps = clients.steps(ids)
     bad_steps = {i: " ".join(s) for i, s in steps.items() if s != ASKED and s not in CLOSED_PATHS}
-    landed = all(a.frozen for a in attempts)
+    # One attempt that hit is enough: the checks cover its disputes with the others'.
+    landed = any(a.frozen for a in attempts)
     twice = set().union(*(a.twice for a in attempts))
     late = set().union(*(a.late for a in attempts))
     report.check(
         "no dispute has a doubled or missing step",
         source=LISTING,
-        expected=f"{COUNT} disputes, each step of their way put out once and in order",
-        seen=f"{COUNT - len(bad_steps)} of {COUNT}"
+        expected=f"{len(ids)} disputes, each step of their way put out once and in order",
+        seen=f"{len(ids) - len(bad_steps)} of {len(ids)}"
         + (f"; others: {bad_steps}" if bad_steps else ""),
         passed=not bad_steps,
         exercised=landed,
@@ -121,8 +122,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     report.check(
         "no journal has a gap, and every call in it has one answer that counted",
         source=JOURNAL,
-        expected=f"{COUNT} journals numbered without gaps, one answer per call",
-        seen=f"{COUNT - len(found)} of {COUNT}" + (f"; others: {found}" if found else ""),
+        expected=f"{len(ids)} journals numbered without gaps, one answer per call",
+        seen=f"{len(ids) - len(found)} of {len(ids)}" + (f"; others: {found}" if found else ""),
         passed=not found,
         exercised=landed,
     )
@@ -136,7 +137,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         seen=f"{len(twice)} calls answered to both owners; {len(late)} late results journaled as "
         f"DuplicateResultIgnored; {len(double)} calls without exactly one result",
         passed=not double,
-        exercised=landed and bool(late),
+        exercised=any(a.frozen and a.late for a in attempts),
     )
     last = attempts[-1]
     seen = [f"'{text}' {last.log.count(text)} times" for text in LOST if text in last.log]
