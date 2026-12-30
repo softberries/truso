@@ -107,6 +107,7 @@ async fn every_cell_of_every_variant_gets_one_quick_result() {
         quick: true,
         variants: vec![truso, Variant::Naive, Variant::Floor],
         command_line: vec!["truso-bench".to_owned(), "step".to_owned()],
+        kafka_container: None,
     };
     scenario::step::run(&ctx).await.unwrap();
     assert_one_result_each(&result::read_dir(out.path()).unwrap(), &ctx.variants);

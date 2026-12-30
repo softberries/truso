@@ -34,6 +34,19 @@ pub fn up() -> anyhow::Result<Servers> {
     Ok(from_args(None, None))
 }
 
+/// The container of the compose broker; `None` if there is none or Docker
+/// does not say.
+pub fn kafka_container() -> Option<String> {
+    let output = Command::new("docker")
+        .args(["compose", "-p", PROJECT, "-f", COMPOSE_FILE])
+        .args(["ps", "-q", "kafka"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!id.is_empty()).then_some(id)
+}
+
 /// Removes the compose servers and their volumes.
 pub fn down() -> anyhow::Result<()> {
     compose(&["down", "-v"])

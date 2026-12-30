@@ -2,7 +2,8 @@
 //!
 //! `truso-bench up` starts the Kafka broker and PostgreSQL server of
 //! `benches/compose.yml`, `truso-bench down` removes them with their data.
-//! `truso-bench step` measures the overhead per step against them.
+//! `truso-bench step` measures the overhead per step against them,
+//! `truso-bench agents` the agents per node.
 
 use std::path::PathBuf;
 
@@ -54,6 +55,20 @@ enum Command {
         )]
         variants: Vec<Variant>,
     },
+    /// Scenario 2: agents per node.
+    Agents {
+        /// What to measure.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "truso-kafka,truso-postgres,naive,floor"
+        )]
+        variants: Vec<Variant>,
+        /// Docker container of the Kafka broker, to read the sizes of its
+        /// topics in [default: the compose broker's].
+        #[arg(long)]
+        kafka_container: Option<String>,
+    },
 }
 
 /// The scratch directory for a run started now; git ignores it.
@@ -86,6 +101,17 @@ fn unique(variants: Vec<Variant>) -> Vec<Variant> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let ctx = |variants, kafka_container| Ctx {
+        servers: servers::from_args(cli.kafka_bootstrap, cli.postgres_url),
+        out: cli.out.unwrap_or_else(scratch_dir),
+        quick: cli.quick,
+        variants: unique(variants),
+        // `result::write` leaves the database URL out of it.
+        command_line: std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        kafka_container,
+    };
     match cli.command {
         Command::Up => {
             let started = servers::up()?;
@@ -93,18 +119,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Down => servers::down()?,
         Command::Step { variants } => {
-            let ctx = Ctx {
-                servers: servers::from_args(cli.kafka_bootstrap, cli.postgres_url),
-                out: cli.out.unwrap_or_else(scratch_dir),
-                quick: cli.quick,
-                variants: unique(variants),
-                // `result::write` leaves the database URL out of it.
-                command_line: std::env::args_os()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect(),
-            };
+            let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
             scenario::step::run(&ctx).await?;
+        }
+        Command::Agents {
+            variants,
+            kafka_container,
+        } => {
+            let kafka_container = kafka_container.or_else(servers::kafka_container);
+            let ctx = ctx(variants, kafka_container);
+            println!("results go to {}", ctx.out.display());
+            scenario::agents::run(&ctx).await?;
         }
     }
     Ok(())

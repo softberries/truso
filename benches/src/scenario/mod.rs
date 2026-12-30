@@ -1,18 +1,22 @@
 //! The scenarios of `truso-bench` and what they share.
 
+pub mod agents;
 pub mod step;
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use time::OffsetDateTime;
 
 use crate::load::{self, Plan};
+use crate::procs::Stack;
 use crate::result::Variant;
 use crate::servers::Servers;
 use crate::target::Target;
@@ -33,6 +37,9 @@ pub struct Ctx {
     pub variants: Vec<Variant>,
     /// The command line of the harness, stored in every result.
     pub command_line: Vec<String>,
+    /// The Docker container of the Kafka broker, in which the sizes of its
+    /// topics can be read; `None`: they are not measured.
+    pub kafka_container: Option<String>,
 }
 
 /// The runs of a cell, in order: the warm-ups of every variant, then the
@@ -79,6 +86,37 @@ fn priming_plan(plan: &Plan) -> Plan {
 /// commands.
 async fn prime(target: Arc<dyn Target>, plan: &Plan) -> anyhow::Result<u64> {
     Ok(load::run(target, &priming_plan(plan)).await?.completed)
+}
+
+/// Fails if `ctx.out` holds results of `scenario`, which would not be
+/// overwritten: better now than after the runs.
+fn ensure_no_results(ctx: &Ctx, scenario: &str) -> anyhow::Result<()> {
+    let listing = || format!("cannot read {}", ctx.out.display());
+    let entries = match fs::read_dir(&ctx.out) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries.with_context(listing)?,
+    };
+    for entry in entries {
+        let name = entry.with_context(listing)?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&format!("{scenario}__")) && name.ends_with(".json") {
+            bail!(
+                "{} already holds results of scenario {scenario}: use a new directory",
+                ctx.out.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The context of an error of a run: what failed, and whether it was because
+/// the node or service is gone.
+fn failure(stack: &Stack, variant: Variant, what: &str) -> String {
+    let ended = match stack.subject().exited() {
+        Ok(Some(status)) => format!(" (the node or service ended: {status})"),
+        _ => String::new(),
+    };
+    format!("{}: {what}{ended}", variant.name())
 }
 
 /// The soft limit to set so that `needed` files can be open: `None` if it

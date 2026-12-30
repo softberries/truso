@@ -3,13 +3,11 @@
 //! and for a step with one LLM call.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 
-use super::{Ctx, Schedule, prime, raise_open_files, run_id, utc_now};
+use super::{Ctx, Schedule, ensure_no_results, failure, prime, raise_open_files, run_id, utc_now};
 use crate::load::{self, Outcome, Plan};
 use crate::procs::{Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
@@ -89,7 +87,7 @@ fn size(cell: &Cell, quick: bool) -> Size {
 /// this scenario already; at the end if any run failed.
 pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
     raise_open_files()?;
-    ensure_no_results(ctx)?;
+    ensure_no_results(ctx, SCENARIO)?;
     let mut failed = 0;
     for cell in &CELLS {
         let size = size(cell, ctx.quick);
@@ -108,27 +106,6 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
         }
     }
     ensure!(failed == 0, "{failed} runs of scenario {SCENARIO} failed");
-    Ok(())
-}
-
-/// Fails if `ctx.out` holds results of this scenario, which would not be
-/// overwritten: better now than after the runs.
-fn ensure_no_results(ctx: &Ctx) -> anyhow::Result<()> {
-    let listing = || format!("cannot read {}", ctx.out.display());
-    let entries = match fs::read_dir(&ctx.out) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        entries => entries.with_context(listing)?,
-    };
-    for entry in entries {
-        let name = entry.with_context(listing)?.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&format!("{SCENARIO}__")) && name.ends_with(".json") {
-            bail!(
-                "{} already holds results of scenario {SCENARIO}: use a new directory",
-                ctx.out.display()
-            );
-        }
-    }
     Ok(())
 }
 
@@ -154,19 +131,11 @@ async fn one_run(
         in_flight: IN_FLIGHT,
         marker_prefix: "m".to_owned(),
     };
-    // What failed, and whether it was because the subject is gone.
-    let phase = |what: &str| {
-        let ended = match stack.subject().exited() {
-            Ok(Some(status)) => format!(" (the node or service ended: {status})"),
-            _ => String::new(),
-        };
-        format!("{}: {what}{ended}", variant.name())
-    };
     let primed = prime(stack.target()?, &plan).await;
-    let primed = primed.with_context(|| phase("priming"))?;
+    let primed = primed.with_context(|| failure(&stack, variant, "priming"))?;
     let started_utc = utc_now();
     let outcome = load::run(stack.target()?, &plan).await;
-    let outcome = outcome.with_context(|| phase("running the load"))?;
+    let outcome = outcome.with_context(|| failure(&stack, variant, "running the load"))?;
     let mut metrics = metrics(cell, size, &outcome);
     metrics.insert("priming_commands".to_owned(), primed as f64);
     let mut notes = vec![format!(

@@ -7,6 +7,7 @@ pub mod procs;
 pub mod result;
 pub mod scenario;
 pub mod servers;
+pub mod sizes;
 pub mod stats;
 pub mod stub;
 pub mod target;

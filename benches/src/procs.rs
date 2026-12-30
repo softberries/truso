@@ -369,11 +369,22 @@ enum Subject {
     Http(Arc<HttpTarget>),
 }
 
+/// The agent type of a run.
+fn agent_type(run_id: &str) -> String {
+    format!("bench-{run_id}")
+}
+
+/// The PostgreSQL schema, or the table of the baseline, of a run.
+fn relation(run_id: &str) -> String {
+    format!("bench_{run_id}")
+}
+
 /// What runs for one variant: the stub, and the node or service that is
 /// measured (the subject). Dropping it kills both; what they stored on the
 /// servers and in the work directory stays.
 pub struct Stack {
     variant: Variant,
+    run_id: String,
     // Dropped in this order: the subject before the stub it calls.
     subject: Proc,
     stub: Stub,
@@ -551,7 +562,7 @@ impl Stack {
             "{}: the run id must be 1 to {MAX_RUN_ID} characters of [a-z0-9_]",
             new_names()
         );
-        let relation = format!("bench_{}", opts.run_id);
+        let relation = relation(&opts.run_id);
         let dir = opts
             .work_dir
             .join(format!("{}-{}", opts.run_id, variant.name()));
@@ -567,7 +578,7 @@ impl Stack {
                         .await
                         .with_context(new_names)?;
                 }
-                let name = format!("bench-{}", opts.run_id);
+                let name = agent_type(&opts.run_id);
                 env = storage_settings(variant, servers, &relation);
                 let target = truso_target(&name, &env).await.with_context(new_names)?;
                 env.extend(pairs(&[
@@ -640,6 +651,7 @@ impl Stack {
             .context("cannot build the HTTP client")?;
         let stack = Stack {
             variant,
+            run_id: opts.run_id.clone(),
             subject: launch.start(kind.state_dir()).with_context(starting)?,
             stub,
             kind,
@@ -749,6 +761,21 @@ impl Stack {
             .start(self.kind.state_dir())
             .with_context(restarting)?;
         self.find_subject().await.with_context(restarting)
+    }
+
+    /// The agent type of a Truso node.
+    pub fn agent_type(&self) -> String {
+        agent_type(&self.run_id)
+    }
+
+    /// The PostgreSQL schema of a Truso node, or the table of the baseline.
+    pub fn relation(&self) -> String {
+        relation(&self.run_id)
+    }
+
+    /// The state directory of a Truso node; `None` for a baseline.
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.kind.state_dir()
     }
 
     /// The node or service.
