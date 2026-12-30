@@ -49,7 +49,9 @@ The duration of a full run has not been measured yet.
 
 Each cell has one discarded warm-up run and then 3 (paced) or 5 measured runs;
 cells of 1 000 000 have 3 and no warm-up; the crash part is one run of each
-variant. The report shows `median [min-max]`.
+variant. The report shows `median [min-max]`, states the load of each scenario, and says
+which variant had the lowest or highest median of the latency, throughput,
+memory and recovery figures where everything compared has its planned runs.
 
 The LLM and the tool are a local stub (`bench-stub`). No real provider is
 called.
@@ -75,9 +77,15 @@ storage and writes the result to an output stream.
 
 - One machine holds the driver, the stub, the node or service, Kafka and
   PostgreSQL. One Truso node (a second only as the replacement after a kill).
-- Server and Truso defaults, except that `--quick` shortens Truso's liveness
-  timeout to 6 s. One Kafka broker, which by default does not fsync per write,
-  against a PostgreSQL that does.
+- `compose.yml` runs one Kafka broker with four settings away from Kafka's
+  defaults: `group.initial.rebalance.delay.ms` 0 (default 3000),
+  `offsets.topic.replication.factor` 1 (3),
+  `transaction.state.log.replication.factor` 1 (3) and
+  `transaction.state.log.min.isr` 1 (2). It sets no PostgreSQL setting.
+- Truso runs with its default batching, snapshot policy and liveness timeouts
+  (`--quick` shortens the timeout to 6 s); 8 partitions and the redb store with a
+  state directory are the harness's choice.
+- At those settings the broker does not fsync per write, while PostgreSQL does.
 - Memory is that of the node or service process, not of the servers. Byte counts
   leave out write-ahead logs, Kafka indexes and Kafka's internal topics, and
   differ in what they count between variants.
@@ -111,6 +119,7 @@ the compose servers, "read" a reading of the source.
 | Sizes, rates, run counts and kills of the table | Test (`the_sizes_are_those_of_the_plan` in each scenario); the sizes of a full run have not all been run |
 | What each scenario reports | Read (`src/scenario/`), and the quick report for the quick sizes |
 | Warm-ups left out, `median [min-max]` | Test |
+| The report states each load and names the lowest or highest medians only with all planned runs | Test, and the quick report |
 | Node settings (redb, 8 partitions, default batching and snapshots) | Read (`src/procs.rs`, `src/bin/bench-node.rs`) |
 | Naive service: pool of 16, atomic upsert, calls before it, no idempotency key, pool check off | Read (`src/naive.rs`) |
 | Its statements lose nothing under concurrency | Test (`tests/naive.rs`) |
@@ -119,3 +128,14 @@ the compose servers, "read" a reading of the source.
 | Byte counts leave out what is listed | Read (`src/sizes.rs`) |
 | Overload without the wait between kills | Not reproduced by this harness: a probe made during development |
 | `truso-load` and the `store` bench | Read; not run for this README |
+| `ps` and `kill` are needed | Read (`src/procs.rs`): memory is sampled with `ps`, a child is stopped with `kill`; not tried without them |
+| The LLM and the tool are the local stub, no real provider | Read (`src/procs.rs`, `src/stub.rs`): the node and the services are given the stub's address; network traffic was not observed |
+| The default `--out` is under `results/scratch/`, ignored by git | Read (`src/bin/truso-bench.rs`, `.gitignore`); the run used `--out` |
+| `--out` chooses the directory | Run |
+| `--postgres-url`, `BENCH_POSTGRES_URL` | Test (the URL is not stored); pointing at another server: not verified |
+| `--kafka-bootstrap` points at another broker, whose settings and sizes are then not read | Read (`src/machine.rs`, `src/bin/truso-bench.rs`); no other broker was used; that sizes are not read from another broker: not verified |
+| `--kafka-container` names the container the sizes are read from | Read (`src/sizes.rs`); not run |
+| The floor keeps its counters in a hash map | Read (`src/naive.rs`) |
+| One Truso node, one machine | Read (`src/procs.rs`): one node process a stack, a replacement only after a kill |
+| The four broker settings of `compose.yml`, their defaults, no PostgreSQL setting | Test (the file holds these four and no other but addressing); the defaults: read from the running broker's `kafka-configs.sh --describe --all`, once |
+| Truso's defaults, 8 partitions, redb | Read (`src/procs.rs`): no batching, snapshot or liveness setting is passed outside `--quick` |

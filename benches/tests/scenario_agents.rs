@@ -68,7 +68,9 @@ fn assert_result(r: &RunResult) {
     assert!(r.quick && !r.warmup, "{at}");
     assert_eq!(metric("agents"), 1000.0, "{at}");
     assert_eq!(metric("priming_commands"), 1000.0, "{at}");
-    let note = "a priming load of 1000 commands preceded the measurement";
+    let note = "pass 1 sent 1000 commands, one to each agent, creating them on a fresh \
+                    stack; it is measured (create_commands_per_s) and is the only load before \
+                    pass 2";
     assert!(r.notes.iter().any(|n| n == note), "{at}: {:?}", r.notes);
     assert!(metric("create_commands_per_s") > 0.0, "{at}");
     assert!(metric("commands_per_s") > 0.0, "{at}");

@@ -121,14 +121,11 @@ async fn one_run(
     let rss_after = stack.subject().rss_bytes();
     let rss_after = rss_after.with_context(|| failure(&stack, variant, "reading the memory"))?;
 
-    let mut notes = vec![
-        format!(
-            "a priming load of {} commands preceded the measurement",
-            created.completed
-        ),
-        "that load was pass 1, which created the agents; create_commands_per_s is its rate"
-            .to_owned(),
-    ];
+    let mut notes = vec![format!(
+        "pass 1 sent {} commands, one to each agent, creating them on a fresh stack; it is \
+         measured (create_commands_per_s) and is the only load before pass 2",
+        created.completed
+    )];
     if !ctx.quick && size.warmups == 0 {
         notes.push("no warm-up run at this size: it would take as long as a measured one".into());
     }

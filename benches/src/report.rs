@@ -2,7 +2,7 @@
 //! machine. A figure comes from the results or is named as absent; no number
 //! is typed in here but those of the fixed method statements.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -18,6 +18,7 @@ use crate::scenario::{agents, step};
 const BANNER: &str = "QUICK RUN: not a published result";
 const NO_RESULT: &str = "no result (not measured)";
 const NOT_APPLICABLE: &str = "not applicable";
+const NOT_RECORDED: &str = "not recorded";
 const CRASH_CELL: &str = "crash-flow";
 /// The metrics of which any amount is damage.
 const DAMAGE: [&str; 5] = [
@@ -26,6 +27,14 @@ const DAMAGE: [&str; 5] = [
     "side_effects_repeated",
     "state_regressions",
     "value_gaps",
+];
+/// The broker settings `benches/compose.yml` sets to other than Kafka's
+/// defaults: name, value, default.
+const COMPOSE_OVERRIDES: [(&str, &str, &str); 4] = [
+    ("group.initial.rebalance.delay.ms", "0", "3000"),
+    ("offsets.topic.replication.factor", "1", "3"),
+    ("transaction.state.log.replication.factor", "1", "3"),
+    ("transaction.state.log.min.isr", "1", "2"),
 ];
 const TRUSO: [Variant; 2] = [Variant::TrusoKafka, Variant::TrusoPostgres];
 /// After this long without use Truso evicts an agent from memory by default.
@@ -78,13 +87,13 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Where in `word` something starts that must not be published, and what to
+/// Where in `text` something starts that must not be published, and what to
 /// put there.
-fn private_part(word: &str, home: Option<&str>) -> Option<(usize, &'static str)> {
-    let urls = ["postgres://", "postgresql://"].map(|p| (word.find(p), "<url>"));
-    let paths = ["/Users/", "/home/", "/root/"].map(|p| (word.find(p), "<path>"));
+fn private_part(text: &str, home: Option<&str>) -> Option<(usize, &'static str)> {
+    let urls = ["postgres://", "postgresql://"].map(|p| (text.find(p), "<url>"));
+    let paths = ["/Users/", "/home/", "/root/"].map(|p| (text.find(p), "<path>"));
     let home = home.filter(|home| home.len() > 1);
-    let home = (home.and_then(|home| word.find(home)), "<path>");
+    let home = (home.and_then(|home| text.find(home)), "<path>");
     urls.into_iter()
         .chain(paths)
         .chain([home])
@@ -92,17 +101,43 @@ fn private_part(word: &str, home: Option<&str>) -> Option<(usize, &'static str)>
         .min_by_key(|(at, _)| *at)
 }
 
+/// Where the path at the start of `text` ends: at a quote, a comma, a
+/// semicolon, a `)`, a `|`, a colon before a space, or the end. Spaces do not
+/// end it: a directory name may hold one, and what follows a path in the same
+/// clause is lost rather than a part of the path kept.
+fn path_end(text: &str) -> usize {
+    let ends = |&(at, c): &(usize, char)| match c {
+        '"' | '\'' | ',' | ';' | ')' | '|' => true,
+        ':' => text[at + 1..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace),
+        _ => false,
+    };
+    text.char_indices()
+        .find(ends)
+        .map_or(text.len(), |(at, _)| at)
+}
+
 /// `text` without paths under a home directory and without database URLs.
-/// Each is cut from where it starts to the next space.
 fn scrubbed(text: &str) -> String {
     let home = std::env::var("HOME").ok();
-    let word = |word: &str| match private_part(word, home.as_deref()) {
-        Some((at, with)) => format!("{}{with}", &word[..at]),
-        None => word.to_owned(),
+    let line = |mut rest: &str| {
+        let mut out = String::new();
+        while let Some((at, with)) = private_part(rest, home.as_deref()) {
+            out.push_str(&rest[..at]);
+            out.push_str(with);
+            let private = &rest[at..];
+            let end = if with == "<url>" {
+                private.find(char::is_whitespace).unwrap_or(private.len())
+            } else {
+                path_end(private)
+            };
+            rest = &private[end..];
+        }
+        out + rest
     };
-    let lines = text.split('\n');
-    let lines = lines.map(|line| line.split(' ').map(word).collect::<Vec<_>>().join(" "));
-    lines.collect::<Vec<_>>().join("\n")
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// A command line as it may be published: the program by its name, no server
@@ -259,37 +294,167 @@ fn with_unplanned<T>(
     cells
 }
 
-/// The distinct notes of the runs of `scenario`, each with the variants that
-/// have it.
+/// The distinct notes of the runs of `scenario`, each with the variants and
+/// cells that have it.
 fn write_notes(out: &mut String, runs: &Runs<'_>, scenario: &str, cell: Option<&str>) {
-    let mut notes: Vec<(String, BTreeSet<&str>)> = Vec::new();
+    type Holders<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+    let mut notes: Vec<(String, Holders<'_>)> = Vec::new();
     for run in runs.scenario(scenario) {
         let wanted = match cell {
             Some(cell) => run.cell == cell,
             None => run.cell != CRASH_CELL,
         };
-        // Stated in "How to read this".
-        let shown = run
-            .notes
-            .iter()
-            .filter(|note| wanted && !note.starts_with("a priming load of "));
-        for note in shown {
+        // What these say, in either wording, is stated in the method and
+        // under the table of scenario 2.
+        let stated = |note: &&String| {
+            note.starts_with("a priming load of ") || note.starts_with("that load was pass 1")
+        };
+        for note in run.notes.iter().filter(|note| wanted && !stated(note)) {
             let note = one_line(note);
             let at = notes.iter().position(|(known, _)| *known == note);
             let at = at.unwrap_or_else(|| {
-                notes.push((note, BTreeSet::new()));
+                notes.push((note, Holders::new()));
                 notes.len() - 1
             });
-            notes[at].1.insert(run.variant.name());
+            let cells = notes[at].1.entry(run.variant.name()).or_default();
+            cells.insert(run.cell.as_str());
         }
     }
     if notes.is_empty() {
         return;
     }
     out.push_str("Notes from the results:\n\n");
-    for (note, variants) in notes {
-        let variants: Vec<_> = variants.into_iter().collect();
-        let _ = writeln!(out, "- {}: {note}", variants.join(", "));
+    for (note, holders) in notes {
+        let holders: Vec<_> = holders
+            .into_iter()
+            .map(|(variant, cells)| {
+                let cells: Vec<_> = cells.into_iter().collect();
+                format!("{variant} ({})", cells.join(", "))
+            })
+            .collect();
+        let _ = writeln!(out, "- {}: {note}", holders.join("; "));
+    }
+    out.push('\n');
+}
+
+/// The one value of `metric` in `runs`, or their range.
+fn spread(runs: &[&RunResult], metric: &str) -> String {
+    let mut values: Vec<f64> = runs
+        .iter()
+        .filter_map(|r| r.metrics.get(metric).copied())
+        .collect();
+    values.sort_unstable_by(f64::total_cmp);
+    match (values.first(), values.last()) {
+        (Some(&low), Some(&high)) if low < high => {
+            format!("{} to {}", number(low), number(high))
+        }
+        (Some(&low), _) => number(low),
+        _ => NOT_RECORDED.to_owned(),
+    }
+}
+
+/// One of the things compared.
+struct Side<'a> {
+    name: String,
+    truso: bool,
+    runs: Vec<&'a RunResult>,
+}
+
+/// The four variants in one cell.
+fn variant_sides<'a>(runs: &Runs<'a>, scenario: &str, cell: &str) -> Vec<Side<'a>> {
+    let side = |&variant: &Variant| Side {
+        name: variant.name().to_owned(),
+        truso: is_truso(variant),
+        runs: runs.of(scenario, cell, variant),
+    };
+    Variant::value_variants().iter().map(side).collect()
+}
+
+/// Which median a sentence names.
+#[derive(Clone, Copy)]
+enum Best {
+    Lowest,
+    Highest,
+}
+
+/// The sentence on which side has the lowest or highest median of `metric`,
+/// and by what factor each Truso side differs from it. `None` unless every
+/// side has `planned` values: a comparison with a part missing could name the
+/// wrong one.
+fn comparison(
+    what: &str,
+    sides: &[Side<'_>],
+    metric: &Metric,
+    planned: u32,
+    best: Best,
+    unit: &str,
+) -> Option<String> {
+    let mut medians = Vec::new();
+    for side in sides {
+        let mut values: Vec<f64> = side
+            .runs
+            .iter()
+            .filter_map(|r| r.metrics.get(metric.name))
+            .map(|v| v / metric.unit)
+            .collect();
+        if values.is_empty() || values.len() < planned as usize {
+            return None;
+        }
+        medians.push((side, median(&mut values)));
+    }
+    let values = medians.iter().map(|&(_, value)| value);
+    let won = match best {
+        Best::Lowest => values.min_by(f64::total_cmp),
+        Best::Highest => values.max_by(f64::total_cmp),
+    }?;
+    let is_winner = |value: f64| value.total_cmp(&won).is_eq();
+    let winners: Vec<_> = medians
+        .iter()
+        .filter(|&&(_, value)| is_winner(value))
+        .map(|(side, _)| side.name.as_str())
+        .collect();
+    let factors: Vec<_> = medians
+        .iter()
+        .filter(|&&(side, value)| side.truso && !is_winner(value))
+        .filter_map(|&(side, value)| {
+            let (over, under) = match best {
+                Best::Lowest => (value, won),
+                Best::Highest => (won, value),
+            };
+            let factor = (under > 0.0).then(|| over / under)?;
+            let factor = if factor < 10.0 {
+                format!("{factor:.2}")
+            } else {
+                format!("{factor:.0}")
+            };
+            Some(match best {
+                Best::Lowest => format!("{} {factor}", side.name),
+                Best::Highest => format!("{factor} times {}'s", side.name),
+            })
+        })
+        .collect();
+    let mut sentence = format!("{what}: {} ({} {unit})", winners.join(" and "), number(won));
+    if !factors.is_empty() {
+        let lead = match best {
+            Best::Lowest => ". Multiples of it: ",
+            Best::Highest => ", ",
+        };
+        let _ = write!(sentence, "{lead}{}", factors.join(", "));
+    }
+    sentence.push('.');
+    Some(sentence)
+}
+
+fn write_comparisons(out: &mut String, sentences: &[String]) {
+    if sentences.is_empty() {
+        return;
+    }
+    out.push_str(
+        "Lowest and highest medians, stated only where everything compared has its planned \
+         runs:\n\n",
+    );
+    for sentence in sentences {
+        let _ = writeln!(out, "- {sentence}");
     }
     out.push('\n');
 }
@@ -300,8 +465,37 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         .map(|(cell, paced, runs)| (cell.to_owned(), (paced, Some(runs))))
         .collect();
     let cells = with_unplanned(planned, runs, "step", || (true, None));
+    out.push_str(
+        "The load of each cell, as the results record it. A `step` cell is a plain step, an \
+         `ask` cell a step with one LLM call. The number of agents is that of the priming \
+         commands, one to each.\n\n\
+         | cell | agents | commands sent | offered rate (commands/s) | provider delay (ms) |\n\
+         |---|---|---|---|---|\n",
+    );
+    for (cell, _) in &cells {
+        let all: Vec<_> = runs.scenario("step").filter(|r| r.cell == *cell).collect();
+        if all.is_empty() {
+            let _ = writeln!(out, "| {cell} | {NO_RESULT} | | | |");
+            continue;
+        }
+        let rate = spread(&all, "rate");
+        let rate = if rate == "0" {
+            "unpaced".to_owned()
+        } else {
+            rate
+        };
+        let _ = writeln!(
+            out,
+            "| {cell} | {} | {} | {rate} | {} |",
+            spread(&all, "priming_commands"),
+            spread(&all, "sent"),
+            spread(&all, "llm_delay_ms"),
+        );
+    }
+    out.push('\n');
     table_head(out);
     let mut notes = Footnotes::default();
+    let mut sentences = Vec::new();
     for (cell, (paced, planned)) in cells {
         let paced = paced && !cell.ends_with("-peak");
         let mut figures = Vec::new();
@@ -325,11 +519,48 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
             }
         }
         figures.push(metric("commands_per_s", "throughput (commands/s)"));
+        figures.push(metric("elapsed_s", "load duration (s)"));
         if paced {
             figures.extend([
                 metric("late_sends", "sends started late (count)"),
                 metric("send_lag_p99_ms", "driver send lag p99 (ms)"),
             ]);
+        }
+        if let Some(planned) = planned {
+            let sides = variant_sides(runs, "step", &cell);
+            let late: Vec<_> = sides
+                .iter()
+                .filter(|side| {
+                    side.runs
+                        .iter()
+                        .any(|r| r.metrics.get("late_sends").is_some_and(|&n| n > 0.0))
+                })
+                .map(|side| side.name.as_str())
+                .collect();
+            let compared: &[_] = if paced {
+                &[
+                    ("p50_ms", "lowest p50 latency", Best::Lowest, "ms"),
+                    ("p99_ms", "lowest p99 latency", Best::Lowest, "ms"),
+                ]
+            } else {
+                &[(
+                    "commands_per_s",
+                    "highest throughput",
+                    Best::Highest,
+                    "commands/s",
+                )]
+            };
+            for &(name, what, best, unit) in compared {
+                let what = format!("{cell}, {what}");
+                let figure = metric(name, "");
+                if let Some(mut sentence) = comparison(&what, &sides, &figure, planned, best, unit)
+                {
+                    if paced && !late.is_empty() {
+                        let _ = write!(sentence, " Late sends here: {}.", late.join(", "));
+                    }
+                    sentences.push(sentence);
+                }
+            }
         }
         for figure in figures {
             table_row(out, &cell, figure.label, |&variant| {
@@ -352,7 +583,19 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
          which a run started some sends more than 10 ms after they were due, so the offered \
          rate was not held; latency counts from the due time all the same.\n\n",
     );
+    write_comparisons(out, &sentences);
     write_notes(out, runs, "step", None);
+}
+
+/// Whether a pass of the run took longer than Truso keeps an idle agent.
+fn outlasted_eviction(run: &&RunResult) -> bool {
+    let Some(agents) = run.metrics.get("agents") else {
+        return false;
+    };
+    ["create_commands_per_s", "commands_per_s"]
+        .iter()
+        .filter_map(|rate| run.metrics.get(*rate))
+        .any(|rate| agents / rate > EVICTION_S)
 }
 
 fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
@@ -361,6 +604,11 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         .map(|(cell, runs)| (cell, Some(runs)))
         .collect();
     let cells = with_unplanned(planned, runs, "agents", || None);
+    out.push_str(
+        "Load: two passes, each one plain step to every agent of the cell, unpaced. Pass 1 \
+         creates the agents on a fresh stack and is measured, cold start included; pass 2 \
+         follows it.\n\n",
+    );
     let figures = [
         mib("peak_rss_bytes", "peak resident memory (MiB)"),
         mib("rss_after_bytes", "resident memory after the run (MiB)"),
@@ -376,7 +624,48 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     ];
     table_head(out);
     let mut notes = Footnotes::default();
+    let mut sentences = Vec::new();
     for (cell, planned) in cells {
+        if let Some(planned) = planned {
+            let sides = variant_sides(runs, "agents", &cell);
+            let evicted = sides
+                .iter()
+                .any(|side| side.truso && side.runs.iter().any(outlasted_eviction));
+            for (name, what, best, unit) in [
+                (
+                    "peak_rss_bytes",
+                    "smallest peak resident memory",
+                    Best::Lowest,
+                    "MiB",
+                ),
+                (
+                    "create_commands_per_s",
+                    "fastest pass 1",
+                    Best::Highest,
+                    "commands/s",
+                ),
+                (
+                    "commands_per_s",
+                    "fastest pass 2",
+                    Best::Highest,
+                    "commands/s",
+                ),
+            ] {
+                let memory = name == "peak_rss_bytes";
+                // The memory of a node that had evicted agents is not that of
+                // one that holds them.
+                if memory && evicted {
+                    continue;
+                }
+                let figure = if memory {
+                    mib(name, "")
+                } else {
+                    metric(name, "")
+                };
+                let what = format!("{cell}, {what}");
+                sentences.extend(comparison(&what, &sides, &figure, planned, best, unit));
+            }
+        }
         for figure in &figures {
             table_row(out, &cell, figure.label, |&variant| {
                 let none = match figure.name {
@@ -390,18 +679,9 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
                     return NOT_APPLICABLE.to_owned();
                 }
                 let runs = runs.of("agents", &cell, variant);
-                let long = |r: &&RunResult| {
-                    let rates = ["create_commands_per_s", "commands_per_s"];
-                    let Some(agents) = r.metrics.get("agents") else {
-                        return false;
-                    };
-                    rates
-                        .iter()
-                        .filter_map(|rate| r.metrics.get(*rate))
-                        .any(|rate| agents / rate > EVICTION_S)
-                };
-                let evicted =
-                    is_truso(variant) && figure.name.contains("rss") && runs.iter().any(long);
+                let evicted = is_truso(variant)
+                    && figure.name.contains("rss")
+                    && runs.iter().any(outlasted_eviction);
                 let mark = if evicted {
                     " **a pass took over 5 min: idle agents were evicted**"
                 } else {
@@ -424,6 +704,7 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
          idle agents from memory after 5 minutes by default, so its memory figure is that of a \
          node whose agents were all just touched only where no pass took longer.\n\n",
     );
+    write_comparisons(out, &sentences);
     write_notes(out, runs, "agents", None);
 }
 
@@ -478,6 +759,37 @@ fn time_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     }
     out.push('\n');
     notes.write(out);
+    let mut sentences = Vec::new();
+    for (records, planned) in planned_times(quick) {
+        let mut sides = Vec::new();
+        for &variant in Variant::value_variants() {
+            let restarts: &[_] = if is_truso(variant) {
+                &[
+                    (Some(Restart::SameDir), " (same state directory)"),
+                    (Some(Restart::EmptyDir), " (empty state directory)"),
+                ]
+            } else {
+                &[(None, "")]
+            };
+            for &(restart, which) in restarts {
+                sides.push(Side {
+                    name: format!("{}{which}", variant.name()),
+                    truso: is_truso(variant),
+                    runs: runs.of("recovery", &cell_name(records, restart), variant),
+                });
+            }
+        }
+        let what = format!("{records} records, shortest kill to first output");
+        sentences.extend(comparison(
+            &what,
+            &sides,
+            &kill,
+            planned,
+            Best::Lowest,
+            "ms",
+        ));
+    }
+    write_comparisons(out, &sentences);
     if !shares.is_empty() {
         let cells = shares.len();
         shares.sort_unstable_by(f64::total_cmp);
@@ -515,11 +827,6 @@ fn listed(run: &RunResult, head: &str) -> Option<String> {
     let (_, list) = note.split_once("): ")?;
     let list = list.split(';').next().unwrap_or_default();
     (!list.is_empty()).then(|| one_line(list))
-}
-
-/// The sum of a list such as `1, 2`.
-fn total(list: &str) -> Option<u64> {
-    list.split(", ").map(|n| n.parse::<u64>().ok()).sum()
 }
 
 const IN_FLIGHT_NOTE: &str = "commands in flight at each kill";
@@ -576,6 +883,21 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
             Some(run) => listed(run, head).unwrap_or_else(|| "not measured".to_owned()),
         }
     };
+    let all: Vec<_> = runs
+        .scenario("recovery")
+        .filter(|r| r.cell == CRASH_CELL)
+        .collect();
+    if !all.is_empty() {
+        let _ = writeln!(
+            out,
+            "Load: flows offered at {} a second over {} agents, each flow an LLM call, a tool \
+             call with a side effect and a second LLM call, the provider answering after {} ms; \
+             {kills} kills planned.\n",
+            spread(&all, "rate"),
+            spread(&all, "priming_commands"),
+            spread(&all, "llm_delay_ms"),
+        );
+    }
     table_head(out);
     table_row(out, CRASH_CELL, "kills", |&variant| {
         match value(variant, "kills") {
@@ -620,67 +942,21 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         "Each figure is the total over the kills of one run per variant. A run marked \
          **stopped early** had fewer kills than planned: its counts are not comparable with \
          those of a full run, and what completed after it gave up is not counted. The number \
-         of commands differs between variants because the load goes on while a variant is \
-         down.\n\n",
+         of commands can differ between variants, because the load goes on while a variant \
+         is down.\n\n",
     );
 
-    let in_flight = |variant| {
-        let list = crash(variant).and_then(|r| listed(r, IN_FLIGHT_NOTE));
-        list.and_then(|list| total(&list))
-    };
-    if let Some(naive) = value(Variant::Naive, "llm_calls_repeated") {
-        for variant in TRUSO {
-            let Some(repeated) = value(variant, "llm_calls_repeated") else {
-                continue;
-            };
-            let more_in_flight = in_flight(variant)
-                .zip(in_flight(Variant::Naive))
-                .is_some_and(|(truso, naive)| truso > naive);
-            if repeated >= naive && more_in_flight {
-                let _ = writeln!(
-                    out,
-                    "{} repeats as many LLM calls as the naive service or more ({} against {}) \
-                     because more flows are in flight at its kills (row above).\n",
-                    variant.name(),
-                    number(repeated),
-                    number(naive)
-                );
-            }
-        }
-    }
-
-    let measured: Vec<Variant> = TRUSO
-        .into_iter()
-        .filter(|&variant| value(variant, "side_effects_repeated").is_some())
-        .collect();
-    let each = |name: &str| {
-        let each = measured.iter().map(|&variant| {
-            let n = value(variant, name).map_or_else(|| "not measured".to_owned(), number);
-            format!("{n} on {}", variant.name())
-        });
-        each.collect::<Vec<_>>().join(", ")
-    };
-    let none_repeated = measured
-        .iter()
-        .all(|&variant| value(variant, "side_effects_repeated") == Some(0.0));
-    if !measured.is_empty() && none_repeated {
-        let _ = writeln!(
-            out,
-            "Truso's 0 repeated side effects holds because it sends a stable `Idempotency-Key` \
-             with a tool call and the tool here honours it. Truso does send a tool request \
-             again when a kill interrupts one (tool_requests_repeated: {}). A tool that \
-             ignores the key is not protected: each of those requests would be a second \
-             effect. A baseline that passed the client's request id as an idempotency key \
-             would match Truso on side effects.\n",
-            each("tool_requests_repeated")
-        );
-    }
+    out.push_str(
+        "How often an LLM call is repeated depends on how many flows are in flight at a kill, \
+         so `llm_calls_repeated` is shown with those counts.\n\n",
+    );
+    side_effects(out, &value, &early, kills);
     out.push_str(
         "Every kill waits until the backlog of the one before is worked off (catch-up times \
          above), so this measures one crash at a time under a steady load. A known limit of \
          Truso that this benchmark does not measure: in a probe during development without \
-         that wait, at 200 commands/s, pending effects grew to about 32 000 on Kafka and \
-         16 700 on PostgreSQL, the host ran out of ephemeral ports, LLM calls failed for good \
+         that wait, at 200 commands/s and with each outage 45 s long on Kafka and 10 s on \
+         PostgreSQL, pending effects grew to about 32 000 on Kafka and 16 700 on PostgreSQL, the host ran out of ephemeral ports, LLM calls failed for good \
          and the PostgreSQL node stopped itself twice. Repeated crashes under sustained load \
          can overload Truso. (Figures of the probe, not of these results.)\n\n\
          What the counting cannot see is said in the notes below.\n\n",
@@ -688,45 +964,150 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     write_notes(out, runs, "recovery", Some(CRASH_CELL));
 }
 
+/// What the figures say of repeated side effects, if Truso had none.
+fn side_effects(
+    out: &mut String,
+    value: &dyn Fn(Variant, &str) -> Option<f64>,
+    early: &dyn Fn(Variant) -> bool,
+    kills: usize,
+) {
+    let measured: Vec<Variant> = TRUSO
+        .into_iter()
+        .filter(|&variant| value(variant, "side_effects_repeated").is_some())
+        .collect();
+    let none = measured
+        .iter()
+        .all(|&variant| value(variant, "side_effects_repeated") == Some(0.0));
+    if measured.is_empty() || !none {
+        return;
+    }
+    let names = |of: &[Variant]| {
+        let names: Vec<_> = of.iter().map(|v| v.name()).collect();
+        names.join(" and ")
+    };
+    let (resent, quiet): (Vec<Variant>, Vec<Variant>) = measured
+        .iter()
+        .partition(|&&variant| value(variant, "tool_requests_repeated").is_some_and(|n| n > 0.0));
+    if !resent.is_empty() {
+        let counts: Vec<_> = resent
+            .iter()
+            .map(|&variant| {
+                let n = value(variant, "tool_requests_repeated").unwrap_or_default();
+                format!("{} on {}", number(n), variant.name())
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "{} repeated 0 side effects although tool requests were sent again after a kill \
+             (tool_requests_repeated: {}): Truso sends a stable `Idempotency-Key` with a tool \
+             call and the tool here honours it. A tool that ignores the key is not protected: \
+             each of those requests would be a second effect. ",
+            names(&resent),
+            counts.join(", ")
+        );
+    }
+    if !quiet.is_empty() {
+        let _ = write!(
+            out,
+            "{} repeated 0 side effects and no tool request, so this run does not show what the \
+             `Idempotency-Key` protects there. ",
+            names(&quiet)
+        );
+    }
+    out.push_str(
+        "A baseline that passed the client's request id as an idempotency key would match \
+         Truso on side effects.",
+    );
+    for variant in measured.into_iter().filter(|&variant| early(variant)) {
+        let done = value(variant, "kills").unwrap_or_default();
+        let _ = write!(
+            out,
+            " {} stopped early: its counts cover {} of {kills} kills.",
+            variant.name(),
+            number(done)
+        );
+    }
+    out.push_str("\n\n");
+}
+
 /// The range of the priming loads of the runs.
 fn primed(runs: &Runs<'_>) -> String {
-    let mut counts: Vec<f64> = runs
+    // Not scenario 2: the load before its measured pass is measured itself.
+    let primed: Vec<_> = runs
         .0
         .iter()
-        .filter_map(|r| r.metrics.get("priming_commands").copied())
+        .copied()
+        .filter(|r| r.scenario == "step" || r.cell == CRASH_CELL)
         .collect();
-    counts.sort_unstable_by(f64::total_cmp);
-    match (counts.first(), counts.last()) {
-        (Some(&low), Some(&high)) => {
-            format!(
-                "{} to {} commands in these results",
-                number(low),
-                number(high)
-            )
-        }
-        _ => "size not recorded in these results".to_owned(),
+    match spread(&primed, "priming_commands") {
+        range if range == NOT_RECORDED => format!("size {range} in these results"),
+        range => format!("{range} commands in these results"),
     }
+}
+
+/// What the settings read say about when a write reaches disk.
+fn durability(machine: &Machine) -> String {
+    let read = |settings: &'_ BTreeMap<String, String>, name: &str| {
+        let value = settings.get(name).map(String::as_str);
+        value.filter(|value| *value != NOT_READ).map(str::to_owned)
+    };
+    let messages = read(&machine.kafka_settings, "log.flush.interval.messages");
+    let ms = read(&machine.kafka_settings, "log.flush.interval.ms");
+    let per_write = messages.as_deref().and_then(|n| n.parse::<u64>().ok()) == Some(1);
+    let kafka = match &messages {
+        None => "The Kafka broker's flush settings were not read, so nothing is said here about \
+                 when its writes reach disk."
+            .to_owned(),
+        Some(_) if per_write => "The Kafka broker flushes after every message \
+                                 (`log.flush.interval.messages` is 1)."
+            .to_owned(),
+        Some(messages) => format!(
+            "The Kafka broker does not fsync per write (`log.flush.interval.messages` \
+             {messages}, `log.flush.interval.ms` {}).",
+            ms.as_deref().unwrap_or(NOT_READ)
+        ),
+    };
+    let fsync = read(&machine.postgres_settings, "fsync");
+    let commit = read(&machine.postgres_settings, "synchronous_commit");
+    let both_on = fsync.as_deref() == Some("on") && commit.as_deref() == Some("on");
+    let postgres = match (&fsync, &commit) {
+        (Some(_), Some(_)) if both_on => {
+            "PostgreSQL does (`fsync` and `synchronous_commit` are on).".to_owned()
+        }
+        (Some(fsync), Some(commit)) => {
+            format!("PostgreSQL ran with `fsync` {fsync} and `synchronous_commit` {commit}.")
+        }
+        _ => "PostgreSQL's `fsync` and `synchronous_commit` were not both read.".to_owned(),
+    };
+    let unequal = if messages.is_some() && !per_write && both_on {
+        " The two are not equally durable against power loss."
+    } else {
+        ""
+    };
+    format!("{kafka} {postgres}{unequal}")
+}
+
+/// What `benches/compose.yml` sets away from the defaults, if the broker is
+/// the one it describes, which is the only one that is inspected.
+fn overrides(machine: &Machine) -> String {
+    if machine.kafka_image == NOT_READ {
+        return "The Kafka broker could not be inspected, so how its settings differ from the \
+                defaults is not stated."
+            .to_owned();
+    }
+    let set: Vec<_> = COMPOSE_OVERRIDES
+        .iter()
+        .map(|(name, value, default)| format!("`{name}` {value} (default {default})"))
+        .collect();
+    format!(
+        "`benches/compose.yml` sets these settings of its single Kafka broker away from Kafka's \
+         defaults: {}. It sets no PostgreSQL setting.",
+        set.join(", ")
+    )
 }
 
 /// The method statements.
 fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
-    let postgres = |name| {
-        let value = machine.postgres_settings.get(name);
-        value.map_or(NOT_READ, String::as_str)
-    };
-    let (fsync, commit) = (postgres("fsync"), postgres("synchronous_commit"));
-    let durability = if fsync == "on" && commit == "on" {
-        "The single Kafka broker, at its default flush settings, does not fsync per write; \
-         PostgreSQL does (`fsync` and `synchronous_commit` are on). The two are not equally \
-         durable against power loss."
-            .to_owned()
-    } else {
-        format!(
-            "The single Kafka broker, at its default flush settings, does not fsync per \
-             write; PostgreSQL does at its defaults, but in this run `fsync` is {fsync} and \
-             `synchronous_commit` {commit}."
-        )
-    };
     let primed = primed(runs);
     let statements = [
         "Each figure is `median [min-max]` over the measured runs, `n` their number. Warm-up \
@@ -740,10 +1121,11 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
          the outputs stream; a baseline is one HTTP request and its response."
             .to_owned(),
         format!(
-            "Every fresh stack of scenarios 1 and 2 and of the crash part gets an unmeasured \
-             priming load first ({primed}), so first-request and cold-start cost is not shown. \
-             The recovery time part has none besides the journal it builds, and its new \
-             process starts cold."
+            "Every fresh stack of scenario 1 and of the crash part gets an unmeasured priming \
+             load first ({primed}), so first-request and cold-start cost is not in those \
+             figures. Scenario 2 has no such load: its pass 1 creates the agents on a fresh \
+             stack and is measured. The recovery time part has none besides the journal it \
+             builds, and its new process starts cold."
         ),
         "The load driver holds at most 1000 sends unfinished (the in-flight cap). A send to \
          Truso is finished when the command is stored, one to a baseline when it is carried \
@@ -753,10 +1135,12 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
          check of the connection before each use that sqlx makes by default; this favours the \
          baseline."
             .to_owned(),
-        "Precise pacing costs the driver CPU (about 28 % of one core at 200 commands/s in a \
-         probe, not part of these results), on the machine that also runs what is measured."
+        "Precise pacing costs the driver CPU on the machine that also runs what is measured \
+         (about 28 % of one core at 200 commands/s, measured once on a test process in a \
+         probe, not on the driver in a benchmark run)."
             .to_owned(),
-        durability,
+        durability(machine),
+        overrides(machine),
         "Liveness timeouts are at their defaults in a full run; quick runs set Truso's to 6 s. \
          The values in effect are in the notes of scenario 3."
             .to_owned(),
@@ -766,8 +1150,8 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
          on side effects."
             .to_owned(),
         "`--quick` results are marked and are never in one table with full ones.".to_owned(),
-        "One machine runs the driver, the stub, the node or service and both servers. No real \
-         LLM provider and no other product is measured."
+        "The driver, the stub and the node or service run on one machine, as do the compose \
+         servers. No real LLM provider and no other product is measured."
             .to_owned(),
         "\"Dirty\" means that tracked files differed from the commit; untracked files do not \
          count. The commit is that of the checkout when the run began."
@@ -942,12 +1326,52 @@ mod tests {
 
     #[test]
     fn a_path_under_a_home_directory_is_cut() {
-        assert_eq!(scrubbed("a /Users/x/y, b"), "a <path> b");
+        assert_eq!(scrubbed("a /Users/x/y, b"), "a <path>, b");
         assert_eq!(
             scrubbed("unix:///home/x/d.sock\n  kept /tmp/kafka-logs"),
             "unix://<path>\n  kept /tmp/kafka-logs"
         );
         assert_eq!(scrubbed("at postgres://u:p@h/d"), "at <url>");
+    }
+
+    #[test]
+    fn a_directory_name_with_a_space_leaves_no_tail() {
+        assert_eq!(
+            scrubbed("open /Users/John Smith/My Results/x: denied"),
+            "open <path>: denied"
+        );
+        assert_eq!(scrubbed("| \"/home/a b/c\" | 1 |"), "| \"<path>\" | 1 |");
+    }
+
+    #[test]
+    fn every_broker_override_of_compose_is_stated() {
+        let compose = include_str!("../compose.yml");
+        let set = |name: &str| {
+            let key = format!("KAFKA_{}: ", name.replace('.', "_").to_uppercase());
+            let line = compose.lines().find_map(|l| l.trim().strip_prefix(&key));
+            line.map(str::to_owned)
+        };
+        for (name, value, _) in COMPOSE_OVERRIDES {
+            assert_eq!(set(name).as_deref(), Some(value), "{name}");
+        }
+        // The rest is who the node is and where it listens.
+        let addressing = [
+            "NODE_ID",
+            "PROCESS_ROLES",
+            "LISTENERS",
+            "ADVERTISED_LISTENERS",
+            "CONTROLLER_LISTENER_NAMES",
+            "LISTENER_SECURITY_PROTOCOL_MAP",
+            "CONTROLLER_QUORUM_VOTERS",
+        ];
+        let keys = compose.lines().filter_map(|l| {
+            let (key, _) = l.trim().strip_prefix("KAFKA_")?.split_once(':')?;
+            Some(key.to_owned())
+        });
+        let others: Vec<_> = keys
+            .filter(|key| !addressing.contains(&key.as_str()))
+            .collect();
+        assert_eq!(others.len(), COMPOSE_OVERRIDES.len(), "{others:?}");
     }
 
     #[test]
