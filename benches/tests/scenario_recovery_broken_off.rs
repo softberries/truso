@@ -46,9 +46,9 @@ async fn a_run_that_breaks_off_keeps_what_the_kills_before_showed() {
             assert!(tokio::time::Instant::now() < deadline, "no replacement");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // The backlog is gone 3 s later, and the next kill is at least 6 s
-        // after it. The replacement that needs does not find its database.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // The backlog is worked off by then, and the next kill comes at least
+        // 4 s after that. Its replacement does not find the database.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         fixture.refuse_connections()
     };
     let (ended, _refused) = tokio::join!(scenario::recovery::run(&ctx, Some(7)), taken_away);
