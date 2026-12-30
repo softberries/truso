@@ -65,6 +65,12 @@ pub struct RunResult {
     pub notes: Vec<String>,
 }
 
+/// What every schema of a result has.
+#[derive(Deserialize)]
+struct Version {
+    schema: u32,
+}
+
 /// The option whose value is a credential.
 const SECRET_OPTION: &str = "--postgres-url";
 const REDACTED: &str = "<redacted>";
@@ -134,13 +140,23 @@ fn write_new(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io:
     written
 }
 
-/// Reads every `.json` file of `dir`, in file name order.
+/// The file of a results directory that describes the machine; it is not a
+/// result.
+pub const MACHINE_FILE: &str = "machine.json";
+
+/// Reads every `.json` file of `dir` but [`MACHINE_FILE`], in file name order.
+///
+/// # Errors
+///
+/// If `dir` or a file cannot be read, or a file is not a result of schema
+/// [`SCHEMA`]; the message names the file.
 pub fn read_dir(dir: &Path) -> anyhow::Result<Vec<RunResult>> {
     let listing = || format!("cannot read {}", dir.display());
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir).with_context(listing)? {
         let path = entry.with_context(listing)?.path();
-        if path.extension().is_some_and(|e| e == "json") {
+        let machine = path.file_name().is_some_and(|name| name == MACHINE_FILE);
+        if path.extension().is_some_and(|e| e == "json") && !machine {
             paths.push(path);
         }
     }
@@ -150,6 +166,13 @@ pub fn read_dir(dir: &Path) -> anyhow::Result<Vec<RunResult>> {
         .map(|path| {
             let read = || format!("cannot read the result {}", path.display());
             let json = fs::read(path).with_context(read)?;
+            // Looked at first: another schema may not even parse.
+            let Version { schema } = serde_json::from_slice(&json).with_context(read)?;
+            ensure!(
+                schema == SCHEMA,
+                "{}: the result has schema {schema}; this harness reads schema {SCHEMA}",
+                path.display()
+            );
             serde_json::from_slice(&json).with_context(read)
         })
         .collect()
@@ -199,6 +222,25 @@ mod tests {
             assert_eq!(serde_json::to_string(&variant)?, format!("\"{name}\""));
             assert_eq!(variant.name(), name);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_of_another_schema_is_refused_by_name() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("old.json"), r#"{"schema":2,"other":true}"#)?;
+        let error = read_dir(tmp.path()).err().map(|e| format!("{e:#}"));
+        let error = error.unwrap_or_default();
+        assert!(error.contains("old.json"), "{error}");
+        assert!(error.contains("schema 2"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_machine_file_is_not_a_result() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join(MACHINE_FILE), "{}")?;
+        assert_eq!(read_dir(tmp.path())?, vec![]);
         Ok(())
     }
 

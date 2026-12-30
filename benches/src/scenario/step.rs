@@ -73,6 +73,13 @@ fn size(cell: &Cell, quick: bool) -> Size {
     }
 }
 
+/// Every cell of the plan: its name, whether it is paced and its measured
+/// runs.
+pub(crate) fn planned(quick: bool) -> impl Iterator<Item = (&'static str, bool, u32)> {
+    let cell = move |cell: &Cell| (cell.name, cell.paced, size(cell, quick).runs);
+    CELLS.iter().map(cell)
+}
+
 /// Runs every cell: first a warm-up run of each variant, then the measured
 /// runs, the variants taking turns; each run on a fresh [`Stack`], which is
 /// primed with a command to each agent before the measured load. A run that

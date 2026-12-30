@@ -3,8 +3,10 @@
 pub mod accounting;
 pub mod agent;
 pub mod load;
+pub mod machine;
 pub mod naive;
 pub mod procs;
+pub mod report;
 pub mod result;
 pub mod scenario;
 pub mod servers;

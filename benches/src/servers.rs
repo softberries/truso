@@ -28,6 +28,12 @@ pub fn from_args(kafka: Option<String>, postgres: Option<String>) -> Servers {
     }
 }
 
+/// Whether `servers` names the compose broker, whose container can then be
+/// asked about it.
+pub(crate) fn is_compose_kafka(servers: &Servers) -> bool {
+    servers.kafka_bootstrap == KAFKA_BOOTSTRAP
+}
+
 /// Starts the compose servers and waits until they are healthy.
 pub fn up() -> anyhow::Result<Servers> {
     compose(&["up", "-d", "--wait"])?;

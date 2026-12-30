@@ -52,6 +52,12 @@ fn sizes_of(quick: bool) -> Vec<Size> {
     agents.iter().map(size).collect()
 }
 
+/// Every cell of the plan: its name and its measured runs.
+pub(crate) fn planned(quick: bool) -> impl Iterator<Item = (String, u32)> {
+    let cell = |size: Size| (format!("agents-{}", size.agents), size.runs);
+    sizes_of(quick).into_iter().map(cell)
+}
+
 /// Runs every cell as [`step::run`](super::step::run) does its cells: warm-ups
 /// first, the variants taking turns, a fresh [`Stack`] for each run, and a
 /// variant whose run fails is left out of the rest of the cell.

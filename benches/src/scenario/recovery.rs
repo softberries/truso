@@ -85,7 +85,7 @@ pub struct DefectFound;
 
 /// How a Truso node is replaced in the time part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Restart {
+pub(crate) enum Restart {
     SameDir,
     EmptyDir,
 }
@@ -159,13 +159,25 @@ fn ways(variants: &[Variant]) -> Vec<Way> {
     variants.iter().flat_map(ways).collect()
 }
 
-fn cell_name(records: u64, restart: Option<Restart>) -> String {
+pub(crate) fn cell_name(records: u64, restart: Option<Restart>) -> String {
     let suffix = match restart {
         Some(Restart::SameDir) => "-same-dir",
         Some(Restart::EmptyDir) => "-empty-dir",
         None => "",
     };
     format!("recover-{records}{suffix}")
+}
+
+/// The time cells of the plan: the records of each journal and its measured
+/// runs.
+pub(crate) fn planned_times(quick: bool) -> impl Iterator<Item = (u64, u32)> {
+    let cell = |size: Size| (size.records, size.runs);
+    sizes_of(quick).into_iter().map(cell)
+}
+
+/// The kills of the crash part of the plan.
+pub(crate) fn planned_kills(quick: bool) -> usize {
+    crash_of(quick).kills
 }
 
 /// How long after the load has settled each of `kills` kills comes. The same

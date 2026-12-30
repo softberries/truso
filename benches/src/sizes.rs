@@ -142,7 +142,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<std::io::Re
 
 /// What `command` writes to stdout. It is killed if it does not end `within`
 /// that long; a failure holds the start of its stderr.
-fn stdout_within(mut command: Command, within: Duration) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn stdout_within(mut command: Command, within: Duration) -> anyhow::Result<Vec<u8>> {
     let deadline = Instant::now() + within;
     let left = || deadline.saturating_duration_since(Instant::now());
     let late = || format!("no answer within {within:?}");

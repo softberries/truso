@@ -4,18 +4,24 @@
 //! `benches/compose.yml`, `truso-bench down` removes them with their data.
 //! `truso-bench step` measures the overhead per step against them,
 //! `truso-bench agents` the agents per node, `truso-bench recovery` the time
-//! to recover and what a crash costs. The last exits with code 3 if Truso
-//! lost or repeated something.
+//! to recover and what a crash costs; `truso-bench all` runs the three into
+//! one directory and writes its report, which `truso-bench report` does from
+//! any such directory. `recovery` and `all` exit with code 3 if Truso lost or
+//! repeated something.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use time::OffsetDateTime;
-use truso_bench::result::Variant;
+use truso_bench::machine::{self, Machine};
+use truso_bench::report;
+use truso_bench::result::{self, MACHINE_FILE, Variant};
 use truso_bench::scenario::recovery::DefectFound;
 use truso_bench::scenario::{self, Ctx};
-use truso_bench::servers;
+use truso_bench::servers::{self, Servers};
 
 /// Runs the Truso benchmarks.
 #[derive(Parser)]
@@ -49,6 +55,32 @@ enum Command {
     Up,
     /// Remove the servers and their data.
     Down,
+    /// The three scenarios into one directory, and its report.
+    All {
+        /// What to measure.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "truso-kafka,truso-postgres,naive,floor"
+        )]
+        variants: Vec<Variant>,
+        /// Seed of the moments of the kills [default: from the clock].
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Docker container of the Kafka broker, to read the sizes of its
+        /// topics in [default: the compose broker's].
+        #[arg(long)]
+        kafka_container: Option<String>,
+    },
+    /// Writes `report.md` into a directory of results and prints it.
+    Report {
+        /// The directory of the results.
+        dir: PathBuf,
+        /// Also write the report here; refused for quick results and others
+        /// that are not fit to be published.
+        #[arg(long)]
+        publish: Option<PathBuf>,
+    },
     /// Scenario 1: the overhead per step.
     Step {
         /// What to measure.
@@ -137,27 +169,118 @@ fn exit_code(error: &anyhow::Error) -> ExitCode {
     }
 }
 
+/// The command line of this process, the program by its name: its path holds
+/// the name of a user. `result::write` leaves the database URL out.
+fn command_line() -> Vec<String> {
+    let mut args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    let program = args.next().map(|program| {
+        let name = Path::new(&program).file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    });
+    program.into_iter().chain(args).collect()
+}
+
+/// Writes `report.md` of the results in `dir` into it and returns it.
+fn write_report(dir: &Path, publish: Option<&Path>) -> anyhow::Result<String> {
+    let results = result::read_dir(dir)?;
+    // Without a description everything about the machine is "not read".
+    let machine = machine::load(dir)?.unwrap_or_else(Machine::default);
+    let markdown = report::render(&results, &machine);
+    let path = dir.join("report.md");
+    fs::write(&path, &markdown).with_context(|| format!("cannot write {}", path.display()))?;
+    if let Some(target) = publish {
+        report::publish(&results, &machine, target)?;
+    }
+    Ok(markdown)
+}
+
+/// Fails if `dir` holds results, or the description of an earlier run.
+fn ensure_unused(dir: &Path) -> anyhow::Result<()> {
+    ensure!(
+        !dir.join(MACHINE_FILE).exists() && (!dir.exists() || result::read_dir(dir)?.is_empty()),
+        "{} already holds results: use a new directory",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// How `all` ended: by the parts that failed. A defect stays one.
+fn outcome(parts: Vec<(&str, anyhow::Result<()>)>) -> anyhow::Result<()> {
+    let mut failed = Vec::new();
+    let mut defect = false;
+    for (name, ended) in parts {
+        if let Err(e) = ended {
+            defect |= e.is::<DefectFound>();
+            failed.push(format!("{name}: {e:#}"));
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let failed = format!("failed: {}", failed.join("; "));
+    Err(if defect {
+        anyhow::Error::new(DefectFound).context(failed)
+    } else {
+        anyhow::anyhow!(failed)
+    })
+}
+
+/// The three scenarios, each whether or not the earlier ones failed, and the
+/// report of what they measured.
+async fn all(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
+    ensure_unused(&ctx.out)?;
+    machine::record(&ctx.out, &ctx.servers).await?;
+    let mut parts = Vec::new();
+    parts.push(("step", scenario::step::run(ctx).await));
+    parts.push(("agents", scenario::agents::run(ctx).await));
+    parts.push(("recovery", scenario::recovery::run(ctx, seed).await));
+    let report = write_report(&ctx.out, None).map(|_| {
+        println!("report: {}", ctx.out.join("report.md").display());
+    });
+    parts.push(("report", report));
+    outcome(parts)
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    let Cli {
+        kafka_bootstrap,
+        postgres_url,
+        out,
+        quick,
+        command,
+    } = cli;
+    let servers: Servers = servers::from_args(kafka_bootstrap, postgres_url);
     let ctx = |variants, kafka_container| Ctx {
-        servers: servers::from_args(cli.kafka_bootstrap, cli.postgres_url),
-        out: cli.out.unwrap_or_else(scratch_dir),
-        quick: cli.quick,
+        servers: servers.clone(),
+        out: out.clone().unwrap_or_else(scratch_dir),
+        quick,
         variants: unique(variants),
-        // `result::write` leaves the database URL out of it.
-        command_line: std::env::args_os()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect(),
+        command_line: command_line(),
         kafka_container,
     };
-    match cli.command {
+    match command {
         Command::Up => {
             let started = servers::up()?;
             println!("servers are up; kafka={}", started.kafka_bootstrap);
         }
         Command::Down => servers::down()?,
+        Command::Report { dir, publish } => {
+            print!("{}", write_report(&dir, publish.as_deref())?);
+        }
+        Command::All {
+            variants,
+            seed,
+            kafka_container,
+        } => {
+            let kafka_container = kafka_container.or_else(servers::kafka_container);
+            let ctx = ctx(variants, kafka_container);
+            println!("results go to {}", ctx.out.display());
+            all(&ctx, seed).await?;
+        }
         Command::Step { variants } => {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
+            machine::record(&ctx.out, &ctx.servers).await?;
             scenario::step::run(&ctx).await?;
         }
         Command::Agents {
@@ -167,11 +290,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let kafka_container = kafka_container.or_else(servers::kafka_container);
             let ctx = ctx(variants, kafka_container);
             println!("results go to {}", ctx.out.display());
+            machine::record(&ctx.out, &ctx.servers).await?;
             scenario::agents::run(&ctx).await?;
         }
         Command::Recovery { variants, seed } => {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
+            machine::record(&ctx.out, &ctx.servers).await?;
             scenario::recovery::run(&ctx, seed).await?;
         }
     }
@@ -181,6 +306,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_reports_every_failed_part_and_keeps_a_defect() {
+        let failed = || Err(anyhow::anyhow!("boom"));
+        assert!(outcome(vec![("step", Ok(()))]).is_ok());
+        let error = outcome(vec![
+            ("step", failed()),
+            ("agents", Ok(())),
+            ("report", failed()),
+        ]);
+        let error = error.err().map(|e| (exit_code(&e), format!("{e:#}")));
+        let (code, text) = error.unwrap_or((ExitCode::SUCCESS, String::new()));
+        assert_eq!(code, ExitCode::from(1));
+        assert!(
+            text.contains("step: boom") && text.contains("report: boom"),
+            "{text}"
+        );
+        let defect = outcome(vec![
+            ("step", failed()),
+            ("recovery", Err(DefectFound.into())),
+        ]);
+        let defect = defect.err().map(|e| (exit_code(&e), format!("{e:#}")));
+        let (code, text) = defect.unwrap_or((ExitCode::SUCCESS, String::new()));
+        assert_eq!(code, ExitCode::from(3));
+        assert!(text.contains("step: boom"), "{text}");
+    }
 
     #[test]
     fn a_defect_has_an_exit_code_of_its_own() {
