@@ -1,5 +1,6 @@
 //! The Truso benchmark harness: what the `truso-bench` binaries share.
 
+pub mod accounting;
 pub mod agent;
 pub mod load;
 pub mod naive;

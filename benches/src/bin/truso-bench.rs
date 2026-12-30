@@ -3,13 +3,17 @@
 //! `truso-bench up` starts the Kafka broker and PostgreSQL server of
 //! `benches/compose.yml`, `truso-bench down` removes them with their data.
 //! `truso-bench step` measures the overhead per step against them,
-//! `truso-bench agents` the agents per node.
+//! `truso-bench agents` the agents per node, `truso-bench recovery` the time
+//! to recover and what a crash costs. The last exits with code 3 if Truso
+//! lost or repeated something.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use time::OffsetDateTime;
 use truso_bench::result::Variant;
+use truso_bench::scenario::recovery::DefectFound;
 use truso_bench::scenario::{self, Ctx};
 use truso_bench::servers;
 
@@ -69,7 +73,23 @@ enum Command {
         #[arg(long)]
         kafka_container: Option<String>,
     },
+    /// Scenario 3: recovery time, and what a crash costs.
+    Recovery {
+        /// What to measure.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "truso-kafka,truso-postgres,naive,floor"
+        )]
+        variants: Vec<Variant>,
+        /// Seed of the moments of the kills [default: from the clock].
+        #[arg(long)]
+        seed: Option<u64>,
+    },
 }
+
+/// Exit code if Truso lost or repeated something.
+const DEFECT: u8 = 3;
 
 /// The scratch directory for a run started now; git ignores it.
 fn scratch_dir() -> PathBuf {
@@ -99,8 +119,25 @@ fn unique(variants: Vec<Variant>) -> Vec<Variant> {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            exit_code(&e)
+        }
+    }
+}
+
+fn exit_code(error: &anyhow::Error) -> ExitCode {
+    if error.is::<DefectFound>() {
+        ExitCode::from(DEFECT)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let ctx = |variants, kafka_container| Ctx {
         servers: servers::from_args(cli.kafka_bootstrap, cli.postgres_url),
         out: cli.out.unwrap_or_else(scratch_dir),
@@ -132,6 +169,22 @@ async fn main() -> anyhow::Result<()> {
             println!("results go to {}", ctx.out.display());
             scenario::agents::run(&ctx).await?;
         }
+        Command::Recovery { variants, seed } => {
+            let ctx = ctx(variants, None);
+            println!("results go to {}", ctx.out.display());
+            scenario::recovery::run(&ctx, seed).await?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_defect_has_an_exit_code_of_its_own() {
+        assert_eq!(exit_code(&DefectFound.into()), ExitCode::from(3));
+        assert_eq!(exit_code(&anyhow::anyhow!("failed")), ExitCode::from(1));
+    }
 }

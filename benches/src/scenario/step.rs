@@ -121,6 +121,7 @@ async fn one_run(
         llm_delay: Duration::from_millis(cell.llm_delay_ms),
         work_dir: ctx.out.join("work"),
         state_dir: None,
+        liveness_timeout: None,
     };
     let stack = Stack::start(variant, &ctx.servers, &opts).await?;
     let plan = Plan {

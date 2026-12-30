@@ -1,6 +1,7 @@
 //! The scenarios of `truso-bench` and what they share.
 
 pub mod agents;
+pub mod recovery;
 pub mod step;
 
 use std::collections::VecDeque;
@@ -44,12 +45,13 @@ pub struct Ctx {
 
 /// The runs of a cell, in order: the warm-ups of every variant, then the
 /// measured runs, the variants taking turns. Warm-ups are numbered from 0
-/// downwards from the first measured run, which is 1.
-struct Schedule(VecDeque<(u32, Variant)>);
+/// downwards from the first measured run, which is 1. `V` is a [`Variant`],
+/// or one of several ways to run it.
+struct Schedule<V>(VecDeque<(u32, V)>);
 
-impl Schedule {
+impl<V: Copy + PartialEq> Schedule<V> {
     /// `warmups` (0 or 1) warm-up runs and `runs` measured runs of each variant.
-    fn new(variants: &[Variant], warmups: u32, runs: u32) -> Schedule {
+    fn new(variants: &[V], warmups: u32, runs: u32) -> Schedule<V> {
         let runs = (1 - warmups)..=runs;
         Schedule(
             runs.flat_map(|run| variants.iter().map(move |variant| (run, *variant)))
@@ -58,12 +60,12 @@ impl Schedule {
     }
 
     /// Takes the next run.
-    fn next(&mut self) -> Option<(u32, Variant)> {
+    fn next(&mut self) -> Option<(u32, V)> {
         self.0.pop_front()
     }
 
     /// Takes every further run of `variant` out, after one of them failed.
-    fn drop_variant(&mut self, variant: Variant) {
+    fn drop_variant(&mut self, variant: V) {
         self.0.retain(|(_, other)| *other != variant);
     }
 }

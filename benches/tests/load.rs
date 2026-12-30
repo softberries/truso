@@ -216,6 +216,7 @@ async fn a_failed_send_fails_a_run_at_once_but_not_a_session() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(session.failed_sends(), 10);
     assert_eq!(session.unanswered(), 10);
+    assert_eq!(session.in_flight(), 0);
     assert!(session.resend_unanswered().await.is_err());
 }
 
@@ -246,6 +247,12 @@ async fn a_session_resends_exactly_the_unanswered_markers() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(session.markers_sent(), markers(0..10));
     assert_eq!(session.unanswered(), 4);
+    // Those are 0, 3, 6 and 9.
+    assert_eq!(session.unanswered_of_first(6), 2);
+    assert_eq!(session.unanswered_of_first(100), 4);
+    // Acknowledged without a completion: still in the target's hands.
+    assert_eq!(session.in_flight(), 4);
+    assert!(!session.completions_ended());
 
     assert_eq!(session.resend_unanswered().await.unwrap(), 4);
     let mut resent = fake.markers().split_off(10);
@@ -276,6 +283,7 @@ async fn a_command_whose_send_is_in_progress_is_not_sent_again() {
     session.all_sent().await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(session.unanswered(), 5);
+    assert_eq!(session.in_flight(), 5);
     assert_eq!(session.resend_unanswered().await.unwrap(), 0);
     session.drain(Duration::from_secs(2)).await.unwrap();
     assert_eq!(fake.markers(), markers(0..5));
@@ -336,6 +344,7 @@ async fn an_answered_request_is_not_sent_again_before_its_completion_is_read() {
     session.all_sent().await;
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(session.unanswered(), 5);
+    assert_eq!(session.in_flight(), 0);
     assert_eq!(session.resend_unanswered().await.unwrap(), 0);
     assert_eq!(fake.markers().len(), 5);
 }
@@ -556,6 +565,7 @@ fn opts(work_dir: PathBuf) -> StackOpts {
         llm_delay: Duration::ZERO,
         work_dir,
         state_dir: None,
+        liveness_timeout: None,
     }
 }
 

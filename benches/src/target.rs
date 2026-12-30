@@ -59,6 +59,12 @@ pub trait Target: Send + Sync {
         false
     }
 
+    /// Commands that ended as a [`FailedOutput`] since the target was made.
+    /// Neither a completion nor proof that a call had no effect.
+    fn failed_outputs(&self) -> u64 {
+        0
+    }
+
     /// What went wrong other than a send, since the target was made.
     fn notes(&self) -> Vec<String> {
         Vec::new()
@@ -174,6 +180,10 @@ impl Target for TrusoTarget {
 
     fn value(&self, _agent: &str) -> BoxFuture<'_, anyhow::Result<Option<i64>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn failed_outputs(&self) -> u64 {
+        lock(&self.trouble).failed
     }
 
     fn notes(&self) -> Vec<String> {

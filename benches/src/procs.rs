@@ -19,6 +19,8 @@ use anyhow::{Context, anyhow, bail, ensure};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::result::Variant;
 use crate::servers::Servers;
@@ -40,7 +42,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long one request of a [`Stack`] itself may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Partitions of the agent type.
-const PARTITIONS: usize = 8;
+pub(crate) const PARTITIONS: usize = 8;
 /// Longest run id: `bench_<run_id>` must be a PostgreSQL identifier, of
 /// which the server keeps 63 bytes.
 const MAX_RUN_ID: usize = 63 - "bench_".len();
@@ -332,6 +334,9 @@ pub struct StackOpts {
     pub work_dir: PathBuf,
     /// State directory of a Truso node; `None`: a fresh one.
     pub state_dir: Option<PathBuf>,
+    /// How long the storage waits for a silent Truso node before its
+    /// partitions change hands; `None`: the backend's default.
+    pub liveness_timeout: Option<Duration>,
 }
 
 /// One partition's recovery, as the node logged it.
@@ -345,19 +350,28 @@ pub struct Recovered {
     pub from_snapshots: u64,
     /// Journal records replayed.
     pub replayed: u64,
+    /// When it was logged, which is when it ended: milliseconds since 1970
+    /// on this machine's clock.
+    #[serde(skip)]
+    pub logged_unix_ms: f64,
 }
 
 /// The recovery a line of the node's JSON log reports, if it does.
 fn recovered(line: &str) -> Option<Recovered> {
     #[derive(Deserialize)]
     struct Line {
+        timestamp: String,
         fields: serde_json::Value,
     }
-    let fields = serde_json::from_str::<Line>(line).ok()?.fields;
+    let Line { timestamp, fields } = serde_json::from_str(line).ok()?;
     if fields["message"] != "partition recovered" {
         return None;
     }
-    serde_json::from_value(fields).ok()
+    let logged = OffsetDateTime::parse(&timestamp, &Rfc3339).ok()?;
+    Some(Recovered {
+        logged_unix_ms: (logged.unix_timestamp_nanos() / 1000) as f64 / 1e3,
+        ..serde_json::from_value(fields).ok()?
+    })
 }
 
 /// The measured process: a Truso node or the baseline service.
@@ -588,6 +602,10 @@ impl Stack {
                     // The recoveries are logged at this level.
                     ("RUST_LOG", "info"),
                 ]));
+                if let Some(timeout) = opts.liveness_timeout {
+                    let ms = timeout.as_millis().to_string();
+                    env.extend(pairs(&[("TRUSO_LIVENESS_TIMEOUT_MS", &ms)]));
+                }
                 let state_dir = opts.state_dir.clone();
                 Subject::Truso {
                     target: Arc::new(target),
@@ -841,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_recovery_is_read_from_the_json_log() {
-        let line = r#"{"timestamp":"2026-12-30T10:00:00Z","level":"INFO","fields":{"message":"partition recovered","node_id":"n","agent_type":"t","partition":3,"resident":1,"replayed":7,"from_snapshots":2,"took_ms":15},"target":"truso_runtime::partition"}"#;
+        let line = r#"{"timestamp":"2026-12-30T10:00:00.250000Z","level":"INFO","fields":{"message":"partition recovered","node_id":"n","agent_type":"t","partition":3,"resident":1,"replayed":7,"from_snapshots":2,"took_ms":15},"target":"truso_runtime::partition"}"#;
         assert_eq!(
             recovered(line),
             Some(Recovered {
@@ -849,11 +867,12 @@ mod tests {
                 took_ms: 15.0,
                 from_snapshots: 2,
                 replayed: 7,
+                logged_unix_ms: 1_798_624_800_250.0,
             })
         );
         for other in [
             "listening 127.0.0.1:1",
-            r#"{"fields":{"message":"store wiped","partition":3}}"#,
+            r#"{"timestamp":"2026-12-30T10:00:00Z","fields":{"message":"store wiped","partition":3}}"#,
             &line[..line.len() - 20],
         ] {
             assert_eq!(recovered(other), None);

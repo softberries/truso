@@ -57,6 +57,11 @@ impl Plan {
         Ok(())
     }
 
+    /// The agent command `n` goes to.
+    pub(crate) fn agent(&self, n: u64) -> String {
+        format!("load-{}", n % self.agents)
+    }
+
     fn marker(&self, n: u64) -> String {
         format!("{}-{n}", self.marker_prefix)
     }
@@ -243,7 +248,7 @@ impl Shared {
     /// that ended.
     async fn send(&self, n: usize) -> bool {
         let sending = Sending { shared: self, n };
-        let agent = format!("load-{}", n as u64 % self.plan.agents);
+        let agent = self.plan.agent(n as u64);
         let marker = self.plan.marker(n as u64);
         let sent = self.target.send(&agent, self.plan.kind, &marker).await;
         {
@@ -430,16 +435,47 @@ impl Session {
             .await;
     }
 
+    /// How many commands were sent so far; one sent again counts once.
+    pub fn sent(&self) -> u64 {
+        self.shared.book().sent.len() as u64
+    }
+
     /// The markers sent so far, in order.
     pub fn markers_sent(&self) -> Vec<String> {
-        let sent = self.shared.book().sent.len() as u64;
-        (0..sent).map(|n| self.shared.plan.marker(n)).collect()
+        (0..self.sent())
+            .map(|n| self.shared.plan.marker(n))
+            .collect()
     }
 
     /// How many commands sent have no completion yet.
     pub fn unanswered(&self) -> u64 {
         let book = self.shared.book();
         (book.sent.len() - book.latencies.len()) as u64
+    }
+
+    /// How many of the first `count` commands sent have no completion yet.
+    pub fn unanswered_of_first(&self, count: u64) -> u64 {
+        let book = self.shared.book();
+        let first = book.sent.iter().take(count as usize);
+        first.filter(|sent| sent.latency.is_none()).count() as u64
+    }
+
+    /// How many commands the target has in hand as far as the driver knows:
+    /// a send of it is in progress, or was acknowledged (by Truso, whose
+    /// sends end before the command completes) and it has no completion yet.
+    /// One whose send failed is not among them.
+    pub fn in_flight(&self) -> u64 {
+        let queued = !self.shared.target.completes_on_send();
+        let book = self.shared.book();
+        let in_hand =
+            |sent: &&Sent| sent.latency.is_none() && (sent.sending || (sent.accepted && queued));
+        book.sent.iter().filter(in_hand).count() as u64
+    }
+
+    /// Whether the target reports no more completions, so that a command
+    /// without one says nothing about the target.
+    pub fn completions_ended(&self) -> bool {
+        self.shared.book().ended
     }
 
     /// Sends that failed so far, resent ones included.
