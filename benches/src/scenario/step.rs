@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 
-use super::{Ctx, raise_open_files, run_id, utc_now};
+use super::{Ctx, Schedule, prime, raise_open_files, run_id, utc_now};
 use crate::load::{self, Outcome, Plan};
 use crate::procs::{Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
@@ -76,8 +76,9 @@ fn size(cell: &Cell, quick: bool) -> Size {
 }
 
 /// Runs every cell: first a warm-up run of each variant, then the measured
-/// runs, the variants taking turns; each run on a fresh [`Stack`]. A run
-/// that is done is written to `ctx.out`; the warm-up is run 0 and marked.
+/// runs, the variants taking turns; each run on a fresh [`Stack`], which is
+/// primed with a command to each agent before the measured load. A run that
+/// is done is written to `ctx.out`; the warm-up is run 0 and marked.
 ///
 /// A variant whose run fails is reported on stderr and left out of the rest
 /// of the cell; the others go on.
@@ -92,24 +93,18 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
     let mut failed = 0;
     for cell in &CELLS {
         let size = size(cell, ctx.quick);
-        let mut variants = ctx.variants.clone();
-        for run in (1 - size.warmups)..=size.runs {
-            let mut left = Vec::new();
-            for variant in variants {
-                match one_run(ctx, cell, &size, variant, run).await {
-                    Ok(()) => left.push(variant),
-                    Err(e) => {
-                        failed += 1;
-                        // The messages of the stack name the variant too.
-                        eprintln!(
-                            "{SCENARIO} {} {} run {run} failed: {e:#}",
-                            cell.name,
-                            variant.name()
-                        );
-                    }
-                }
+        let mut schedule = Schedule::new(&ctx.variants, size.warmups, size.runs);
+        while let Some((run, variant)) = schedule.next() {
+            if let Err(e) = one_run(ctx, cell, &size, variant, run).await {
+                failed += 1;
+                schedule.drop_variant(variant);
+                // The messages of the stack name the variant too.
+                eprintln!(
+                    "{SCENARIO} {} {} run {run} failed: {e:#}",
+                    cell.name,
+                    variant.name()
+                );
             }
-            variants = left;
         }
     }
     ensure!(failed == 0, "{failed} runs of scenario {SCENARIO} failed");
@@ -159,15 +154,25 @@ async fn one_run(
         in_flight: IN_FLIGHT,
         marker_prefix: "m".to_owned(),
     };
-    let started_utc = utc_now();
-    let outcome = load::run(stack.target()?, &plan).await;
-    let outcome = outcome.with_context(|| {
+    // What failed, and whether it was because the subject is gone.
+    let phase = |what: &str| {
         let ended = match stack.subject().exited() {
             Ok(Some(status)) => format!(" (the node or service ended: {status})"),
             _ => String::new(),
         };
-        format!("{}: running the load{ended}", variant.name())
-    })?;
+        format!("{}: {what}{ended}", variant.name())
+    };
+    let primed = prime(stack.target()?, &plan).await;
+    let primed = primed.with_context(|| phase("priming"))?;
+    let started_utc = utc_now();
+    let outcome = load::run(stack.target()?, &plan).await;
+    let outcome = outcome.with_context(|| phase("running the load"))?;
+    let mut metrics = metrics(cell, size, &outcome);
+    metrics.insert("priming_commands".to_owned(), primed as f64);
+    let mut notes = vec![format!(
+        "a priming load of {primed} commands preceded the measurement"
+    )];
+    notes.extend(outcome.notes);
     let result = RunResult {
         schema: SCHEMA,
         scenario: SCENARIO.to_owned(),
@@ -178,8 +183,8 @@ async fn one_run(
         quick: ctx.quick,
         started_utc,
         command_line: ctx.command_line.clone(),
-        metrics: metrics(cell, size, &outcome),
-        notes: outcome.notes,
+        metrics,
+        notes,
     };
     result::write(&ctx.out, &result)
         .with_context(|| format!("{}: writing the result", variant.name()))?;

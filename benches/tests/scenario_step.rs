@@ -66,6 +66,10 @@ fn assert_one_result_each(results: &[RunResult], variants: &[Variant]) {
             0.0
         };
         assert_eq!(metric("llm_delay_ms"), delay, "{at}");
+        // One command to each of the 200 agents, outside every other metric.
+        assert_eq!(metric("priming_commands"), 200.0, "{at}");
+        let note = "a priming load of 200 commands preceded the measurement";
+        assert!(r.notes.iter().any(|n| n == note), "{at}: {:?}", r.notes);
         assert!(metric("p50_ms") >= delay, "{at}: {}", metric("p50_ms"));
         if r.cell.starts_with("ask") {
             assert_eq!(metric("p50_minus_delay_ms"), metric("p50_ms") - delay);

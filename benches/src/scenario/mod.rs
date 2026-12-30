@@ -2,7 +2,9 @@
 
 pub mod step;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,8 +12,10 @@ use anyhow::{Context, ensure};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use time::OffsetDateTime;
 
+use crate::load::{self, Plan};
 use crate::result::Variant;
 use crate::servers::Servers;
+use crate::target::Target;
 
 /// Open files the driver and each of its children need: a socket for each of
 /// the 1000 requests in flight, the connections to the servers, and some room.
@@ -29,6 +33,52 @@ pub struct Ctx {
     pub variants: Vec<Variant>,
     /// The command line of the harness, stored in every result.
     pub command_line: Vec<String>,
+}
+
+/// The runs of a cell, in order: the warm-ups of every variant, then the
+/// measured runs, the variants taking turns. Warm-ups are numbered from 0
+/// downwards from the first measured run, which is 1.
+struct Schedule(VecDeque<(u32, Variant)>);
+
+impl Schedule {
+    /// `warmups` (0 or 1) warm-up runs and `runs` measured runs of each variant.
+    fn new(variants: &[Variant], warmups: u32, runs: u32) -> Schedule {
+        let runs = (1 - warmups)..=runs;
+        Schedule(
+            runs.flat_map(|run| variants.iter().map(move |variant| (run, *variant)))
+                .collect(),
+        )
+    }
+
+    /// Takes the next run.
+    fn next(&mut self) -> Option<(u32, Variant)> {
+        self.0.pop_front()
+    }
+
+    /// Takes every further run of `variant` out, after one of them failed.
+    fn drop_variant(&mut self, variant: Variant) {
+        self.0.retain(|(_, other)| *other != variant);
+    }
+}
+
+/// The load that precedes the measured load `plan` on a fresh stack: one
+/// command of its kind to each of its agents, as fast as the cap allows.
+fn priming_plan(plan: &Plan) -> Plan {
+    Plan {
+        commands: plan.agents,
+        rate: 0,
+        // Its completions are not taken for those of `plan`.
+        marker_prefix: format!("prime-{}", plan.marker_prefix),
+        ..plan.clone()
+    }
+}
+
+/// Sends the priming load of `plan` to `target` and waits until it has
+/// completed, so that what a process does only once (connections, producers,
+/// agents seen for the first time) is not measured. Returns its number of
+/// commands.
+async fn prime(target: Arc<dyn Target>, plan: &Plan) -> anyhow::Result<u64> {
+    Ok(load::run(target, &priming_plan(plan)).await?.completed)
 }
 
 /// The soft limit to set so that `needed` files can be open: `None` if it
@@ -89,6 +139,46 @@ fn utc_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_ups_come_first_and_the_variants_take_turns() {
+        use Variant::{Floor as F, Naive as N};
+        let all = |warmups, runs| {
+            let mut schedule = Schedule::new(&[N, F], warmups, runs);
+            std::iter::from_fn(|| schedule.next()).collect::<Vec<_>>()
+        };
+        let paced = [0, 1, 2, 3].map(|run| [(run, N), (run, F)]).concat();
+        assert_eq!(all(1, 3), paced);
+        let peak = [0, 1, 2, 3, 4, 5].map(|run| [(run, N), (run, F)]);
+        assert_eq!(all(1, 5), peak.concat());
+        assert_eq!(all(0, 1), [(1, N), (1, F)]);
+    }
+
+    #[test]
+    fn a_variant_that_failed_has_no_further_run_in_the_cell() {
+        use Variant::{Floor as F, Naive as N};
+        let mut schedule = Schedule::new(&[N, F], 1, 2);
+        assert_eq!(schedule.next(), Some((0, N)));
+        schedule.drop_variant(N);
+        let left: Vec<_> = std::iter::from_fn(|| schedule.next()).collect();
+        assert_eq!(left, [(0, F), (1, F), (2, F)]);
+    }
+
+    #[test]
+    fn the_priming_load_reaches_every_agent_once_under_other_markers() {
+        let plan = Plan {
+            kind: crate::target::Kind::Ask,
+            agents: 200,
+            commands: 1000,
+            rate: 200,
+            in_flight: 1000,
+            marker_prefix: "m".to_owned(),
+        };
+        let prime = priming_plan(&plan);
+        assert_eq!((prime.commands, prime.agents, prime.rate), (200, 200, 0));
+        assert_eq!((prime.kind, prime.in_flight), (plan.kind, plan.in_flight));
+        assert!(!prime.marker_prefix.starts_with(&plan.marker_prefix));
+    }
 
     #[test]
     fn the_open_file_limit_is_raised_only_as_far_as_needed_and_allowed() -> anyhow::Result<()> {
