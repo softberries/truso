@@ -13,7 +13,8 @@ cd examples/dispute-agent/demo
 ```
 
 It stops after each act for Enter; `--auto` does not stop. It needs Docker and bash, and nothing else on the host.
-The model is scripted by default, so no key is needed and nothing is billed.
+The model is scripted by default, so no key is needed and nothing is billed. Only `--llm` chooses a real one; a
+`TRUSO_LLM` in your environment is ignored.
 
 ## What you will see
 
@@ -63,7 +64,12 @@ A run removes its containers, volumes and network when it ends, also after Ctrl-
 `demo/out/timeline-<backend>.json` (the export of act 7, without cardholder data) stay. If `demo.sh` itself is
 killed with `kill -9`, the stack stays; the next run refuses to start over it and names the command that removes it.
 
-**Requirements.** Docker with Compose 2.20 or later. No port is published on the host.
+**Requirements.** Docker with Compose 2.20 or later. No port is published on the host. Tested with Docker Engine 29.8.1
+and Compose 5.5.1; the driver's image carries a Docker 29 client. No other version was tried.
+
+**On a slow machine** set `DEMO_TIME_FACTOR`, for example `DEMO_TIME_FACTOR=2 ./demo.sh postgres`: it multiplies the
+driver's own deadlines. It does not scale the merchant's deadline (60 s), the tools' timeout (10 s) or the bound on a
+model call (`DEMO_LLM_TIMEOUT_S`).
 
 | | Measured on one Apple Silicon Mac (14 CPUs for Docker) |
 |---|---|
@@ -122,11 +128,14 @@ demo at all.
   (`DEMO_LLM_TIMEOUT_S` changes the bound).
 - Refused or slow calls can end the run as `NOT EXERCISED`, with exit code 1. Act 4 needs cases that are fought, so
   a wrong key, or a model that fights few cases, ends the run there. Acts 5, 7, 8, 10 and 12 need cases that wait
-  for their merchant, assessed close enough together for the 60 s deadline. In act 9 a model that is slow on every
-  call can end in `FAIL` (read in the code, not observed).
+  for their merchant, assessed close enough together for the 60 s deadline. Act 9 needs a new summary, which takes
+  several calls one after the other, within 120 s (unit-tested, not observed).
 - Cases that go to a person do not fail the run. Their number is printed.
 - What the model was sent can then be read only from Truso's own journal, so the checks on it in acts 6 and 9 are
   marked "not independent".
+- A provider's error text is kept only encrypted, in the case's journal and the record that brings it there. Truso
+  removes exact copies of the key from it. If a provider quotes a masked piece of the key in an error, that piece can
+  be read with the `truso` CLI, which decrypts the journal.
 - The key is passed to the node containers by name. It stays in their settings, on Docker's disk and in `docker
   inspect`, until they are removed: at the end of the run or, with `--keep`, at `./demo.sh down`.
 
@@ -170,23 +179,24 @@ They start their own containers, so Docker must run.
 
 ## What was verified
 
-Local runs, the last on 2026-12-30, on one Mac (Apple Silicon, Docker 29.8.1, Compose 5.5.1), at commit `fca472d`,
-unless a row says otherwise. "Just before `fca472d`" means that two small edits to the driver came after the run: a
-pause before a note is written again, with a real model only, and the line wrapping of two texts. There was no CI
-run.
+Local runs, the last on 2026-12-30, on one Mac (Apple Silicon, Docker 29.8.1, Compose 5.5.1), at commit `c3cf7ed`
+where a row says so and otherwise at `fca472d`, before the fixes of the final review. "Just before `fca472d`" means that
+two small edits to the driver came after the run: a pause before a note is written again, with a real model only, and
+the line wrapping of two texts. There was no CI run.
 
 | Claim | How | Where |
 |---|---|---|
-| All 12 acts pass on PostgreSQL, 46 checks | `./demo.sh postgres` in a terminal, Enter pressed 11 times: exit 0, 292 s | `demo/` |
-| All 12 acts pass on Kafka, 46 checks | `./demo.sh kafka --auto`: exit 0, 438 s | `demo/` |
+| All 12 acts pass on PostgreSQL, 46 checks | At `c3cf7ed`, `./demo.sh postgres --auto`: exit 0, 271 s. Before, in a terminal, Enter pressed 11 times: exit 0, 292 s | `demo/` |
+| All 12 acts pass on Kafka, 46 checks | At `c3cf7ed`, `./demo.sh kafka --auto`: exit 0, 412 s | `demo/` |
+| An inherited `TRUSO_LLM` is ignored | At `c3cf7ed`: a test with a stand-in for `docker`; the PostgreSQL run above had `TRUSO_LLM=openai` set | `demo/driver/tests/` |
 | `--big` works | `./demo.sh postgres --auto --big`: 46 checks passed, 212 chargebacks, 228 model calls, 289 s. Not run on Kafka | `demo/` |
 | Nothing of the stack is left afterwards | Containers, volumes and networks with the project's label counted after the runs above: 0 | |
-| A check fails when what it checks is broken | Faults planted during development, such as a new key per send, `Idempotent` instead of `Queryable`, an unencrypted type or a broken upcast. Many were run on PostgreSQL only. Six of the 46 checks have no recorded `FAIL`: act 2: the partitions moved, the lookups were made again; act 3: a late result was ignored (its plant ended `NOT EXERCISED`); act 6: every dispute ended in one of the app's ways, the cases left to a person are the right ones, one submission per fought dispute over the whole run | not in the repository |
+| A check fails when what it checks is broken | Faults planted during development, such as a new key per send, `Idempotent` instead of `Queryable`, an unencrypted type or a broken upcast. Many were run on PostgreSQL only. Two of the 46 checks have no recorded `FAIL`: act 2: the lookups were made again (the act ends before it when the partitions do not move); act 3: a late result was ignored (its plant ended `NOT EXERCISED`) | not in the repository |
 | The `openai` path works end to end | Against `world` with a placeholder key: 45 checks passed on PostgreSQL, just before `fca472d`; on Kafka at commit `4aeb775`, not since | `demo/` |
 | A slow or rate-limited model | A proxy before `world`, PostgreSQL only. 10% of calls refused for 60 s: exit 0, 7 cases to a person. Just before `fca472d`: with a further 20% late, exit 1, act 5 `NOT EXERCISED`; all refused, exit 1, act 4 `NOT EXERCISED` | not in the repository |
-| 132 chargebacks and 148 model calls in a scripted run | Counted by the driver and by `world` | end of the output |
+| 132 chargebacks and 148 model calls in a scripted run | Counted by the driver and by `world`, also at `c3cf7ed` | end of the output |
 | Semantics of the tools, the defaults, what the model is sent | Read in the code; the tests of the app | `src/`, `tests/app.rs` |
-| The app's tests pass on both backends | `cargo test -p dispute-agent`: 56 passed, 1 ignored, on each | `tests/` |
+| The app's tests pass on both backends | At `c3cf7ed`, `cargo test -p dispute-agent`: 57 passed, 1 ignored, on each | `tests/` |
 | Build time, image sizes, cache | Measured once, at commit `6450024`; the sizes of the three built images were the same at `fca472d` | `demo/Dockerfile` |
 | Ctrl-C removes the stack, also when pressed again during the removal | Ctrl-C typed in a pseudo-terminal, and SIGINT to the process group: exit 130, nothing left. At `6450024` and `2ac403b`, not repeated | `demo/demo.sh` |
 | After `kill -9` the next run refuses, and `down` removes the stack | SIGKILL of the process group during a run. At `6450024` and `2ac403b`, not repeated | `demo/demo.sh` |
