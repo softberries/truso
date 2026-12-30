@@ -4485,6 +4485,7 @@ dependencies = [
  "counter",
  "criterion",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",

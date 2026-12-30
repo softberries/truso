@@ -2,11 +2,14 @@
 //!
 //! `truso-bench up` starts the Kafka broker and PostgreSQL server of
 //! `benches/compose.yml`, `truso-bench down` removes them with their data.
+//! `truso-bench step` measures the overhead per step against them.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use time::OffsetDateTime;
+use truso_bench::result::Variant;
+use truso_bench::scenario::{self, Ctx};
 use truso_bench::servers;
 
 /// Runs the Truso benchmarks.
@@ -16,8 +19,14 @@ struct Cli {
     /// Kafka bootstrap servers [default: the compose broker].
     #[arg(long, global = true)]
     kafka_bootstrap: Option<String>,
-    /// PostgreSQL URL [default: the compose server].
-    #[arg(long, global = true)]
+    /// PostgreSQL URL [default: the compose server]. The variable keeps its
+    /// password out of the process list.
+    #[arg(
+        long,
+        global = true,
+        env = "BENCH_POSTGRES_URL",
+        hide_env_values = true
+    )]
     postgres_url: Option<String>,
     /// Directory for result files [default: benches/results/scratch/<UTC time>].
     #[arg(long, global = true)]
@@ -35,6 +44,16 @@ enum Command {
     Up,
     /// Remove the servers and their data.
     Down,
+    /// Scenario 1: the overhead per step.
+    Step {
+        /// What to measure.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "truso-kafka,truso-postgres,naive,floor"
+        )]
+        variants: Vec<Variant>,
+    },
 }
 
 /// The scratch directory for a run started now; git ignores it.
@@ -53,21 +72,40 @@ fn scratch_dir() -> PathBuf {
         ))
 }
 
-fn main() -> anyhow::Result<()> {
+/// `variants` without repeats, which would write the same result twice.
+fn unique(variants: Vec<Variant>) -> Vec<Variant> {
+    let mut unique = Vec::new();
+    for variant in variants {
+        if !unique.contains(&variant) {
+            unique.push(variant);
+        }
+    }
+    unique
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Up => {
-            servers::up()?;
-            let used = servers::from_args(cli.kafka_bootstrap, cli.postgres_url);
-            let out = cli.out.unwrap_or_else(scratch_dir);
-            println!(
-                "servers are up; kafka={} out={} quick={}",
-                used.kafka_bootstrap,
-                out.display(),
-                cli.quick
-            );
+            let started = servers::up()?;
+            println!("servers are up; kafka={}", started.kafka_bootstrap);
         }
         Command::Down => servers::down()?,
+        Command::Step { variants } => {
+            let ctx = Ctx {
+                servers: servers::from_args(cli.kafka_bootstrap, cli.postgres_url),
+                out: cli.out.unwrap_or_else(scratch_dir),
+                quick: cli.quick,
+                variants: unique(variants),
+                // `result::write` leaves the database URL out of it.
+                command_line: std::env::args_os()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            };
+            println!("results go to {}", ctx.out.display());
+            scenario::step::run(&ctx).await?;
+        }
     }
     Ok(())
 }

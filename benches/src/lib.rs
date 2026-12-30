@@ -5,6 +5,7 @@ pub mod load;
 pub mod naive;
 pub mod procs;
 pub mod result;
+pub mod scenario;
 pub mod servers;
 pub mod stats;
 pub mod stub;

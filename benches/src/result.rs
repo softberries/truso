@@ -2,17 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 /// Version of the [`RunResult`] format.
 pub const SCHEMA: u32 = 1;
 
 /// What was measured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Variant {
     /// Truso on Kafka.
@@ -64,8 +65,35 @@ pub struct RunResult {
     pub notes: Vec<String>,
 }
 
+/// The option whose value is a credential.
+const SECRET_OPTION: &str = "--postgres-url";
+const REDACTED: &str = "<redacted>";
+
+/// `command_line` with the value of `--postgres-url`, in either form, replaced:
+/// it holds the password.
+fn redacted(command_line: &[String]) -> Vec<String> {
+    let mut secret = false;
+    command_line
+        .iter()
+        .map(|arg| {
+            if std::mem::take(&mut secret) {
+                return REDACTED.to_owned();
+            }
+            secret = arg == SECRET_OPTION;
+            let value = arg
+                .strip_prefix(SECRET_OPTION)
+                .and_then(|rest| rest.strip_prefix('='));
+            match value {
+                Some(_) => format!("{SECRET_OPTION}={REDACTED}"),
+                None => arg.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Writes `r` into `dir` (created if missing) as
-/// `<scenario>__<cell>__<variant>__<run>.json` and returns the path.
+/// `<scenario>__<cell>__<variant>__<run>.json` and returns the path. The value
+/// of `--postgres-url` in the command line is not written.
 ///
 /// Fails if that file exists, or if a metric is not finite (JSON cannot
 /// hold it).
@@ -74,7 +102,9 @@ pub fn write(dir: &Path, r: &RunResult) -> anyhow::Result<PathBuf> {
         r.metrics.values().all(|v| v.is_finite()),
         "a metric of the result is not a finite number"
     );
-    let json = serde_json::to_vec_pretty(r)?;
+    let mut r = r.clone();
+    r.command_line = redacted(&r.command_line);
+    let json = serde_json::to_vec_pretty(&r)?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!(
         "{}__{}__{}__{}.json",
@@ -83,10 +113,25 @@ pub fn write(dir: &Path, r: &RunResult) -> anyhow::Result<PathBuf> {
         r.variant.name(),
         r.run
     ));
-    File::create_new(&path)
-        .and_then(|mut file| file.write_all(&json))
+    write_new(&path, |file| file.write_all(&json))
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
+}
+
+/// Creates the file `path`, which must not exist, with what `fill` writes. It
+/// appears complete or not at all: it is written beside `path` under a name
+/// [`read_dir`] ignores, and then linked into place.
+fn write_new(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".partial-{}", std::process::id()));
+    let partial = PathBuf::from(partial);
+    let written = File::create(&partial)
+        .and_then(|mut file| fill(&mut file))
+        // Unlike a rename, a link does not replace an existing file.
+        .and_then(|()| fs::hard_link(&partial, path));
+    // What was written is at `path` now, or is of no use.
+    let _ = fs::remove_file(&partial);
+    written
 }
 
 /// Reads every `.json` file of `dir`, in file name order.
@@ -166,6 +211,46 @@ mod tests {
         again.notes.clear();
         assert!(write(tmp.path(), &again).is_err());
         assert_eq!(read_dir(tmp.path())?, vec![first]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_file() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("r.json");
+        let failed = write_new(&path, |file| {
+            file.write_all(b"{\"schema\":")?;
+            Err(io::Error::other("disk full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+        // Nor does a write that works leave anything but the file.
+        write(tmp.path(), &sample(1))?;
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_database_url_is_not_written() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let url = "postgres://u:hunter2@h/db";
+        let line = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let mut r = sample(1);
+        let equals = format!("--postgres-url={url}");
+        r.command_line = line(&["b", "--postgres-url", url, "step", &equals, "--quick"]);
+        let json = fs::read_to_string(write(tmp.path(), &r)?)?;
+        assert!(!json.contains("hunter2"), "{json}");
+        assert_eq!(
+            read_dir(tmp.path())?[0].command_line,
+            line(&[
+                "b",
+                "--postgres-url",
+                "<redacted>",
+                "step",
+                "--postgres-url=<redacted>",
+                "--quick",
+            ])
+        );
         Ok(())
     }
 
