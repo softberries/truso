@@ -18,6 +18,10 @@ name = "truso_bench"
 path = "src/lib.rs"
 
 [[bin]]
+name = "bench-stub"
+path = "src/bin/bench-stub.rs"
+
+[[bin]]
 name = "truso-bench"
 path = "src/bin/truso-bench.rs"
 
@@ -31,16 +35,20 @@ harness = false
 
 [dependencies]
 anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 counter = { version = "0.0.0", path = "../examples/counter" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 time = "0.3.55"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 truso-backends = { version = "0.0.0", path = "../crates/truso-backends" }
 truso-storage = { version = "0.0.0", path = "../crates/truso-storage" }
 
 [dev-dependencies]
 criterion = "0.8.2"
+reqwest = { version = "0.13.5", default-features = false }
 tempfile = "3.27.0"
+truso-core = { version = "0.0.0", path = "../crates/truso-core" }
+truso-effects = { version = "0.0.0", path = "../crates/truso-effects" }
 truso-state = { version = "0.0.0", path = "../crates/truso-state" }

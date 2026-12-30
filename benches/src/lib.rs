@@ -3,3 +3,4 @@
 pub mod result;
 pub mod servers;
 pub mod stats;
+pub mod stub;

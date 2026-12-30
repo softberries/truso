@@ -4467,15 +4467,19 @@ name = "truso-bench"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "counter",
  "criterion",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
  "truso-backends",
+ "truso-core",
+ "truso-effects",
  "truso-state",
  "truso-storage",
 ]
