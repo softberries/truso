@@ -31,6 +31,7 @@ use clap::Parser;
 use counter::Cmd;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use truso_bench::stats::percentile_ms;
 use truso_storage::CommandSink;
 
 /// Most sends awaiting their acknowledgement at once.
@@ -178,10 +179,4 @@ async fn send_all(
         done??;
     }
     Ok(())
-}
-
-/// The `p`-th percentile of `sorted` (nearest rank), in milliseconds.
-fn percentile_ms(sorted: &[Duration], p: usize) -> f64 {
-    let rank = (sorted.len() * p).div_ceil(100).max(1);
-    sorted[rank - 1].as_secs_f64() * 1_000.0
 }
