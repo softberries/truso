@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use truso_bench::accounting::{Sent, Tally, tally};
+use truso_bench::accounting::{Sent, Tally, follow_counters, tally};
 use truso_bench::stub::Ledger;
 use truso_bench::target::Done;
 
@@ -67,10 +67,18 @@ fn a_marker_without_a_completion_is_lost() {
 }
 
 #[test]
-fn a_marker_completed_twice_or_more_was_applied_twice() {
-    for completions in [&["m-0", "m-1", "m-0"][..], &["m-0", "m-0", "m-0", "m-1"]] {
+fn each_completion_of_a_marker_beyond_the_first_was_applied_again() {
+    for (completions, again) in [
+        (&["m-0", "m-1", "m-0"][..], 1),
+        (&["m-0", "m-0", "m-0", "m-0", "m-1"], 3),
+    ] {
         let t = tally(&sent(&TWO), &done(completions), &values(&[]), &ledger(&[]));
-        assert_eq!((t.lost, t.applied_twice), (0, 1));
+        assert_eq!((t.lost, t.applied_twice), (0, again));
+        // The same repeats seen in the value alone are as many.
+        let finals = values(&[("a", 2 + again as i64)]);
+        let once = done(&["m-0", "m-1"]);
+        let t = tally(&sent(&TWO), &once, &finals, &ledger(&[]));
+        assert_eq!((t.lost, t.applied_twice), (0, again));
     }
 }
 
@@ -99,7 +107,7 @@ fn a_double_seen_in_the_completions_and_in_the_value_is_counted_once() {
 }
 
 #[test]
-fn a_loss_and_a_double_on_one_agent_do_not_cancel() {
+fn a_loss_and_a_double_that_the_completions_show_do_not_cancel() {
     // Without a value, and with the one that would hide both.
     for finals in [values(&[]), values(&[("a", 2)])] {
         let t = tally(&sent(&TWO), &done(&["m-0", "m-0"]), &finals, &ledger(&[]));
@@ -113,6 +121,20 @@ fn a_loss_and_a_double_on_one_agent_do_not_cancel() {
         &ledger(&[]),
     );
     assert_eq!((t.lost, t.applied_twice), (1, 1));
+}
+
+/// The limit of a final value: one step gone and another applied twice leave
+/// it as it should be.
+#[test]
+fn a_loss_and_a_double_within_one_value_cancel() {
+    let completions = done(&["m-0", "m-1"]);
+    let t = tally(
+        &sent(&TWO),
+        &completions,
+        &values(&[("a", 2)]),
+        &ledger(&[]),
+    );
+    assert_eq!((t.lost, t.applied_twice), (0, 0));
 }
 
 /// Applied but never answered: the value holds it, and that is no double.
@@ -187,4 +209,70 @@ fn what_was_not_sent_by_the_crash_load_is_left_out() {
             ..Tally::default()
         }
     );
+}
+
+/// Commands `m-0`, `m-1`, ... of agent `a`, completed with these values.
+fn outputs(values: &[i64]) -> (Vec<Sent>, Vec<Done>) {
+    let marker = |n: usize| format!("m-{n}");
+    let sent = |n| Sent {
+        agent: "a".to_owned(),
+        marker: marker(n),
+    };
+    let done = |(n, value): (usize, &i64)| Done {
+        marker: marker(n),
+        value: *value,
+    };
+    (
+        (0..values.len()).map(sent).collect(),
+        values.iter().enumerate().map(done).collect(),
+    )
+}
+
+/// `(lost, applied_twice, state_regressions, value_gaps)` of agent `a`, at 0
+/// before the first output.
+fn damage(values: &[i64]) -> (u64, u64, u64, u64) {
+    let (sent, completions) = outputs(values);
+    let counters = follow_counters(&sent, &completions, 0);
+    let t = tally(&sent, &completions, &counters.final_values, &ledger(&[]));
+    (
+        t.lost,
+        t.applied_twice,
+        counters.state_regressions,
+        counters.value_gaps,
+    )
+}
+
+#[test]
+fn a_state_that_went_back_is_a_loss_of_what_the_last_output_lacks() {
+    // Ten steps, back to 5, one more.
+    let got = damage(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 6]);
+    assert_eq!(got, (5, 0, 1, 0));
+}
+
+#[test]
+fn damage_that_cancels_in_the_final_value_shows_in_the_sequence() {
+    // Two unseen applications, then two steps gone: 6 outputs, value 6.
+    assert_eq!(damage(&[1, 2, 5, 6, 5, 6]), (0, 0, 1, 2));
+    // The other way round.
+    assert_eq!(damage(&[1, 2, 1, 2, 5, 6]), (0, 0, 1, 2));
+    // The same value again is a state that went back by one step.
+    assert_eq!(damage(&[1, 2, 2, 4]), (0, 0, 1, 1));
+    // Before the first output counts as well.
+    assert_eq!(damage(&[2, 3]), (0, 1, 0, 1));
+}
+
+#[test]
+fn a_correct_sequence_starts_where_the_priming_load_left_it() {
+    // Two agents, their outputs mixed; `b` has an unanswered command, and the
+    // completions of other loads are none of theirs.
+    let commands = sent(&[("a", "m-0"), ("b", "m-1"), ("a", "m-2"), ("b", "m-3")]);
+    let completions: Vec<Done> = [("prime-m-0", 1), ("m-2", 2), ("m-1", 2), ("m-0", 3)]
+        .map(|(marker, value)| Done {
+            marker: marker.to_owned(),
+            value,
+        })
+        .into();
+    let counters = follow_counters(&commands, &completions, 1);
+    assert_eq!(counters.final_values, values(&[("a", 2), ("b", 1)]));
+    assert_eq!((counters.state_regressions, counters.value_gaps), (0, 0));
 }

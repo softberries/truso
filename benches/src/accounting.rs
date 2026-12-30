@@ -23,8 +23,9 @@ pub struct Tally {
     /// Commands without a completion, and completed ones that are gone from
     /// their agent's value.
     pub lost: u64,
-    /// Commands with more than one completion, and applications in an
-    /// agent's value that no completion or unanswered command explains.
+    /// Applications beyond the first of each command: its completions beyond
+    /// the first, and what an agent's value holds that no completion or
+    /// unanswered command explains.
     pub applied_twice: u64,
     /// Effects of the tool beyond the first of each command.
     pub side_effects_repeated: u64,
@@ -32,6 +33,51 @@ pub struct Tally {
     pub llm_calls_repeated: u64,
     /// Tool requests beyond the first of each command.
     pub tool_requests_repeated: u64,
+}
+
+/// What the values in the outputs of a load say about the agents' counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// The counter after each agent's last output, less where it started: a
+    /// final value as [`tally`] takes them.
+    pub final_values: BTreeMap<String, i64>,
+    /// Outputs whose value is not above the one before: the agent's state
+    /// went back, or a step was output twice.
+    pub state_regressions: u64,
+    /// Values left out between an output and the next: steps that were
+    /// applied without an output that could be read.
+    pub value_gaps: u64,
+}
+
+/// Follows the counter of each agent through its outputs. `completions` are
+/// in the order in which the storage holds each agent's outputs, and each
+/// agent's counter was at `start` before the first of `sent`.
+///
+/// Every step adds one and is output once with the counter after it, so the
+/// values of an agent are `start + 1`, `start + 2` and so on. A command sent
+/// again and dropped by its id outputs nothing, and one whose call failed
+/// outputs no value and adds nothing: neither disturbs the sequence.
+pub fn follow_counters(sent: &[Sent], completions: &[Done], start: i64) -> Counters {
+    let agents: HashMap<&str, &str> = sent
+        .iter()
+        .map(|sent| (sent.marker.as_str(), sent.agent.as_str()))
+        .collect();
+    let mut counters = Counters::default();
+    for done in completions {
+        if let Some(agent) = agents.get(done.marker.as_str()) {
+            let last = counters
+                .final_values
+                .entry((*agent).to_owned())
+                .or_default();
+            let value = done.value - start;
+            // Compared with the last output, not with the highest: after a
+            // state went back the agent counts on from there.
+            counters.state_regressions += u64::from(value <= *last);
+            counters.value_gaps += u64::try_from(value - *last - 1).unwrap_or_default();
+            *last = value;
+        }
+    }
+    counters
 }
 
 /// The commands of one agent.
@@ -49,8 +95,8 @@ struct Account {
 /// shows in the end; an agent whose counter is unknown is not in it. All
 /// input about other markers or agents is ignored.
 ///
-/// Losses and doubles are counted per command as far as the completions tell
-/// them. A value adds what they do not show, without counting the same thing
+/// Losses and repeats are counted per command as far as the completions tell
+/// them: three completions of one command are two repeats. A value adds what they do not show, without counting the same thing
 /// twice:
 ///
 /// - a value below the number of completed commands: the difference is lost;
@@ -60,8 +106,9 @@ struct Account {
 ///   carried out as well, so as many as there are of those are not taken for
 ///   repeats.
 ///
-/// Within one agent's value a loss and a double cancel; only the completions
-/// can tell those apart.
+/// Within one agent's value a loss and a double cancel, unless the
+/// completions show them. [`follow_counters`] tells them apart where every
+/// step is output with its value.
 pub fn tally(
     sent: &[Sent],
     completions: &[Done],
@@ -91,7 +138,7 @@ pub fn tally(
             account.completed += 1;
         }
         tally.lost += u64::from(completions == 0);
-        tally.applied_twice += u64::from(completions > 1);
+        tally.applied_twice += completions.saturating_sub(1);
     }
     for (agent, account) in accounts {
         let Some(&value) = final_values.get(agent) else {

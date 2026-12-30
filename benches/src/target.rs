@@ -65,6 +65,12 @@ pub trait Target: Send + Sync {
         0
     }
 
+    /// Outputs that could not be read since the target was made; one of them
+    /// may have been a completion.
+    fn unreadable_outputs(&self) -> u64 {
+        0
+    }
+
     /// What went wrong other than a send, since the target was made.
     fn notes(&self) -> Vec<String> {
         Vec::new()
@@ -184,6 +190,10 @@ impl Target for TrusoTarget {
 
     fn failed_outputs(&self) -> u64 {
         lock(&self.trouble).failed
+    }
+
+    fn unreadable_outputs(&self) -> u64 {
+        lock(&self.trouble).unreadable
     }
 
     fn notes(&self) -> Vec<String> {

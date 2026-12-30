@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use rdkafka::ClientConfig;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use truso_storage::partition_for;
 
 use super::{Ctx, Schedule, ensure_no_results, failure, prime, raise_open_files, run_id, utc_now};
-use crate::accounting::{Sent, Tally, tally};
+use crate::accounting::{Sent, Tally, follow_counters, tally};
 use crate::load::{self, Plan, Session};
 use crate::procs::{PARTITIONS, Recovered, Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
@@ -72,6 +72,8 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(120);
 /// How long repeats have to show up after everything has completed. A flow
 /// takes little more than two provider delays.
 const LATE_REPEATS: Duration = Duration::from_secs(2);
+/// What the priming load left each agent's counter at: a command to each.
+const PRIMED: i64 = 1;
 /// Seeds from here on are not exact as a metric.
 const SEED_LIMIT: u64 = 1 << 53;
 
@@ -204,53 +206,104 @@ pub async fn run(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
     raise_open_files()?;
     ensure_no_results(ctx, SCENARIO)?;
     println!("{SCENARIO} seed={seed}");
-    let mut failed = 0;
+    let mut ends = Ends::default();
     for size in sizes_of(ctx.quick) {
         let mut schedule = Schedule::new(&ways(&ctx.variants), size.warmups, size.runs);
         while let Some((run, way)) = schedule.next() {
             if let Err(e) = time_run(ctx, &size, way, run).await {
-                failed += 1;
+                ends.failed += 1;
                 schedule.drop_variant(way);
                 let (cell, variant) = (cell_name(size.records, way.1), way.0.name());
                 eprintln!("{SCENARIO} {cell} {variant} run {run} failed: {e:#}");
             }
         }
     }
-    let mut defects = 0;
     for &variant in &ctx.variants {
-        match crash_run(ctx, variant, seed).await {
-            Ok((tally, failed_outputs)) => {
-                if let Some(line) = defect(variant, &tally, failed_outputs, seed) {
-                    defects += 1;
-                    println!("{line}");
-                }
+        let crashed = crash_run(ctx, variant, seed).await;
+        let ended = crashed.and_then(|crashed| {
+            // Before anything that can still fail.
+            if let Some(line) = crashed.defect {
+                ends.defects += 1;
+                println!("{line}");
             }
-            Err(e) => {
-                failed += 1;
-                let variant = variant.name();
-                eprintln!("{SCENARIO} {CRASH_CELL} {variant} run 1 failed: {e:#}");
-            }
+            crashed.written
+        });
+        if let Err(e) = ended {
+            ends.failed += 1;
+            let variant = variant.name();
+            eprintln!("{SCENARIO} {CRASH_CELL} {variant} run 1 failed: {e:#}");
         }
     }
-    if defects > 0 {
-        return Err(DefectFound.into());
+    ends.result()
+}
+
+/// How the runs of the scenario ended.
+#[derive(Default)]
+struct Ends {
+    failed: u32,
+    defects: u32,
+}
+
+impl Ends {
+    /// A defect outweighs a failed run.
+    fn result(&self) -> anyhow::Result<()> {
+        if self.defects > 0 {
+            return Err(DefectFound.into());
+        }
+        let failed = self.failed;
+        ensure!(failed == 0, "{failed} runs of scenario {SCENARIO} failed");
+        Ok(())
     }
-    ensure!(failed == 0, "{failed} runs of scenario {SCENARIO} failed");
-    Ok(())
+}
+
+/// What the crash part counted for one variant.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    tally: Tally,
+    /// From the values in the outputs; `None` for a baseline, whose answers
+    /// are in no order.
+    sequence: Option<Sequence>,
+    failed_outputs: u64,
+    unreadable_outputs: u64,
+}
+
+/// See [`Counters`](crate::accounting::Counters).
+#[derive(Clone, Copy, Debug, Default)]
+struct Sequence {
+    state_regressions: u64,
+    value_gaps: u64,
 }
 
 /// The line that reports what Truso must never do, if it did. Commands that
-/// ended in a failed output are among the lost; their number is given too.
-fn defect(variant: Variant, tally: &Tally, failed_outputs: u64, seed: u64) -> Option<String> {
-    let harmed = tally.lost > 0 || tally.applied_twice > 0 || tally.side_effects_repeated > 0;
-    (is_truso(variant) && harmed).then(|| {
+/// ended in a failed output, or in one that could not be read, are among the
+/// lost; the numbers of those outputs are given too.
+fn defect(variant: Variant, counts: &Counts, seed: u64) -> Option<String> {
+    let Counts {
+        tally,
+        failed_outputs,
+        unreadable_outputs,
+        ..
+    } = counts;
+    let Sequence {
+        state_regressions,
+        value_gaps,
+    } = counts.sequence.unwrap_or_default();
+    let damage = [
+        tally.lost,
+        tally.applied_twice,
+        tally.side_effects_repeated,
+        state_regressions,
+        value_gaps,
+    ];
+    (is_truso(variant) && damage.iter().any(|&n| n > 0)).then(|| {
         format!(
             "DEFECT {} lost={} applied_twice={} side_effects_repeated={} \
-             failed_outputs={failed_outputs} seed={seed}",
+             state_regressions={state_regressions} value_gaps={value_gaps} \
+             failed_outputs={failed_outputs} unreadable_outputs={unreadable_outputs} seed={seed}",
             variant.name(),
             tally.lost,
             tally.applied_twice,
-            tally.side_effects_repeated
+            tally.side_effects_repeated,
         )
     })
 }
@@ -480,9 +533,16 @@ struct Kill {
     catch_up: Duration,
 }
 
-/// Runs the crash part of `variant` and writes its result. Returns the tally
-/// and the number of failed outputs.
-async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Tally, u64)> {
+/// How the crash part of a variant ended, once the damage was counted.
+struct Crashed {
+    /// The [`defect`] line.
+    defect: Option<String>,
+    /// Whether the result was written, for as many kills as planned.
+    written: anyhow::Result<()>,
+}
+
+/// Runs the crash part of `variant` and writes its result.
+async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Crashed> {
     let crash = crash_of(ctx.quick);
     let mut stack = Stack::start(variant, &ctx.servers, &stack_opts(ctx, LLM_DELAY)?).await?;
     let plan = Plan {
@@ -500,6 +560,7 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Ta
 
     let started_utc = utc_now();
     let session = Session::start(stack.target()?, &plan).await?;
+    let settling = |stack: &Stack| failure(stack, variant, "waiting for commands to complete");
     let mut kills = Vec::new();
     let mut given_up = 0;
     for after in kill_moments(seed, crash.kills) {
@@ -515,34 +576,24 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Ta
         stack.restart_subject(None).await?;
         stack.wait_ready().await?;
         let ready = Instant::now();
-        // What fails now is sent again below.
-        let _ = session.resend_unanswered().await;
-        // Kills that come faster than the backlog of the time without a node
-        // is worked off would add up to an overload, and that is not what
-        // this measures. The load goes on behind the backlog, which is gone
-        // once what was sent last completes as fast as ever.
-        loop {
-            let last = Instant::now();
-            given_up = settle(&session, &stack, variant, session.sent(), given_up).await?;
-            if last.elapsed() < CAUGHT_UP {
-                break;
-            }
-            ensure!(
-                ready.elapsed() < CATCH_UP_TIMEOUT,
-                "{}: the backlog of a kill was not worked off within {CATCH_UP_TIMEOUT:?}",
-                variant.name()
-            );
-        }
+        let caught_up = catch_up(&session, &|| alive(&stack, variant), given_up).await;
+        let caught_up = caught_up.with_context(|| settling(&stack))?;
+        given_up = caught_up.given_up;
         kills.push(Kill {
             after,
             in_flight,
             down: ready - killed,
             catch_up: ready.elapsed(),
         });
+        if caught_up.stuck {
+            break;
+        }
         tokio::time::sleep(LOAD_AFTER_BACKLOG).await;
     }
+    let alive = || alive(&stack, variant);
     session.pause();
-    settle(&session, &stack, variant, session.sent(), 0).await?;
+    let settled = settle(&session, &alive, session.sent(), 0).await;
+    settled.with_context(|| settling(&stack))?;
     // One more command to each agent. They are handled after everything sent
     // before, so once they have completed no repeat is still queued.
     let round = session.sent() + plan.agents;
@@ -551,7 +602,8 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Ta
         tokio::time::sleep(POLL).await;
     }
     session.pause();
-    settle(&session, &stack, variant, session.sent(), 0).await?;
+    let settled = settle(&session, &alive, session.sent(), 0).await;
+    settled.with_context(|| settling(&stack))?;
     tokio::time::sleep(LATE_REPEATS).await;
 
     let markers = session.markers_sent().into_iter().enumerate();
@@ -562,53 +614,151 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Ta
         })
         .collect();
     let failed_sends = session.failed_sends();
-    let failed_outputs = target.failed_outputs();
     let outcome = session.finish();
-    let values = final_values(&target, &plan, variant, &sent, &outcome.completions).await;
-    let values = values.with_context(|| failure(&stack, variant, "reading the final values"))?;
+    let (values, sequence) = if is_truso(variant) {
+        let counters = follow_counters(&sent, &outcome.completions, PRIMED);
+        let sequence = Sequence {
+            state_regressions: counters.state_regressions,
+            value_gaps: counters.value_gaps,
+        };
+        (counters.final_values, Some(sequence))
+    } else {
+        // The floor began at 0 again after every kill.
+        let start = if variant == Variant::Floor { 0 } else { PRIMED };
+        let values = asked_values(&target, &plan, start).await;
+        let values = values.with_context(|| failure(&stack, variant, "reading the final values"));
+        (values?, None)
+    };
     let ledger = stack.ledger().await?;
     let tally = tally(&sent, &outcome.completions, &values, &ledger);
+    let counts = Counts {
+        tally,
+        sequence,
+        failed_outputs: target.failed_outputs(),
+        unreadable_outputs: target.unreadable_outputs(),
+    };
 
     let idle_kills = kills.iter().filter(|kill| kill.in_flight == 0).count();
-    let metrics = [
-        ("commands", tally.commands as f64),
-        ("lost", tally.lost as f64),
-        ("applied_twice", tally.applied_twice as f64),
-        ("side_effects_repeated", tally.side_effects_repeated as f64),
-        ("llm_calls_repeated", tally.llm_calls_repeated as f64),
-        (
-            "tool_requests_repeated",
-            tally.tool_requests_repeated as f64,
-        ),
-        ("failed_outputs", failed_outputs as f64),
-        ("failed_sends", failed_sends as f64),
-        ("kills", kills.len() as f64),
-        ("kills_with_nothing_in_flight", idle_kills as f64),
-        ("seed", seed as f64),
-        ("rate", plan.rate as f64),
-        ("llm_delay_ms", LLM_DELAY.as_millis() as f64),
-        ("priming_commands", primed as f64),
-    ];
-    let metrics = metrics.map(|(name, value)| (name.to_owned(), value));
+    let mut metrics = damage_metrics(&counts);
+    metrics.extend(
+        [
+            ("failed_sends", failed_sends as f64),
+            ("kills", kills.len() as f64),
+            ("kills_with_nothing_in_flight", idle_kills as f64),
+            ("seed", seed as f64),
+            ("rate", plan.rate as f64),
+            ("llm_delay_ms", LLM_DELAY.as_millis() as f64),
+            ("priming_commands", primed as f64),
+        ]
+        .map(|(name, value)| (name.to_owned(), value)),
+    );
     let mut notes = crash_notes(variant, primed, &kills);
+    let cut_short = (kills.len() < crash.kills).then(|| {
+        format!(
+            "stopped after {} of {} kills: the backlog was not worked off within \
+             {CATCH_UP_TIMEOUT:?}, and commands were given up after {GIVE_UP_AFTER:?} without \
+             any completion; those that completed later are not in lost",
+            kills.len(),
+            crash.kills
+        )
+    });
+    notes.extend(cut_short.clone());
     notes.extend(liveness_note(variant, ctx.quick));
     notes.extend(outcome.notes);
-    let cell = CRASH_CELL.to_owned();
-    write(ctx, variant, cell, 1, started_utc, metrics.into(), notes)?;
     println!(
-        "{SCENARIO} {CRASH_CELL} {} run 1: commands={} lost={} applied_twice={} \
-         side_effects_repeated={} llm_calls_repeated={} tool_requests_repeated={} \
-         failed_outputs={failed_outputs} kills={} kills_with_nothing_in_flight={idle_kills}",
+        "{SCENARIO} {CRASH_CELL} {} run 1: {}",
         variant.name(),
-        tally.commands,
-        tally.lost,
-        tally.applied_twice,
-        tally.side_effects_repeated,
-        tally.llm_calls_repeated,
-        tally.tool_requests_repeated,
-        kills.len(),
+        shown(&metrics)
     );
-    Ok((tally, failed_outputs))
+    let cell = CRASH_CELL.to_owned();
+    let written = write(ctx, variant, cell, 1, started_utc, metrics, notes);
+    Ok(Crashed {
+        defect: defect(variant, &counts, seed),
+        written: written.and_then(|()| cut_short.map_or(Ok(()), |why| Err(anyhow!(why)))),
+    })
+}
+
+/// What was counted, by metric name. A baseline has no sequence metrics.
+fn damage_metrics(counts: &Counts) -> BTreeMap<String, f64> {
+    let tally = &counts.tally;
+    let mut metrics = vec![
+        ("commands", tally.commands),
+        ("lost", tally.lost),
+        ("applied_twice", tally.applied_twice),
+        ("side_effects_repeated", tally.side_effects_repeated),
+        ("llm_calls_repeated", tally.llm_calls_repeated),
+        ("tool_requests_repeated", tally.tool_requests_repeated),
+        ("failed_outputs", counts.failed_outputs),
+        ("unreadable_outputs", counts.unreadable_outputs),
+    ];
+    if let Some(sequence) = counts.sequence {
+        metrics.push(("state_regressions", sequence.state_regressions));
+        metrics.push(("value_gaps", sequence.value_gaps));
+    }
+    let owned = |(name, value): (&str, u64)| (name.to_owned(), value as f64);
+    metrics.into_iter().map(owned).collect()
+}
+
+/// `metrics` on one line.
+fn shown(metrics: &BTreeMap<String, f64>) -> String {
+    let shown = metrics
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"));
+    shown.collect::<Vec<_>>().join(" ")
+}
+
+/// Fails if the node or service has ended.
+fn alive(stack: &Stack, variant: Variant) -> anyhow::Result<()> {
+    if stack.subject().exited()?.is_some() {
+        bail!("{} is gone", variant.name());
+    }
+    Ok(())
+}
+
+/// How the backlog of a kill ended.
+struct CaughtUp {
+    /// Commands given up so far.
+    given_up: u64,
+    /// Some were given up and the rest was not worked off in time.
+    stuck: bool,
+}
+
+/// Waits until the backlog of a kill is worked off.
+///
+/// Kills that come faster than that would add up to an overload, and that is
+/// not what this measures. The load goes on behind the backlog, which is
+/// gone once what was sent last completes as fast as ever.
+///
+/// # Errors
+///
+/// Those of [`settle`], and if the variant is still busy with the backlog
+/// after [`CATCH_UP_TIMEOUT`] and no command was given up: an overload.
+async fn catch_up(
+    session: &Session,
+    alive: &dyn Fn() -> anyhow::Result<()>,
+    mut given_up: u64,
+) -> anyhow::Result<CaughtUp> {
+    let started = Instant::now();
+    // What fails now is sent again below.
+    let _ = session.resend_unanswered().await;
+    loop {
+        let last = Instant::now();
+        given_up = settle(session, alive, session.sent(), given_up).await?;
+        let caught_up = last.elapsed() < CAUGHT_UP;
+        let late = started.elapsed() >= CATCH_UP_TIMEOUT;
+        // Commands given up may be lost, and a loss has to be counted, not
+        // reported as an overload. Those that complete later after all are
+        // not counted as lost.
+        if caught_up || (late && given_up > 0) {
+            let stuck = !caught_up;
+            return Ok(CaughtUp { given_up, stuck });
+        }
+        ensure!(
+            !late,
+            "the backlog of a kill was not worked off within {CATCH_UP_TIMEOUT:?}; no command \
+             was given up as lost"
+        );
+    }
 }
 
 /// Waits until all but `given_up` of the first `count` commands sent have
@@ -624,23 +774,19 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<(Ta
 /// sends still fail in the end.
 async fn settle(
     session: &Session,
-    stack: &Stack,
-    variant: Variant,
+    alive: &dyn Fn() -> anyhow::Result<()>,
     count: u64,
     given_up: u64,
 ) -> anyhow::Result<u64> {
-    let settling = || failure(stack, variant, "waiting for commands to complete");
     let (mut wait, longest) = RESEND_AFTER;
     let mut unanswered = session.unanswered_of_first(count);
     let (mut progress, mut resent) = (Instant::now(), Instant::now());
     while unanswered > given_up {
         tokio::time::sleep(POLL).await;
-        if session.completions_ended() || stack.subject().exited()?.is_some() {
-            bail!(
-                "{}: {unanswered} of {count} have not; {}",
-                settling(),
-                stack.target()?.notes().join("; ")
-            );
+        alive()?;
+        if session.completions_ended() {
+            // Fails at once and says why.
+            session.drain(Duration::ZERO).await?;
         }
         let now = session.unanswered_of_first(count);
         if now < unanswered {
@@ -648,7 +794,7 @@ async fn settle(
         } else if progress.max(resent).elapsed() > wait {
             let sent = session.resend_unanswered().await;
             if progress.elapsed() > GIVE_UP_AFTER {
-                sent.with_context(settling)?;
+                sent?;
                 break;
             }
             resent = Instant::now();
@@ -658,37 +804,17 @@ async fn settle(
     Ok(session.unanswered_of_first(count))
 }
 
-/// How many commands of the crash load each agent's counter shows.
-///
-/// The baselines are asked. Truso has no such query, but every output holds
-/// the counter after its command, so the highest one is the final value.
-///
-/// The priming load added one to each agent. That is taken off, except from
-/// the floor's counters, which began at 0 again after every kill.
-async fn final_values(
+/// How many commands of the crash load the counter of each agent of a
+/// baseline shows, if it was at `start` before.
+async fn asked_values(
     target: &Arc<dyn Target>,
     plan: &Plan,
-    variant: Variant,
-    sent: &[Sent],
-    completions: &[Done],
+    start: i64,
 ) -> anyhow::Result<BTreeMap<String, i64>> {
-    let primed = if variant == Variant::Floor { 0 } else { 1 };
-    let mut highest: BTreeMap<&str, i64> = BTreeMap::new();
-    let agents: BTreeMap<&str, &str> = sent
-        .iter()
-        .map(|sent| (sent.marker.as_str(), sent.agent.as_str()))
-        .collect();
-    for done in completions {
-        if let Some(agent) = agents.get(done.marker.as_str()) {
-            let value = highest.entry(agent).or_insert(done.value);
-            *value = done.value.max(*value);
-        }
-    }
     let mut values = BTreeMap::new();
     for agent in (0..plan.agents).map(|n| plan.agent(n)) {
-        let value = target.value(&agent).await?;
-        if let Some(value) = value.or_else(|| highest.get(agent.as_str()).copied()) {
-            values.insert(agent, value - primed);
+        if let Some(value) = target.value(&agent).await? {
+            values.insert(agent, value - start);
         }
     }
     Ok(values)
@@ -728,12 +854,19 @@ fn crash_notes(variant: Variant, primed: u64, kills: &[Kill]) -> Vec<String> {
     notes.push(during.to_owned());
     let counted = match variant {
         Variant::TrusoKafka | Variant::TrusoPostgres => {
-            "the final value of an agent is the highest counter in its outputs; commands sent \
-             again had the same command id"
+            "the final value of an agent is the counter in its last output; commands sent again \
+             had the same command id, and one dropped as a duplicate outputs nothing, so the \
+             counters in an agent's outputs have to go up by exactly one: state_regressions \
+             counts outputs not above the one before (state gone back, or a step output twice), \
+             value_gaps the values left out (steps applied without a readable output); either is \
+             damage. Not seen: what was applied and gone again between two outputs, and what \
+             happened to an agent after its last output"
         }
         Variant::Naive => {
             "applied_twice is what the final values show beyond the answered requests: requests \
-             carried out whose answer died with the service, and that were sent again"
+             carried out whose answer died with the service, and that were sent again; within \
+             one agent a loss and a repeat cancel in the final value, and there is no sequence \
+             of outputs to tell them apart"
         }
         // The arithmetic, per agent: lost = unanswered + max(0, completed -
         // final value). The counters began at 0 after the last restart and
@@ -747,11 +880,25 @@ fn crash_notes(variant: Variant, primed: u64, kills: &[Kill]) -> Vec<String> {
         }
     };
     notes.push(counted.to_owned());
+    let effects = if is_truso(variant) {
+        "side_effects_repeated depends on the tool: Truso sends an Idempotency-Key with each tool \
+         call and the stub honours it, so a call made again has no second effect; how many were \
+         made again is tool_requests_repeated, and with a tool that ignores the key each of them \
+         would be a repeated side effect"
+    } else {
+        "side_effects_repeated depends on the client: this baseline sends no Idempotency-Key, so \
+         every request in tool_requests_repeated is a repeated side effect; a baseline that \
+         passed a stable key would match Truso in this metric with the same stub"
+    };
+    notes.push(effects.to_owned());
     notes
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::ValueEnum;
+    use truso_storage::BoxFuture;
+
     use super::*;
 
     #[test]
@@ -791,30 +938,165 @@ mod tests {
 
     #[test]
     fn only_truso_has_defects_and_only_for_damage() {
-        let harmless = Tally {
-            commands: 9,
-            llm_calls_repeated: 5,
-            tool_requests_repeated: 5,
-            ..Tally::default()
+        let harmless = Counts {
+            tally: Tally {
+                commands: 9,
+                llm_calls_repeated: 5,
+                tool_requests_repeated: 5,
+                ..Tally::default()
+            },
+            sequence: Some(Sequence::default()),
+            failed_outputs: 5,
+            unreadable_outputs: 6,
         };
-        assert_eq!(defect(Variant::TrusoKafka, &harmless, 0, 1), None);
-        let damage: [fn(&mut Tally); 3] = [
-            |t| t.lost = 2,
-            |t| t.applied_twice = 2,
-            |t| t.side_effects_repeated = 2,
+        assert_eq!(defect(Variant::TrusoKafka, &harmless, 1), None);
+        let regressed = Sequence {
+            state_regressions: 2,
+            value_gaps: 0,
+        };
+        let skipped = Sequence {
+            state_regressions: 0,
+            value_gaps: 2,
+        };
+        let damage: [&dyn Fn(&mut Counts); 5] = [
+            &|c| c.tally.lost = 2,
+            &|c| c.tally.applied_twice = 2,
+            &|c| c.tally.side_effects_repeated = 2,
+            &|c| c.sequence = Some(regressed),
+            &|c| c.sequence = Some(skipped),
         ];
         for damage in damage {
-            let mut tally = harmless;
-            damage(&mut tally);
+            let mut counts = harmless;
+            damage(&mut counts);
             for variant in [Variant::TrusoKafka, Variant::TrusoPostgres] {
-                let line = defect(variant, &tally, 5, 42).unwrap_or_default();
+                let line = defect(variant, &counts, 42).unwrap_or_default();
                 assert!(line.starts_with("DEFECT") && line.contains("seed=42"));
                 assert!(line.contains(variant.name()) && line.contains("=2"));
                 assert!(line.contains("failed_outputs=5"), "{line}");
+                assert!(line.contains("unreadable_outputs=6"), "{line}");
             }
-            assert_eq!(defect(Variant::Naive, &tally, 0, 1), None);
-            assert_eq!(defect(Variant::Floor, &tally, 0, 1), None);
+            assert_eq!(defect(Variant::Naive, &counts, 1), None);
+            assert_eq!(defect(Variant::Floor, &counts, 1), None);
         }
+    }
+
+    #[test]
+    fn a_defect_outweighs_a_result_that_was_not_written() {
+        let ends = |failed, defects| Ends { failed, defects }.result();
+        let defect = |r: anyhow::Result<()>| r.is_err_and(|e| e.is::<DefectFound>());
+        assert!(ends(0, 0).is_ok());
+        assert!(ends(1, 0).is_err() && !defect(ends(1, 0)));
+        assert!(defect(ends(0, 1)) && defect(ends(1, 1)));
+    }
+
+    #[test]
+    fn a_baseline_has_no_sequence_metrics() {
+        let mut counts = Counts::default();
+        assert!(!damage_metrics(&counts).contains_key("state_regressions"));
+        counts.sequence = Some(Sequence {
+            state_regressions: 1,
+            value_gaps: 2,
+        });
+        let metrics = damage_metrics(&counts);
+        assert_eq!(metrics["state_regressions"], 1.0);
+        assert_eq!(metrics["value_gaps"], 2.0);
+    }
+
+    #[test]
+    fn every_result_says_on_what_the_side_effects_depend() {
+        for variant in Variant::value_variants() {
+            let notes = crash_notes(*variant, 1, &[]).join("\n");
+            assert!(notes.contains("Idempotency-Key"), "{notes}");
+            assert!(notes.contains("tool_requests_repeated"), "{notes}");
+        }
+    }
+
+    /// Completes each command `answers` accepts once, one every `every`.
+    struct Lane {
+        queue: mpsc::UnboundedSender<String>,
+        queued: std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+        answers: fn(&str) -> bool,
+        every: Duration,
+    }
+
+    impl Target for Lane {
+        fn send(&self, agent: &str, _: Kind, marker: &str) -> BoxFuture<'_, anyhow::Result<()>> {
+            if (self.answers)(agent) {
+                let _ = self.queue.send(marker.to_owned());
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn completions(&self) -> BoxFuture<'_, anyhow::Result<mpsc::Receiver<Done>>> {
+            let queued = self.queued.lock().ok().and_then(|mut queued| queued.take());
+            let every = self.every;
+            Box::pin(async move {
+                let mut queued = queued.context("followed twice")?;
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    let mut seen = std::collections::BTreeSet::new();
+                    while let Some(marker) = queued.recv().await {
+                        if !seen.insert(marker.clone()) {
+                            continue;
+                        }
+                        tokio::time::sleep(every).await;
+                        let _ = tx.send(Done { marker, value: 0 }).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+
+        fn value(&self, _: &str) -> BoxFuture<'_, anyhow::Result<Option<i64>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Catches up under a load of one command a second to four agents.
+    async fn catch_up_with(answers: fn(&str) -> bool, every: Duration) -> anyhow::Result<CaughtUp> {
+        let (queue, queued) = mpsc::unbounded_channel();
+        let lane = Lane {
+            queue,
+            queued: std::sync::Mutex::new(Some(queued)),
+            answers,
+            every,
+        };
+        let plan = Plan {
+            kind: Kind::Flow,
+            agents: 4,
+            commands: u64::MAX,
+            rate: 1,
+            in_flight: IN_FLIGHT,
+            marker_prefix: "c".to_owned(),
+        };
+        let session = Session::start(Arc::new(lane), &plan).await?;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        catch_up(&session, &|| Ok(()), 0).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partition_that_stopped_for_good_is_a_loss_and_not_an_overload() -> anyhow::Result<()>
+    {
+        let caught_up = catch_up_with(|agent| agent != "load-0", Duration::from_millis(1)).await?;
+        assert!(caught_up.stuck);
+        assert!(caught_up.given_up > 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_variant_that_does_not_keep_up_is_not_a_loss() {
+        let error = catch_up_with(|_| true, Duration::from_millis(1500)).await;
+        let error = error.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("not worked off"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_variant_without_a_backlog_goes_on_at_once() -> anyhow::Result<()> {
+        let started = Instant::now();
+        let caught_up = catch_up_with(|_| true, Duration::from_millis(1)).await?;
+        assert!(!caught_up.stuck && caught_up.given_up == 0);
+        assert!(started.elapsed() < Duration::from_secs(12));
+        Ok(())
     }
 
     #[test]

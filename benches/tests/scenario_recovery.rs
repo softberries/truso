@@ -62,6 +62,9 @@ fn assert_crash(r: &RunResult) {
             assert_eq!(metric("lost"), 0.0, "{shown}");
             assert_eq!(metric("applied_twice"), 0.0, "{shown}");
             assert_eq!(metric("side_effects_repeated"), 0.0, "{shown}");
+            assert_eq!(metric("state_regressions"), 0.0, "{shown}");
+            assert_eq!(metric("value_gaps"), 0.0, "{shown}");
+            assert_eq!(metric("unreadable_outputs"), 0.0, "{shown}");
         }
         Variant::Naive => {
             // It keeps what it committed, and everything was sent again.
