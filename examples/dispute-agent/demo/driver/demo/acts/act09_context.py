@@ -111,7 +111,9 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     unread = [turn for turn in older if not any(turn in source for source in sources)]
     clean = bool(sources) and "(none)" in sources[0]
     report.check(
-        "the summary was written again from the original turns, not from the old summary",
+        "the summary was written again from the original turns, not from the old summary"
+        if scripted
+        else "a new version of the summary was written for the same turns",
         source=(f"{LEDGER}: what the model was sent; " if scripted else "") + JOURNAL,
         expected="a new version of the summary, for the same turns"
         + ("; the model was sent each of them word for word, and no earlier summary" * scripted),
@@ -123,6 +125,12 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         and bool(older)
         and (not scripted or (clean and not unread)),
     )
+
+    if not scripted:
+        report.note(
+            "Limit: nobody outside Truso sees what a real model was sent for a summary, so it is "
+            "not checked that it was the original turns."
+        )
 
     report.doing("The merchant writes once more.")
     seen = len(world.llm(dispute))

@@ -68,6 +68,29 @@ def json_lines(out: bytes) -> list[dict[str, Any]]:
     return [json.loads(line) for line in out.decode().splitlines() if line]
 
 
+def snapshot_head(record: bytes) -> tuple[int, int]:
+    """The number of the first journal record a stored snapshot does not cover, and the state
+    version it was written under. Both are in clear at its start: a format byte, then the first
+    two fields of a Protobuf message (crates/truso-storage/src/snapshot.rs)."""
+    if record[:1] != b"\x01":
+        raise StackError("a snapshot record of an unknown format")
+    numbers, at = [], 1
+    for tag in (0x08, 0x10):
+        if record[at : at + 1] != bytes([tag]):
+            raise StackError("a snapshot record without its position and version")
+        number = shift = 0
+        while True:
+            at += 1
+            byte = record[at]
+            number |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                break
+        numbers.append(number)
+        at += 1
+    return numbers[0], numbers[1]
+
+
 class Stack:
     """The compose project ``truso-demo`` on one backend."""
 
@@ -75,6 +98,7 @@ class Stack:
         if backend not in BACKENDS:
             raise ValueError(f"unknown backend {backend!r}: expected one of {BACKENDS}")
         self.backend = backend
+        self._printed: dict[str, list[str]] = {"feeder": [], "portal": []}
 
     # Containers
 
@@ -326,6 +350,11 @@ class Stack:
         services = [*nodes, "gateway", "world", "tools", "portal", self.backend]
         return {service: self._logs_of(service) for service in services}
 
+    def printed(self) -> dict[str, str]:
+        """What the feeder and the portal have printed: they are run in a container that is up,
+        so no log has it. One that has not run is left out."""
+        return {f"the {name}'s output": "".join(x) for name, x in self._printed.items() if x}
+
     def recoveries(self, node: str) -> dict[tuple[str, int], dict[str, str]]:
         """What the node logged when it first took over each partition since its
         container was last started: the fields of its "partition recovered"
@@ -399,6 +428,27 @@ class Stack:
             if not records:
                 raise StackError(f"no {store} record of {agent_type} was read")
             yield from (RawRecord(store, record) for record in records)
+
+    def snapshots_until(self, agent_type: str, version: int) -> dict[str, int]:
+        """By agent, the number of the first journal record its latest snapshot of the state
+        ``version`` does not cover. PostgreSQL holds only the latest snapshot of any version; on
+        Kafka the earlier ones stay in the topic until it is compacted."""
+        kafka = self.backend == "kafka"
+        records = (
+            self._kafka_records(f"truso.{agent_type}.snapshots")
+            if kafka
+            else self._postgres_records(agent_type, "snapshots")
+        )
+        found = {}
+        for record in records:
+            # On Kafka the headers come first, and the value may hold any byte.
+            parts = record.split(b"\t", 2 if kafka else 1)
+            if parts[-1] == b"null":
+                continue
+            position, written_under = snapshot_head(parts[-1])
+            if written_under == version:
+                found[parts[-2].decode()] = position
+        return found
 
     def _kafka_records(self, topic: str, reads: int = 6) -> list[bytes]:
         # A consumer of a topic that does not exist reads nothing: fail instead.
@@ -508,16 +558,18 @@ class Stack:
         return found[0]
 
     def _json_lines(
-        self, service: str, command: Sequence[str], token: str, timeout: float
+        self, name: str, service: str, command: Sequence[str], token: str, timeout: float
     ) -> list[dict[str, Any]]:
         env = {"TRUSO_TOKEN": self.token(token)}
         try:
             out = self._exec(service, *command, timeout=timeout, env=env)
         except StackError as error:
+            self._printed[name].append(error.stdout.decode(errors="replace") + str(error))
             tail = "\n".join(error.stdout.decode(errors="replace").splitlines()[-20:])
             raise StackError(
                 f"{error}\nlast lines of its output:\n{tail}", error.returncode, error.stdout
             ) from None
+        self._printed[name].append(out.decode(errors="replace"))
         return json_lines(out)
 
     def feeder(self, *args: str, timeout: float = 600) -> list[dict[str, Any]]:
@@ -525,7 +577,7 @@ class Stack:
         returns its lines, one per send. Fails if any send was not accepted or a
         duplicate."""
         command = ["feeder", f"--gateway={GATEWAY_URL}", "--token-env=TRUSO_TOKEN", *args]
-        return self._json_lines("tools", command, "feeder", timeout)
+        return self._json_lines("feeder", "tools", command, "feeder", timeout)
 
     def portal(
         self,
@@ -547,7 +599,7 @@ class Stack:
             *disputes,
         ]
         try:
-            return self._json_lines("portal", command, "back-office", timeout + 30)
+            return self._json_lines("portal", "portal", command, "back-office", timeout + 30)
         except StackError as error:
             # The portal's exit code for "every dispute looked at, fewer replies".
             if allow_fewer and error.returncode == 3:

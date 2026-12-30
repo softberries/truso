@@ -5,10 +5,11 @@ from collections.abc import Callable, Iterable, Mapping
 
 import truso
 
+from demo.acts.act07_timeline import OUT
 from demo.checks import EvidenceError, Report
 from demo.clients import ASKED, FOUGHT, LISTING, Clients, at_rest
 from demo.journal import JOURNAL, read
-from demo.stack import Stack
+from demo.stack import NODES, Stack
 from demo.timeline import MARKER
 from demo.tokens import NAMES
 from demo.world import World
@@ -108,19 +109,30 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         exercised=control.endswith("outputs"),
     )
 
-    texts = stack.all_logs() | {"the driver's output": report.printed()}
+    own = {"the driver's output": report.printed()} | stack.printed()
+    exports = {f"out/{path.name}": path.read_text() for path in sorted(OUT.glob("*.json"))}
+    logs = stack.all_logs()
+    texts = logs | own | exports
+    # The nodes that serve now: version 2's, once act 10 has run.
+    serving = [node if stack.version(node) == "v1" else f"{node}-v2" for node in NODES]
     tokens = [stack.token(name) for name in NAMES]
     found = leaks(texts, tokens)
-    watched = ("node-1", "gateway", "world", "the driver's output")
+    watched = (*serving, "gateway", "world", *own)
     report.check(
-        "no token and no cardholder data in any log or output of the run",
-        source="the logs of every container, and all the driver printed up to here",
+        "no token and no cardholder data in the logs, the clients' output or the export",
+        source="the logs of every container; what the driver, the feeder and the portal printed up "
+        "to here; the files in out/",
         expected=f"none of the run's {len(tokens)} tokens, nothing shaped like one, no "
         "cardholder marker",
         seen=f"{sum(text.count(chr(10)) for text in texts.values())} lines of {len(texts)} "
         f"sources searched; found: {found or 'nothing'}",
         passed=not found,
         exercised=all(texts[name].strip() for name in watched),
+    )
+    report.note(
+        "Not searched: the CLI's journal output, which is decrypted on purpose and which the driver "
+        "keeps to itself. Not searched for: the API key of a real LLM, which the driver does not "
+        "know."
     )
     report.note(
         "Limit: a token's scope is agent types, not agents. This one can reply for the disputes of "

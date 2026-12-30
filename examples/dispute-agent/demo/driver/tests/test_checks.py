@@ -21,7 +21,7 @@ from demo.acts.act01_duplicates import one_opening
 from demo.acts.act04_once import doubled_or_missing, history, sent_blind
 from demo.acts.act05_waits import closings, messages, on_time
 from demo.acts.act09_context import Request, carries, covered, turns, views
-from demo.acts.act10_upgrade import REFUSAL, VERSION, upgraded
+from demo.acts.act10_upgrade import REFUSAL, VERSION, scored, upgraded
 from demo.acts.act11_erasure import dead_letters, found
 from demo.acts.act12_tokens import leaks
 from demo.checks import EvidenceError, Look, NotLanded, NotSeen, Report, scaled, wait_until
@@ -30,7 +30,7 @@ from demo.faults import Target
 from demo.journal import Record, ignored, llm_calls, parsed, problems
 from demo.narrate import Narrator
 from demo.run import tidy
-from demo.stack import RawRecord
+from demo.stack import RawRecord, StackError, snapshot_head
 from demo.timeline import FOUGHT_AFTER_ASKING, exported, milestones, out_of_place, told
 from demo.world import Call
 
@@ -405,6 +405,19 @@ class Upgrade(unittest.TestCase):
             self.assertFalse(upgraded(old, old), score)
             self.assertFalse(upgraded(old, {**old, "stage": "new", "risk_band": band}), score)
         self.assertFalse(upgraded({"fraud_score": 70}, {"fraud_score": 70, "risk_band": "medium"}))
+
+    def test_where_the_score_is_in_a_journal(self) -> None:
+        event = {"FraudScored": {"call_id": "d:1", "report": {"score": 71}}}
+        journal = [record(1, "Event", payload="Opened"), record(9, "Event", payload=event)]
+        self.assertEqual(scored(journal), (9, 71))
+        self.assertIsNone(scored(journal[:1]))
+
+    def test_what_a_snapshot_says_of_itself(self) -> None:
+        self.assertEqual(snapshot_head(b"\x01\x08\x08\x10\x01\x18\x05rest"), (8, 1))
+        self.assertEqual(snapshot_head(b"\x01\x08\xac\x02\x10\x02"), (300, 2))
+        for other in (b"", b"null", b"\x02\x08\x08\x10\x01", b"\x01\x10\x01"):
+            with self.assertRaises(StackError):
+                snapshot_head(other)
 
     def test_what_a_node_logs(self) -> None:
         log = 'INFO node starting llm=Scripted model="scripted" state_version=2\nERROR x'

@@ -78,16 +78,19 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     answers = clients.reports(ids)
     read_back = total(stack, "truso_activated_total") - read_before
     settled = [i for i in ids if after[i] == listed[i] and i not in waiting]
-    changed = [i for i in settled if answers[i] != before[i]]
+    # Those still waiting after they gave their report were waiting when they gave it.
+    now_waiting = [i for i, s in clients.steps(waiting).items() if s == ASKED]
+    same = settled + now_waiting
+    changed = [i for i in same if answers[i] != before[i]]
     report.check(
         "every case still answers, and is the case it was",
         source=f"{LISTING}; the app's own reports; truso_activated_total of the nodes",
-        expected=f"{len(ids)} listings that go on from before, {len(settled)} reports of settled "
-        f"cases equal to before, {len(ids)} disputes read back into memory",
-        seen=f"{len(ids) - len(differ)} listings, {len(settled) - len(changed)} equal reports, "
+        expected=f"{len(ids)} listings that go on from before, {len(same)} reports equal "
+        f"to before, {len(now_waiting)} of them of waiting cases, {len(ids)} disputes read back into memory",
+        seen=f"{len(ids) - len(differ)} listings, {len(same) - len(changed)} equal reports, "
         f"{read_back} read back" + (f"; different: {differ + changed}" if differ + changed else ""),
         passed=not differ and not changed and read_back >= len(ids),
-        exercised=left,
+        exercised=left and bool(now_waiting),
     )
     report.note(
         "A listing is read from storage and needs no agent in memory. The report does: the node "
