@@ -377,6 +377,13 @@ enum Best {
     Highest,
 }
 
+/// What [`comparison`] found.
+struct Comparison {
+    sentence: String,
+    /// Whether the floor is among those the sentence names.
+    floor_won: bool,
+}
+
 /// The sentence on which side has the lowest or highest median of `metric`,
 /// and by what factor each Truso side differs from it. `None` unless every
 /// side has `planned` values: a comparison with a part missing could name the
@@ -388,7 +395,7 @@ fn comparison(
     planned: u32,
     best: Best,
     unit: &str,
-) -> Option<String> {
+) -> Option<Comparison> {
     let mut medians = Vec::new();
     for side in sides {
         let mut values: Vec<f64> = side
@@ -442,7 +449,10 @@ fn comparison(
         let _ = write!(sentence, "{lead}{}", factors.join(", "));
     }
     sentence.push('.');
-    Some(sentence)
+    Some(Comparison {
+        floor_won: winners.contains(&Variant::Floor.name()),
+        sentence,
+    })
 }
 
 fn write_comparisons(out: &mut String, sentences: &[String]) {
@@ -553,7 +563,8 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
             for &(name, what, best, unit) in compared {
                 let what = format!("{cell}, {what}");
                 let figure = metric(name, "");
-                if let Some(mut sentence) = comparison(&what, &sides, &figure, planned, best, unit)
+                if let Some(Comparison { mut sentence, .. }) =
+                    comparison(&what, &sides, &figure, planned, best, unit)
                 {
                     if paced && !late.is_empty() {
                         let _ = write!(sentence, " Late sends here: {}.", late.join(", "));
@@ -663,7 +674,8 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
                     metric(name, "")
                 };
                 let what = format!("{cell}, {what}");
-                sentences.extend(comparison(&what, &sides, &figure, planned, best, unit));
+                let found = comparison(&what, &sides, &figure, planned, best, unit);
+                sentences.extend(found.map(|found| found.sentence));
             }
         }
         for figure in &figures {
@@ -780,14 +792,20 @@ fn time_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
             }
         }
         let what = format!("{records} records, shortest kill to first output");
-        sentences.extend(comparison(
-            &what,
-            &sides,
-            &kill,
-            planned,
-            Best::Lowest,
-            "ms",
-        ));
+        let Some(mut found) = comparison(&what, &sides, &kill, planned, Best::Lowest, "ms") else {
+            continue;
+        };
+        if found.floor_won {
+            sides.retain(|side| side.name != Variant::Floor.name());
+            // No multiples: they stand in the sentence before.
+            sides.iter_mut().for_each(|side| side.truso = false);
+            let what = "The floor recovers nothing (it starts empty); shortest among the variants \
+                        that keep state";
+            if let Some(kept) = comparison(what, &sides, &kill, planned, Best::Lowest, "ms") {
+                let _ = write!(found.sentence, " {}", kept.sentence);
+            }
+        }
+        sentences.push(found.sentence);
     }
     write_comparisons(out, &sentences);
     if !shares.is_empty() {
@@ -946,10 +964,12 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
          is down.\n\n",
     );
 
-    out.push_str(
-        "How often an LLM call is repeated depends on how many flows are in flight at a kill, \
-         so `llm_calls_repeated` is shown with those counts.\n\n",
-    );
+    if TRUSO.iter().any(|&variant| crash(variant).is_some()) {
+        out.push_str(
+            "For Truso the in-flight counts include commands still queued in storage, so they \
+             are not comparable with the baselines'.\n\n",
+        );
+    }
     side_effects(out, &value, &early, kills);
     out.push_str(
         "Every kill waits until the backlog of the one before is worked off (catch-up times \
@@ -1106,6 +1126,18 @@ fn overrides(machine: &Machine) -> String {
     )
 }
 
+/// Whether there are crash results of Truso and none of them repeated a side
+/// effect.
+fn truso_repeated_no_side_effect(runs: &Runs<'_>) -> bool {
+    let mut repeated = runs
+        .0
+        .iter()
+        .filter(|r| r.cell == CRASH_CELL && is_truso(r.variant))
+        .filter_map(|r| r.metrics.get("side_effects_repeated"))
+        .peekable();
+    repeated.peek().is_some() && repeated.all(|&n| n == 0.0)
+}
+
 /// The method statements.
 fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
     let primed = primed(runs);
@@ -1146,9 +1178,6 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
             .to_owned(),
         "Truso evicts idle agents from memory after 5 minutes by default.".to_owned(),
         "Write-ahead logs and Kafka's internal topics are not in the byte counts.".to_owned(),
-        "A baseline that sent the client's request id as an idempotency key would match Truso \
-         on side effects."
-            .to_owned(),
         "`--quick` results are marked and are never in one table with full ones.".to_owned(),
         "The driver, the stub and the node or service run on one machine, as do the compose \
          servers. No real LLM provider and no other product is measured."
@@ -1157,8 +1186,12 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
          count. The commit is that of the checkout when the run began."
             .to_owned(),
     ];
+    let keyed = truso_repeated_no_side_effect(runs).then_some(
+        "A baseline that sent the client's request id as an idempotency key would match Truso \
+         on side effects.",
+    );
     out.push_str("## How to read this\n\n");
-    for statement in statements {
+    for statement in statements.iter().map(String::as_str).chain(keyed) {
         let _ = writeln!(out, "- {statement}");
     }
     out.push('\n');

@@ -450,7 +450,8 @@ fn the_shortest_recovery_is_named_and_the_wait_is_most_only_if_it_is() {
         "- 10000 records, shortest kill to first output: floor (40 ms). Multiples of it: \
          truso-kafka (same state directory) 25, truso-kafka (empty state directory) 50, \
          truso-postgres (same state directory) 10, truso-postgres (empty state directory) \
-         20.\n",
+         20. The floor recovers nothing (it starts empty); shortest among the variants that \
+         keep state: naive (80 ms).\n",
     );
     let truso_first = times([80.0, 40.0, 10.0, 20.0, 30.0, 50.0], [1.0; 4]);
     assert!(says(
@@ -548,7 +549,51 @@ fn no_cause_is_given_for_repeated_llm_calls() {
     let report = render(&[crash(TrusoKafka, 20.0), naive], &clean());
     assert!(!report.contains("because more flows"), "{report}");
     assert!(!report.contains("as many LLM calls"), "{report}");
-    assert!(report.contains("depends on how many flows are in flight at a kill"));
+    let queued = "For Truso the in-flight counts include commands still queued in storage, so \
+                  they are not comparable with the baselines'.";
+    assert!(report.contains(queued), "{report}");
+    assert!(!says(&[crash(Naive, 20.0)], queued));
+}
+
+#[test]
+fn the_shortest_among_those_that_keep_state_is_added_only_when_the_floor_wins() {
+    let floor = "The floor recovers nothing (it starts empty)";
+    let truso_wins = times([80.0, 40.0, 10.0, 20.0, 30.0, 50.0], [1.0; 4]);
+    assert!(!says(&truso_wins, floor));
+    let floor_wins = times([80.0, 5.0, 10.0, 20.0, 30.0, 50.0], [1.0; 4]);
+    assert!(says(
+        &floor_wins,
+        "The floor recovers nothing (it starts empty); shortest among the variants that keep \
+         state: truso-kafka (same state directory) (10 ms).\n"
+    ));
+}
+
+#[test]
+fn a_paced_comparison_says_which_variants_had_late_sends() {
+    let mut runs = cell_of("step", "step-paced", 3, "p50_ms", [4.0, 3.0, 2.0, 1.0]);
+    let suffix = "Late sends here:";
+    assert!(says(&runs, "step-paced, lowest p50") && !says(&runs, suffix));
+    for run in &mut runs {
+        let late = matches!(run.variant, TrusoKafka | Naive) && run.run == 2;
+        let count = if late { 3.0 } else { 0.0 };
+        run.metrics.insert("late_sends".into(), count);
+    }
+    assert!(says(
+        &runs,
+        "truso-postgres 3.00. Late sends here: truso-kafka, naive.\n"
+    ));
+}
+
+#[test]
+fn a_keyed_baseline_is_said_to_match_only_if_truso_repeated_no_side_effect() {
+    let keyed = "would match Truso on side effects";
+    assert!(says(&crashes([3.0, 2.0]), keyed));
+    let mut damaged = crashes([3.0, 2.0]);
+    damaged[1]
+        .metrics
+        .insert("side_effects_repeated".into(), 1.0);
+    assert!(!says(&damaged, keyed));
+    assert!(!says(&[crash(Naive, 20.0)], keyed));
 }
 
 #[test]
