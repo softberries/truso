@@ -676,6 +676,45 @@ async fn llm_modes() {
     assessed(&complete(&server, &request).await);
 }
 
+/// In mode `mixed` the dispute's number says how its assessment is answered,
+/// the ledger says how it was, and a note is answered as ever.
+#[tokio::test]
+async fn mixed_answers_go_by_the_dispute() {
+    let server = Server::start().await;
+    server.ok("/control/llm", json!({"mode": "mixed"})).await;
+    for (dispute, stop, answer, late) in [
+        ("cb-1-0", StopReason::EndTurn, "off_shape", false),
+        ("cb-1-1", StopReason::ToolUse, "usable", false),
+        ("cb-1-13", StopReason::Refusal, "refused", false),
+        ("cb-1-6", StopReason::EndTurn, "off_shape", true),
+        ("cb-1-8", StopReason::ToolUse, "usable", true),
+    ] {
+        let before = Instant::now();
+        let output = complete(&server, &assess_request(dispute, 9000)).await;
+        assert_eq!(output.stop, stop, "{dispute}");
+        assert_eq!(
+            before.elapsed() >= Duration::from_secs(2),
+            late,
+            "{dispute}"
+        );
+        let ledger = server.ledger().await;
+        let last = ledger["llm"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["dispute"], dispute);
+        assert_eq!(
+            (&last["answer"], &last["late"]),
+            (&json!(answer), &json!(late))
+        );
+    }
+    let note = format!("You answer.\n{}", case_file("cb-1-0", 9000));
+    let output = complete(
+        &server,
+        &request(&note, vec![Message::user("why?")], vec![]),
+    )
+    .await;
+    assert_eq!(output.stop, StopReason::EndTurn);
+    assert!(output.message.text().contains("noted"));
+}
+
 #[tokio::test]
 async fn a_long_conversation_is_answered_and_summarised() {
     let server = Server::start().await;

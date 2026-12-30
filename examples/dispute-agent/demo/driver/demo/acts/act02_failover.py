@@ -14,6 +14,7 @@ PROBLEM = (
     "and nobody knows which cases were half done."
 )
 COUNT = 10
+DISPUTES = COUNT
 
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:

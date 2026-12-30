@@ -21,6 +21,9 @@ PROBLEM = (
 )
 GATEWAY = "the gateway's answer to each request"
 OFFICE = "back-office"
+DISPUTES = 10
+#: The shape of an API key of Anthropic or OpenAI.
+API_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")
 #: The shape of a token, whoever it belongs to.
 TOKEN = re.compile(r"truso_[0-9a-f]{64}")
 
@@ -35,14 +38,16 @@ def attempt(call: Callable[[], object]) -> str:
 
 
 def leaks(texts: Mapping[str, str], secrets: Iterable[str]) -> dict[str, list[str]]:
-    """Where a secret, anything shaped like a token, or cardholder data shows: the name of the
-    text and what kind it was, never the value."""
+    """Where a secret, anything shaped like a token or an API key, or cardholder data shows: the
+    name of the text and what kind it was, never the value."""
     secrets = list(secrets)
     found = {}
     for name, text in texts.items():
         kinds = []
         if any(secret in text for secret in secrets) or TOKEN.search(text):
             kinds.append("a token")
+        if API_KEY.search(text):
+            kinds.append("an API key")
         if MARKER in text:
             kinds.append("cardholder data")
         if kinds:
@@ -50,9 +55,14 @@ def leaks(texts: Mapping[str, str], secrets: Iterable[str]) -> dict[str, list[st
     return found
 
 
+def all_read(texts: Mapping[str, str], names: Iterable[str]) -> bool:
+    """Whether each of the texts was there and held something: an empty one shows nothing."""
+    return all(texts.get(name, "").strip() for name in names)
+
+
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Uses the back office's token for what it is for, and then for what it is not."""
-    ids = clients.open(120, 10)
+    ids = clients.open(120, DISPUTES)
     steps = clients.wait_steps(ids, at_rest, "every dispute to end or to ask its merchant", 60)
     waiting = [i for i, s in steps.items() if s == ASKED]
     if not waiting:
@@ -117,22 +127,26 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     serving = [node if stack.version(node) == "v1" else f"{node}-v2" for node in NODES]
     tokens = [stack.token(name) for name in NAMES]
     found = leaks(texts, tokens)
-    watched = (*serving, "gateway", "world", *own)
+    # Act 7 of this run writes it; one from an earlier run says nothing about this one.
+    export = f"out/timeline-{stack.backend}.json"
+    fresh = 7 in report.finished
+    watched = (*serving, "gateway", "world", *own, export)
     report.check(
         "no token and no cardholder data in the logs, the clients' output or the export",
         source="the logs of every container; what the driver, the feeder and the portal printed up "
         "to here; the files in out/",
-        expected=f"none of the run's {len(tokens)} tokens, nothing shaped like one, no "
-        "cardholder marker",
+        expected=f"none of the run's {len(tokens)} tokens, nothing shaped like one or "
+        "like an API key, no cardholder marker",
         seen=f"{sum(text.count(chr(10)) for text in texts.values())} lines of {len(texts)} "
-        f"sources searched; found: {found or 'nothing'}",
+        f"sources searched, {'with' if fresh and export in exports else 'WITHOUT'} the export of this "
+        f"run; found: {found or 'nothing'}",
         passed=not found,
-        exercised=all(texts[name].strip() for name in watched),
+        exercised=fresh and all_read(texts, watched),
     )
     report.note(
         "Not searched: the CLI's journal output, which is decrypted on purpose and which the driver "
-        "keeps to itself. Not searched for: the API key of a real LLM, which the driver does not "
-        "know."
+        "keeps to itself. The API key of a real LLM is not known to the driver: it looks for the "
+        "shape sk-..., so a key of another shape would not be found."
     )
     report.note(
         "Limit: a token's scope is agent types, not agents. This one can reply for the disputes of "

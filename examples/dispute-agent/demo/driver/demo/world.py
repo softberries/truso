@@ -60,6 +60,12 @@ class World:
         or ``summary``), ``system`` and ``messages``."""
         return [call for call in self._stack.ledger()["llm"] if call["dispute"] == dispute]
 
+    def unusable(self) -> set[str]:
+        """The disputes whose assessment was answered with nothing the app can use: only the
+        scripted LLM does so, and only when told to."""
+        calls = self._stack.ledger()["llm"]
+        return {c["dispute"] for c in calls if c["kind"] == "assess" and c["answer"] != "usable"}
+
     def disputes(self) -> set[str]:
         """Every dispute that looked anything up."""
         return {call.dispute for call in self.calls(*LOOKUPS)}

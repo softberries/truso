@@ -17,6 +17,7 @@ PROBLEM = (
     "not?"
 )
 COUNT = 10
+DISPUTES = 2 * COUNT
 #: How long a submission may take to settle after a takeover: 2 s start window, 10 s tool timeout
 #: and 1 s margin before the status is asked, twice over if the partition moves back meanwhile.
 SETTLE = 90
@@ -101,9 +102,15 @@ def paused(stack: Stack, world: World, clients: Clients, report: Report) -> tupl
     # Read again right before the pause: the calls must be waiting, and in this node's hands.
     owners = stack.owners("dispute")
     waiting = {c.seq for c in world.holding("submit", target.disputes)}
-    landed = waiting == {c.seq for c in target.calls} and all(
-        owners.get(p) == target.node for p in target.partitions
-    )
+    moved = {p: owners.get(p) for p in target.partitions if owners.get(p) != target.node}
+    aimed = {c.seq for c in target.calls}
+    landed = waiting == aimed and not moved
+    if not landed:
+        report.note(
+            f"The pause is off its aim: {len(waiting & aimed)} of {len(aimed)} calls still wait, "
+            f"{len(waiting - aimed)} others do; partitions that left {target.node}: "
+            f"{moved or 'none'}."
+        )
     report.doing(f"docker pause {target.node}, which waits for {len(waiting)} answers.")
     since = time.monotonic()
     stack.pause(target.node)
@@ -120,6 +127,33 @@ def paused(stack: Stack, world: World, clients: Clients, report: Report) -> tupl
     return target, landed
 
 
+def filed_once(
+    world: World,
+    clients: Clients,
+    report: Report,
+    steps: dict[str, tuple[str, ...]],
+    landed: bool,
+) -> None:
+    """Holds the network's filings against the decisions the disputes put out: with a real model
+    nobody knows beforehand which are fought, so the decisions are read, not assumed."""
+    fought = [i for i, s in steps.items() if "decided:fight" in s]
+    wrong = doubled_or_missing(world, steps)
+    report.check(
+        "one performed submission per fought dispute, over every act so far",
+        source=f"{LEDGER}, against {LISTING}",
+        expected=f"1 for each of {len(fought)} disputes decided 'fight', 0 for the other "
+        f"{len(steps) - len(fought)}",
+        seen="as expected" if not wrong else f"other numbers: {wrong}",
+        passed=not wrong,
+        exercised=landed,
+    )
+    if not clients.scripted:
+        report.note(
+            f"The model and the merchants chose which {len(fought)} disputes to fight; world still "
+            "receives every submission itself."
+        )
+
+
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Aims both faults at the submission, then reads the network's own record."""
     report.note(
@@ -133,18 +167,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     first, kill_landed = killed(stack, world, clients, report)
     second, pause_landed = paused(stack, world, clients, report)
     steps = clients.steps(world.disputes() | set(clients.fed))
-    fought = [i for i, s in steps.items() if "decided:fight" in s]
     landed = kill_landed and pause_landed
-    wrong = doubled_or_missing(world, steps)
-    report.check(
-        "one performed submission per fought dispute, over every act so far",
-        source=f"{LEDGER}, against {LISTING}",
-        expected=f"1 for each of {len(fought)} disputes decided 'fight', 0 for the other "
-        f"{len(steps) - len(fought)}",
-        seen="as expected" if not wrong else f"other numbers: {wrong}",
-        passed=not wrong,
-        exercised=landed,
-    )
+    filed_once(world, clients, report, steps, landed)
     calls = world.calls("submit", "status")
     blind = sent_blind(calls)
     done = history(calls, first)

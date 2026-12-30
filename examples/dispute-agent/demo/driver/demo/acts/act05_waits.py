@@ -16,6 +16,7 @@ PROBLEM = (
     "forgotten."
 )
 COUNT = 20
+DISPUTES = COUNT
 #: The longest deadline the act sits through: it is for a demo's setting, not for days.
 LONGEST = 120
 REPLIES = 3

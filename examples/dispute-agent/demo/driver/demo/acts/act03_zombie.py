@@ -17,6 +17,7 @@ PROBLEM = (
     "up, believes it is still in charge, and carries on where it stopped."
 )
 COUNT = 10
+DISPUTES = COUNT
 ATTEMPTS = 3
 #: What a node logs when it finds that it lost a partition.
 LOST = ("writer fenced", "partitions revoked", "calls of a partition this node lost cancelled")

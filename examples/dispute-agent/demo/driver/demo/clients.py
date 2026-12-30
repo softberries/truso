@@ -74,8 +74,10 @@ class Clients:
         self._stack = stack
         #: Which LLM the nodes call: ``scripted``, ``anthropic`` or ``openai``.
         self.llm = llm
+        #: Whether ``world`` is the LLM, so that its ledger has every request.
+        self.scripted = llm == "scripted"
         #: How many chargebacks act 1 sends. The other acts need only a few to aim at.
-        self.size = 100 if big else 20 if llm == "scripted" else 10
+        self.size = 100 if big else 20 if self.scripted else 10
         self._client = stack.client()
         #: Every dispute fed in this run.
         self.fed: list[str] = []
@@ -164,24 +166,31 @@ class Clients:
 
         return wait_until(look, what, timeout, LISTING)
 
-    def note(self, dispute: str, text: str) -> None:
-        """Writes the merchant's note to the dispute and waits for the model's answer to it."""
-        answered = self._answers(dispute)
+    def note(self, dispute: str, text: str, tries: int = 3) -> None:
+        """Writes the merchant's note to the dispute and waits for the model's answer to it. A real
+        model may give none; the app then drops the note, and it is written again."""
+        for _ in range(tries):
+            if self._answer_to(dispute, text) is not None:
+                return
+        raise EvidenceError(f"the model did not answer a note to {dispute} in {tries} tries")
+
+    def _answer_to(self, dispute: str, text: str) -> str | None:
+        answered = len(self._answers(dispute))
         outcome = self._client.agent("dispute", dispute).send(
             {"MerchantNote": {"text": text}}, wait="processed", timeout_ms=60_000
         )
         if not isinstance(outcome, truso.Accepted):
             raise EvidenceError(f"{dispute} did not take the note: {outcome}")
 
-        def look() -> Look[int]:
-            count = self._answers(dispute)
-            return Look(count > answered, count)
+        def look() -> Look[list[str | None]]:
+            answers = self._answers(dispute)
+            return Look(len(answers) > answered, answers)
 
-        wait_until(look, f"{dispute} to answer a note", 90, LISTING, 0.2)
+        return wait_until(look, f"{dispute} to answer a note", 90, LISTING, 0.2)[-1]
 
-    def _answers(self, dispute: str) -> int:
+    def _answers(self, dispute: str) -> list[str | None]:
         outputs = self._client.agent("dispute", dispute).outputs()
-        return sum(o.payload.get("type") == "note_answered" for o in outputs)
+        return [o.payload["answer"] for o in outputs if o.payload.get("type") == "note_answered"]
 
     def late_event(self, dispute: str) -> None:
         """Sends the dispute another payment event, and does not wait for what becomes of it."""

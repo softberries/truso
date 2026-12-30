@@ -48,7 +48,7 @@ pub const PROOF_BYTES: usize = 96 * 1024;
 /// any other.
 pub const ACCEPT_BELOW_CENTS: u64 = 2_500;
 
-/// The delay of every LLM answer in mode `slow`.
+/// The delay of a late LLM answer: every one in mode `slow`.
 pub const SLOW_DELAY: Duration = Duration::from_secs(3);
 
 /// The longest a request is held without a release.
@@ -84,7 +84,7 @@ enum Route {
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// Received, answer not yet decided (mode `slow`).
+    /// Received, answer not yet decided (a late LLM answer).
     Pending,
     /// Carried out and answered.
     Performed,
@@ -141,6 +141,21 @@ struct LlmCall {
     kind: LlmKind,
     system: Option<String>,
     messages: Vec<Value>,
+    answer: LlmAnswer,
+    /// Whether the answer came [`SLOW_DELAY`] late.
+    late: bool,
+}
+
+/// What an LLM request was answered with.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum LlmAnswer {
+    /// What was asked for.
+    Usable,
+    /// Text where a call of the tool was asked for.
+    OffShape,
+    /// A refusal.
+    Refused,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +191,31 @@ enum LlmMode {
     OffShape,
     Refuse,
     Slow,
+    /// Assessments only, by the number the dispute's id ends in, modulo 10:
+    /// 0 off shape, 3 refused, 6 off shape and late, 8 late. Every other
+    /// request as in `Normal`.
+    Mixed,
+}
+
+impl LlmMode {
+    /// How a request is answered, and whether late.
+    fn answer(self, kind: LlmKind, dispute: &str) -> (LlmAnswer, bool) {
+        match self {
+            LlmMode::Normal => (LlmAnswer::Usable, false),
+            LlmMode::OffShape if kind == LlmKind::Assess => (LlmAnswer::OffShape, false),
+            LlmMode::OffShape => (LlmAnswer::Usable, false),
+            LlmMode::Refuse => (LlmAnswer::Refused, false),
+            LlmMode::Slow => (LlmAnswer::Usable, true),
+            LlmMode::Mixed if kind == LlmKind::Assess => match dispute.chars().last() {
+                Some('0') => (LlmAnswer::OffShape, false),
+                Some('3') => (LlmAnswer::Refused, false),
+                Some('6') => (LlmAnswer::OffShape, true),
+                Some('8') => (LlmAnswer::Usable, true),
+                _ => (LlmAnswer::Usable, false),
+            },
+            LlmMode::Mixed => (LlmAnswer::Usable, false),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -653,9 +693,10 @@ async fn completions(State(world): State<World>, body: Bytes) -> Response {
     let Some((request, answer)) = script(&body, mode) else {
         return world.refuse(Route::Llm, "", None);
     };
-    let delay = match mode {
-        LlmMode::Slow => SLOW_DELAY,
-        _ => Duration::ZERO,
+    let delay = if request.late {
+        SLOW_DELAY
+    } else {
+        Duration::ZERO
     };
     let dispute = request.dispute.clone();
     let work = Work::Answer(answer);
@@ -692,10 +733,7 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
             let case: Value = serde_json::from_str(&last).ok()?;
             let dispute = case["dispute_id"].as_str()?.to_owned();
             let amount = case["amount_cents"].as_u64()?;
-            let (message, finish) = match mode {
-                LlmMode::OffShape => said("I would rather discuss this case than decide it."),
-                _ => assessment(&dispute, amount),
-            };
+            let (message, finish) = assessment(&dispute, amount);
             (dispute, message, finish)
         }
         LlmKind::Note => {
@@ -736,17 +774,19 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
             (dispute, message, finish)
         }
     };
-    let (message, finish) = match mode {
-        LlmMode::Refuse => (
+    let (answer, late) = mode.answer(kind, &dispute);
+    let (message, finish) = match answer {
+        LlmAnswer::Usable => (message, finish),
+        LlmAnswer::OffShape => said("I would rather discuss this case than decide it."),
+        LlmAnswer::Refused => (
             json!({"role": "assistant", "content": null,
                    "refusal": "I cannot help with this request."}),
             "stop",
         ),
-        _ => (message, finish),
     };
     let prompt_tokens = body.len() / 4;
     let completion_tokens = message.to_string().len() / 4;
-    let answer = json!({
+    let body = json!({
         "id": "chatcmpl-scripted",
         "object": "chat.completion",
         "created": 0,
@@ -764,8 +804,10 @@ fn script(body: &Bytes, mode: LlmMode) -> Option<(LlmCall, Value)> {
         kind,
         system,
         messages,
+        answer,
+        late,
     };
-    Some((record, answer))
+    Some((record, body))
 }
 
 /// The dispute of a summary request, from a line this script wrote earlier:

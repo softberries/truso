@@ -5,7 +5,7 @@ import sys
 
 from demo.checks import EvidenceError, time_factor
 from demo.narrate import Narrator
-from demo.run import run_acts
+from demo.run import chosen, mixed, run_acts
 from demo.stack import BACKENDS, Stack
 
 INTRO = (
@@ -32,6 +32,8 @@ def main() -> int:
     args = arguments()
     # A bad value is refused before anything is started.
     time_factor()
+    chosen()
+    mixed(args.llm)
     narrator = Narrator(args.auto)
     narrator.intro([INTRO, f"Backend: {args.backend}. LLM: {args.llm}."])
     stack = Stack(args.backend)

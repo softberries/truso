@@ -34,6 +34,8 @@ TOKEN_DIR = Path("/run/client-tokens")
 KAFKA_BIN = "/opt/kafka/bin"
 #: A field of a node's log line: ``partition=3``, ``agent_type="dispute"``.
 LOG_FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
+#: The model in the line a node logs when it starts.
+MODEL = re.compile(r'node starting.*?model="([^"]*)"')
 
 
 class StackError(EvidenceError):
@@ -118,7 +120,9 @@ class Stack:
             )
         except subprocess.TimeoutExpired as expired:
             raise StackError(
-                f"docker {_short(args)} took over {limit:.0f} s", stdout=expired.stdout or b""
+                f"docker {_short(args)} took over {limit:.0f} s: "
+                f"{(expired.stderr or b'').decode(errors='replace')}",
+                stdout=expired.stdout or b"",
             ) from None
         if done.returncode != 0:
             raise StackError(
@@ -322,11 +326,16 @@ class Stack:
     def _exec(
         self, service: str, *command: str, timeout: float = 60, env: dict[str, str] | None = None
     ) -> bytes:
+        return self._run(service, *command, timeout=timeout, env=env).stdout
+
+    def _run(
+        self, service: str, *command: str, timeout: float = 60, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
         passed = [flag for name in env or {} for flag in ("--env", name)]
         try:
             return self._docker(
                 "exec", *passed, self._container(service), *command, timeout=timeout, env=env
-            ).stdout
+            )
         except StackError as error:
             raise StackError(
                 f"in {service}: {_short(command)}: {error}", error.returncode, error.stdout
@@ -351,9 +360,14 @@ class Stack:
         return {service: self._logs_of(service) for service in services}
 
     def printed(self) -> dict[str, str]:
-        """What the feeder and the portal have printed: they are run in a container that is up,
-        so no log has it. One that has not run is left out."""
+        """What the feeder and the portal have printed, to stdout and stderr: they are run in a
+        container that is up, so no log has it. One that has not run is left out."""
         return {f"the {name}'s output": "".join(x) for name, x in self._printed.items() if x}
+
+    def model(self) -> str:
+        """The model the nodes send their LLM requests to, from the log of one."""
+        found = MODEL.findall(self.logs(NODES[0]))
+        return found[-1] if found else "not known"
 
     def recoveries(self, node: str) -> dict[tuple[str, int], dict[str, str]]:
         """What the node logged when it first took over each partition since its
@@ -562,15 +576,16 @@ class Stack:
     ) -> list[dict[str, Any]]:
         env = {"TRUSO_TOKEN": self.token(token)}
         try:
-            out = self._exec(service, *command, timeout=timeout, env=env)
+            done = self._run(service, *command, timeout=timeout, env=env)
         except StackError as error:
+            # The message has what it wrote to stderr.
             self._printed[name].append(error.stdout.decode(errors="replace") + str(error))
             tail = "\n".join(error.stdout.decode(errors="replace").splitlines()[-20:])
             raise StackError(
                 f"{error}\nlast lines of its output:\n{tail}", error.returncode, error.stdout
             ) from None
-        self._printed[name].append(out.decode(errors="replace"))
-        return json_lines(out)
+        self._printed[name].append((done.stdout + done.stderr).decode(errors="replace"))
+        return json_lines(done.stdout)
 
     def feeder(self, *args: str, timeout: float = 600) -> list[dict[str, Any]]:
         """Runs the Rust feeder with ``args`` (``--count``, ``--seed``, ...) and

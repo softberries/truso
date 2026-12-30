@@ -9,7 +9,14 @@
 # timeline of act 7 in out/, which holds no cardholder data. The exit code is
 # the driver's. It refuses to start over an earlier run's leftovers.
 #
-# For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead.
+# --llm anthropic needs ANTHROPIC_API_KEY; TRUSO_MODEL replaces the app's
+# default model. --llm openai needs OPENAI_API_KEY, OPENAI_BASE_URL (such as
+# https://api.openai.com/v1, as seen from a container) and TRUSO_MODEL. They
+# are read from the environment, passed to the nodes by name, and never
+# printed or written to a file. The calls are billed to the key's owner.
+#
+# For developing the demo: DEMO_SCRIPT=smoke.py runs that driver script instead;
+# DEMO_LLM_MIXED=1 has the scripted LLM give some answers the app cannot use.
 
 set -euo pipefail
 # An inherited value could start both backends.
@@ -66,22 +73,39 @@ refuse_leftovers() {
   } >&2
 }
 
+need_docker() {
+  command -v docker >/dev/null || { echo "demo: docker is not installed" >&2; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "demo: the Docker daemon does not answer" >&2; exit 1; }
+  local version
+  version=$(docker compose version --short 2>/dev/null) || version=
+  if ! [[ ${version#v} =~ ^([0-9]+)\.([0-9]+) ]] ||
+    ((BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 20))); then
+    echo "demo: Docker Compose 2.20 or later is needed, found: ${version:-none}" >&2
+    exit 1
+  fi
+}
+
+# Stops the run if one of the variables is unset or empty. Names them all, and
+# never expands to a value, so that not even "bash -x" shows one.
+require() {
+  local name missing=()
+  for name in "$@"; do
+    [ -n "${!name:+set}" ] || missing+=("$name")
+  done
+  [ ${#missing[@]} -eq 0 ] || {
+    echo "demo: --llm $llm needs ${missing[*]} in the environment; nothing was started" >&2
+    exit 1
+  }
+}
+
 [ $# -ge 1 ] || usage
 command=$1
 shift
 
-command -v docker >/dev/null || { echo "demo: docker is not installed" >&2; exit 1; }
-docker info >/dev/null 2>&1 || { echo "demo: the Docker daemon does not answer" >&2; exit 1; }
-compose_version=$(docker compose version --short 2>/dev/null) || compose_version=
-if ! [[ ${compose_version#v} =~ ^([0-9]+)\.([0-9]+) ]] ||
-  ((BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 20))); then
-  echo "demo: Docker Compose 2.20 or later is needed, found: ${compose_version:-none}" >&2
-  exit 1
-fi
-
 case $command in
   down)
     [ $# -eq 0 ] || usage
+    need_docker
     remove
     left=$(leftovers)
     if [ -n "$left" ]; then
@@ -119,9 +143,35 @@ case $llm in
   scripted | anthropic | openai) ;;
   *) usage ;;
 esac
+case $llm in
+  scripted) ;;
+  anthropic) require ANTHROPIC_API_KEY ;;
+  openai)
+    require OPENAI_API_KEY OPENAI_BASE_URL TRUSO_MODEL
+    # A node refuses such a URL too, but may quote it in its log.
+    if ! [[ $OPENAI_BASE_URL =~ ^https?://[^][:space:]@?#/]+(/[^][:space:]@?#]*)?$ ]]; then
+      echo "demo: OPENAI_BASE_URL must be an http or https URL without credentials, query or" \
+        "fragment (its value is not shown); nothing was started" >&2
+      exit 1
+    fi
+    ;;
+esac
+# The nodes get the chosen provider's key and no other.
+[ "$llm" = anthropic ] || unset ANTHROPIC_API_KEY
+[ "$llm" = openai ] || unset OPENAI_API_KEY OPENAI_BASE_URL
+if [ "$llm" != scripted ]; then
+  [ -z "${DEMO_LLM_MIXED:-}" ] || {
+    echo "demo: DEMO_LLM_MIXED is for the scripted LLM only; nothing was started" >&2
+    exit 1
+  }
+  # A real model takes seconds where the script takes none.
+  export DEMO_TIME_FACTOR=${DEMO_TIME_FACTOR:-2}
+  echo "demo: a real LLM: $llm, model ${TRUSO_MODEL:-the default of the app}"
+fi
 export DEMO_BACKEND=$backend
 export TRUSO_LLM=$llm
 
+need_docker
 refuse_leftovers
 
 echo "demo: building the images (the first build compiles Truso and takes several minutes)"

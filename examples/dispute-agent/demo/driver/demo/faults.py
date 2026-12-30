@@ -13,6 +13,11 @@ from demo.world import LEDGER, Call, World
 OWNERS = "truso owners, read from the backend by the CLI"
 
 
+#: How long the owners must stay the same to count as settled: longer than the heartbeats by which
+#: a node that came back is given its share, several partitions one after the other.
+STEADY = 4
+
+
 @dataclass(frozen=True)
 class Target:
     """The node to hit, and the calls it is waiting on."""
@@ -39,6 +44,23 @@ def must_land(predicate: Callable[[], Look[int]], what: str, timeout: float) -> 
         raise NotLanded(missed.what, missed.seen, missed.source, missed.timeout) from None
 
 
+def wait_settled(stack: Stack) -> dict[int, str]:
+    """Waits until the owners of ``dispute`` have not changed for ``STEADY`` seconds; returns
+    them. A partition that is still on its way would take the calls off the node aimed at."""
+    owners: dict[int, str] = {}
+    since = time.monotonic()
+
+    def look() -> Look[dict[int, str]]:
+        nonlocal owners, since
+        now = stack.owners("dispute")
+        if now != owners:
+            owners, since = now, time.monotonic()
+        settled = len(now) == PARTITIONS and time.monotonic() - since >= STEADY
+        return Look(settled, now)
+
+    return wait_until(look, f"owners that stay the same for {STEADY} s", 60, OWNERS)
+
+
 def aim(
     stack: Stack,
     world: World,
@@ -53,7 +75,7 @@ def aim(
     timeout of 10 s, so this waits for all of them, but at most 3 s after the first."""
     ids = clients.ids(batch, count)
     # Before the calls start, as reading it takes some of that time.
-    owners = stack.owners("dispute")
+    owners = wait_settled(stack)
     world.hold(route, ids, at)
     clients.open(batch, count)
     first: list[float] = []

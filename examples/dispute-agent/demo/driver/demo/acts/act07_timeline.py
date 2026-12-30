@@ -25,6 +25,7 @@ PROBLEM = (
     "whom? The answer is spread over the logs of six services, if they were kept."
 )
 COUNT = 10
+DISPUTES = COUNT
 #: Where the export goes; compose.yml binds it to ``out/`` beside ``demo.sh``.
 OUT = Path("/out")
 
@@ -75,7 +76,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     )
     asked = sum(r.kind == "LlmIntent" for r in records)
     requests = len(world.llm(dispute))
-    scripted = clients.llm == "scripted"
+    scripted = clients.scripted
     listed = [o.payload for o in clients.outputs("dispute", [dispute])[dispute]]
     put_out = [r.json() for r in records if r.kind == "OutputEmitted"]
     report.check(

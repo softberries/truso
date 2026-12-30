@@ -18,6 +18,9 @@ PROBLEM = (
     "a person, some in the middle of a lookup, and their history was written by the old code."
 )
 REPLIES = 2
+#: New disputes: those that may wait for their merchant, and those cut off in a lookup.
+COUNT, LOOKING = 10, 4
+DISPUTES = COUNT + LOOKING
 #: The lookups that get no answer until the nodes are down. The third is the fraud score.
 HELD = ("order", "shipment")
 #: What a node says when it finds data of a newer version than its own.
@@ -65,8 +68,10 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         "writes. So this upgrade has a short stop: every version 1 node stops, then version 2 "
         "starts. It is not a rolling upgrade."
     )
-    report.doing("10 new chargebacks: some cases will wait for their merchant during the upgrade.")
-    asked = clients.open(100, 10)
+    report.doing(
+        f"{COUNT} new chargebacks: some cases will wait for their merchant during the upgrade."
+    )
+    asked = clients.open(100, COUNT)
     steps = clients.wait_steps(asked, at_rest, "every dispute to end or to ask its merchant", 60)
     waiting = [i for i, s in steps.items() if s == ASKED]
     if not waiting:
@@ -77,7 +82,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     before = clients.reports(ids)
     listed = clients.steps(ids)
 
-    looking = clients.ids(101, 4)
+    looking = clients.ids(101, LOOKING)
     # A node that takes over from one that stops first makes the lookup again: held again.
     for _ in range(2 * len(NODES)):
         for route in HELD:

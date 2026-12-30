@@ -186,7 +186,8 @@ services:
     environment:
       DEMO_BACKEND: ${DEMO_BACKEND:-kafka}
       TRUSO_LLM: ${TRUSO_LLM:-scripted}
-      TRUSO_MODEL:
+      # For testing: some answers of the scripted LLM are of no use to the app.
+      DEMO_LLM_MIXED: ${DEMO_LLM_MIXED:-}
       # Multiplies every deadline of the driver, for a slow machine.
       DEMO_TIME_FACTOR: ${DEMO_TIME_FACTOR:-1}
       # For developing: the acts to run (2,4), and a number that gives a kept

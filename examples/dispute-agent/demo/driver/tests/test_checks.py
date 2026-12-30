@@ -7,9 +7,13 @@ import contextlib
 import io
 import json
 import os
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar
@@ -18,21 +22,30 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from demo.acts.act01_duplicates import one_opening
-from demo.acts.act04_once import doubled_or_missing, history, sent_blind
+from demo.acts.act04_once import doubled_or_missing, filed_once, history, sent_blind
 from demo.acts.act05_waits import closings, messages, on_time
-from demo.acts.act09_context import Request, carries, covered, turns, views
+from demo.acts.act06_replay import left_to_a_person, model_calls, not_asked_again
+from demo.acts.act09_context import (
+    Request,
+    carries,
+    covered,
+    intended,
+    received,
+    turns,
+    views,
+)
 from demo.acts.act10_upgrade import REFUSAL, VERSION, scored, upgraded
 from demo.acts.act11_erasure import dead_letters, found
-from demo.acts.act12_tokens import leaks
+from demo.acts.act12_tokens import all_read, leaks
 from demo.checks import EvidenceError, Look, NotLanded, NotSeen, Report, scaled, wait_until
-from demo.clients import CLOSED_PATHS, at_rest, ended, steps_of
-from demo.faults import Target
+from demo.clients import CLOSED_PATHS, Clients, at_rest, ended, steps_of
+from demo.faults import PARTITIONS, Target, wait_settled
 from demo.journal import Record, ignored, llm_calls, parsed, problems
 from demo.narrate import Narrator
-from demo.run import tidy
-from demo.stack import RawRecord, StackError, snapshot_head
+from demo.run import mixed, planned, tidy
+from demo.stack import MODEL, RawRecord, Stack, StackError, snapshot_head
 from demo.timeline import FOUGHT_AFTER_ASKING, exported, milestones, out_of_place, told
-from demo.world import Call
+from demo.world import LEDGER, Call, World
 
 
 def report(*planned: int) -> Report:
@@ -236,6 +249,24 @@ class Waits(unittest.TestCase):
         self.assertFalse(on_time(self.journal("timed_out", -0.001)))
 
 
+class Settled(unittest.TestCase):
+    def test_owners_count_only_once_they_stay_the_same(self) -> None:
+        before = dict.fromkeys(range(PARTITIONS), "node-1")
+        after = {**before, 0: "node-2"}
+        stack = mock.Mock(**{"owners.side_effect": [before, before, after, after, after]})
+        clock = iter(n * 1.5 for n in range(1000))
+        with (
+            mock.patch("demo.faults.time.monotonic", side_effect=lambda: next(clock)),
+            mock.patch("demo.faults.wait_until", side_effect=self.until_done),
+        ):
+            self.assertEqual(wait_settled(stack), after)
+
+    def until_done(self, look: Callable[[], Look[object]], *_: object) -> object:
+        while not (seen := look()).done:
+            pass
+        return seen.seen
+
+
 class Submissions(unittest.TestCase):
     def network(self, *calls: tuple[str, str, bool, str]) -> list[Call]:
         return [
@@ -389,6 +420,11 @@ class Context(unittest.TestCase):
         self.assertEqual(covered(journal, 3), ["a", "b"])
         self.assertEqual(views(journal), [{"version": 1}])
 
+    def test_a_note_without_an_answer_is_taken_back(self) -> None:
+        back = record(3, "ConversationChanged", payload={"retract": 1})
+        journal = [self.said(1, "a"), self.said(2, "b"), back, self.said(4, "c")]
+        self.assertEqual(turns(journal), ["a", "c"])
+
     def test_a_request_carries_the_summary_and_only_the_recent(self) -> None:
         self.assertTrue(carries(Request("case. S.", ["b", "c"]), "S.", ["b", "c"]))
         self.assertFalse(carries(Request("case.", ["b", "c"]), "S.", ["b", "c"]))
@@ -462,6 +498,208 @@ class Leaks(unittest.TestCase):
         shown = leaks(texts, ["secret"])
         expected = {"a": ["a token"], "b": ["a token"], "c": ["cardholder data"]}
         self.assertEqual(shown, expected)
+
+    def test_an_api_key_is_found_by_its_shape(self) -> None:
+        texts = {"a": "key sk-" + "not-a-real-key-" * 2, "b": "risk-assessment-of-the-dispute-x"}
+        self.assertEqual(leaks(texts, []), {"a": ["an API key"]})
+
+    def test_a_text_that_is_missing_or_empty_was_not_searched(self) -> None:
+        self.assertTrue(all_read({"log": "x", "out/t.json": "{}"}, ["log", "out/t.json"]))
+        self.assertFalse(all_read({"log": "x"}, ["log", "out/t.json"]))
+        self.assertFalse(all_read({"log": "x", "out/t.json": " "}, ["log", "out/t.json"]))
+
+    def test_what_a_client_writes_to_stderr_is_kept(self) -> None:
+        stack = Stack("kafka")
+        done = subprocess.CompletedProcess([], 0, b'{"a": 1}\n', b"a warning")
+        with (
+            mock.patch.object(Stack, "_docker", return_value=done),
+            mock.patch.object(Stack, "_container", return_value="c"),
+            mock.patch.object(Stack, "token", return_value="t"),
+        ):
+            self.assertEqual(stack.portal(["d"], 1), [{"a": 1}])
+        self.assertIn("a warning", stack.printed()["the portal's output"])
+
+
+REAL = ("anthropic", "openai")
+
+
+class ByLlm(Quiet):
+    """What each check rests on, by which LLM the nodes call."""
+
+    def clients(self, llm: str, big: bool = False) -> Clients:
+        return Clients(mock.Mock(), llm, big)
+
+    def test_fewer_disputes_with_a_real_model(self) -> None:
+        self.assertEqual(self.clients("scripted").size, 20)
+        for llm in REAL:
+            self.assertEqual(self.clients(llm).size, 10)
+            self.assertEqual(self.clients(llm, big=True).size, 100)
+        self.assertEqual(planned([1, 4, 9], 10), 10 + 20 + 3)
+
+    def test_filings_are_held_against_the_decisions_whoever_decided(self) -> None:
+        network = Submissions().network(("submit", "a", True, "performed"))
+        world = mock.Mock(**{"calls.return_value": network})
+        fought, left = ("opened", "decided:fight"), ("opened", "needs_human:assessment_unusable")
+        for llm in ("scripted", *REAL):
+            made = report(4)
+            filed_once(world, self.clients(llm), made, {"a": fought, "b": left}, True)
+            filed_once(world, self.clients(llm), made, {"a": fought, "b": fought}, True)
+            self.assertEqual([check.passed for check in made.checks], [True, False], llm)
+            self.assertIn(LEDGER, made.checks[0].source)
+
+    def test_llm_calls_are_counted_by_world_only_if_it_is_the_llm(self) -> None:
+        world = mock.Mock(**{"counts.return_value": {"llm": 7}})
+        with mock.patch("demo.acts.act06_replay.read") as journals:
+            journals.return_value = {"a": [record(1, "LlmIntent", "a:1")]}
+            self.assertEqual(
+                model_calls(mock.Mock(), world, self.clients("scripted"), ["a"]),
+                "7 requests received; in the journals 1 LlmIntent",
+            )
+            for llm in REAL:
+                self.assertEqual(
+                    model_calls(mock.Mock(), world, self.clients(llm), ["a"]),
+                    "in the journals 1 LlmIntent",
+                )
+
+    def test_the_model_was_not_asked_again(self) -> None:
+        for llm, independent in (("scripted", True), *((llm, False) for llm in REAL)):
+            made = report(6)
+            not_asked_again(self.clients(llm), made, "1 LlmIntent", "1 LlmIntent", True)
+            not_asked_again(self.clients(llm), made, "1 LlmIntent", "2 LlmIntent", True)
+            self.assertEqual([check.passed for check in made.checks], [True, False])
+            self.assertEqual(LEDGER in made.checks[0].source, independent, llm)
+            self.assertEqual("not independent" in made.checks[0].source, not independent, llm)
+
+    def test_who_was_left_to_a_person(self) -> None:
+        def answered(dispute: str, answer: str, kind: str = "assess") -> dict[str, str]:
+            return {"dispute": dispute, "kind": kind, "answer": answer}
+
+        stack = mock.Mock()
+        stack.ledger.return_value = {
+            "llm": [
+                answered("a", "usable"),
+                answered("b", "off_shape"),
+                answered("c", "refused"),
+                answered("a", "refused", "note"),
+            ]
+        }
+        fine, person = ("decided:accept",), ("needs_human:assessment_unusable",)
+        for steps, passed in (
+            ({"a": fine, "b": person, "c": person}, True),
+            ({"a": person, "b": person, "c": person}, False),
+            ({"a": fine, "b": fine, "c": person}, False),
+        ):
+            made = report(6)
+            left_to_a_person(World(stack), made, steps)
+            self.assertEqual(made.checks[0].passed, passed, steps)
+
+    def test_a_request_as_world_received_it_and_as_the_journal_has_it(self) -> None:
+        plain = {"system": "s", "messages": [{"role": "user", "content": "a"}]}
+        calls = [{**plain, "kind": "summary"}, {**plain, "kind": "note"}]
+        self.assertEqual(received(calls), [Request("s", ["a"])])
+        blocks = [{"type": "text", "text": "a"}]
+        body = {"system": "s", "messages": [{"role": "user", "content": blocks}]}
+        self.assertEqual(
+            intended([record(1, "LlmIntent", "d:1", body), record(2, "Event")]),
+            [Request("s", ["a"])],
+        )
+
+    def test_unusable_answers_are_only_asked_of_the_script(self) -> None:
+        with mock.patch.dict(os.environ, {"DEMO_LLM_MIXED": ""}):
+            self.assertFalse(mixed("openai"))
+        with mock.patch.dict(os.environ, {"DEMO_LLM_MIXED": "1"}):
+            self.assertTrue(mixed("scripted"))
+            self.assertRaises(ValueError, mixed, "anthropic")
+
+    def test_the_model_a_node_logs(self) -> None:
+        log = 'INFO dispute_node: node starting llm=Scripted model="scripted" state_version=1'
+        self.assertEqual(MODEL.findall(log), ["scripted"])
+
+    def test_a_note_without_an_answer_is_written_again(self) -> None:
+        clients = self.clients("openai")
+        with mock.patch.object(Clients, "_answer_to", side_effect=[None, "yes"]) as wrote:
+            clients.note("d", "why?")
+        self.assertEqual(wrote.call_count, 2)
+        with (
+            mock.patch.object(Clients, "_answer_to", return_value=None),
+            self.assertRaises(EvidenceError),
+        ):
+            clients.note("d", "why?")
+
+
+SCRIPT = Path(__file__).resolve().parent.parent.parent / "demo.sh"
+
+
+@unittest.skipUnless(SCRIPT.exists(), "demo.sh is not in the driver's image")
+class Refusal(unittest.TestCase):
+    """``demo.sh`` with a ``docker`` that only notes that it was called, and does not work."""
+
+    def start(self, llm: str, trace: bool = False, **given: str) -> tuple[int, str, bool]:
+        """The exit code, everything printed, and whether docker was called."""
+        with tempfile.TemporaryDirectory() as folder:
+            fake, called = Path(folder) / "docker", Path(folder) / "called"
+            fake.write_text(f"#!/bin/sh\ntouch '{called}'\nexit 1\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            done = subprocess.run(
+                ["bash", *(["-x"] if trace else []), SCRIPT, "kafka", "--auto", "--llm", llm],
+                env={"PATH": f"{folder}:/usr/bin:/bin", **given},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            return done.returncode, done.stdout + done.stderr, called.exists()
+
+    def test_without_what_it_needs_it_names_it_and_calls_no_docker(self) -> None:
+        openai = {"OPENAI_API_KEY": "placeholder", "OPENAI_BASE_URL": "http://h/v1"}
+        for llm, given, named in (
+            ("anthropic", {}, "ANTHROPIC_API_KEY"),
+            ("anthropic", {"ANTHROPIC_API_KEY": ""}, "ANTHROPIC_API_KEY"),
+            ("anthropic", {"OPENAI_API_KEY": "placeholder"}, "ANTHROPIC_API_KEY"),
+            ("openai", {}, "OPENAI_API_KEY OPENAI_BASE_URL TRUSO_MODEL"),
+            ("openai", openai, "TRUSO_MODEL"),
+        ):
+            code, printed, called = self.start(llm, **given)
+            self.assertEqual((code, called), (1, False), printed)
+            self.assertIn(f"--llm {llm} needs {named} in the environment", printed)
+            self.assertNotIn("placeholder", printed)
+
+    def test_a_url_with_a_secret_or_of_no_use_is_refused_and_not_shown(self) -> None:
+        for url in (
+            "https://user:placeholder@h/v1",
+            "https://h/v1?key=placeholder",
+            "https://h/v1#placeholder",
+            "placeholder",
+            "ftp://placeholder/v1",
+            "https://pla ceholder/v1",
+        ):
+            code, printed, called = self.start(
+                "openai", OPENAI_API_KEY="k", OPENAI_BASE_URL=url, TRUSO_MODEL="m"
+            )
+            self.assertEqual((code, called), (1, False), printed)
+            self.assertIn("OPENAI_BASE_URL must be", printed)
+            self.assertNotIn("ceholder", printed)
+
+    def test_with_it_the_run_goes_on_and_the_key_is_not_shown_even_when_traced(self) -> None:
+        url = "http://h:8000/v1"
+        for llm, given in (
+            ("scripted", {}),
+            ("anthropic", {"ANTHROPIC_API_KEY": "placeholder"}),
+            (
+                "openai",
+                {"OPENAI_API_KEY": "placeholder", "OPENAI_BASE_URL": url, "TRUSO_MODEL": "m"},
+            ),
+        ):
+            code, printed, called = self.start(llm, trace=True, **given)
+            self.assertEqual((code, called), (1, True), printed)
+            self.assertIn("the Docker daemon does not answer", printed)
+            self.assertNotIn("placeholder", printed)
+
+    def test_unusable_answers_are_not_asked_of_a_real_model(self) -> None:
+        code, printed, called = self.start(
+            "anthropic", ANTHROPIC_API_KEY="placeholder", DEMO_LLM_MIXED="1"
+        )
+        self.assertEqual((code, called), (1, False), printed)
 
 
 class Tidy(Quiet):

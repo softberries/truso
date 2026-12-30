@@ -1,5 +1,6 @@
 """Act 9: a long conversation outgrows the context."""
 
+import textwrap
 from typing import Any, NamedTuple
 
 from demo.checks import Look, NotSeen, Report, wait_until
@@ -13,6 +14,7 @@ PROBLEM = (
     "a merchant asks about a case again and again. The model reads only so much, and each request "
     "costs what it carries. Cut the old turns, and nobody can say later what was agreed."
 )
+DISPUTES = 3
 #: What the merchant writes. No text is part of another.
 NOTES = (
     "What exactly does the cardholder claim?",
@@ -27,6 +29,8 @@ NOTES = (
 LAST = "Remind me: what did we say about a refund?"
 #: DEMO_MAX_TURNS in compose.yml.
 MOST = 6
+#: How the checks name this evidence, when the LLM is a real one.
+INTENT = f"{JOURNAL}: Truso's own record of the request, not independent"
 
 
 class Request(NamedTuple):
@@ -37,9 +41,15 @@ class Request(NamedTuple):
 
 
 def turns(records: list[Record]) -> list[str]:
-    """The text of every turn that was added to the conversation, as journaled."""
-    changes = [r.json() for r in records if r.kind == "ConversationChanged"]
-    return [text_of(c["append"]) for c in changes if isinstance(c, dict) and "append" in c]
+    """The text of every turn of the conversation, as journaled. A turn taken back, which a note
+    without an answer is, is not one."""
+    found: list[str] = []
+    for change in (r.json() for r in records if r.kind == "ConversationChanged"):
+        if "append" in change:
+            found.append(text_of(change["append"]))
+        elif "retract" in change:
+            del found[max(0, len(found) - change["retract"]) :]
+    return found
 
 
 def text_of(message: dict[str, Any]) -> str:
@@ -47,7 +57,7 @@ def text_of(message: dict[str, Any]) -> str:
     content = message["content"]
     if isinstance(content, str):
         return content
-    return "\n".join(block["text"] for block in content if block["type"] == "text")
+    return "".join(block["text"] for block in content if block["type"] == "text")
 
 
 def views(records: list[Record]) -> list[dict[str, Any]]:
@@ -58,6 +68,21 @@ def views(records: list[Record]) -> list[dict[str, Any]]:
 def covered(records: list[Record], upto: int) -> list[str]:
     """The turns a summary up to journal record ``upto`` stands for."""
     return turns([r for r in records if r.seq <= upto])
+
+
+def received(calls: list[dict[str, Any]]) -> list[Request]:
+    """The notes among the LLM requests that ``world`` received."""
+    return [
+        Request(c["system"] or "", [text_of(m) for m in c["messages"]])
+        for c in calls
+        if c["kind"] == "note"
+    ]
+
+
+def intended(records: list[Record]) -> list[Request]:
+    """The LLM requests that Truso journaled before it sent them."""
+    bodies = [r.json() for r in records if r.kind == "LlmIntent"]
+    return [Request(b.get("system") or "", [text_of(m) for m in b["messages"]]) for b in bodies]
 
 
 def carries(request: Request | None, summary: str, recent: list[str]) -> bool:
@@ -72,10 +97,10 @@ def carries(request: Request | None, summary: str, recent: list[str]) -> bool:
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Writes notes until the conversation is compacted, rebuilds the summary, writes another."""
-    ids = clients.open(90, 3)
+    ids = clients.open(90, DISPUTES)
     clients.wait_steps(ids, at_rest, "every dispute to end", 60)
     dispute = ids[-1]
-    scripted = clients.llm == "scripted"
+    scripted = clients.scripted
     report.doing(
         f"The merchant writes {len(NOTES)} notes about {dispute}, and the model answers each. The "
         f"app lets a request carry {MOST} turns; what is older goes into a rolling summary."
@@ -114,7 +139,9 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         "the summary was written again from the original turns, not from the old summary"
         if scripted
         else "a new version of the summary was written for the same turns",
-        source=(f"{LEDGER}: what the model was sent; " if scripted else "") + JOURNAL,
+        source=f"{LEDGER}: what the model was sent; {JOURNAL}"
+        if scripted
+        else f"{JOURNAL}: Truso's own record of the summary, not independent",
         expected="a new version of the summary, for the same turns"
         + ("; the model was sent each of them word for word, and no earlier summary" * scripted),
         seen=f"{outcome}; version {old['version'] if old else 'none'}, then "
@@ -127,6 +154,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     )
 
     if not scripted:
+        text = new["summary"] if new else "none"
+        report.note(f"The summary, from the journal: {textwrap.shorten(text, 600)}")
         report.note(
             "Limit: nobody outside Truso sees what a real model was sent for a summary, so it is "
             "not checked that it was the original turns."
@@ -142,22 +171,13 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     # The answer to the last note came after the request.
     recent = everything[len(older) : -1]
     if scripted:
-        sent = [
-            Request(c["system"] or "", [text_of(m) for m in c["messages"]])
-            for c in world.llm(dispute)[seen:]
-            if c["kind"] == "note"
-        ]
+        sent = received(world.llm(dispute)[seen:])
     else:
-        sent = [
-            Request(r.json().get("system") or "", [text_of(m) for m in r.json()["messages"]])
-            for r in records
-            if r.seq > ordered and r.kind == "LlmIntent"
-        ]
+        sent = intended([r for r in records if r.seq > ordered])
     request = sent[-1] if sent else None
     report.check(
         "the next request carried the summary and the recent turns, and no older one",
-        source=(LEDGER if scripted else f"{JOURNAL}: Truso's own record of the request")
-        + f", against {JOURNAL}",
+        source=(LEDGER if scripted else INTENT) + f", against {JOURNAL}",
         expected=f"the summary, and at most {MOST} turns of {len(everything) - 1}: the latest",
         seen="no request"
         if request is None
@@ -169,7 +189,7 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     answers = [
         o.payload["answer"]
         for o in clients.outputs("dispute", [dispute])[dispute]
-        if o.payload.get("type") == "note_answered"
+        if o.payload.get("type") == "note_answered" and o.payload["answer"] is not None
     ]
     said = [turn for pair in zip((*NOTES, LAST), answers, strict=False) for turn in pair]
     report.check(

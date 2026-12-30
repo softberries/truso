@@ -18,6 +18,7 @@ PROBLEM = (
 )
 
 
+DISPUTES = 0
 #: How long a real model may take to answer a call the rebuild should not have made.
 LATE_ANSWER = 20
 
@@ -26,9 +27,46 @@ def model_calls(stack: Stack, world: World, clients: Clients, ids: list[str]) ->
     """What is on record about LLM calls: in the journals and, if ``world`` is the LLM, there."""
     count = llm_calls(read(stack, ids).values())
     journals = ", ".join(f"{n} {kind}" for kind, n in sorted(count.items())) or "nothing"
-    if clients.llm != "scripted":
+    if not clients.scripted:
         return f"in the journals {journals}"
     return f"{world.counts().get('llm', 0)} requests received; in the journals {journals}"
+
+
+def left_to_a_person(world: World, report: Report, steps: dict[str, tuple[str, ...]]) -> None:
+    """Holds the cases that ended with a person against what the scripted model answered. A real
+    model's answers are seen by nobody else, so this is for the scripted one."""
+    due = world.unusable()
+    left = {i for i, s in steps.items() if s[-1] in NO_ASSESSMENT}
+    odd = sorted(due ^ left)
+    report.check(
+        "the cases left to a person are those the model gave no usable answer for",
+        source=f"{LEDGER} (what the model answered), against {LISTING}",
+        expected=f"{len(due)} of {len(steps)} disputes",
+        seen=f"{len(left)}" + (f"; one without the other: {odd}" if odd else ", the same"),
+        passed=not odd,
+        exercised=bool(steps),
+    )
+
+
+def not_asked_again(
+    clients: Clients, report: Report, before: str, after: str, landed: bool
+) -> None:
+    """Holds what is on record about LLM calls after the rebuild against what was before."""
+    report.check(
+        "the model was not asked again",
+        source=f"{LEDGER}, and {JOURNAL}"
+        if clients.scripted
+        else f"{JOURNAL}: Truso's own record, not independent",
+        expected=f"as before the stop: {before}",
+        seen=after,
+        passed=after == before,
+        exercised=landed and "LlmIntent" in before,
+    )
+    if not clients.scripted:
+        report.note(
+            "Limit: nobody outside Truso counts the calls to a real model here. A repeated call "
+            "shows in the journal by its answer; one whose answer never arrived would not show."
+        )
 
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
@@ -51,6 +89,8 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         f"{handed.total()} of them ended with a person, for want of a usable answer from the "
         f"model{f': {dict(handed)}' if handed else ''}."
     )
+    if clients.scripted:
+        left_to_a_person(world, report, steps)
     wrong = doubled_or_missing(world, steps)
     report.check(
         "still one performed submission per fought dispute, over the whole run",
@@ -123,24 +163,10 @@ def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
         passed=calls == counts,
         exercised=landed,
     )
-    scripted = clients.llm == "scripted"
-    if not scripted:
+    if not clients.scripted:
         report.doing(f"Giving a call that should not be there {scaled(LATE_ANSWER):.0f} s to show.")
         time.sleep(scaled(LATE_ANSWER))
-    llm_after = model_calls(stack, world, clients, ids)
-    report.check(
-        "the model was not asked again",
-        source=f"{LEDGER}, and {JOURNAL}" if scripted else f"{JOURNAL}: Truso's own record",
-        expected=f"as before the stop: {llm}",
-        seen=llm_after,
-        passed=llm_after == llm,
-        exercised=landed and "LlmIntent" in llm,
-    )
-    if not scripted:
-        report.note(
-            "Limit: nobody outside Truso counts the calls to a real model here. A repeated call "
-            "shows in the journal by its answer; one whose answer never arrived would not show."
-        )
+    not_asked_again(clients, report, llm, model_calls(stack, world, clients, ids), landed)
     differ = [i for i in ids if after[i] != reports[i]]
     report.check(
         "every dispute reports what it reported before",

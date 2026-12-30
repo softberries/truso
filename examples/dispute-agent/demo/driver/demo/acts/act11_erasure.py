@@ -17,6 +17,7 @@ PROBLEM = (
     "a log that keeps everything keeps personal data too. A cardholder asks for theirs to be "
     "deleted, and the log cannot be edited: other cases, and the proof of what was done, are in it."
 )
+DISPUTES = 5
 STORES = ("journal", "snapshots")
 DEAD = "truso dead, the dead letters as the CLI reads them from the backend"
 #: What is said on screen about what stays; from the design's list, checked against the code.
@@ -67,7 +68,7 @@ def erase(clients: Clients, dispute: str) -> str:
 
 def run(stack: Stack, world: World, clients: Clients, report: Report) -> None:
     """Looks for the cardholder in the backend's own files, erases one dispute, writes to it."""
-    ids = clients.open(110, 5)
+    ids = clients.open(110, DISPUTES)
     clients.wait_steps(ids, at_rest, "every dispute to end", 60)
     dispute = ids[-1]
     whole = read(stack, [dispute])[dispute]

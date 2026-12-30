@@ -14,6 +14,7 @@ PROBLEM = (
 )
 METRICS = "the nodes' own metrics, truso_resident_agents and truso_passivated_total"
 COUNT = 10
+DISPUTES = COUNT
 
 
 def total(stack: Stack, name: str) -> int:

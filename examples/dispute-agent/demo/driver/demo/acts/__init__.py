@@ -1,5 +1,6 @@
 """The acts, by number. Each module has ``TITLE``, ``PROBLEM`` and
-``run(stack, world, clients, report)``."""
+``run(stack, world, clients, report)``; all but act 1 have ``DISPUTES``, how many chargebacks the
+act sends (act 1 sends ``Clients.size``)."""
 
 from collections.abc import Callable
 from types import ModuleType

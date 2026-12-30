@@ -29,6 +29,20 @@ def chosen() -> list[int]:
     return acts
 
 
+def mixed(llm: str) -> bool:
+    """``DEMO_LLM_MIXED``: whether the scripted LLM is to give some answers the app cannot use."""
+    wanted = bool(os.environ.get("DEMO_LLM_MIXED"))
+    if wanted and llm != "scripted":
+        raise ValueError("DEMO_LLM_MIXED is for the scripted LLM only")
+    return wanted
+
+
+def planned(acts: list[int], size: int) -> int:
+    """How many chargebacks the acts send, ``size`` of them act 1: more if act 3 has to repeat its
+    fault, or if act 6 has no earlier act's to work on."""
+    return sum(size if act == 1 else ACTS[act].DISPUTES for act in acts)
+
+
 def tidy(stack: Stack, world: World, narrator: Narrator) -> None:
     """Undoes the faults an act left when it was cut short, for whoever looks into the stack."""
 
@@ -46,6 +60,16 @@ def tidy(stack: Stack, world: World, narrator: Narrator) -> None:
         narrator.note(f"put right again: {released} held calls, nodes {mended or 'none'}")
 
 
+def asked(world: World, clients: Clients) -> str:
+    """How many LLM requests that took, if ``world`` was the LLM."""
+    if not clients.scripted:
+        return ""
+    try:
+        return f"; LLM requests that world received: {world.counts().get('llm', 0)}"
+    except (EvidenceError, httpx.HTTPError) as error:
+        return f"; world's ledger could not be read: {error}"
+
+
 def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     """Runs the chosen acts on a stack that is up. An act that cannot go on ends the run: it may
     have left the stack broken for the next one."""
@@ -53,8 +77,25 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     report = Report(narrator, acts)
     world = World(stack)
     clients = Clients(stack, llm, big)
+    narrator.note(
+        f"Model: {stack.model()}. The {len(acts)} acts send {planned(acts, clients.size)} "
+        "chargebacks. Each takes an LLM call, or more after a fault; act 9 adds some of its own."
+    )
+    if not clients.scripted:
+        narrator.note(
+            "The model is a real one, so what it answers is not known beforehand: how many "
+            "disputes are fought is its choice, and a case it gives no usable answer for is left "
+            "to a person. Its calls are not counted by anybody outside Truso; checks that rest on "
+            "Truso's own record of them say so."
+        )
     started = time.monotonic()
     try:
+        if mixed(llm):
+            stack.control("llm", {"mode": "mixed"})
+            narrator.note(
+                "Test: by the last digit of its number, the model answers a dispute's assessment "
+                "with text (0), a refusal (3), text 3 s late (6), or 3 s late (8)."
+            )
         for number in acts:
             act = ACTS[number]
             report.begin(number, act.TITLE, act.PROBLEM)
@@ -71,6 +112,7 @@ def run_acts(stack: Stack, llm: str, big: bool, narrator: Narrator) -> Report:
     seconds = time.monotonic() - started
     report.table(f"Checks on {stack.backend}, LLM: {llm}")
     narrator.note(f"{len(acts)} acts in {seconds:.0f} s, without starting and removing the stack")
+    narrator.note(f"{len(clients.fed)} chargebacks sent{asked(world, clients)}")
     if len(acts) < len(ACTS):
         narrator.note(f"only these acts were asked for: {acts}")
     return report
