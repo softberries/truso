@@ -1,0 +1,41 @@
+{
+  "stage": "awaiting_merchant",
+  "case": {
+    "event_id": "evt-d-1",
+    "dispute_id": "d-1",
+    "merchant_id": "m-1",
+    "order_id": "order-d-1",
+    "amount_cents": 90000,
+    "currency": "EUR",
+    "reason": "product_not_received"
+  },
+  "calls": {},
+  "order": {
+    "item": "Headphones",
+    "amount_cents": 10000
+  },
+  "shipment": {
+    "carrier": "ACME Post",
+    "delivered": true
+  },
+  "fraud": {
+    "score": 42,
+    "cardholder": "CARDHOLDER-d-1"
+  },
+  "assess_call": null,
+  "assessment": {
+    "decision": "fight",
+    "reasons": [
+      "delivered"
+    ],
+    "draft": "The parcel arrived."
+  },
+  "wait": "d-1:w1",
+  "reply": null,
+  "decision": null,
+  "submission": null,
+  "outcome": null,
+  "human_reason": null,
+  "note_call": null,
+  "notes": 0
+}
