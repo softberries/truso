@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 
 use crate::load::{self, Plan};
 use crate::procs::Stack;
-use crate::result::Variant;
+use crate::result::{self, Variant};
 use crate::servers::Servers;
 use crate::target::Target;
 
@@ -44,19 +44,22 @@ pub struct Ctx {
 }
 
 /// The runs of a cell, in order: the warm-ups of every variant, then the
-/// measured runs, the variants taking turns. Warm-ups are numbered from 0
-/// downwards from the first measured run, which is 1. `V` is a [`Variant`],
-/// or one of several ways to run it.
+/// measured runs, the variants taking turns. The warm-up is run 0, the
+/// measured runs count from 1. `V` is a [`Variant`], or one of several ways to
+/// run it.
 struct Schedule<V>(VecDeque<(u32, V)>);
 
 impl<V: Copy + PartialEq> Schedule<V> {
-    /// `warmups` (0 or 1) warm-up runs and `runs` measured runs of each variant.
-    fn new(variants: &[V], warmups: u32, runs: u32) -> Schedule<V> {
+    /// `warmups` warm-up runs and `runs` measured runs of each variant. More
+    /// than one warm-up is an error: a run number names one result, and 0 is
+    /// the only one of a warm-up.
+    fn new(variants: &[V], warmups: u32, runs: u32) -> anyhow::Result<Schedule<V>> {
+        ensure!(warmups <= 1, "a cell has at most one warm-up run");
         let runs = (1 - warmups)..=runs;
-        Schedule(
+        Ok(Schedule(
             runs.flat_map(|run| variants.iter().map(move |variant| (run, *variant)))
                 .collect(),
-        )
+        ))
     }
 
     /// Takes the next run.
@@ -109,6 +112,30 @@ fn ensure_no_results(ctx: &Ctx, scenario: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reports a run that failed: on stderr, and in [`result::FAILURES_FILE`] of
+/// `ctx.out`, which the report lists.
+fn run_failed(
+    ctx: &Ctx,
+    scenario: &str,
+    cell: &str,
+    variant: Variant,
+    run: u32,
+    error: &anyhow::Error,
+) {
+    // The messages of the stack name the variant too.
+    let what = format!("{scenario} {cell} {} run {run}", variant.name());
+    report_failure(ctx, &what, error);
+}
+
+/// Reports that `what` failed, as `run_failed` does. That the file cannot be
+/// written is said on stderr: a failure is not to stop what still runs.
+pub fn report_failure(ctx: &Ctx, what: &str, error: &anyhow::Error) {
+    eprintln!("{what} failed: {error:#}");
+    if let Err(e) = result::log_failure(&ctx.out, &utc_now(), what, error) {
+        eprintln!("{e:#}");
+    }
 }
 
 /// The context of an error of a run: what failed, and whether it was because
@@ -189,24 +216,26 @@ mod tests {
     fn warm_ups_come_first_and_the_variants_take_turns() {
         use Variant::{Floor as F, Naive as N};
         let all = |warmups, runs| {
-            let mut schedule = Schedule::new(&[N, F], warmups, runs);
-            std::iter::from_fn(|| schedule.next()).collect::<Vec<_>>()
+            let schedule = Schedule::new(&[N, F], warmups, runs);
+            schedule.map(|s| s.0.into_iter().collect::<Vec<_>>()).ok()
         };
         let paced = [0, 1, 2, 3].map(|run| [(run, N), (run, F)]).concat();
-        assert_eq!(all(1, 3), paced);
+        assert_eq!(all(1, 3), Some(paced));
         let peak = [0, 1, 2, 3, 4, 5].map(|run| [(run, N), (run, F)]);
-        assert_eq!(all(1, 5), peak.concat());
-        assert_eq!(all(0, 1), [(1, N), (1, F)]);
+        assert_eq!(all(1, 5), Some(peak.concat()));
+        assert_eq!(all(0, 1), Some(vec![(1, N), (1, F)]));
+        assert_eq!(all(2, 1), None);
     }
 
     #[test]
-    fn a_variant_that_failed_has_no_further_run_in_the_cell() {
+    fn a_variant_that_failed_has_no_further_run_in_the_cell() -> anyhow::Result<()> {
         use Variant::{Floor as F, Naive as N};
-        let mut schedule = Schedule::new(&[N, F], 1, 2);
+        let mut schedule = Schedule::new(&[N, F], 1, 2)?;
         assert_eq!(schedule.next(), Some((0, N)));
         schedule.drop_variant(N);
         let left: Vec<_> = std::iter::from_fn(|| schedule.next()).collect();
         assert_eq!(left, [(0, F), (1, F), (2, F)]);
+        Ok(())
     }
 
     #[test]

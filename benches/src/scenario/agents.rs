@@ -12,17 +12,16 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 
 use super::{
-    Ctx, Schedule, ensure_no_results, failure, priming_plan, raise_open_files, run_id, utc_now,
+    Ctx, Schedule, ensure_no_results, failure, priming_plan, raise_open_files, run_failed, run_id,
+    utc_now,
 };
-use crate::load::{self, Outcome, Plan};
+use crate::load::{self, IN_FLIGHT, Outcome, Plan};
 use crate::procs::{Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
 use crate::sizes::{self, PgScope};
 use crate::target::Kind;
 
 const SCENARIO: &str = "agents";
-/// Most sends unfinished at once.
-const IN_FLIGHT: usize = 1000;
 /// From this many agents on a run is too long to make one more as a warm-up,
 /// and to make five of them.
 const HUGE: u64 = 1_000_000;
@@ -72,16 +71,12 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
     let mut failed = 0;
     for size in sizes_of(ctx.quick) {
         let cell = format!("agents-{}", size.agents);
-        let mut schedule = Schedule::new(&ctx.variants, size.warmups, size.runs);
+        let mut schedule = Schedule::new(&ctx.variants, size.warmups, size.runs)?;
         while let Some((run, variant)) = schedule.next() {
             if let Err(e) = one_run(ctx, &cell, &size, variant, run).await {
                 failed += 1;
                 schedule.drop_variant(variant);
-                // The messages of the stack name the variant too.
-                eprintln!(
-                    "{SCENARIO} {cell} {} run {run} failed: {e:#}",
-                    variant.name()
-                );
+                run_failed(ctx, SCENARIO, &cell, variant, run, &e);
             }
         }
     }
@@ -119,7 +114,6 @@ async fn one_run(
     let outcome = load::run(stack.target()?, &plan).await;
     let outcome = outcome.with_context(|| failure(&stack, variant, "running the load"))?;
     let rss_after = stack.subject().rss_bytes();
-    let rss_after = rss_after.with_context(|| failure(&stack, variant, "reading the memory"))?;
 
     let mut notes = vec![format!(
         "pass 1 sent {} commands, one to each agent, creating them on a fresh stack; it is \
@@ -130,23 +124,28 @@ async fn one_run(
         notes.push("no warm-up run at this size: it would take as long as a measured one".into());
     }
     let mut metrics = metrics(size, &created, &outcome);
-    // The largest sample may have missed what the last one saw.
-    let peak = stack.subject().peak_rss().max(rss_after);
-    metrics.insert("peak_rss_bytes".to_owned(), peak as f64);
-    metrics.insert("rss_after_bytes".to_owned(), rss_after as f64);
-    let measuring = || failure(&stack, variant, "measuring what was stored");
+    // The run is measured: it is kept without a size that cannot be read.
+    // The largest sample may have missed what the last reading saw.
+    let peak = rss_after.as_ref().copied().unwrap_or_default();
+    let peak = peak.max(stack.subject().peak_rss());
+    if peak > 0 {
+        metrics.insert("peak_rss_bytes".to_owned(), peak as f64);
+    } else {
+        notes.push("peak_rss_bytes not measured: no sample".to_owned());
+    }
+    enter(&mut metrics, &mut notes, "rss_after_bytes", rss_after);
     if let Some(dir) = stack.state_dir() {
-        let bytes = sizes::dir_bytes(dir).with_context(measuring)?;
-        metrics.insert("state_dir_bytes".to_owned(), bytes as f64);
-        notes.push(
-            "state_dir_bytes is the file lengths while the node ran; redb may not have \
-             flushed everything, and grows its files in steps, so free space counts too"
-                .to_owned(),
-        );
+        let bytes = sizes::dir_bytes(dir);
+        if enter(&mut metrics, &mut notes, "state_dir_bytes", bytes) {
+            notes.push(
+                "state_dir_bytes is the file lengths while the node ran; redb may not have \
+                 flushed everything, and grows its files in steps, so free space counts too"
+                    .to_owned(),
+            );
+        }
     }
     let server = server_bytes(ctx, &stack, variant).await;
     match server {
-        // The run is measured: it is kept without the size.
         Err(e) => notes.push(format!("server_bytes not measured: {e:#}")),
         Ok(Some((bytes, what))) => {
             let agents = size.agents as f64;
@@ -189,6 +188,23 @@ async fn one_run(
         result.metrics["commands_per_s"],
     );
     Ok(())
+}
+
+/// Enters a size that was read, or a note that it was not. Returns whether it
+/// was.
+fn enter(
+    metrics: &mut BTreeMap<String, f64>,
+    notes: &mut Vec<String>,
+    name: &str,
+    size: anyhow::Result<u64>,
+) -> bool {
+    match &size {
+        Ok(bytes) => {
+            metrics.insert(name.to_owned(), *bytes as f64);
+        }
+        Err(e) => notes.push(format!("{name} not measured: {e:#}")),
+    }
+    size.is_ok()
 }
 
 /// The metrics of the two passes, each of which completed.
@@ -251,5 +267,16 @@ mod tests {
         let full = [(10_000, 1, 5), (100_000, 1, 5), (1_000_000, 0, 3)];
         assert_eq!(sizes(false), full);
         assert_eq!(sizes(true), [(1000, 0, 1)]);
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_read_is_a_note_and_no_metric() {
+        let (mut metrics, mut notes) = (BTreeMap::new(), Vec::new());
+        assert!(enter(&mut metrics, &mut notes, "a_bytes", Ok(7)));
+        let gone = sizes::dir_bytes(std::path::Path::new("/no such directory"));
+        assert!(!enter(&mut metrics, &mut notes, "b_bytes", gone));
+        assert_eq!(metrics, BTreeMap::from([("a_bytes".to_owned(), 7.0)]));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("b_bytes not measured: cannot read"));
     }
 }

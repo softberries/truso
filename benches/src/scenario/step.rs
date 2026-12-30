@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 
-use super::{Ctx, Schedule, ensure_no_results, failure, prime, raise_open_files, run_id, utc_now};
-use crate::load::{self, Outcome, Plan};
+use super::{
+    Ctx, Schedule, ensure_no_results, failure, prime, raise_open_files, run_failed, run_id, utc_now,
+};
+use crate::load::{self, IN_FLIGHT, Outcome, Plan};
 use crate::procs::{Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
 use crate::stats::percentile_ms;
 use crate::target::Kind;
 
 const SCENARIO: &str = "step";
-/// Most sends unfinished at once.
-const IN_FLIGHT: usize = 1000;
 
 /// One parameter combination.
 struct Cell {
@@ -80,13 +80,20 @@ pub(crate) fn planned(quick: bool) -> impl Iterator<Item = (&'static str, bool, 
     CELLS.iter().map(cell)
 }
 
+/// The agents and the commands of the unpaced cells of a full run.
+pub(crate) fn full_peak() -> (u64, u64) {
+    let peak = CELLS.iter().find(|cell| !cell.paced);
+    peak.map(|cell| size(cell, false))
+        .map_or((0, 0), |size| (size.agents, size.commands))
+}
+
 /// Runs every cell: first a warm-up run of each variant, then the measured
 /// runs, the variants taking turns; each run on a fresh [`Stack`], which is
 /// primed with a command to each agent before the measured load. A run that
 /// is done is written to `ctx.out`; the warm-up is run 0 and marked.
 ///
-/// A variant whose run fails is reported on stderr and left out of the rest
-/// of the cell; the others go on.
+/// A variant whose run fails is reported ([`super::report_failure`]) and left
+/// out of the rest of the cell; the others go on.
 ///
 /// # Errors
 ///
@@ -98,17 +105,12 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
     let mut failed = 0;
     for cell in &CELLS {
         let size = size(cell, ctx.quick);
-        let mut schedule = Schedule::new(&ctx.variants, size.warmups, size.runs);
+        let mut schedule = Schedule::new(&ctx.variants, size.warmups, size.runs)?;
         while let Some((run, variant)) = schedule.next() {
             if let Err(e) = one_run(ctx, cell, &size, variant, run).await {
                 failed += 1;
                 schedule.drop_variant(variant);
-                // The messages of the stack name the variant too.
-                eprintln!(
-                    "{SCENARIO} {} {} run {run} failed: {e:#}",
-                    cell.name,
-                    variant.name()
-                );
+                run_failed(ctx, SCENARIO, cell.name, variant, run, &e);
             }
         }
     }

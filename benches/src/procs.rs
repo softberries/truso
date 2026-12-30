@@ -43,6 +43,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Partitions of the agent type.
 pub(crate) const PARTITIONS: usize = 8;
+/// The state store of a node; it is given a directory.
+pub(crate) const STORE: &str = "redb";
 /// Longest run id: `bench_<run_id>` must be a PostgreSQL identifier, of
 /// which the server keeps 63 bytes.
 const MAX_RUN_ID: usize = 63 - "bench_".len();
@@ -272,24 +274,6 @@ impl Proc {
         let _ = held.child.kill();
         let _ = held.child.wait();
         held.reaped = true;
-    }
-
-    /// Asks the process to stop with SIGTERM, and kills it if it still runs
-    /// after `timeout`.
-    pub fn stop(&mut self, timeout: Duration) {
-        let running = || matches!(self.exited(), Ok(None));
-        if running() {
-            // If this fails, the process is killed below.
-            let _ = Command::new("kill")
-                .args(["-TERM", &self.pid.to_string()])
-                .stderr(Stdio::null())
-                .status();
-            let deadline = Instant::now() + timeout;
-            while running() && Instant::now() < deadline {
-                std::thread::sleep(POLL);
-            }
-        }
-        self.kill9();
     }
 
     /// Resident memory now, in bytes.
@@ -598,7 +582,7 @@ impl Stack {
                 env.extend(pairs(&[
                     ("TRUSO_AGENT_NAME", &name),
                     ("TRUSO_PARTITIONS", &PARTITIONS.to_string()),
-                    ("TRUSO_STORE", "redb"),
+                    ("TRUSO_STORE", STORE),
                     // The recoveries are logged at this level.
                     ("RUST_LOG", "info"),
                 ]));
@@ -779,6 +763,11 @@ impl Stack {
             .start(self.kind.state_dir())
             .with_context(restarting)?;
         self.find_subject().await.with_context(restarting)
+    }
+
+    /// What it runs.
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
 
     /// The agent type of a Truso node.

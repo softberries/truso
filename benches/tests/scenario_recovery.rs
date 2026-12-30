@@ -56,6 +56,10 @@ fn assert_crash(r: &RunResult) {
     assert!(metric("commands") > 700.0, "{shown}");
     assert_eq!(metric("priming_commands"), 200.0, "{at}");
     assert_eq!(metric("failed_outputs"), 0.0, "{shown}");
+    assert_eq!(metric("stopped_early"), 0.0, "{shown}");
+    // Each failed send of a command that completed was made again.
+    let again = metric("commands_sent_again");
+    assert!(again >= metric("failed_sends"), "{shown}");
     let all_idle = metric("kills_with_nothing_in_flight") == metric("kills");
     match r.variant {
         Variant::TrusoKafka | Variant::TrusoPostgres => {
@@ -65,6 +69,8 @@ fn assert_crash(r: &RunResult) {
             assert_eq!(metric("state_regressions"), 0.0, "{shown}");
             assert_eq!(metric("value_gaps"), 0.0, "{shown}");
             assert_eq!(metric("unreadable_outputs"), 0.0, "{shown}");
+            let after_resend = metric("acked_completed_only_after_resend");
+            assert_eq!(after_resend, 0.0, "{shown}");
         }
         Variant::Naive => {
             // It keeps what it committed, and everything was sent again.
@@ -131,6 +137,11 @@ async fn every_variant_gets_its_quick_results() {
             assert_time(r);
         }
     }
+
+    assert_eq!(
+        result::read_failures(out.path()).unwrap(),
+        Vec::<String>::new()
+    );
 
     // Results of an earlier run are not mixed with new ones.
     let error = scenario::recovery::run(&ctx, None).await.unwrap_err();

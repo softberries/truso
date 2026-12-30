@@ -14,6 +14,8 @@ use tokio::time::Instant;
 use crate::stats::percentile_ms;
 use crate::target::{Done, Kind, Target};
 
+/// Most sends unfinished at once in every benchmark.
+pub const IN_FLIGHT: usize = 1000;
 /// Longest wait for the next completion before a run fails.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(120);
 /// A send that starts more than this after it was due is late.
@@ -114,6 +116,17 @@ struct Sent {
     sending: bool,
     /// A send of it succeeded.
     accepted: bool,
+    /// It was sent again after a send of it had succeeded.
+    copied: bool,
+}
+
+/// Which of the commands without a completion to send again.
+#[derive(Clone, Copy)]
+enum Again {
+    /// Those of which no send succeeded.
+    Failed,
+    /// Those the target acknowledged and has not completed.
+    Acknowledged,
 }
 
 /// The state of a load.
@@ -131,6 +144,9 @@ struct Book {
     latencies: Vec<Duration>,
     last_completion: Option<Instant>,
     failed_sends: u64,
+    sent_again: u64,
+    /// Commands whose first completion came after they were `copied`.
+    completed_after_copy: u64,
     first_failure: Option<String>,
     /// The target reports no more completions.
     ended: bool,
@@ -210,25 +226,32 @@ impl Shared {
             latency: None,
             sending: true,
             accepted: false,
+            copied: false,
         });
         Some(book.sent.len() - 1)
     }
 
-    /// Whether a command may be sent again: it has no completion, no send of
-    /// it is in progress, and none succeeded that already means completion.
-    fn lost(&self, sent: &Sent) -> bool {
-        let answered = sent.accepted && self.target.completes_on_send();
-        sent.latency.is_none() && !sent.sending && !answered
+    /// Whether a command is one of `which`, and may be sent again: it has no
+    /// completion, and no send of it is in progress. A send that succeeded
+    /// on a target that completes on send already means completion.
+    fn missing(&self, sent: &Sent, which: Again) -> bool {
+        let wanted = match which {
+            Again::Failed => !sent.accepted,
+            Again::Acknowledged => sent.accepted && !self.target.completes_on_send(),
+        };
+        sent.latency.is_none() && !sent.sending && wanted
     }
 
     /// Enters command `n` as being sent again, if it may be.
-    fn begin_again(&self, n: usize) -> bool {
+    fn begin_again(&self, n: usize, which: Again) -> bool {
         let mut book = self.book();
-        let lost = self.lost(&book.sent[n]);
-        if lost {
+        let missing = self.missing(&book.sent[n], which);
+        if missing {
             book.sent[n].sending = true;
+            book.sent[n].copied |= matches!(which, Again::Acknowledged);
+            book.sent_again += 1;
         }
-        lost
+        missing
     }
 
     /// Enters how late the first send of command `n` starts, if paced.
@@ -313,7 +336,9 @@ impl Shared {
         if sent.latency.is_none() {
             let latency = now - sent.since;
             sent.latency = Some(latency);
+            let copied = sent.copied;
             book.latencies.push(latency);
+            book.completed_after_copy += u64::from(copied);
         }
         book.completions.push(done);
         book.last_completion = Some(now);
@@ -387,6 +412,8 @@ impl Session {
                 latencies: Vec::new(),
                 last_completion: None,
                 failed_sends: 0,
+                sent_again: 0,
+                completed_after_copy: 0,
                 first_failure: None,
                 ended: false,
             }),
@@ -483,16 +510,28 @@ impl Session {
         self.shared.book().failed_sends
     }
 
-    /// Sends again, with the same marker, what an HTTP client would: every
-    /// command that has no completion and no send in progress. Returns how
-    /// many it sent.
-    ///
-    /// - On the baseline that is a command whose request failed or whose
-    ///   connection died. One still waiting for its response is in progress
-    ///   and is not sent again; the baseline would carry it out twice.
-    /// - On Truso it is a command whose send failed, or was acknowledged and
-    ///   has no output yet. Repeating the latter is safe: the marker is the
-    ///   command id, by which the runtime drops repeats.
+    /// Sends of a command after its first, failed ones included.
+    pub fn sent_again(&self) -> u64 {
+        self.shared.book().sent_again
+    }
+
+    /// Commands the target had acknowledged and that completed only after
+    /// [`Session::resend_acknowledged`] had sent them once more. Whether the
+    /// copy or the original completed cannot be told.
+    pub fn completed_only_after_resend(&self) -> u64 {
+        self.shared.book().completed_after_copy
+    }
+
+    /// When the last completion of a command of the load arrived.
+    pub fn last_completion(&self) -> Option<Instant> {
+        self.shared.book().last_completion
+    }
+
+    /// Sends again, with the same marker, every command of which no send
+    /// succeeded, as a client does: a request to the baseline that was
+    /// refused or whose connection died, or a command Truso's storage did not
+    /// acknowledge. One still waiting for its answer is in progress and is not
+    /// sent again. Returns how many it sent.
     ///
     /// Each command is checked again just before it is sent, once the
     /// in-flight cap allows. A send in progress that fails later is left to
@@ -501,21 +540,40 @@ impl Session {
     /// # Errors
     ///
     /// If one of the sends failed; all were tried.
-    pub async fn resend_unanswered(&self) -> anyhow::Result<u64> {
-        let lost: Vec<usize> = {
+    pub async fn resend_failed(&self) -> anyhow::Result<u64> {
+        self.resend(Again::Failed).await
+    }
+
+    /// Sends again, with the same marker, every command the target
+    /// acknowledged and has not completed; none on a target that completes on
+    /// send. The marker is the command id, by which Truso drops repeats, so
+    /// this does no harm, but it hides that a command was skipped: what
+    /// completes after it is counted
+    /// ([`Session::completed_only_after_resend`]). Otherwise as
+    /// [`Session::resend_failed`].
+    ///
+    /// # Errors
+    ///
+    /// If one of the sends failed; all were tried.
+    pub async fn resend_acknowledged(&self) -> anyhow::Result<u64> {
+        self.resend(Again::Acknowledged).await
+    }
+
+    async fn resend(&self, which: Again) -> anyhow::Result<u64> {
+        let missing: Vec<usize> = {
             let book = self.shared.book();
             let sent = book.sent.iter().enumerate();
-            sent.filter(|(_, sent)| self.shared.lost(sent))
+            sent.filter(|(_, sent)| self.shared.missing(sent, which))
                 .map(|(n, _)| n)
                 .collect()
         };
         let mut count = 0;
         let mut sends = JoinSet::new();
-        for n in lost {
+        for n in missing {
             let slot = Arc::clone(&self.shared.slots).acquire_owned().await?;
             let shared = Arc::clone(&self.shared);
             sends.spawn(async move {
-                let sent = if shared.begin_again(n) {
+                let sent = if shared.begin_again(n, which) {
                     Some(shared.send(n).await)
                 } else {
                     None

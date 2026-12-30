@@ -31,11 +31,10 @@ use clap::Parser;
 use counter::Cmd;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use truso_bench::load::IN_FLIGHT;
 use truso_bench::stats::percentile_ms;
 use truso_storage::CommandSink;
 
-/// Most sends awaiting their acknowledgement at once.
-const IN_FLIGHT: usize = 1_000;
 /// Longest wait for the next output before giving up.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
