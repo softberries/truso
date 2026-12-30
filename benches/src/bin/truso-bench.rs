@@ -80,6 +80,10 @@ enum Command {
         /// that are not fit to be published.
         #[arg(long)]
         publish: Option<PathBuf>,
+        /// Publish also if a part of the plan is missing or a crash run
+        /// stopped early; a banner then names what is.
+        #[arg(long, requires = "publish")]
+        allow_incomplete: bool,
     },
     /// Scenario 1: the overhead per step.
     Step {
@@ -180,16 +184,19 @@ fn command_line() -> Vec<String> {
     program.into_iter().chain(args).collect()
 }
 
-/// Writes `report.md` of the results in `dir` into it and returns it.
-fn write_report(dir: &Path, publish: Option<&Path>) -> anyhow::Result<String> {
+/// Writes `report.md` of the results in `dir` into it and returns it; also
+/// into the file to publish, if there is one, which may be incomplete if so
+/// said.
+fn write_report(dir: &Path, publish: Option<(&Path, bool)>) -> anyhow::Result<String> {
     let results = result::read_dir(dir)?;
+    let failures = result::read_failures(dir)?;
     // Without a description everything about the machine is "not read".
     let machine = machine::load(dir)?.unwrap_or_else(Machine::default);
-    let markdown = report::render(&results, &machine);
+    let markdown = report::render(&results, &machine, &failures);
     let path = dir.join("report.md");
     fs::write(&path, &markdown).with_context(|| format!("cannot write {}", path.display()))?;
-    if let Some(target) = publish {
-        report::publish(&results, &machine, target)?;
+    if let Some((target, allow_incomplete)) = publish {
+        report::publish(&results, &machine, &failures, target, allow_incomplete)?;
     }
     Ok(markdown)
 }
@@ -232,15 +239,40 @@ async fn describe(ctx: &Ctx) -> anyhow::Result<()> {
     machine::record(&ctx.out, &ctx.servers).await
 }
 
+/// Runs `scenario` between two readings of the machine's load, and logs its
+/// failure beside those of its runs. A load that cannot be entered does not
+/// stop the measurement.
+async fn measured(
+    ctx: &Ctx,
+    scenario: &str,
+    run: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let entered = |entered: anyhow::Result<()>| {
+        if let Err(e) = entered {
+            eprintln!("the load of the machine is not recorded: {e:#}");
+        }
+    };
+    entered(machine::scenario_started(&ctx.out, scenario));
+    let ended = run.await;
+    entered(machine::scenario_ended(&ctx.out, scenario));
+    if let Err(e) = &ended {
+        scenario::report_failure(ctx, &format!("scenario {scenario}"), e);
+    }
+    ended
+}
+
 /// The three scenarios, each whether or not the earlier ones failed, and the
 /// report of what they measured.
 async fn all(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
     ensure_unused(&ctx.out)?;
     describe(ctx).await?;
     let mut parts = Vec::new();
-    parts.push(("step", scenario::step::run(ctx).await));
-    parts.push(("agents", scenario::agents::run(ctx).await));
-    parts.push(("recovery", scenario::recovery::run(ctx, seed).await));
+    let step = measured(ctx, "step", scenario::step::run(ctx));
+    parts.push(("step", step.await));
+    let agents = measured(ctx, "agents", scenario::agents::run(ctx));
+    parts.push(("agents", agents.await));
+    let recovery = measured(ctx, "recovery", scenario::recovery::run(ctx, seed));
+    parts.push(("recovery", recovery.await));
     let report = write_report(&ctx.out, None).map(|_| {
         println!("report: {}", ctx.out.join("report.md").display());
     });
@@ -271,8 +303,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("servers are up; kafka={}", started.kafka_bootstrap);
         }
         Command::Down => servers::down()?,
-        Command::Report { dir, publish } => {
-            print!("{}", write_report(&dir, publish.as_deref())?);
+        Command::Report {
+            dir,
+            publish,
+            allow_incomplete,
+        } => {
+            let publish = publish.as_deref().map(|target| (target, allow_incomplete));
+            print!("{}", write_report(&dir, publish)?);
         }
         Command::All {
             variants,
@@ -288,7 +325,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
             describe(&ctx).await?;
-            scenario::step::run(&ctx).await?;
+            measured(&ctx, "step", scenario::step::run(&ctx)).await?;
         }
         Command::Agents {
             variants,
@@ -298,13 +335,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let ctx = ctx(variants, kafka_container);
             println!("results go to {}", ctx.out.display());
             describe(&ctx).await?;
-            scenario::agents::run(&ctx).await?;
+            measured(&ctx, "agents", scenario::agents::run(&ctx)).await?;
         }
         Command::Recovery { variants, seed } => {
             let ctx = ctx(variants, None);
             println!("results go to {}", ctx.out.display());
             describe(&ctx).await?;
-            scenario::recovery::run(&ctx, seed).await?;
+            measured(&ctx, "recovery", scenario::recovery::run(&ctx, seed)).await?;
         }
     }
     Ok(())

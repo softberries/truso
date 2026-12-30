@@ -9,25 +9,26 @@ use std::path::Path;
 
 use anyhow::{Context, ensure};
 use clap::ValueEnum;
+use truso_postgres::PostgresConfig;
+use truso_runtime::{BatchOptions, Passivation, SnapshotPolicy};
 
+use crate::load::IN_FLIGHT;
 use crate::machine::{Machine, NOT_READ};
-use crate::result::{RunResult, Variant};
-use crate::scenario::recovery::{Restart, cell_name, planned_kills, planned_times};
+use crate::naive;
+use crate::procs::{PARTITIONS, STORE};
+use crate::redact::{self, one_line};
+use crate::result::{FAILURES_FILE, RunResult, Variant};
+use crate::scenario::recovery::{
+    CRASH_CELL, DAMAGE, QUICK_LIVENESS, QUIET, Restart, STOPPED_EARLY, cell_name, planned_kills,
+    planned_times, records_per_agent,
+};
 use crate::scenario::{agents, step};
 
 const BANNER: &str = "QUICK RUN: not a published result";
+const INCOMPLETE: &str = "INCOMPLETE: these parts of the plan are missing or were cut short";
 const NO_RESULT: &str = "no result (not measured)";
 const NOT_APPLICABLE: &str = "not applicable";
 const NOT_RECORDED: &str = "not recorded";
-const CRASH_CELL: &str = "crash-flow";
-/// The metrics of which any amount is damage.
-const DAMAGE: [&str; 5] = [
-    "lost",
-    "applied_twice",
-    "side_effects_repeated",
-    "state_regressions",
-    "value_gaps",
-];
 /// The broker settings `benches/compose.yml` sets to other than Kafka's
 /// defaults: name, value, default.
 const COMPOSE_OVERRIDES: [(&str, &str, &str); 4] = [
@@ -37,9 +38,14 @@ const COMPOSE_OVERRIDES: [(&str, &str, &str); 4] = [
     ("transaction.state.log.min.isr", "1", "2"),
 ];
 const TRUSO: [Variant; 2] = [Variant::TrusoKafka, Variant::TrusoPostgres];
-/// After this long without use Truso evicts an agent from memory by default.
-const EVICTION_S: f64 = 300.0;
 const MIB: f64 = (1 << 20) as f64;
+
+/// After how many minutes without use Truso evicts an agent from memory by
+/// default; `None` if it does not.
+fn eviction_min() -> Option<f64> {
+    let idle = Passivation::default().idle_after?;
+    Some(idle.as_secs_f64() / 60.0)
+}
 
 fn is_truso(variant: Variant) -> bool {
     TRUSO.contains(&variant)
@@ -80,92 +86,6 @@ fn number(value: f64) -> String {
     } else {
         format!("{value:.1}")
     }
-}
-
-/// `text` on one line.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Where in `text` something starts that must not be published, and what to
-/// put there.
-fn private_part(text: &str, home: Option<&str>) -> Option<(usize, &'static str)> {
-    let urls = ["postgres://", "postgresql://"].map(|p| (text.find(p), "<url>"));
-    let paths = ["/Users/", "/home/", "/root/"].map(|p| (text.find(p), "<path>"));
-    let home = home.filter(|home| home.len() > 1);
-    let home = (home.and_then(|home| text.find(home)), "<path>");
-    urls.into_iter()
-        .chain(paths)
-        .chain([home])
-        .filter_map(|(at, with)| Some((at?, with)))
-        .min_by_key(|(at, _)| *at)
-}
-
-/// Where the path at the start of `text` ends: at a quote, a comma, a
-/// semicolon, a `)`, a `|`, a colon before a space, or the end. Spaces do not
-/// end it: a directory name may hold one, and what follows a path in the same
-/// clause is lost rather than a part of the path kept.
-fn path_end(text: &str) -> usize {
-    let ends = |&(at, c): &(usize, char)| match c {
-        '"' | '\'' | ',' | ';' | ')' | '|' => true,
-        ':' => text[at + 1..]
-            .chars()
-            .next()
-            .is_none_or(char::is_whitespace),
-        _ => false,
-    };
-    text.char_indices()
-        .find(ends)
-        .map_or(text.len(), |(at, _)| at)
-}
-
-/// `text` without paths under a home directory and without database URLs.
-fn scrubbed(text: &str) -> String {
-    let home = std::env::var("HOME").ok();
-    let line = |mut rest: &str| {
-        let mut out = String::new();
-        while let Some((at, with)) = private_part(rest, home.as_deref()) {
-            out.push_str(&rest[..at]);
-            out.push_str(with);
-            let private = &rest[at..];
-            let end = if with == "<url>" {
-                private.find(char::is_whitespace).unwrap_or(private.len())
-            } else {
-                path_end(private)
-            };
-            rest = &private[end..];
-        }
-        out + rest
-    };
-    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
-}
-
-/// A command line as it may be published: the program by its name, no server
-/// address, and no path under a home directory, spaces in it included.
-fn published_command(command_line: &[String]) -> String {
-    const SERVERS: [&str; 2] = ["--kafka-bootstrap", "--postgres-url"];
-    let home = std::env::var("HOME").ok();
-    let mut hide = false;
-    let args = command_line.iter().enumerate().map(|(n, arg)| {
-        if std::mem::take(&mut hide) {
-            return "<redacted>".to_owned();
-        }
-        if n == 0 {
-            let name = Path::new(arg).file_name().unwrap_or_default();
-            return name.to_string_lossy().into_owned();
-        }
-        hide = SERVERS.contains(&arg.as_str());
-        if let Some((name, _)) = arg.split_once('=')
-            && SERVERS.contains(&name)
-        {
-            return format!("{name}=<redacted>");
-        }
-        match private_part(arg, home.as_deref()) {
-            Some((at, with)) => format!("{}{with}", &arg[..at]),
-            None => arg.clone(),
-        }
-    });
-    args.collect::<Vec<_>>().join(" ")
 }
 
 /// Reasons why cells show no number, listed below their table.
@@ -528,7 +448,10 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
                 ]);
             }
         }
-        figures.push(metric("commands_per_s", "throughput (commands/s)"));
+        // That of a paced load is the offered rate and the tail of the load.
+        if !paced {
+            figures.push(metric("commands_per_s", "throughput (commands/s)"));
+        }
         figures.push(metric("elapsed_s", "load duration (s)"));
         if paced {
             figures.extend([
@@ -600,13 +523,13 @@ fn step_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
 
 /// Whether a pass of the run took longer than Truso keeps an idle agent.
 fn outlasted_eviction(run: &&RunResult) -> bool {
-    let Some(agents) = run.metrics.get("agents") else {
+    let (Some(agents), Some(minutes)) = (run.metrics.get("agents"), eviction_min()) else {
         return false;
     };
     ["create_commands_per_s", "commands_per_s"]
         .iter()
         .filter_map(|rate| run.metrics.get(*rate))
-        .any(|rate| agents / rate > EVICTION_S)
+        .any(|rate| agents / rate > minutes * 60.0)
 }
 
 fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
@@ -634,14 +557,22 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         metric("bytes_per_step", "server data per step (bytes)"),
     ];
     table_head(out);
+    let minutes = number(eviction_min().unwrap_or_default());
     let mut notes = Footnotes::default();
     let mut sentences = Vec::new();
+    let mut unranked = Vec::new();
     for (cell, planned) in cells {
-        if let Some(planned) = planned {
-            let sides = variant_sides(runs, "agents", &cell);
-            let evicted = sides
-                .iter()
-                .any(|side| side.truso && side.runs.iter().any(outlasted_eviction));
+        let sides = variant_sides(runs, "agents", &cell);
+        let evicted = sides
+            .iter()
+            .any(|side| side.truso && side.runs.iter().any(outlasted_eviction));
+        if evicted {
+            unranked.push(cell.clone());
+        }
+        // The memory of a node that evicted agents is not that of one that
+        // holds them, nor is its throughput: it has agents to write out and
+        // to read back.
+        if let Some(planned) = planned.filter(|_| !evicted) {
             for (name, what, best, unit) in [
                 (
                     "peak_rss_bytes",
@@ -662,13 +593,7 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
                     "commands/s",
                 ),
             ] {
-                let memory = name == "peak_rss_bytes";
-                // The memory of a node that had evicted agents is not that of
-                // one that holds them.
-                if memory && evicted {
-                    continue;
-                }
-                let figure = if memory {
+                let figure = if name == "peak_rss_bytes" {
                     mib(name, "")
                 } else {
                     metric(name, "")
@@ -691,13 +616,14 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
                     return NOT_APPLICABLE.to_owned();
                 }
                 let runs = runs.of("agents", &cell, variant);
-                let evicted = is_truso(variant)
-                    && figure.name.contains("rss")
+                let marked = is_truso(variant)
+                    && runs.iter().any(|run| run.metrics.contains_key(figure.name))
+                    && (figure.name.contains("rss") || figure.name.ends_with("commands_per_s"))
                     && runs.iter().any(outlasted_eviction);
-                let mark = if evicted {
-                    " **a pass took over 5 min: idle agents were evicted**"
+                let mark = if marked {
+                    format!(" **a pass took over {minutes} min: idle agents were evicted**")
                 } else {
-                    ""
+                    String::new()
                 };
                 format!("{}{mark}", summary(&runs, figure, planned, &mut notes))
             });
@@ -705,16 +631,33 @@ fn agents_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     }
     out.push('\n');
     notes.write(out);
-    out.push_str(
+    if !unranked.is_empty() {
+        let _ = writeln!(
+            out,
+            "Not ranked by memory or by either pass: {}. A pass took longer than the {minutes} \
+             minutes after which Truso evicts an idle agent, so its node did not hold all \
+             agents in memory, and had agents to write out and to read back, unlike one in \
+             which every agent stays resident. Its figures there are marked.\n",
+            unranked.join(", ")
+        );
+    }
+    let eviction = eviction_min().map_or_else(String::new, |minutes| {
+        format!(
+            " Truso evicts idle agents from memory after {} minutes by default, so its memory \
+             figure is that of a node whose agents were all just touched only where no pass took \
+             longer.",
+            number(minutes)
+        )
+    });
+    let _ = writeln!(
+        out,
         "Memory is that of the Truso node or the baseline service only; what Kafka and \
          PostgreSQL use is not counted. The state file size is the length of redb's files, \
          which grow in steps, so no per-agent figure is derived from it. Server data is not \
          counted alike, and the variants are not ranked by it: for Truso on Kafka the log \
          segments of the agent type's topics without their indexes; for Truso on PostgreSQL \
          the tables of its schema with their indexes; for the naive service its table with its \
-         index; write-ahead logs and Kafka's internal topics are in none of them. Truso evicts \
-         idle agents from memory after 5 minutes by default, so its memory figure is that of a \
-         node whose agents were all just touched only where no pass took longer.\n\n",
+         index; write-ahead logs and Kafka's internal topics are in none of them.{eviction}\n"
     );
     write_comparisons(out, &sentences);
     write_notes(out, runs, "agents", None);
@@ -813,8 +756,8 @@ fn time_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         shares.sort_unstable_by(f64::total_cmp);
         let (low, high) = (shares[0], shares[cells - 1]);
         let most = if low > 50.0 {
-            "Most of Truso's time from the kill to the first output is the liveness wait: \
-             across"
+            "Most of Truso's time from the kill to the first output is the wait for ownership \
+             (the start of the new process and its joining included): across"
         } else {
             "Across"
         };
@@ -824,10 +767,15 @@ fn time_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
              {high:.0} % of that time (median of each cell's runs).\n"
         );
     }
+    for (records, _) in planned_times(quick) {
+        at_the_threshold(out, runs, records);
+    }
     if quick {
-        out.push_str(
-            "These quick runs set Truso's liveness timeout to 6 s instead of the default, so \
-             their times are not comparable with those of a full run.\n\n",
+        let _ = writeln!(
+            out,
+            "These quick runs set Truso's liveness timeout to {} s instead of the \
+             default, so their times are not comparable with those of a full run.\n",
+            QUICK_LIVENESS.as_secs()
         );
     }
     out.push_str(
@@ -839,6 +787,35 @@ fn time_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     write_notes(out, runs, "recovery", None);
 }
 
+/// Says so if some agents of a journal are just past Truso's first snapshot
+/// and the others just before it, with how many were restored from one.
+fn at_the_threshold(out: &mut String, runs: &Runs<'_>, records: u64) {
+    let every = u64::from(SnapshotPolicy::default().every);
+    let (low, high) = records_per_agent(records);
+    if low >= every || high < every {
+        return;
+    }
+    let mut restored = Vec::new();
+    for variant in TRUSO {
+        for restart in [Restart::SameDir, Restart::EmptyDir] {
+            let cell = cell_name(records, Some(restart));
+            let from = spread(&runs.of("recovery", &cell, variant), "from_snapshots");
+            if from != NOT_RECORDED {
+                restored.push(format!("{} {cell} {from}", variant.name()));
+            }
+        }
+    }
+    if !restored.is_empty() {
+        let _ = writeln!(
+            out,
+            "At {records} records an agent has {low} or {high} of them, just below or just above \
+             the {every} at which Truso takes its first snapshot of an agent by default. Agents \
+             restored from a snapshot (`from_snapshots`): {}.\n",
+            restored.join(", ")
+        );
+    }
+}
+
 /// The list a note of the crash part holds after `head`, up to a `;`.
 fn listed(run: &RunResult, head: &str) -> Option<String> {
     let note = run.notes.iter().find(|note| note.starts_with(head))?;
@@ -847,15 +824,28 @@ fn listed(run: &RunResult, head: &str) -> Option<String> {
     (!list.is_empty()).then(|| one_line(list))
 }
 
+/// Counts a baseline does not have.
+const TRUSO_ONLY: [&str; 3] = [
+    "state_regressions",
+    "value_gaps",
+    "acked_completed_only_after_resend",
+];
 const IN_FLIGHT_NOTE: &str = "commands in flight at each kill";
 const CATCH_UP_NOTE: &str = "ms from then until the backlog was worked off";
+
+/// Whether a crash run ended before its plan did.
+fn stopped_early(run: &RunResult) -> bool {
+    let kills = run.metrics.get("kills");
+    kills.is_some_and(|&n| n < planned_kills(run.quick) as f64)
+        || run.metrics.get(STOPPED_EARLY).is_some_and(|&n| n > 0.0)
+}
 
 fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     out.push_str("## Scenario 3: what a crash costs\n\n");
     let kills = planned_kills(quick);
     let crash = |variant| runs.of("recovery", CRASH_CELL, variant).first().copied();
     let value = |variant, name: &str| crash(variant).and_then(|r| r.metrics.get(name).copied());
-    let early = |variant| value(variant, "kills").is_some_and(|n| n < kills as f64);
+    let early = |variant| crash(variant).is_some_and(stopped_early);
 
     let damaged: Vec<String> = TRUSO
         .iter()
@@ -881,7 +871,7 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
             let Some(run) = crash(variant) else {
                 return NO_RESULT.to_owned();
             };
-            if !is_truso(variant) && ["state_regressions", "value_gaps"].contains(&name) {
+            if !is_truso(variant) && TRUSO_ONLY.contains(&name) {
                 return NOT_APPLICABLE.to_owned();
             }
             let Some(&n) = run.metrics.get(name) else {
@@ -943,9 +933,11 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         "tool_requests_repeated",
         "state_regressions",
         "value_gaps",
+        "acked_completed_only_after_resend",
         "failed_outputs",
         "unreadable_outputs",
         "failed_sends",
+        "commands_sent_again",
     ] {
         table_row(out, CRASH_CELL, name, count(name));
     }
@@ -964,6 +956,21 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
          is down.\n\n",
     );
 
+    let _ = writeln!(
+        out,
+        "What `lost` means. A command whose send failed was sent again, which is what a client \
+         does. For a baseline that is every request refused or broken off by an outage: it is \
+         sent again and is not a loss. A command that Truso's storage had acknowledged was not \
+         sent again, unless no command at all had completed for {} s on a node that was ready; \
+         one that completed only after that is damage and is counted in \
+         `acked_completed_only_after_resend`. So `lost` 0 says that every command completed in \
+         the end, with failed sends repeated, and that no agent's final counter is short of the \
+         commands that completed; for Truso, together with \
+         `acked_completed_only_after_resend` 0, that every command its storage acknowledged \
+         completed without being sent again. `commands_sent_again` counts every repeated \
+         send.\n",
+        QUIET.as_secs()
+    );
     if TRUSO.iter().any(|&variant| crash(variant).is_some()) {
         out.push_str(
             "For Truso the in-flight counts include commands still queued in storage, so they \
@@ -974,11 +981,9 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     out.push_str(
         "Every kill waits until the backlog of the one before is worked off (catch-up times \
          above), so this measures one crash at a time under a steady load. A known limit of \
-         Truso that this benchmark does not measure: in a probe during development without \
-         that wait, at 200 commands/s and with each outage 45 s long on Kafka and 10 s on \
-         PostgreSQL, pending effects grew to about 32 000 on Kafka and 16 700 on PostgreSQL, the host ran out of ephemeral ports, LLM calls failed for good \
-         and the PostgreSQL node stopped itself twice. Repeated crashes under sustained load \
-         can overload Truso. (Figures of the probe, not of these results.)\n\n\
+         Truso that this benchmark does not measure, seen in a development probe that is not \
+         part of these results: without that wait, repeated crashes under sustained load built a \
+         backlog that Truso sent again at once at each restart and did not recover from.\n\n\
          What the counting cannot see is said in the notes below.\n\n",
     );
     write_notes(out, runs, "recovery", Some(CRASH_CELL));
@@ -1141,6 +1146,21 @@ fn truso_repeated_no_side_effect(runs: &Runs<'_>) -> bool {
 /// The method statements.
 fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
     let primed = primed(runs);
+    let (batch, snapshots) = (BatchOptions::default(), SnapshotPolicy::default());
+    let (peak_agents, peak_commands) = step::full_peak();
+    let truso_pool = PostgresConfig::new("").max_connections;
+    let pool = if truso_pool == naive::POOL_SIZE {
+        "as many as Truso's own PostgreSQL pool has by default".to_owned()
+    } else {
+        format!("Truso's own PostgreSQL pool has {truso_pool} by default")
+    };
+    let eviction = eviction_min().map_or_else(
+        || "Truso does not evict idle agents from memory by default.".to_owned(),
+        |minutes| {
+            let minutes = number(minutes);
+            format!("Truso evicts idle agents from memory after {minutes} minutes by default.")
+        },
+    );
     let statements = [
         "Each figure is `median [min-max]` over the measured runs, `n` their number. Warm-up \
          runs are in no figure. A missing run is flagged; nothing absent is shown as 0."
@@ -1150,8 +1170,35 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
          They do less than Truso."
             .to_owned(),
         "Intake differs: Truso takes a command into its storage and the output is read from \
-         the outputs stream; a baseline is one HTTP request and its response."
+         the outputs stream; a baseline is one HTTP request and its response. So a Truso \
+         latency ends when the driver reads the command's output from that stream: at a paced \
+         rate it is end to end through an asynchronous pipeline (storage, node, storage, \
+         reader). A baseline latency ends at the HTTP response."
             .to_owned(),
+        format!(
+            "Truso runs as one node with {PARTITIONS} partitions and the `{STORE}` state store in \
+             a state directory, both chosen by the harness. Batching and snapshots are at \
+             Truso's defaults: at most {} commands or {} ms a batch, a snapshot of an agent \
+             every {} of its records, and `max_lag` {}.",
+            batch.max_commands,
+            batch.max_wait.as_millis(),
+            snapshots.every,
+            snapshots.max_lag,
+        ),
+        format!(
+            "The naive service has a pool of {} connections, {pool}.",
+            naive::POOL_SIZE
+        ),
+        format!(
+            "Compared with the earlier measurement of Truso (milestone M2), only a full \
+             `step-peak` cell has the same load: {peak_commands} plain steps over {peak_agents} \
+             agents, unpaced, {PARTITIONS} partitions, at most {IN_FLIGHT} sends unfinished. \
+             These differences remain: M2 kept its state in the `memory` store instead of \
+             `{STORE}`; ran the `counter` agent instead of the bench agent, whose commands and \
+             outputs carry a marker; sent no command ids, by which Truso drops repeats; had no \
+             priming load; used the broker and database of that time, not those of \
+             `benches/compose.yml`; and measured an older version of Truso."
+        ),
         format!(
             "Every fresh stack of scenario 1 and of the crash part gets an unmeasured priming \
              load first ({primed}), so first-request and cold-start cost is not in those \
@@ -1159,31 +1206,35 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
              stack and is measured. The recovery time part has none besides the journal it \
              builds, and its new process starts cold."
         ),
-        "The load driver holds at most 1000 sends unfinished (the in-flight cap). A send to \
-         Truso is finished when the command is stored, one to a baseline when it is carried \
-         out, so in an unpaced run Truso can have more commands outstanding than a baseline."
-            .to_owned(),
+        format!(
+            "The load driver holds at most {IN_FLIGHT} sends unfinished (the in-flight cap). A \
+             send to Truso is finished when the command is stored, one to a baseline when it is \
+             carried out, so in an unpaced run Truso can have more commands outstanding than a \
+             baseline."
+        ),
         "The naive service's pool is used with `test_before_acquire(false)`, which spares it a \
          check of the connection before each use that sqlx makes by default; this favours the \
          baseline."
             .to_owned(),
-        "Precise pacing costs the driver CPU on the machine that also runs what is measured \
-         (about 28 % of one core at 200 commands/s, measured once on a test process in a \
-         probe, not on the driver in a benchmark run)."
+        "Precise pacing costs the driver CPU on the machine that also runs what is measured. \
+         How much is not in these results."
             .to_owned(),
         durability(machine),
         overrides(machine),
-        "Liveness timeouts are at their defaults in a full run; quick runs set Truso's to 6 s. \
-         The values in effect are in the notes of scenario 3."
-            .to_owned(),
-        "Truso evicts idle agents from memory after 5 minutes by default.".to_owned(),
+        format!(
+            "Liveness timeouts are at their defaults in a full run; quick runs set Truso's to \
+             {} s in scenario 3. The values in effect are in the notes there.",
+            QUICK_LIVENESS.as_secs()
+        ),
+        eviction,
         "Write-ahead logs and Kafka's internal topics are not in the byte counts.".to_owned(),
         "`--quick` results are marked and are never in one table with full ones.".to_owned(),
         "The driver, the stub and the node or service run on one machine, as do the compose \
          servers. No real LLM provider and no other product is measured."
             .to_owned(),
-        "\"Dirty\" means that tracked files differed from the commit; untracked files do not \
-         count. The commit is that of the checkout when the run began."
+        "\"Changed\" means that tracked files differed from the commit; untracked files do not \
+         count. The checkout is as it was when the run began; the build is what the harness \
+         and the binaries of its package were compiled from."
             .to_owned(),
     ];
     let keyed = truso_repeated_no_side_effect(runs).then_some(
@@ -1203,12 +1254,10 @@ fn header(out: &mut String, results: &[RunResult], machine: &Machine) {
         (Some(first), Some(last)) => format!("{first} to {last}"),
         _ => "no results".to_owned(),
     };
-    let dirty = if machine.commit == NOT_READ {
-        NOT_READ
-    } else if machine.dirty {
-        "yes"
-    } else {
-        "no"
+    let commit = |commit: &str, dirty: bool| match (commit, dirty) {
+        (NOT_READ, _) => NOT_READ.to_owned(),
+        (commit, true) => format!("{commit}, tracked files changed"),
+        (commit, false) => format!("{commit}, no tracked file changed"),
     };
     let or_not_read = |known: bool, text: String| {
         if known { text } else { NOT_READ.to_owned() }
@@ -1216,8 +1265,14 @@ fn header(out: &mut String, results: &[RunResult], machine: &Machine) {
     let gib = machine.memory_bytes as f64 / f64::from(1 << 30);
     let rows = [
         ("runs started", dates),
-        ("commit", machine.commit.clone()),
-        ("dirty tree", dirty.to_owned()),
+        (
+            "commit built",
+            commit(&machine.built_commit, machine.built_dirty),
+        ),
+        (
+            "commit of the checkout",
+            commit(&machine.commit, machine.dirty),
+        ),
         ("build of the harness", machine.build.clone()),
         ("CPU", machine.cpu.clone()),
         (
@@ -1251,9 +1306,22 @@ fn header(out: &mut String, results: &[RunResult], machine: &Machine) {
             let _ = writeln!(out, "| {server} `{name}` | {} |", one_line(value));
         }
     }
+    if machine.load.is_empty() {
+        out.push_str("\nThe load of the machine during the run was not recorded.\n");
+    } else {
+        let load = |load: Option<f64>| load.map_or_else(|| NOT_READ.to_owned(), number);
+        out.push_str(
+            "\nLoad of the machine (1-minute load average, what is measured included), at the \
+             start and the end of each scenario:\n\n| scenario | start | end |\n|---|---|---|\n",
+        );
+        for l in &machine.load {
+            let (start, end) = (load(l.start), load(l.end));
+            let _ = writeln!(out, "| {} | {start} | {end} |", one_line(&l.scenario));
+        }
+    }
     let commands: BTreeSet<String> = results
         .iter()
-        .map(|r| published_command(&r.command_line))
+        .map(|r| redact::command_line(&r.command_line).join(" "))
         .collect();
     out.push_str("\nCommand lines:\n\n```\n");
     for command in commands {
@@ -1262,12 +1330,91 @@ fn header(out: &mut String, results: &[RunResult], machine: &Machine) {
     out.push_str("```\n\n");
 }
 
-/// The report of `results` in Markdown. Quick and full results, if both are
-/// there, are in separate tables.
-pub fn render(results: &[RunResult], machine: &Machine) -> String {
+/// The cells of a full plan `results` do not hold, or not with every run, by
+/// cell, and the crash runs that stopped early. That a run lacks a figure is
+/// not among them; the tables say so.
+fn incomplete(results: &[RunResult]) -> Vec<String> {
+    let full = results.iter().filter(|r| !r.quick && !r.warmup);
+    let runs = Runs(full.collect());
+    let mut missing = Vec::new();
+    let mut check = |scenario: &str, cell: &str, variants: &[Variant], planned: u32| {
+        let short: Vec<_> = variants
+            .iter()
+            .filter_map(|&variant| {
+                let n = runs.of(scenario, cell, variant).len();
+                (n < planned as usize).then(|| format!("{} {n} of {planned} runs", variant.name()))
+            })
+            .collect();
+        if !short.is_empty() {
+            missing.push(format!("{cell}: {}", short.join(", ")));
+        }
+    };
+    let all = Variant::value_variants();
+    let baselines = [Variant::Naive, Variant::Floor];
+    for (cell, _, planned) in step::planned(false) {
+        check("step", cell, all, planned);
+    }
+    for (cell, planned) in agents::planned(false) {
+        check("agents", &cell, all, planned);
+    }
+    for (records, planned) in planned_times(false) {
+        check("recovery", &cell_name(records, None), &baselines, planned);
+        for restart in [Restart::SameDir, Restart::EmptyDir] {
+            check(
+                "recovery",
+                &cell_name(records, Some(restart)),
+                &TRUSO,
+                planned,
+            );
+        }
+    }
+    check("recovery", CRASH_CELL, all, 1);
+    for run in runs
+        .0
+        .iter()
+        .filter(|r| r.cell == CRASH_CELL && stopped_early(r))
+    {
+        missing.push(format!(
+            "{CRASH_CELL}: {} stopped early",
+            run.variant.name()
+        ));
+    }
+    missing
+}
+
+/// The runs that failed, as they were logged.
+fn failed_section(out: &mut String, failures: &[String]) {
+    out.push_str("## Runs that failed\n\n");
+    if failures.is_empty() {
+        let _ = writeln!(out, "None was recorded in `{FAILURES_FILE}`.\n");
+        return;
+    }
+    out.push_str(
+        "Each as it was recorded: when, the scenario, the cell, the variant, the run and the \
+         error. After a failed run its variant has no further runs in the cell.\n\n",
+    );
+    for failure in failures {
+        let _ = writeln!(out, "- {}", one_line(failure));
+    }
+    out.push('\n');
+}
+
+/// The report of `results` and of the `failures` logged beside them
+/// ([`read_failures`](crate::result::read_failures)) in Markdown. Quick and
+/// full results, if both are there, are in separate tables. Full results with
+/// a part of the plan missing get a banner that names it.
+pub fn render(results: &[RunResult], machine: &Machine, failures: &[String]) -> String {
     let mut out = String::from("# Truso benchmarks\n\n");
     if results.iter().any(|r| r.quick) {
         let _ = writeln!(out, "**{BANNER}**\n");
+    }
+    let missing = incomplete(results);
+    if results.iter().any(|r| !r.quick) && !missing.is_empty() {
+        let _ = writeln!(out, "**{INCOMPLETE}**\n");
+        for part in missing {
+            let _ = writeln!(out, "- {part}");
+        }
+        out.push('\n');
     }
     header(&mut out, results, machine);
     let measured = |quick: bool| {
@@ -1297,6 +1444,7 @@ pub fn render(results: &[RunResult], machine: &Machine) -> String {
         time_section(&mut out, &runs, quick);
         crash_section(&mut out, &runs, quick);
     }
+    failed_section(&mut out, failures);
     let shown = ["step", "agents", "recovery"];
     let others: BTreeSet<&str> = results
         .iter()
@@ -1311,17 +1459,25 @@ pub fn render(results: &[RunResult], machine: &Machine) -> String {
             others.join(", ")
         );
     }
-    scrubbed(&out)
+    redact::scrubbed(&out)
 }
 
 /// Writes the report of `results` to `target`, if they may be published.
 ///
 /// # Errors
 ///
-/// If there are no results, one is quick, the tree was dirty, the commit is
-/// unknown, the harness was not a release build, Truso lost or repeated
-/// something, or `target` cannot be written.
-pub fn publish(results: &[RunResult], machine: &Machine, target: &Path) -> anyhow::Result<()> {
+/// If there are no results, one is quick, the commit is unknown, the harness
+/// was built from another commit, tracked files were changed at the build or
+/// the run, it was not a release build, Truso lost or repeated something, a
+/// part of the plan is missing or was cut short and `allow_incomplete` is not
+/// set, or `target` cannot be written.
+pub fn publish(
+    results: &[RunResult],
+    machine: &Machine,
+    failures: &[String],
+    target: &Path,
+    allow_incomplete: bool,
+) -> anyhow::Result<()> {
     ensure!(!results.is_empty(), "not published: there are no results");
     ensure!(
         !results.iter().any(|r| r.quick),
@@ -1334,6 +1490,14 @@ pub fn publish(results: &[RunResult], machine: &Machine, target: &Path) -> anyho
     ensure!(
         !machine.dirty,
         "not published: tracked files differed from the commit"
+    );
+    ensure!(
+        machine.built_commit == machine.commit,
+        "not published: the harness was built from another commit than the checkout's"
+    );
+    ensure!(
+        !machine.built_dirty,
+        "not published: tracked files differed from the commit when the harness was built"
     );
     ensure!(
         machine.build == "release",
@@ -1349,32 +1513,20 @@ pub fn publish(results: &[RunResult], machine: &Machine, target: &Path) -> anyho
         !damaged,
         "not published: Truso lost or repeated work, which is a defect"
     );
-    fs::write(target, render(results, machine))
+    let missing = incomplete(results);
+    ensure!(
+        allow_incomplete || missing.is_empty(),
+        "not published: the results are incomplete ({}); --allow-incomplete publishes them with \
+         a banner that says so",
+        missing.join("; ")
+    );
+    fs::write(target, render(results, machine, failures))
         .with_context(|| format!("cannot write {}", target.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_path_under_a_home_directory_is_cut() {
-        assert_eq!(scrubbed("a /Users/x/y, b"), "a <path>, b");
-        assert_eq!(
-            scrubbed("unix:///home/x/d.sock\n  kept /tmp/kafka-logs"),
-            "unix://<path>\n  kept /tmp/kafka-logs"
-        );
-        assert_eq!(scrubbed("at postgres://u:p@h/d"), "at <url>");
-    }
-
-    #[test]
-    fn a_directory_name_with_a_space_leaves_no_tail() {
-        assert_eq!(
-            scrubbed("open /Users/John Smith/My Results/x: denied"),
-            "open <path>: denied"
-        );
-        assert_eq!(scrubbed("| \"/home/a b/c\" | 1 |"), "| \"<path>\" | 1 |");
-    }
 
     #[test]
     fn every_broker_override_of_compose_is_stated() {

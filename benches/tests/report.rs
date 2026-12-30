@@ -1,9 +1,10 @@
 //! The report, rendered from result sets built by hand.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use truso_bench::machine::{self, Machine, NOT_READ};
-use truso_bench::report::{publish, render};
+use truso_bench::machine::{self, Machine, NOT_READ, ScenarioLoad};
+use truso_bench::report;
 use truso_bench::result::{RunResult, SCHEMA, Variant};
 use truso_bench::servers;
 
@@ -45,10 +46,60 @@ fn step(cell: &str, variant: Variant, run: u32, p50: f64) -> RunResult {
     result("step", cell, variant, run, &metrics)
 }
 
+/// The report without failed runs.
+fn render(results: &[RunResult], machine: &Machine) -> String {
+    report::render(results, machine, &[])
+}
+
+/// Publishes results of which none has to be missing, or as they are.
+fn publish(
+    results: &[RunResult],
+    machine: &Machine,
+    target: &Path,
+    allow_incomplete: bool,
+) -> anyhow::Result<()> {
+    report::publish(results, machine, &[], target, allow_incomplete)
+}
+
+/// Every run of a full plan.
+fn complete() -> Vec<RunResult> {
+    let cells = [
+        ("step", "step-paced", 3),
+        ("step", "step-peak", 5),
+        ("step", "ask100-paced", 3),
+        ("step", "ask100-peak", 5),
+        ("step", "ask0-paced", 3),
+        ("step", "ask0-peak", 5),
+        ("agents", "agents-10000", 5),
+        ("agents", "agents-100000", 5),
+        ("agents", "agents-1000000", 3),
+    ];
+    let mut results = Vec::new();
+    for variant in [TrusoKafka, TrusoPostgres, Naive, Floor] {
+        for (scenario, cell, runs) in cells {
+            results.extend((1..=runs).map(|run| result(scenario, cell, variant, run, &[])));
+        }
+        for (records, runs) in [(10_000, 5), (100_000, 5), (1_000_000, 3)] {
+            let ways: &[&str] = match variant {
+                TrusoKafka | TrusoPostgres => &["-same-dir", "-empty-dir"],
+                Naive | Floor => &[""],
+            };
+            for way in ways {
+                let cell = format!("recover-{records}{way}");
+                results.extend((1..=runs).map(|n| result("recovery", &cell, variant, n, &[])));
+            }
+        }
+        results.push(crash(variant, 20.0));
+    }
+    results
+}
+
 fn clean() -> Machine {
     Machine {
         commit: "0123abcd".into(),
         dirty: false,
+        built_commit: "0123abcd".into(),
+        built_dirty: false,
         build: "release".into(),
         ..Machine::default()
     }
@@ -206,9 +257,117 @@ fn damage_to_truso_is_called_a_defect_and_is_not_published() -> anyhow::Result<(
     assert!(report.contains("**DEFECT"), "{report}");
     let tmp = tempfile::tempdir()?;
     let target = tmp.path().join("report.md");
-    assert!(publish(&[run], &clean(), &target).is_err());
+    let mut healed = crash(TrusoPostgres, 20.0);
+    let metric = "acked_completed_only_after_resend";
+    healed.metrics.insert(metric.into(), 1.0);
+    let report = render(std::slice::from_ref(&healed), &clean());
+    assert!(report.contains("**DEFECT"), "{report}");
+    assert_eq!(row(&report, "crash-flow", metric)[1], "1");
+    for run in [run, healed] {
+        let error = publish(&[run], &clean(), &target, true).unwrap_err();
+        assert!(error.to_string().contains("Truso"), "{error}");
+    }
     assert!(!target.exists());
     Ok(())
+}
+
+#[test]
+fn an_incomplete_result_set_is_published_only_if_told_and_with_a_banner() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let target = tmp.path().join("published.md");
+    let banner = "**INCOMPLETE:";
+    let mut results = complete();
+    assert!(!render(&results, &clean()).contains(banner));
+    publish(&results, &clean(), &target, false)?;
+    std::fs::remove_file(&target)?;
+
+    let stopped = |r: &RunResult| r.cell == "crash-flow" && r.variant == Naive;
+    let missing = |r: &RunResult| {
+        (r.cell == "step-peak" && r.variant == Floor && r.run == 5)
+            || (r.cell == "agents-1000000" && r.variant == TrusoKafka)
+    };
+    results.retain(|r| !missing(r));
+    for r in results.iter_mut().filter(|r| stopped(r)) {
+        r.metrics.insert("kills".into(), 4.0);
+        r.metrics.insert("stopped_early".into(), 1.0);
+    }
+    let error = publish(&results, &clean(), &target, false).unwrap_err();
+    let parts = [
+        "step-peak: floor 4 of 5 runs",
+        "agents-1000000: truso-kafka 0 of 3 runs",
+        "crash-flow: naive stopped early",
+    ];
+    for part in parts {
+        assert!(error.to_string().contains(part), "{error}");
+    }
+    assert!(!target.exists());
+    publish(&results, &clean(), &target, true)?;
+    let report = std::fs::read_to_string(&target)?;
+    let top = report.split("\n## ").next().unwrap_or_default();
+    assert!(top.contains(banner), "{top}");
+    for part in parts {
+        assert!(top.contains(&format!("- {part}\n")), "{top}");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_runs_and_the_load_of_the_machine_are_listed() {
+    let results = [step("step-paced", Naive, 1, 1.0)];
+    assert!(render(&results, &clean()).contains("None was recorded in `failures.log`"));
+    let failures = ["T1 step step-paced floor run 2: gone".to_owned()];
+    let machine = Machine {
+        load: vec![ScenarioLoad {
+            scenario: "step".into(),
+            start: Some(1.25),
+            end: None,
+        }],
+        ..clean()
+    };
+    let report = report::render(&results, &machine, &failures);
+    assert!(report.contains("## Runs that failed\n"), "{report}");
+    assert!(report.contains("- T1 step step-paced floor run 2: gone\n"));
+    assert!(report.contains("| step | 1.25 | not read |"), "{report}");
+}
+
+/// What the spec asks the report to say, with the values of the code.
+#[test]
+fn how_to_read_names_the_settings_and_the_differences_from_m2() {
+    let results = [step("step-paced", Naive, 1, 1.0)];
+    let report = render(&results, &clean());
+    for text in [
+        "8 partitions and the `redb` state store in a state directory",
+        "at most 64 commands or 5 ms a batch, a snapshot of an agent every 100 of its records",
+        "a pool of 16 connections, as many as Truso's own PostgreSQL pool has by default",
+        "20000 plain steps over 1000 agents, unpaced, 8 partitions, at most 1000 sends",
+        "`memory` store instead of `redb`",
+        "end to end through an asynchronous pipeline",
+        "A baseline latency ends at the HTTP response",
+    ] {
+        assert!(report.contains(text), "{text} not in\n{report}");
+    }
+    // Figures that are not from these results.
+    for typed in ["28 %", "32 000", "16 700"] {
+        assert!(!report.contains(typed), "{typed}");
+    }
+}
+
+#[test]
+fn a_paced_cell_shows_no_throughput() {
+    let report = render(&[step("step-paced", Naive, 1, 1.0)], &clean());
+    assert!(!report.contains("| step-paced | throughput"), "{report}");
+}
+
+#[test]
+fn agents_at_the_snapshot_threshold_are_told_from_the_results() {
+    let cell = "recover-10000-empty-dir";
+    let of = |cell, n| result("recovery", cell, TrusoKafka, 1, &[("from_snapshots", n)]);
+    let report = render(&[of(cell, 34.0)], &clean());
+    let text = "At 10000 records an agent has 99 or 102 of them";
+    assert!(report.contains(text), "{report}");
+    assert!(report.contains("truso-kafka recover-10000-empty-dir 34"));
+    let larger = render(&[of("recover-100000-empty-dir", 100.0)], &clean());
+    assert!(!larger.contains("just below or just above"));
 }
 
 #[test]
@@ -263,7 +422,7 @@ fn quick_results_have_a_banner_tables_of_their_own_and_are_not_published() -> an
     let tmp = tempfile::tempdir()?;
     let target = tmp.path().join("published.md");
     let refused = |results: &[RunResult], machine: &Machine| {
-        let error = publish(results, machine, &target).err();
+        let error = publish(results, machine, &target, true).err();
         error.map(|e| e.to_string()).unwrap_or_default()
     };
     assert!(refused(&[full.clone(), quick], &clean()).contains("quick"));
@@ -278,8 +437,18 @@ fn quick_results_have_a_banner_tables_of_their_own_and_are_not_published() -> an
     };
     assert!(refused(std::slice::from_ref(&full), &debug).contains("release"));
     assert!(refused(&[], &clean()).contains("no results"));
+    let other = Machine {
+        built_commit: "4567def".into(),
+        ..clean()
+    };
+    assert!(refused(std::slice::from_ref(&full), &other).contains("another commit"));
+    let built_dirty = Machine {
+        built_dirty: true,
+        ..clean()
+    };
+    assert!(refused(std::slice::from_ref(&full), &built_dirty).contains("was built"));
     assert!(!target.exists());
-    publish(std::slice::from_ref(&full), &clean(), &target)?;
+    publish(std::slice::from_ref(&full), &clean(), &target, true)?;
     assert_eq!(std::fs::read_to_string(&target)?, render(&[full], &clean()));
     Ok(())
 }
@@ -411,7 +580,19 @@ fn memory_and_passes_of_scenario_2_are_compared_unless_agents_were_evicted() {
         run.metrics.insert("commands_per_s".into(), 10.0);
     }
     assert!(says(&slow, mark));
-    assert!(!says(&slow, "agents-10000, smallest"));
+    for sentence in ["smallest", "fastest pass 1", "fastest pass 2"] {
+        assert!(!says(&slow, &format!("agents-10000, {sentence}")));
+    }
+    assert!(says(
+        &slow,
+        "Not ranked by memory or by either pass: agents-10000."
+    ));
+    let report = render(&slow, &clean());
+    let marked = |line: &&str| line.starts_with("| agents-10000 |") && line.contains(mark);
+    // The memory and the pass that was slow; Truso's columns only.
+    let rows: Vec<_> = report.lines().filter(marked).collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|row| row.matches(mark).count() == 2));
 }
 
 /// The time cells of a full run with 10 000 records; `ms` of naive, floor and
@@ -459,7 +640,7 @@ fn the_shortest_recovery_is_named_and_the_wait_is_most_only_if_it_is() {
         "shortest kill to first output: truso-kafka (same state directory) (10 ms). "
     ));
 
-    let most = "Most of Truso's time from the kill to the first output is the liveness wait";
+    let most = "Most of Truso's time from the kill to the first output is the wait for ownership";
     let across = "Across the 4 Truso cells measured, the wait for ownership was";
     assert!(says(&waiting, most));
     assert!(says(&waiting, "across the 4 Truso cells measured"));
