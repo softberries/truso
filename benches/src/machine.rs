@@ -42,6 +42,7 @@ const POSTGRES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The machine, the build and the servers of a results directory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Machine {
     /// CPU model.
     pub cpu: String,
@@ -59,8 +60,14 @@ pub struct Machine {
     pub rustc: String,
     /// Commit of the checkout when the run began.
     pub commit: String,
-    /// Whether tracked files were changed; true if it could not be told.
+    /// Whether tracked files were changed then; true if it could not be told.
     pub dirty: bool,
+    /// Commit the harness, and with it the package's other binaries, was
+    /// built from.
+    pub built_commit: String,
+    /// Whether tracked files were changed when it was built; true if it could
+    /// not be told.
+    pub built_dirty: bool,
     /// `release` or `debug`: the profile of the harness.
     pub build: String,
     /// Image of the compose broker.
@@ -71,6 +78,20 @@ pub struct Machine {
     pub postgres_settings: BTreeMap<String, String>,
     /// Settings of the Kafka broker.
     pub kafka_settings: BTreeMap<String, String>,
+    /// How busy the machine was around each scenario, in order.
+    pub load: Vec<ScenarioLoad>,
+}
+
+/// The 1-minute load averages around a scenario; `None` if not read, or if
+/// the scenario has not ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioLoad {
+    /// Scenario name.
+    pub scenario: String,
+    /// When it started.
+    pub start: Option<f64>,
+    /// When it ended.
+    pub end: Option<f64>,
 }
 
 impl Default for Machine {
@@ -93,11 +114,14 @@ impl Default for Machine {
             rustc: not_read(),
             commit: not_read(),
             dirty: true,
+            built_commit: not_read(),
+            built_dirty: true,
             build: not_read(),
             kafka_image: not_read(),
             postgres_version: not_read(),
             postgres_settings: settings(&POSTGRES_SETTINGS),
             kafka_settings: settings(&KAFKA_SETTINGS),
+            load: Vec::new(),
         }
     }
 }
@@ -144,12 +168,28 @@ fn os() -> Option<String> {
     (!both.is_empty()).then(|| both.join(", "))
 }
 
+/// The 1-minute load average of the machine.
+fn load_average() -> Option<f64> {
+    let linux = || fs::read_to_string("/proc/loadavg").ok();
+    first_load(&printed("sysctl", &["-n", "vm.loadavg"]).or_else(linux)?)
+}
+
+/// The first number of `{ 1.05 2.00 3.00 }` (macOS, with the decimal comma of
+/// some locales) or `1.05 2.00 3.00 1/234 5678` (Linux).
+fn first_load(text: &str) -> Option<f64> {
+    let first = text.split_whitespace().find(|word| *word != "{")?;
+    first.replace(',', ".").parse().ok()
+}
+
 /// The commit of the checkout and whether tracked files differ from it.
 fn checkout() -> (Option<String>, bool) {
     let dir = env!("CARGO_MANIFEST_DIR");
     let commit = printed("git", &["-C", dir, "rev-parse", "HEAD"]);
     let mut status = Command::new("git");
-    status.args(["-C", dir, "status", "--porcelain", "--untracked-files=no"]);
+    // Without the lock it does not write the index, which the build script
+    // watches.
+    status.args(["--no-optional-locks", "-C", dir]);
+    status.args(["status", "--porcelain", "--untracked-files=no"]);
     let dirty = stdout_within(status, COMMAND_TIMEOUT).map_or(true, |out| !out.is_empty());
     (commit, dirty)
 }
@@ -243,6 +283,9 @@ pub async fn collect(servers: &Servers) -> Machine {
     let (commit, dirty) = checkout();
     set(&mut machine.commit, commit);
     machine.dirty = dirty;
+    let built = Some(env!("BENCH_BUILD_COMMIT").to_owned());
+    set(&mut machine.built_commit, built.filter(|c| !c.is_empty()));
+    machine.built_dirty = env!("BENCH_BUILD_DIRTY") != "false";
     let build = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -287,17 +330,64 @@ pub async fn record(dir: &Path, servers: &Servers) -> anyhow::Result<()> {
     let now = collect(servers).await;
     if let Some(earlier) = earlier {
         ensure!(
-            (&earlier.commit, earlier.dirty, &earlier.build)
-                == (&now.commit, now.dirty, &now.build),
+            version(&earlier) == version(&now),
             "{} was started at another commit, state of the tree or build: use a new directory",
             dir.display()
         );
         return Ok(());
     }
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    save(dir, &now)
+}
+
+/// What the results of one directory have in common.
+fn version(machine: &Machine) -> (&str, bool, &str, bool, &str) {
+    let Machine {
+        commit,
+        dirty,
+        built_commit,
+        built_dirty,
+        build,
+        ..
+    } = machine;
+    (commit, *dirty, built_commit, *built_dirty, build)
+}
+
+/// Replaces the description in `dir`, all of it or nothing.
+fn save(dir: &Path, machine: &Machine) -> anyhow::Result<()> {
     let path = dir.join(MACHINE_FILE);
-    fs::write(&path, serde_json::to_vec_pretty(&now)?)
+    let partial = dir.join(format!("{MACHINE_FILE}.partial"));
+    fs::write(&partial, serde_json::to_vec_pretty(machine)?)
+        .and_then(|()| fs::rename(&partial, &path))
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Enters the load average at the start of `scenario` into the description in
+/// `dir`, which [`record`] wrote.
+///
+/// # Errors
+///
+/// If there is no description, or it cannot be read or written.
+pub fn scenario_started(dir: &Path, scenario: &str) -> anyhow::Result<()> {
+    let mut machine = load(dir)?.context("the machine is not described")?;
+    machine.load.push(ScenarioLoad {
+        scenario: scenario.to_owned(),
+        start: load_average(),
+        end: None,
+    });
+    save(dir, &machine)
+}
+
+/// Enters the load average at the end of `scenario`, the last one started.
+///
+/// # Errors
+///
+/// As [`scenario_started`].
+pub fn scenario_ended(dir: &Path, scenario: &str) -> anyhow::Result<()> {
+    let mut machine = load(dir)?.context("the machine is not described")?;
+    let last = machine.load.iter_mut().rfind(|l| l.scenario == scenario);
+    last.context("the scenario has not started")?.end = load_average();
+    save(dir, &machine)
 }
 
 #[cfg(test)]
@@ -317,5 +407,45 @@ mod tests {
         assert_eq!(read("log.flush.interval.ms").as_deref(), Some("null"));
         assert_eq!(read("min.insync.replicas"), None);
         assert_eq!(read("log.flush.interval"), None);
+    }
+
+    #[test]
+    fn the_load_average_is_read_from_either_system() {
+        assert_eq!(first_load("{ 1.05 2.00 3.00 }"), Some(1.05));
+        assert_eq!(first_load("{ 1,05 2,00 3,00 }"), Some(1.05));
+        assert_eq!(first_load("0.42 0.10 0.05 1/234 5678\n"), Some(0.42));
+        assert_eq!(first_load("nothing"), None);
+        assert!(load_average().is_some_and(|load| load >= 0.0));
+    }
+
+    #[test]
+    fn the_load_is_entered_at_the_start_and_the_end_of_each_scenario() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert!(scenario_started(dir, "step").is_err());
+        save(dir, &Machine::default())?;
+        scenario_started(dir, "step")?;
+        let read = |dir| anyhow::Ok(load(dir)?.unwrap_or_default().load);
+        assert_eq!(read(dir)?.len(), 1);
+        assert!(read(dir)?[0].start.is_some() && read(dir)?[0].end.is_none());
+        scenario_ended(dir, "step")?;
+        scenario_started(dir, "agents")?;
+        let loads = read(dir)?;
+        assert!(loads[0].end.is_some());
+        assert_eq!((loads.len(), loads[1].scenario.as_str()), (2, "agents"));
+        assert!(scenario_ended(dir, "recovery").is_err());
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_description_without_the_built_commit_says_it_was_not_read() -> anyhow::Result<()> {
+        let old: Machine = serde_json::from_str(r#"{"commit":"0123","dirty":false}"#)?;
+        assert_eq!((old.commit.as_str(), old.dirty), ("0123", false));
+        assert_eq!(
+            (old.built_commit.as_str(), old.built_dirty),
+            (NOT_READ, true)
+        );
+        Ok(())
     }
 }
