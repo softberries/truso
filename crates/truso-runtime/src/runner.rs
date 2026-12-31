@@ -32,6 +32,7 @@ use crate::clock::Clock;
 use crate::crypt::{self, CommandRefusal, Secrecy};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
+use crate::limit::EffectLimit;
 use crate::node::StoreFactory;
 use crate::partition::{PartitionState, byte_share};
 use crate::resident::{NotActivated, Passivation, Reason};
@@ -117,6 +118,9 @@ pub(crate) struct RunnerConfig {
     /// Where the agents' messages go; one for the node, shared by its
     /// runners.
     pub targets: Arc<Targets>,
+    /// The effects running at once; one limit for the node, shared by its
+    /// runners. See [`crate::NodeBuilder::max_concurrent_effects`].
+    pub limit: EffectLimit,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -470,6 +474,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 store,
                 threshold: config.blob_options.threshold,
             }),
+            limit: config.limit.clone(),
         };
         let dispatcher = Dispatcher::new(
             config.storage.as_ref(),
@@ -3354,6 +3359,7 @@ mod tests {
             snapshots: Some(SnapshotPolicy::default()),
             passivation: Passivation::off(),
             conversation: None,
+            limit: EffectLimit::new(None),
         }
     }
 
@@ -8837,6 +8843,7 @@ mod tests {
             clock: Arc::clone(&c.clock),
             max_result: 1 << 20,
             blobs: None,
+            limit: EffectLimit::new(None),
         };
         let regen = crate::dispatch::RegenSetup {
             journal: c.storage.reader(),

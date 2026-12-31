@@ -105,6 +105,8 @@ async fn every_cell_of_every_variant_gets_one_quick_result() {
         },
         out: out.path().to_owned(),
         quick: true,
+        no_settle: false,
+        max_concurrent_effects: None,
         variants: vec![truso, Variant::Naive, Variant::Floor],
         command_line: vec!["truso-bench".to_owned(), "step".to_owned()],
         kafka_container: None,

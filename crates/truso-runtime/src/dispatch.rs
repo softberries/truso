@@ -44,6 +44,19 @@
 //! with a key or not, logs the kind and length of an error, never its text
 //! ([`Secrecy`]).
 //!
+//! A node limits how many effects run at once
+//! ([`crate::NodeBuilder::max_concurrent_effects`], default 256). LLM calls,
+//! regenerations, `Idempotent` tool calls and a `Queryable` tool's status
+//! question wait for a place, first come, first served, and hold it from
+//! before the first attempt until the outcome is sent, pauses between
+//! attempts included; the wait before a status question holds none. A call
+//! bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered by a
+//! commit, is not limited: it never waits and takes no place, so it keeps no
+//! other call waiting; a `Queryable` call's later status question waits like
+//! any other. A rejection, `owner_changed`, a stray retry order and a timer
+//! or wait timeout firing call nothing and take no place. A waiting call is
+//! cancelled with its partition.
+//!
 //! The LLM calls and the `Idempotent` and `Queryable` tool calls of a
 //! partition this node loses are cancelled ([`Dispatcher::cancel_partition`]):
 //! its new owner deals with them. `AtMostOnce` tool calls are not: they
@@ -71,6 +84,7 @@ use crate::RuntimeError;
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::crypt::{self, Secrecy, Shown};
+use crate::limit::EffectLimit;
 use crate::regenerate::{self, RegenError};
 use crate::timers::{Firing, What};
 use crate::tools::{self, Origin, ToolExecutor};
@@ -149,6 +163,8 @@ struct LlmExecutor<S: ?Sized> {
     /// Where a response over the threshold goes; `None` sends every
     /// response in its command.
     blobs: Option<Offload>,
+    /// The node's limit on concurrent effects.
+    limit: EffectLimit,
 }
 
 impl<S: ?Sized> Clone for LlmExecutor<S> {
@@ -158,6 +174,7 @@ impl<S: ?Sized> Clone for LlmExecutor<S> {
             sink: Arc::clone(&self.sink),
             clock: Arc::clone(&self.clock),
             blobs: self.blobs.clone(),
+            limit: self.limit.clone(),
         }
     }
 }
@@ -214,6 +231,8 @@ pub(crate) struct ToolSetup {
     /// Where LLM and tool results over the threshold go; `None` sends every
     /// result in its command.
     pub blobs: Option<Offload>,
+    /// The node's limit on concurrent effects.
+    pub limit: EffectLimit,
 }
 
 impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
@@ -231,6 +250,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             sink: Arc::clone(&sink),
             clock: Arc::clone(&tools.clock),
             blobs: tools.blobs.clone(),
+            limit: tools.limit.clone(),
         });
         let clock = Arc::clone(&tools.clock);
         let tool_exec = Arc::new(ToolExecutor::new(
@@ -238,6 +258,7 @@ impl<S: OutcomeSink + ?Sized + 'static> Dispatcher<S> {
             tools.clock,
             tools.max_result,
             tools.blobs,
+            tools.limit,
         ));
         Dispatcher {
             node_id: node_id.to_owned(),
@@ -693,7 +714,8 @@ async fn send_firing<S: OutcomeSink + ?Sized>(sink: &S, partition: i32, firing: 
 /// partition `partition`: an `llm_result` with the output as JSON, or an
 /// `llm_failed` with the error once the call has failed for good, protected
 /// as `secrecy` says. If the send fails, the call stays pending and is run
-/// again at the next recovery.
+/// again at the next recovery. The call holds a permit of the node's limit
+/// from before its first attempt until its outcome is sent.
 async fn run_llm_call<S: OutcomeSink + ?Sized>(
     llm: &LlmExecutor<S>,
     agent_id: &AgentId,
@@ -702,6 +724,7 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
     req: &LlmRequest,
     secrecy: &Secrecy,
 ) {
+    let _permit = llm.limit.acquire_logged(llm.clock.as_ref()).await;
     let outcome = complete_with_retry(
         llm.provider.as_ref(),
         req,
@@ -738,7 +761,8 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
 /// never show a provider error's text, whatever the type. If the journal
 /// (after its retries) or a blob cannot be read, the failure is logged and
 /// nothing is sent: the call stays pending and is run again at the next
-/// recovery, as after a failed send.
+/// recovery, as after a failed send. The whole regeneration, its outcome's
+/// send included, holds one permit of the node's limit.
 async fn run_regeneration<S: OutcomeSink + ?Sized>(
     job: &RegenJob<S>,
     call: &(AgentId, i32, CallId),
@@ -747,6 +771,7 @@ async fn run_regeneration<S: OutcomeSink + ?Sized>(
 ) {
     let (agent_id, partition, call_id) = call;
     let llm = &job.llm;
+    let _permit = llm.limit.acquire_logged(llm.clock.as_ref()).await;
     let policy = job.setup.policy.as_ref();
     // `name` is the summarisers' code: it may panic.
     let named = policy.and_then(|policy| {
@@ -1083,6 +1108,8 @@ mod tests {
     enum Reply {
         /// Advances the clock by this much, then returns the result.
         After(Duration, Result<LlmOutput, LlmError>),
+        /// Takes this long in tokio's time, then returns the result.
+        Slow(Duration, Result<LlmOutput, LlmError>),
         /// Never ends.
         Hang,
     }
@@ -1092,6 +1119,10 @@ mod tests {
     struct Scripted {
         replies: Mutex<VecDeque<Reply>>,
         calls: AtomicU32,
+        /// Calls running now.
+        running: Arc<AtomicU32>,
+        /// The most calls running at once so far.
+        most_running: AtomicU32,
         clock: TestClock,
         timeout: Option<Duration>,
     }
@@ -1120,11 +1151,19 @@ mod tests {
             _req: &'a LlmRequest,
         ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_running.fetch_max(now, Ordering::SeqCst);
+            let running = Running(Arc::clone(&self.running));
             let next = self.replies.lock().unwrap().pop_front();
             Box::pin(async move {
+                let _running = running;
                 match next {
                     Some(Reply::After(took, result)) => {
                         self.clock.advance(took);
+                        result
+                    }
+                    Some(Reply::Slow(took, result)) => {
+                        tokio::time::sleep(took).await;
                         result
                     }
                     Some(Reply::Hang) => std::future::pending().await,
@@ -1650,6 +1689,7 @@ mod tests {
                     sink: Arc::new(Recorded::default()),
                     clock: Arc::new(TestClock::default()),
                     blobs: None,
+                    limit: EffectLimit::new(None),
                 };
                 let span = tracing::info_span!("llm_call", call_id = "a:2");
                 run_llm_call(
@@ -1697,7 +1737,7 @@ mod tests {
     #[derive(Default)]
     struct Hanging(Arc<AtomicU32>);
 
-    /// Counts one running call of [`Hanging`] until dropped.
+    /// Counts one running call of [`Hanging`] or [`Scripted`] until dropped.
     struct Running(Arc<AtomicU32>);
 
     impl Drop for Running {
@@ -1734,6 +1774,7 @@ mod tests {
             clock: Arc::new(TestClock::default()),
             max_result: tools::max_result(&storage),
             blobs: None,
+            limit: EffectLimit::new(None),
         };
         let mut d = Dispatcher::new(&storage, "node-1", "t", Some(provider), setup, None).unwrap();
         let call = |id: &str| EffectRequest::Llm {
@@ -1814,6 +1855,7 @@ mod tests {
                 clock: Arc::new(TestClock::default()),
                 max_result: tools::max_result(&storage),
                 blobs: None,
+                limit: EffectLimit::new(None),
             };
             let regen = RegenSetup {
                 journal: storage.reader(),
@@ -2097,14 +2139,16 @@ mod tests {
         provider: Arc<dyn LlmProvider>,
         journal: Arc<Journal>,
     ) -> (Dispatcher<Recorded>, Arc<Recorded>) {
-        regen_dispatcher_with(provider, journal, None)
+        regen_dispatcher_with(provider, journal, None, EffectLimit::new(None))
     }
 
-    /// [`regen_dispatcher`] reading payloads from `blobs`'s store.
+    /// [`regen_dispatcher`] reading payloads from `blobs`'s store, its
+    /// effects limited by `limit`.
     fn regen_dispatcher_with(
         provider: Arc<dyn LlmProvider>,
         journal: Arc<Journal>,
         blobs: Option<Arc<dyn truso_blob::BlobStore>>,
+        limit: EffectLimit,
     ) -> (Dispatcher<Recorded>, Arc<Recorded>) {
         let sink = Arc::new(Recorded::default());
         let setup = ToolSetup {
@@ -2116,6 +2160,7 @@ mod tests {
                 store,
                 threshold: 1 << 20,
             }),
+            limit,
         };
         let regen = RegenSetup {
             journal,
@@ -2458,7 +2503,8 @@ mod tests {
     ) -> (Arc<Recorded>, u32) {
         let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
         let journal = journal_with_a_blob().await;
-        let (mut d, sink) = regen_dispatcher_with(provider.clone(), journal, store);
+        let (mut d, sink) =
+            regen_dispatcher_with(provider.clone(), journal, store, EffectLimit::new(None));
         dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
         settle(&mut d).await;
         // Whatever happened, the call is free again.
@@ -2512,5 +2558,268 @@ mod tests {
             assert!(sent(&sink).is_empty(), "{:?}", sent(&sink));
             assert_eq!(calls, 0);
         }
+    }
+
+    // ---- The limit on concurrent effects -----------------------------------
+
+    /// A limit of `max` effects at once.
+    fn limit_of(max: usize) -> EffectLimit {
+        EffectLimit::new(Some(std::num::NonZeroUsize::new(max).unwrap()))
+    }
+
+    /// A dispatcher whose effects are limited by `limit`, and a provider
+    /// answering each of `calls` calls after 100 ms.
+    fn limited_dispatcher(
+        limit: &EffectLimit,
+        calls: usize,
+    ) -> (Dispatcher<Recorded>, Arc<Recorded>, Arc<Scripted>) {
+        let slow = |_| Reply::Slow(Duration::from_millis(100), ok("yes"));
+        let provider = Arc::new(Scripted::replies((0..calls).map(slow)));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            ..Journal::default()
+        });
+        let (d, sink) = regen_dispatcher_with(provider.clone(), journal, None, limit.clone());
+        (d, sink, provider)
+    }
+
+    /// Dispatches LLM call `call_id` of agent a, found pending in `partition`.
+    fn recover_llm_call(d: &mut Dispatcher<Recorded>, partition: i32, call_id: &str) {
+        let effect = EffectRequest::Llm {
+            call_id: CallId::from(call_id),
+            request: req(),
+        };
+        let origin = Origin::Recovered {
+            opened_at: Duration::ZERO,
+        };
+        d.dispatch(
+            &AgentId::from("a"),
+            partition,
+            effect,
+            origin,
+            Secrecy::default(),
+        );
+    }
+
+    /// Lets the spawned tasks run until each of them waits.
+    async fn run_tasks() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The call ids of the outcomes sent, each an `llm_result`, sorted.
+    fn result_ids(sink: &Recorded) -> Vec<String> {
+        let mut ids: Vec<_> = sent(sink)
+            .iter()
+            .map(|record| {
+                let kind = header(record, headers::KIND);
+                assert_eq!(kind, Some(headers::KIND_LLM_RESULT));
+                header(record, headers::CALL_ID).unwrap().to_owned()
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_llm_calls_never_exceed_the_limit() {
+        let limit = limit_of(4);
+        let (mut d, sink, provider) = limited_dispatcher(&limit, 50);
+        let mut ids: Vec<_> = (0..50).map(|i| format!("a:{i}")).collect();
+        ids.sort();
+        for id in &ids {
+            recover_llm_call(&mut d, 1, id);
+        }
+        settle(&mut d).await;
+        assert_eq!(provider.most_running.load(Ordering::SeqCst), 4);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 50);
+        assert_eq!(result_ids(&sink), ids);
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    /// A sink whose sends report that they started, then wait.
+    #[derive(Default)]
+    struct Blocking {
+        started: tokio::sync::Notify,
+        proceed: tokio::sync::Notify,
+    }
+
+    impl OutcomeSink for Blocking {
+        async fn send(
+            &self,
+            _partition: i32,
+            _agent_id: &str,
+            _payload: &[u8],
+            _headers: &[(&str, &str)],
+        ) -> Result<(), StorageError> {
+            self.started.notify_one();
+            self.proceed.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_llm_call_holds_its_permit_until_its_outcome_is_sent() {
+        let limit = limit_of(1);
+        let sink = Arc::new(Blocking::default());
+        let llm = LlmExecutor {
+            provider: Arc::new(Scripted::new([ok("yes")])),
+            sink: Arc::clone(&sink),
+            clock: Arc::new(TestClock::default()),
+            blobs: None,
+            limit: limit.clone(),
+        };
+        let call = tokio::spawn(async move {
+            let (agent, call) = (AgentId::from("a"), CallId::from("a:2"));
+            run_llm_call(&llm, &agent, 1, &call, &req(), &Secrecy::default()).await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), sink.started.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        sink.proceed.notify_one();
+        call.await.unwrap();
+        assert_eq!(limit.running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regeneration_holds_its_permit_until_its_outcome_is_sent() {
+        let limit = limit_of(1);
+        let sink = Arc::new(Blocking::default());
+        let job = RegenJob {
+            llm: LlmExecutor {
+                provider: Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")])),
+                sink: Arc::clone(&sink),
+                clock: Arc::new(TestClock::default()),
+                blobs: None,
+                limit: limit.clone(),
+            },
+            setup: Arc::new(RegenSetup {
+                journal: Arc::new(Journal {
+                    records: talk_journal(),
+                    ..Journal::default()
+                }),
+                policy: Some(crate::test_support::policy(4, 2)),
+            }),
+            reads: Arc::new(Semaphore::new(1)),
+            agent_type: "t".to_owned(),
+        };
+        let task = tokio::spawn(async move {
+            let call = (AgentId::from("a"), 1, CallId::from("a:9"));
+            let regeneration = Regeneration {
+                cut_seq: 6,
+                generator: "scripted".into(),
+            };
+            run_regeneration(&job, &call, &regeneration, &Secrecy::default()).await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), sink.started.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        sink.proceed.notify_one();
+        task.await.unwrap();
+        assert_eq!(limit.running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_dispatcher_ends_running_and_queued_llm_calls() {
+        let limit = limit_of(2);
+        let provider = Arc::new(Scripted::replies((0..10).map(|_| Reply::Hang)));
+        let (mut d, sink) =
+            regen_dispatcher_with(provider.clone(), Arc::default(), None, limit.clone());
+        for i in 0..10 {
+            recover_llm_call(&mut d, i % 3, &format!("a:{i}"));
+        }
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (2, 8));
+        drop(d);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(provider.running.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(sent(&sink).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_call_is_not_queued_twice() {
+        let limit = limit_of(1);
+        let (mut d, sink, provider) = limited_dispatcher(&limit, 4);
+        recover_llm_call(&mut d, 1, "a:2");
+        for _ in 0..3 {
+            recover_llm_call(&mut d, 1, "a:4");
+            run_tasks().await;
+        }
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        settle(&mut d).await;
+        // Once for each of the two calls.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(result_ids(&sink), ["a:2", "a:4"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_partition_drops_its_queued_calls() {
+        let limit = limit_of(1);
+        let (mut d, sink, provider) = limited_dispatcher(&limit, 6);
+        // Partition 0 holds the only permit; the queue mixes both.
+        for i in 0..3 {
+            recover_llm_call(&mut d, 0, &format!("lost:{i}"));
+            recover_llm_call(&mut d, 1, &format!("kept:{i}"));
+        }
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 5));
+        // Waits until the aborted tasks have stopped.
+        d.cancel_partition(0).await;
+        assert_eq!((limit.running(), limit.queued()), (1, 2));
+        settle(&mut d).await;
+        assert_eq!(result_ids(&sink), ["kept:0", "kept:1", "kept:2"]);
+        // The lost partition's running call, and the three of the other.
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_takes_no_permit() {
+        let limit = limit_of(1);
+        let (mut d, sink, _) = limited_dispatcher(&limit, 0);
+        let _held = limit.acquire().await;
+        let call = EffectRequest::Tool {
+            call_id: CallId::from("a:2"),
+            request: ToolRequest {
+                tool: "unregistered".into(),
+                args: serde_json::json!({}),
+            },
+            retries: 0,
+        };
+        dispatch_for_a(&mut d, call, Secrecy::default());
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+        let sent = sent(&sink);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            header(&sent[0], headers::KIND),
+            Some(headers::KIND_TOOL_REJECTED)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regeneration_takes_a_permit_before_it_reads() {
+        let limit = limit_of(1);
+        let provider = Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")]));
+        let journal = Arc::new(Journal {
+            records: talk_journal(),
+            ..Journal::default()
+        });
+        let (mut d, sink) =
+            regen_dispatcher_with(provider, Arc::clone(&journal), None, limit.clone());
+        let held = limit.acquire().await;
+        dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 0);
+        drop(held);
+        settle(&mut d).await;
+        assert_eq!(result_ids(&sink), ["a:9"]);
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
 }

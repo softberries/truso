@@ -45,6 +45,10 @@ struct Cli {
     /// Small sizes, to try the harness out; results are marked as quick.
     #[arg(long, global = true)]
     quick: bool,
+    /// Most effects (LLM and tool calls) a Truso node runs at once; 0 is no
+    /// limit [default: the runtime's]. The results name the limit.
+    #[arg(long, global = true, value_name = "N")]
+    max_concurrent_effects: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -76,7 +80,7 @@ enum Command {
     Report {
         /// The directory of the results.
         dir: PathBuf,
-        /// Also write the report here; refused for quick results and others
+        /// Also write the report here; refused for quick results, probes and others
         /// that are not fit to be published.
         #[arg(long)]
         publish: Option<PathBuf>,
@@ -121,6 +125,12 @@ enum Command {
         /// Seed of the moments of the kills [default: from the clock].
         #[arg(long)]
         seed: Option<u64>,
+        /// A probe: only the crash part, and each kill comes 5 s after the
+        /// replacement of the one before is ready, whatever backlog there is
+        /// (`--seed` changes nothing then). The results are marked as a probe
+        /// and cannot be published.
+        #[arg(long)]
+        no_settle: bool,
     },
 }
 
@@ -273,11 +283,15 @@ async fn all(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
     parts.push(("agents", agents.await));
     let recovery = measured(ctx, "recovery", scenario::recovery::run(ctx, seed));
     parts.push(("recovery", recovery.await));
-    let report = write_report(&ctx.out, None).map(|_| {
-        println!("report: {}", ctx.out.join("report.md").display());
-    });
-    parts.push(("report", report));
+    parts.push(("report", report_run(ctx)));
     outcome(parts)
+}
+
+/// Writes the report of the run that has just ended.
+fn report_run(ctx: &Ctx) -> anyhow::Result<()> {
+    write_report(&ctx.out, None)?;
+    println!("report: {}", ctx.out.join("report.md").display());
+    Ok(())
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -286,6 +300,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         postgres_url,
         out,
         quick,
+        max_concurrent_effects,
         command,
     } = cli;
     let servers: Servers = servers::from_args(kafka_bootstrap, postgres_url);
@@ -293,6 +308,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         servers: servers.clone(),
         out: out.clone().unwrap_or_else(scratch_dir),
         quick,
+        no_settle: false,
+        max_concurrent_effects,
         variants: unique(variants),
         command_line: command_line(),
         kafka_container,
@@ -337,11 +354,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             describe(&ctx).await?;
             measured(&ctx, "agents", scenario::agents::run(&ctx)).await?;
         }
-        Command::Recovery { variants, seed } => {
-            let ctx = ctx(variants, None);
+        Command::Recovery {
+            variants,
+            seed,
+            no_settle,
+        } => {
+            let ctx = Ctx {
+                no_settle,
+                ..ctx(variants, None)
+            };
             println!("results go to {}", ctx.out.display());
             describe(&ctx).await?;
-            measured(&ctx, "recovery", scenario::recovery::run(&ctx, seed)).await?;
+            let ended = measured(&ctx, "recovery", scenario::recovery::run(&ctx, seed)).await;
+            if no_settle {
+                // Also of a probe that failed: that is what it is there to show.
+                outcome(vec![("recovery", ended), ("report", report_run(&ctx))])?;
+            } else {
+                ended?;
+            }
         }
     }
     Ok(())
@@ -375,6 +405,25 @@ mod tests {
         let (code, text) = defect.unwrap_or((ExitCode::SUCCESS, String::new()));
         assert_eq!(code, ExitCode::from(3));
         assert!(text.contains("step: boom"), "{text}");
+    }
+
+    #[test]
+    fn the_probe_and_the_effect_limit_are_options() {
+        let parsed = |args: &[&str]| Cli::try_parse_from([&["truso-bench"], args].concat()).ok();
+        let limit = "--max-concurrent-effects";
+        let cli = parsed(&["recovery", "--no-settle", limit, "0"]);
+        assert!(cli.is_some_and(|cli| {
+            let probe = matches!(cli.command, Command::Recovery { no_settle, .. } if no_settle);
+            probe && cli.max_concurrent_effects == Some(0)
+        }));
+        let cli = parsed(&["recovery"]);
+        assert!(cli.is_some_and(|cli| {
+            let probe = matches!(cli.command, Command::Recovery { no_settle, .. } if no_settle);
+            !probe && cli.max_concurrent_effects.is_none()
+        }));
+        // Every scenario has the limit, only the crash part the probe.
+        assert!(parsed(&["step", limit, "8"]).is_some());
+        assert!(parsed(&["all", "--no-settle"]).is_none());
     }
 
     #[test]

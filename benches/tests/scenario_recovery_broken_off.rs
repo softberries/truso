@@ -34,6 +34,8 @@ async fn a_run_that_breaks_off_keeps_what_the_kills_before_showed() {
         },
         out: out.path().to_owned(),
         quick: true,
+        no_settle: false,
+        max_concurrent_effects: None,
         variants: vec![Variant::Naive],
         command_line: vec!["truso-bench".to_owned()],
         kafka_container: None,

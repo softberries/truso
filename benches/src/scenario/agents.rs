@@ -12,8 +12,8 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 
 use super::{
-    Ctx, Schedule, ensure_no_results, failure, priming_plan, raise_open_files, run_failed, run_id,
-    utc_now,
+    Ctx, Schedule, effects_note, ensure_no_results, failure, priming_plan, raise_open_files,
+    run_failed, run_id, utc_now,
 };
 use crate::load::{self, IN_FLIGHT, Outcome, Plan};
 use crate::procs::{Stack, StackOpts};
@@ -97,6 +97,7 @@ async fn one_run(
         work_dir: ctx.out.join("work"),
         state_dir: None,
         liveness_timeout: None,
+        max_concurrent_effects: ctx.max_concurrent_effects,
     };
     let stack = Stack::start(variant, &ctx.servers, &opts).await?;
     let plan = Plan {
@@ -163,6 +164,7 @@ async fn one_run(
         ),
         Ok(None) => {}
     }
+    notes.extend(effects_note(variant, ctx.max_concurrent_effects));
     notes.extend(outcome.notes);
 
     let result = RunResult {
@@ -173,6 +175,7 @@ async fn one_run(
         run,
         warmup: run == 0,
         quick: ctx.quick,
+        probe: false,
         started_utc,
         command_line: ctx.command_line.clone(),
         metrics,

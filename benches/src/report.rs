@@ -22,9 +22,10 @@ use crate::scenario::recovery::{
     CRASH_CELL, DAMAGE, QUICK_LIVENESS, QUIET, Restart, STOPPED_EARLY, cell_name, planned_kills,
     planned_times, records_per_agent,
 };
-use crate::scenario::{agents, step};
+use crate::scenario::{EFFECTS_NOTE, agents, step};
 
 const BANNER: &str = "QUICK RUN: not a published result";
+const PROBE_BANNER: &str = "PROBE RUN: kills without the wait between them, not a published result";
 const INCOMPLETE: &str = "INCOMPLETE: these parts of the plan are missing or were cut short";
 const NO_RESULT: &str = "no result (not measured)";
 const NOT_APPLICABLE: &str = "not applicable";
@@ -840,7 +841,7 @@ fn stopped_early(run: &RunResult) -> bool {
         || run.metrics.get(STOPPED_EARLY).is_some_and(|&n| n > 0.0)
 }
 
-fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
+fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool, probe: bool) {
     out.push_str("## Scenario 3: what a crash costs\n\n");
     let kills = planned_kills(quick);
     let crash = |variant| runs.of("recovery", CRASH_CELL, variant).first().copied();
@@ -950,7 +951,7 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
     out.push('\n');
     out.push_str(
         "Each figure is the total over the kills of one run per variant. A run marked \
-         **stopped early** had fewer kills than planned: its counts are not comparable with \
+         **stopped early** had fewer kills than planned or broke off after the last: its counts are not comparable with \
          those of a full run, and its note below says what they cover. The number \
          of commands can differ between variants, because the load goes on while a variant \
          is down.\n\n",
@@ -978,14 +979,32 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool) {
         );
     }
     side_effects(out, &value, &early, kills);
-    out.push_str(
-        "Every kill waits until the backlog of the one before is worked off (catch-up times \
-         above), so this measures one crash at a time under a steady load. A known limit of \
-         Truso that this benchmark does not measure, seen in a development probe that is not \
-         part of these results: without that wait, repeated crashes under sustained load built a \
-         backlog that Truso sent again at once at each restart and did not recover from.\n\n\
-         What the counting cannot see is said in the notes below.\n\n",
-    );
+    if probe {
+        out.push_str(
+            "No kill waited for the backlog of the one before (`--no-settle`), so what one crash \
+             costs cannot be read from these figures: they show what repeated crashes under a \
+             sustained load do.\n\n",
+        );
+    } else {
+        let limit = TRUSO
+            .iter()
+            .filter_map(|&variant| crash(variant))
+            .flat_map(|run| &run.notes)
+            .find(|note| note.contains(EFFECTS_NOTE))
+            .map_or_else(|| "not recorded".to_owned(), |note| one_line(note));
+        let _ = writeln!(
+            out,
+            "Every kill waits until the backlog of the one before is worked off (catch-up times \
+             above), so this measures one crash at a time under a steady load. Not measured \
+             here: in a development probe of a build without a limit on concurrent effects, \
+             which is not part of these results, repeated crashes under sustained load without \
+             that wait built a backlog that Truso sent again at once at each restart and did \
+             not recover from. A Truso node now has such a limit unless it is turned off (in \
+             these runs: {limit}); what it changes under repeated crashes is not measured by \
+             this benchmark's normal run.\n",
+        );
+    }
+    out.push_str("What the counting cannot see is said in the notes below.\n\n");
     write_notes(out, runs, "recovery", Some(CRASH_CELL));
 }
 
@@ -1228,7 +1247,9 @@ fn how_to_read(out: &mut String, runs: &Runs<'_>, machine: &Machine) {
         ),
         eviction,
         "Write-ahead logs and Kafka's internal topics are not in the byte counts.".to_owned(),
-        "`--quick` results are marked and are never in one table with full ones.".to_owned(),
+        "`--quick` results are marked and are never in one table with full ones, nor are those of \
+         a probe (`--no-settle`) with others."
+            .to_owned(),
         "The driver, the stub and the node or service run on one machine, as do the compose \
          servers. No real LLM provider and no other product is measured."
             .to_owned(),
@@ -1330,11 +1351,16 @@ fn header(out: &mut String, results: &[RunResult], machine: &Machine) {
     out.push_str("```\n\n");
 }
 
+/// Whether the result is of a run of the full plan: neither quick nor a probe.
+fn is_full(run: &RunResult) -> bool {
+    !run.quick && !run.probe
+}
+
 /// The cells of a full plan `results` do not hold, or not with every run, by
 /// cell, and the crash runs that stopped early. That a run lacks a figure is
 /// not among them; the tables say so.
 fn incomplete(results: &[RunResult]) -> Vec<String> {
-    let full = results.iter().filter(|r| !r.quick && !r.warmup);
+    let full = results.iter().filter(|r| is_full(r) && !r.warmup);
     let runs = Runs(full.collect());
     let mut missing = Vec::new();
     let mut check = |scenario: &str, cell: &str, variants: &[Variant], planned: u32| {
@@ -1401,15 +1427,19 @@ fn failed_section(out: &mut String, failures: &[String]) {
 
 /// The report of `results` and of the `failures` logged beside them
 /// ([`read_failures`](crate::result::read_failures)) in Markdown. Quick and
-/// full results, if both are there, are in separate tables. Full results with
+/// full results, if both are there, are in separate tables, and so are those of
+/// a probe. Full results with
 /// a part of the plan missing get a banner that names it.
 pub fn render(results: &[RunResult], machine: &Machine, failures: &[String]) -> String {
     let mut out = String::from("# Truso benchmarks\n\n");
     if results.iter().any(|r| r.quick) {
         let _ = writeln!(out, "**{BANNER}**\n");
     }
+    if results.iter().any(|r| r.probe) {
+        let _ = writeln!(out, "**{PROBE_BANNER}**\n");
+    }
     let missing = incomplete(results);
-    if results.iter().any(|r| !r.quick) && !missing.is_empty() {
+    if results.iter().any(is_full) && !missing.is_empty() {
         let _ = writeln!(out, "**{INCOMPLETE}**\n");
         for part in missing {
             let _ = writeln!(out, "- {part}");
@@ -1417,10 +1447,10 @@ pub fn render(results: &[RunResult], machine: &Machine, failures: &[String]) -> 
         out.push('\n');
     }
     header(&mut out, results, machine);
-    let measured = |quick: bool| {
+    let measured = |probe: bool, quick: bool| {
         let measured = results
             .iter()
-            .filter(move |r| r.quick == quick && !r.warmup && r.run != 0);
+            .filter(move |r| (r.probe, r.quick) == (probe, quick) && !r.warmup && r.run != 0);
         Runs(measured.collect())
     };
     how_to_read(
@@ -1428,21 +1458,27 @@ pub fn render(results: &[RunResult], machine: &Machine, failures: &[String]) -> 
         &Runs(results.iter().filter(|r| !r.warmup).collect()),
         machine,
     );
-    let mut sizes: BTreeSet<bool> = results.iter().map(|r| r.quick).collect();
-    if sizes.is_empty() {
-        sizes.insert(false);
+    // Whether they are of a probe, and whether they are quick.
+    let mut kinds: BTreeSet<(bool, bool)> = results.iter().map(|r| (r.probe, r.quick)).collect();
+    if kinds.is_empty() {
+        kinds.insert((false, false));
     }
-    let mixed = sizes.len() > 1;
-    for quick in sizes {
+    let mixed = kinds.len() > 1;
+    for (probe, quick) in kinds {
         if mixed {
-            let which = if quick { BANNER } else { "Full runs" };
+            let which = match (probe, quick) {
+                (false, false) => "Full runs".to_owned(),
+                (false, true) => BANNER.to_owned(),
+                (true, false) => PROBE_BANNER.to_owned(),
+                (true, true) => format!("{PROBE_BANNER}; {BANNER}"),
+            };
             let _ = writeln!(out, "# {which}\n");
         }
-        let runs = measured(quick);
+        let runs = measured(probe, quick);
         step_section(&mut out, &runs, quick);
         agents_section(&mut out, &runs, quick);
         time_section(&mut out, &runs, quick);
-        crash_section(&mut out, &runs, quick);
+        crash_section(&mut out, &runs, quick, probe);
     }
     failed_section(&mut out, failures);
     let shown = ["step", "agents", "recovery"];
@@ -1466,7 +1502,7 @@ pub fn render(results: &[RunResult], machine: &Machine, failures: &[String]) -> 
 ///
 /// # Errors
 ///
-/// If there are no results, one is quick, the commit is unknown, the harness
+/// If there are no results, one is quick or of a probe, the commit is unknown, the harness
 /// was built from another commit, tracked files were changed at the build or
 /// the run, it was not a release build, Truso lost or repeated something, a
 /// part of the plan is missing or was cut short and `allow_incomplete` is not
@@ -1482,6 +1518,11 @@ pub fn publish(
     ensure!(
         !results.iter().any(|r| r.quick),
         "not published: there are quick results, which are not a measurement"
+    );
+    ensure!(
+        !results.iter().any(|r| r.probe),
+        "not published: there are results of a probe (recovery --no-settle), whose kills did not \
+         wait for the backlog; its figures are not those of the scenario"
     );
     ensure!(
         machine.commit != NOT_READ,

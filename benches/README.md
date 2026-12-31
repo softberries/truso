@@ -30,9 +30,9 @@ target/release/truso-bench down            # removes the servers and their data
   that holds its results already, `all` one that holds any.
 - `report <dir>` writes `<dir>/report.md` again from the files and prints it.
   `report <dir> --publish <file>` also writes it to `<file>`; it refuses quick
-  results, changed tracked files (at the run or at the build), an unknown commit,
-  binaries built from another commit than the checkout's, a debug build, and
-  results in which Truso lost or repeated work. It also refuses a set with a
+  results, probes, changed tracked files (at the run or at the build), an unknown
+  commit, binaries built from another commit than the checkout's, a debug build,
+  and results in which Truso lost or repeated work. It also refuses a set with a
   missing or incomplete cell or a crash run that stopped early;
   `--allow-incomplete` publishes that with a banner that names what is missing.
 - A failed run is added to `failures.log` in the results directory with its cell,
@@ -44,6 +44,24 @@ target/release/truso-bench down            # removes the servers and their data
 - `recovery` and `all` exit with code 3 if Truso lost or repeated work. `all`
   goes on after a failed scenario, lists what failed and exits non-zero.
 - `--seed` (`recovery`, `all`) repeats the moments of the kills.
+- `recovery --no-settle` is a probe of repeated crashes under sustained load: only
+  the crash part is run, and each kill comes 5 s after the replacement of the one
+  before is ready, without waiting for the backlog (`--seed` changes nothing
+  then). After the last kill the load ends and everything sent is waited for or
+  given up, and the damage is counted. A run in which the node ends by itself stops
+  there and keeps its result. Commands without a completion that it had not waited
+  for are then not counted, a note says how many they are, and if it had waited for
+  none, `lost` is shown as not measured unless a loss was seen; so are the
+  repeated calls if the stub cannot be asked. A probe writes its `report.md`
+  itself, also if it failed. Its results are marked
+  `"probe": true`, the report carries a banner and keeps them out of the
+  tables of other results, and `--publish` refuses them, also with
+  `--allow-incomplete`.
+- `--max-concurrent-effects <n>` (every scenario) sets how many LLM and tool
+  calls a Truso node runs at once; 0 is no limit, and without the option it is the
+  runtime's default. The notes of each Truso result name the limit in effect. It
+  does nothing to the baselines, and results with another limit than the default
+  can be published.
 - `--postgres-url` or `BENCH_POSTGRES_URL`, and `--kafka-bootstrap`, point at
   other servers. Sizes and settings of a Kafka broker are read only from the
   compose broker's container (sizes also from `--kafka-container`).
@@ -111,7 +129,9 @@ storage and writes the result to an output stream.
   time cannot be told apart and would be counted too.
 - The crash part waits after each kill until the backlog is worked off. It does
   not measure repeated crashes under a growing backlog, which overloaded Truso
-  in a probe during development.
+  in a probe during development, of a build without a limit on concurrent
+  effects. `recovery --no-settle` is a probe of that kind; what the limit changes
+  there has not been measured at full size.
 - No real LLM provider and no other product is compared.
 
 ## The other benchmarks here
@@ -125,12 +145,17 @@ storage and writes the result to an output stream.
 ## What was verified
 
 "Test" means an automated test of this crate, "run" a `--quick` run of `all` on
-the compose servers, "read" a reading of the source.
+the compose servers (the last one on commit e9a0271, before the effect limit and
+`--no-settle` existed), "read" a reading of the source. "Probe runs" are two runs
+on the compose servers of a clean release build of commit 5d1bf0d:
+`--quick recovery --no-settle --variants truso-postgres`, without
+`--max-concurrent-effects` and with 0. Each made its 3 kills, exited with 0 and
+counted no damage.
 
 | Claim | How it was checked |
 |---|---|
 | `up`, `all --quick`, `report`, `down` work as listed; `--quick` results are refused by `--publish`; `all` refuses a directory that holds results | Run |
-| A full run completes | Not verified: no full run yet |
+| A full run completes | One full run, on commit e9a0271, went through every scenario, but with one failed run: `recover-1000000-empty-dir` of `truso-postgres` has 1 of 3 runs |
 | Quick results are marked, bannered and refused by `--publish`; so are changed tracked files, a debug build and damage to Truso | Test |
 | `--publish` refuses an unknown commit | Read (`src/report.rs`) |
 | It refuses binaries of another commit or built with changes, and an incomplete set without `--allow-incomplete`, which adds the banner | Test |
@@ -152,7 +177,16 @@ the compose servers, "read" a reading of the source.
 | A keyed client would repeat no side effect with this stub | Read (`src/stub.rs`); no such baseline was run |
 | Broker does not fsync per write, PostgreSQL does | PostgreSQL's `fsync` and `synchronous_commit` are read into each report; Kafka's flush behaviour is its documented default, not observed here |
 | Byte counts leave out what is listed | Read (`src/sizes.rs`) |
-| Overload without the wait between kills | Not reproduced by this harness: a probe made during development |
+| Overload without the wait between kills | Seen in a probe made during development, of a build without an effect limit; not reproduced by this harness: the probe runs (50 flows/s, 3 kills, 16 to 48 commands in flight at a kill) did not overload Truso, with the default limit or without one. No probe of full size and none on Kafka was run by hand |
+| `recovery --no-settle` runs only the crash part, marks its result as a probe and says that no kill waited | Test (`tests/scenario_recovery.rs`, on the backend under test), and the probe runs |
+| Its kills come 5 s after each replacement is ready, without a wait for the backlog | Read (`src/scenario/recovery.rs`); the time between the kills was not measured |
+| It keeps its result if the node ends by itself, does not show `lost` as 0 if it waited for nothing, and says how many commands it did not count | Test (`tests/scenario_recovery_probe_broken_off.rs`: a node whose database is taken away; the losses of a run that breaks off in the closing round: on a paused clock with a fake target) |
+| Without the stub's ledger the repeated calls are not measured and other damage still counts | Test of the parts (`src/scenario/recovery.rs`); no run without an answering stub was made |
+| It writes `report.md`, also if it failed | The probe runs, without a failure; with one: read (`src/bin/truso-bench.rs`) |
+| A probe is bannered, has tables of its own and is refused by `--publish`, also with `--allow-incomplete` | Test |
+| `--max-concurrent-effects`: 0 is no limit, without it the runtime's default | Test (`tests/effect_limit.rs`) |
+| It reaches the node, and the notes of Truso's results name the limit | The notes: the probe runs' reports, with 0 and without the option. The node's command line: seen with 0 only in a run of an uncommitted build before commit ad903eb. The notes also by test, in `recovery`; in `step` and `agents`: read |
+| Results with another limit can be published | Read (`src/report.rs`): nothing there looks at the limit |
 | `truso-load` and the `store` bench | Read; not run for this README |
 | `git` and `ps` are needed | Read (`build.rs`, `src/machine.rs`, `src/procs.rs`): the commit is read with `git`, memory is sampled with `ps`; not tried without them |
 | The LLM and the tool are the local stub, no real provider | Read (`src/procs.rs`, `src/stub.rs`): the node and the services are given the stub's address; network traffic was not observed |

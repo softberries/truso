@@ -558,6 +558,7 @@ fn opts(work_dir: PathBuf) -> StackOpts {
         work_dir,
         state_dir: None,
         liveness_timeout: None,
+        max_concurrent_effects: None,
     }
 }
 

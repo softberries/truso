@@ -57,6 +57,11 @@ pub struct RunResult {
     pub warmup: bool,
     /// Whether the run used the reduced `--quick` sizes.
     pub quick: bool,
+    /// Whether the run was a probe (`recovery --no-settle`), whose figures are
+    /// not those of the scenario. Results from before there were any say
+    /// nothing.
+    #[serde(default)]
+    pub probe: bool,
     /// Start of the run, UTC.
     pub started_utc: String,
     /// The command line of the harness.
@@ -208,6 +213,7 @@ mod tests {
             run,
             warmup: run == 0,
             quick: true,
+            probe: false,
             started_utc: "2026-12-30T10:00:00Z".into(),
             command_line: vec!["truso-bench".into(), "--quick".into()],
             metrics: BTreeMap::from([("p50_ms".into(), 1.25)]),
@@ -250,6 +256,21 @@ mod tests {
         let error = error.unwrap_or_default();
         assert!(error.contains("old.json"), "{error}");
         assert!(error.contains("schema 2"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_is_marked_and_older_results_are_none() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut probe = sample(1);
+        probe.probe = true;
+        let json = fs::read_to_string(write(tmp.path(), &probe)?)?;
+        assert!(json.contains("\"probe\": true"), "{json}");
+        assert_eq!(read_dir(tmp.path())?, vec![probe]);
+        // Written before the field was there.
+        let old = json.replace("  \"probe\": true,\n", "");
+        assert_ne!(old, json);
+        assert!(!serde_json::from_str::<RunResult>(&old)?.probe);
         Ok(())
     }
 

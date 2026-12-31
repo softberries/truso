@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,7 +11,7 @@ use std::time::Duration;
 use counter::{Cmd, Counter, Output};
 use echo_llm::EchoLlm;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, OnceCell, oneshot};
+use tokio::sync::{Notify, OnceCell, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use truso_core::{
@@ -519,6 +520,99 @@ impl LlmProvider for Broken {
     ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
         Box::pin(async { Err(LlmError::Permanent("bad request".into())) })
     }
+}
+
+/// A provider that counts the calls running, and holds each until the gate
+/// is opened, then answers it.
+struct HeldLlm {
+    gate: Semaphore,
+    running: AtomicU32,
+    most_running: AtomicU32,
+}
+
+impl LlmProvider for HeldLlm {
+    fn complete<'a>(
+        &'a self,
+        req: &'a LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmOutput, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_running.fetch_max(now, Ordering::SeqCst);
+            // Never closed.
+            let _open = self.gate.acquire().await;
+            let answered = FakeLlm::new().complete(req).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            answered
+        })
+    }
+}
+
+#[tokio::test]
+async fn two_agent_types_share_one_limit() {
+    const CALLS: usize = 4;
+    let (storage, first, first_client) = setup("limit-first").await;
+    let (_storage, second, second_client) = setup("limit-second").await;
+    let llm = Arc::new(HeldLlm {
+        gate: Semaphore::new(0),
+        running: AtomicU32::new(0),
+        most_running: AtomicU32::new(0),
+    });
+    let node = Node::builder()
+        .storage(node_storage())
+        .llm(llm.clone())
+        .max_concurrent_effects(NonZeroUsize::new(2))
+        .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(&first))
+        .register::<EchoLlm>(AgentOptions::new(PARTITIONS).name(&second))
+        .build()
+        .unwrap();
+    let (stop_node, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(node.run(async move {
+        let _ = stopped.await;
+    }));
+    let node = Running {
+        stop: stop_node,
+        handle,
+    };
+    for i in 0..CALLS {
+        first_client
+            .send_json(&format!("chat-{i}"), &ask("hi"))
+            .await;
+        second_client
+            .send_json(&format!("chat-{i}"), &ask("hi"))
+            .await;
+    }
+    // Both types have ordered all their calls, so all are dispatched or about
+    // to be; with a limit per type, two of each would now run.
+    for name in [&first, &second] {
+        timeout(T, async {
+            loop {
+                let journal = read_all_journal(&storage, name, PARTITIONS).await;
+                if count_kind(&journal, Kind::LlmIntent) == CALLS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the calls were not all ordered");
+    }
+    timeout(T, async {
+        while llm.running.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("two calls never ran at once");
+    // Time for a third call to start, if the limit let it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(llm.running.load(Ordering::SeqCst), 2);
+    llm.gate.add_permits(2 * CALLS);
+    for client in [&first_client, &second_client] {
+        let outs = client.outputs::<echo_llm::Output>(CALLS, T).await;
+        assert_eq!(outs.len(), CALLS);
+    }
+    assert_eq!(llm.most_running.load(Ordering::SeqCst), 2);
+    stop(node).await;
 }
 
 #[tokio::test]

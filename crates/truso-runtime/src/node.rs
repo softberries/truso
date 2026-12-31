@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -20,6 +21,7 @@ use crate::RuntimeError;
 use crate::batch::BatchOptions;
 use crate::blobs::BlobOptions;
 use crate::clock::{Clock, SystemClock};
+use crate::limit::EffectLimit;
 use crate::resident::Passivation;
 use crate::runner::{Runner, RunnerConfig};
 use crate::snapshots::SnapshotPolicy;
@@ -41,6 +43,9 @@ fn start_runner<A: Agent>(config: RunnerConfig, stop: watch::Receiver<bool>) -> 
 
 /// Default [`AgentOptions::slow_handle`] threshold.
 const DEFAULT_SLOW_HANDLE: Duration = Duration::from_millis(50);
+
+/// The default of [`NodeBuilder::max_concurrent_effects`].
+pub const DEFAULT_MAX_CONCURRENT_EFFECTS: usize = 256;
 
 /// How a registered agent type is deployed.
 #[derive(Clone, Debug)]
@@ -270,6 +275,8 @@ pub struct NodeBuilder {
     store_factory: Option<StoreFactory>,
     blobs: Option<Arc<dyn BlobStore>>,
     blob_options: BlobOptions,
+    /// [`NodeBuilder::max_concurrent_effects`].
+    max_effects: Option<NonZeroUsize>,
 }
 
 impl NodeBuilder {
@@ -375,6 +382,36 @@ impl NodeBuilder {
     /// Without a blob store it has no effect.
     pub fn blob_options(mut self, opts: BlobOptions) -> Self {
         self.blob_options = opts;
+        self
+    }
+
+    /// The most LLM calls, regenerations, `Idempotent` tool calls and status
+    /// questions the node runs at once, over all its agent types; `None`
+    /// removes the limit. Default [`DEFAULT_MAX_CONCURRENT_EFFECTS`]. At the
+    /// limit they wait for a place, first come, first served.
+    ///
+    /// An `AtMostOnce` or `Queryable` tool call ordered by a commit is bound
+    /// to that moment, so it is not limited: it never waits, and keeps no
+    /// other call waiting. The node can thus run as many effects as the limit
+    /// plus those calls in progress; the gauge `truso_effects_running` counts
+    /// both. The status question a `Queryable` call asks later is limited
+    /// like the others.
+    ///
+    /// A place is held from the first attempt until the outcome is sent, the
+    /// pauses between attempts included. For an LLM call that can be 5
+    /// attempts (`MAX_LLM_ATTEMPTS`) of the provider's
+    /// [`timeout`](truso_effects::LlmProvider::timeout), by default 10
+    /// minutes ([`LLM_TIMEOUT`](truso_effects::LLM_TIMEOUT)), and 4 pauses of
+    /// at most 60 s (`MAX_RETRY_AFTER`): about 54 minutes in all. A
+    /// regeneration can make several such calls under one place, and holds it
+    /// too while it waits to read the journal, which one regeneration of an
+    /// agent type does at a time. So if a provider does not answer, as many
+    /// calls to it as the limit allows hold every place for that long, and
+    /// the other limited effects of every agent type of the node wait. While
+    /// calls wait longer than 5 s the node logs a warning, at most one every
+    /// 30 s.
+    pub fn max_concurrent_effects(mut self, limit: Option<NonZeroUsize>) -> Self {
+        self.max_effects = limit;
         self
     }
 
@@ -501,6 +538,7 @@ impl NodeBuilder {
             store,
             blobs: self.blobs,
             blob_options: self.blob_options,
+            limit: EffectLimit::new(self.max_effects),
         })
     }
 }
@@ -528,11 +566,14 @@ pub struct Node {
     store: StoreFactory,
     blobs: Option<Arc<dyn BlobStore>>,
     blob_options: BlobOptions,
+    /// The effects running at once; shared by the runners.
+    limit: EffectLimit,
 }
 
 impl Node {
-    /// A builder with no agent types, no LLM provider, no tools and the
-    /// system clock.
+    /// A builder with no agent types, no LLM provider, no tools, the system
+    /// clock and at most [`DEFAULT_MAX_CONCURRENT_EFFECTS`] concurrent
+    /// effects.
     pub fn builder() -> NodeBuilder {
         NodeBuilder {
             storage: None,
@@ -547,6 +588,7 @@ impl Node {
             store_factory: None,
             blobs: None,
             blob_options: BlobOptions::default(),
+            max_effects: NonZeroUsize::new(DEFAULT_MAX_CONCURRENT_EFFECTS),
         }
     }
 
@@ -579,6 +621,7 @@ impl Node {
                 passivation: a.passivation,
                 conversation: a.conversation,
                 targets: Arc::clone(&targets),
+                limit: self.limit.clone(),
             };
             runners.spawn((a.start)(config, stopped.clone()));
         }
@@ -662,6 +705,23 @@ mod tests {
             "{:?}",
             built.err()
         );
+    }
+
+    #[test]
+    fn the_default_limit_is_256() {
+        let limit = |b: NodeBuilder| {
+            let node = b
+                .storage(storage())
+                .register::<Counter>(AgentOptions::new(1))
+                .build()
+                .unwrap();
+            node.limit.max().map(NonZeroUsize::get)
+        };
+        assert_eq!(DEFAULT_MAX_CONCURRENT_EFFECTS, 256);
+        assert_eq!(limit(Node::builder()), Some(256));
+        let two = Node::builder().max_concurrent_effects(NonZeroUsize::new(2));
+        assert_eq!(limit(two), Some(2));
+        assert_eq!(limit(Node::builder().max_concurrent_effects(None)), None);
     }
 
     #[test]

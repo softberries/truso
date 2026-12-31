@@ -25,6 +25,7 @@ fn result(
         run,
         warmup: run == 0,
         quick: false,
+        probe: false,
         started_utc: "2026-12-30T10:00:00Z".into(),
         command_line: vec!["truso-bench".into(), "all".into()],
         metrics: metrics.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
@@ -450,6 +451,114 @@ fn quick_results_have_a_banner_tables_of_their_own_and_are_not_published() -> an
     assert!(!target.exists());
     publish(std::slice::from_ref(&full), &clean(), &target, true)?;
     assert_eq!(std::fs::read_to_string(&target)?, render(&[full], &clean()));
+    Ok(())
+}
+
+const PROBE_BANNER: &str = "PROBE RUN: kills without the wait between them, not a published result";
+
+/// The crash result of a `--no-settle` run.
+fn probe(variant: Variant) -> RunResult {
+    RunResult {
+        probe: true,
+        ..crash(variant, 20.0)
+    }
+}
+
+#[test]
+fn a_probe_result_is_bannered() {
+    let mut normal = crash(TrusoPostgres, 20.0);
+    normal.metrics.insert("commands".into(), 111.0);
+    let mut probe = probe(TrusoPostgres);
+    probe.metrics.insert("commands".into(), 222.0);
+    let waits = "Every kill waits until the backlog";
+    let does_not = "No kill waited for the backlog";
+
+    let report = render(std::slice::from_ref(&normal), &clean());
+    assert!(!report.contains(PROBE_BANNER), "{report}");
+    assert!(report.contains(waits) && !report.contains(does_not));
+
+    let report = render(std::slice::from_ref(&probe), &clean());
+    assert!(report.contains(PROBE_BANNER), "{report}");
+    assert!(!report.contains(waits) && report.contains(does_not));
+    // It is no part of the plan, so nothing of the plan is missing from it.
+    assert!(!report.contains("INCOMPLETE"), "{report}");
+    assert!(!report.contains("QUICK RUN"), "{report}");
+
+    // Beside a normal result it has a table of its own.
+    let report = render(&[normal, probe.clone()], &clean());
+    assert!(report.contains(PROBE_BANNER), "{report}");
+    let commands: Vec<_> = report
+        .lines()
+        .filter(|line| line.starts_with("| crash-flow | commands |"))
+        .collect();
+    assert_eq!(commands.len(), 2, "{report}");
+    assert!(commands[0].contains("111") && !commands[0].contains("222"));
+    assert!(commands[1].contains("222") && !commands[1].contains("111"));
+
+    probe.quick = true;
+    let report = render(&[probe], &clean());
+    assert!(report.contains(PROBE_BANNER) && report.contains("QUICK RUN"));
+}
+
+#[test]
+fn a_normal_report_says_of_which_build_the_overload_was_and_which_limit_it_ran_with() {
+    let limit = "at most 256 effects at once on the node (the runtime's default)";
+    let mut with_limit = crash(TrusoPostgres, 20.0);
+    with_limit.notes.push(limit.into());
+    let report = render(&[crash(Naive, 20.0), with_limit], &clean());
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("Every kill waits until the backlog"))
+        .unwrap();
+    assert!(
+        line.contains("a development probe of a build without a limit on concurrent effects"),
+        "{line}"
+    );
+    assert!(line.contains(&format!("in these runs: {limit}")), "{line}");
+    assert!(
+        line.contains("is not measured by this benchmark's normal run"),
+        "{line}"
+    );
+    // A result that names no limit: nothing is made up.
+    let report = render(&[crash(TrusoPostgres, 20.0)], &clean());
+    assert!(report.contains("in these runs: not recorded"), "{report}");
+}
+
+#[test]
+fn a_probe_that_broke_off_does_not_show_a_lost_that_was_not_counted() {
+    let mut broken_off = probe(TrusoKafka);
+    broken_off.metrics.insert("stopped_early".into(), 1.0);
+    broken_off.metrics.remove("lost");
+    broken_off.metrics.remove("side_effects_repeated");
+    let report = render(&[broken_off], &clean());
+    assert_eq!(row(&report, "crash-flow", "lost")[0], "not measured");
+    let kills = "20 of 20 planned: **stopped early**";
+    assert_eq!(row(&report, "crash-flow", "kills")[0], kills);
+    assert!(report.contains("had fewer kills than planned or broke off after the last"));
+    assert!(!report.contains("repeated 0 side effects"), "{report}");
+}
+
+#[test]
+fn publish_refuses_a_probe_result() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let target = tmp.path().join("published.md");
+    // A plan that is complete but for the crash run the probe is there for,
+    // and one that is complete without the probe.
+    let mut replaced = complete();
+    replaced.retain(|r| !(r.cell == "crash-flow" && r.variant == TrusoKafka));
+    replaced.push(probe(TrusoKafka));
+    let mut added = complete();
+    added.push(probe(TrusoKafka));
+    for results in [replaced.clone(), added] {
+        for allow_incomplete in [false, true] {
+            let error = publish(&results, &clean(), &target, allow_incomplete).err();
+            let error = error.map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("--no-settle"), "{error}");
+        }
+    }
+    assert!(!target.exists());
+    // The probe does not stand for the crash run that is missing.
+    assert!(says(&replaced, "crash-flow: truso-kafka 0 of 1 runs"));
     Ok(())
 }
 

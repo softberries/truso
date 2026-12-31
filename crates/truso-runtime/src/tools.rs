@@ -74,6 +74,19 @@
 //! the result is offloaded ([`crate::crypt::seal_outcome`]). Every call of
 //! an encrypted type, with a key or not, logs the kind and length of an
 //! error or reason, never its text ([`Secrecy`]).
+//!
+//! A node limits how many effects run at once
+//! ([`crate::NodeBuilder::max_concurrent_effects`], default 256). LLM calls,
+//! regenerations, `Idempotent` tool calls and a `Queryable` tool's status
+//! question wait for a place, first come, first served, and hold it from
+//! before the first attempt until the outcome is sent, pauses between
+//! attempts included; the wait before a status question holds none. A call
+//! bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered by a
+//! commit, is not limited: it never waits and takes no place, so it keeps no
+//! other call waiting; a `Queryable` call's later status question waits like
+//! any other. A rejection, `owner_changed`, a stray retry order and a timer
+//! or wait timeout firing call nothing and take no place. A waiting call is
+//! cancelled with its partition.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -94,6 +107,7 @@ use crate::clock::Clock;
 use crate::crypt::{self, Secrecy, Shown};
 use crate::dispatch::{InFlightGuard, OutcomeSink};
 use crate::failpoint;
+use crate::limit::{EffectLimit, Permit};
 
 /// Attempts at one tool call, at one outcome send and at asking a
 /// `Queryable` tool's status function.
@@ -152,23 +166,33 @@ pub(crate) struct ToolExecutor<S: ?Sized> {
     /// Where results over the threshold go; `None` sends every result in
     /// its command.
     blobs: Option<Offload>,
+    /// The node's limit on concurrent effects.
+    limit: EffectLimit,
 }
 
 impl<S: ?Sized> ToolExecutor<S> {
     /// An executor sending outcomes to `sink`, and results over the
-    /// threshold of `blobs`, if set, as blob references.
+    /// threshold of `blobs`, if set, as blob references; its calls take
+    /// their permits from `limit`.
     pub(crate) fn new(
         sink: Arc<S>,
         clock: Arc<dyn Clock>,
         max_result: usize,
         blobs: Option<Offload>,
+        limit: EffectLimit,
     ) -> Self {
         ToolExecutor {
             sink,
             clock,
             max_result,
             blobs,
+            limit,
         }
+    }
+
+    /// Takes a permit of the node's limit, waiting for it if need be.
+    async fn permit(&self) -> Permit {
+        self.limit.acquire_logged(self.clock.as_ref()).await
     }
 }
 
@@ -216,7 +240,11 @@ fn error_kind(e: &ToolError) -> &'static str {
 /// Runs `call` of `tool` as `run` says, then sends its outcome to commands
 /// partition `run.partition`. `claim` marks the call as running in this
 /// process until the outcome is sent, or until just before a `tool_retry`
-/// is sent.
+/// is sent. A run that calls the tool or asks its status holds a permit of
+/// the node's limit until the outcome is sent, except while it waits to ask
+/// the status; one that does neither takes none. The permit for the calls of
+/// an `AtMostOnce` or `Queryable` call ordered by a commit is given without
+/// waiting and takes no place.
 pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
@@ -225,17 +253,19 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     claim: InFlightGuard,
 ) {
     let (retries, hidden) = (run.retries, run.secrecy.hidden);
-    let outcome = match (run.origin, tool.semantics()) {
+    // `_permit` is held until the outcome is sent, at the end.
+    let (outcome, _permit) = match (run.origin, tool.semantics()) {
         // Found pending: it may have run under the old owner, so it is not
         // run again (decision 034).
         (Origin::Recovered { .. }, Semantics::AtMostOnce) => {
             tracing::warn!(
                 "at-most-once tool call found pending at takeover; its outcome is unknown, not called"
             );
-            Outcome::Unknown(OWNER_CHANGED.to_owned())
+            (Outcome::Unknown(OWNER_CHANGED.to_owned()), None)
         }
         (Origin::Recovered { opened_at }, Semantics::Queryable) => {
-            recover_queryable(exec.clock.as_ref(), tool, call, opened_at, hidden).await
+            let (outcome, permit) = recover_queryable(exec, tool, call, opened_at, hidden).await;
+            (outcome, Some(permit))
         }
         // Only a `Queryable` call is ever ordered to run again (by the
         // status procedure); a `ToolRetry` of any other is a stray order.
@@ -249,18 +279,29 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
                 "tool call ordered to run again, which its semantics do not allow; not called"
             );
             let reason = RETRY_NOT_SUPPORTED.to_owned();
-            if semantics == Semantics::AtMostOnce {
+            let outcome = if semantics == Semantics::AtMostOnce {
                 Outcome::Unknown(reason)
             } else {
                 Outcome::Failed(reason)
-            }
+            };
+            (outcome, None)
         }
         (Origin::Committed { at }, Semantics::Queryable) => {
-            run_queryable(exec.clock.as_ref(), tool, call, at, hidden).await
+            let (outcome, permit) = run_queryable(exec, tool, call, at, hidden).await;
+            (outcome, Some(permit))
         }
         (Origin::Committed { .. }, semantics @ (Semantics::Idempotent | Semantics::AtMostOnce))
         | (Origin::Recovered { .. }, semantics @ Semantics::Idempotent) => {
-            run_with_retries(tool, call, semantics, hidden).await
+            // An `AtMostOnce` call is not cancelled with its partition, so one
+            // that waited could start long after the new owner reported its
+            // outcome unknown: it never waits, even at the full limit.
+            let permit = if semantics == Semantics::AtMostOnce {
+                exec.limit.take_now()
+            } else {
+                exec.permit().await
+            };
+            let outcome = run_with_retries(tool, call, semantics, hidden).await;
+            (outcome, Some(permit))
         }
     };
     let mut retry = None;
@@ -526,18 +567,25 @@ async fn run_with_retries(
 /// failure, a timeout, a closed window or the last attempt leads to the
 /// status procedure. With `hidden` (an encrypted call) log lines show the
 /// kind and length of an error or reason, not its text.
-async fn run_queryable(
-    clock: &dyn Clock,
+///
+/// The permit for the calls is taken once, before the first, without
+/// waiting and without a place, even at the full limit: a wait could outlast
+/// the start window, and each window missed spends one of the call's retries.
+/// Only the status question waits for a place. Returns the permit held at the end, to be kept
+/// until the outcome is sent.
+async fn run_queryable<S: ?Sized>(
+    exec: &ToolExecutor<S>,
     tool: &dyn Tool,
     call: &ToolCall,
     at: Duration,
     hidden: bool,
-) -> Outcome {
+) -> (Outcome, Permit) {
+    let permit = exec.limit.take_now();
     let mut pause = TOOL_RETRY_BACKOFF;
     for attempt in 1..=MAX_TOOL_ATTEMPTS {
         failpoint::hit("before_tool_call");
         // The last thing before the call: nothing may wait in between.
-        let since_commit = clock.monotonic().saturating_sub(at);
+        let since_commit = exec.clock.monotonic().saturating_sub(at);
         if since_commit >= START_WINDOW {
             tracing::info!(
                 since_commit_ms = since_commit.as_millis(),
@@ -546,8 +594,8 @@ async fn run_queryable(
             break;
         }
         match call_once(tool, call).await {
-            Ok(value) => return Outcome::Result(value),
-            Err(e @ ToolError::Failed(_)) => return Outcome::Failed(e.to_string()),
+            Ok(value) => return (Outcome::Result(value), permit),
+            Err(e @ ToolError::Failed(_)) => return (Outcome::Failed(e.to_string()), permit),
             Err(error @ ToolError::Ambiguous(_)) => {
                 let text = error.to_string();
                 let error = Shown {
@@ -573,32 +621,36 @@ async fn run_queryable(
             }
         }
     }
-    status_procedure(tool, call, hidden).await
+    // Not held while the status procedure only waits.
+    drop(permit);
+    status_procedure(exec, tool, call, hidden).await
 }
 
 /// Resolves a call of a `Queryable` tool found pending by the open that
 /// finished at `opened_at`, without calling the tool: waits until
 /// `opened_at` + [`START_WINDOW`] + the tool's timeout + [`RECOVERY_MARGIN`]
 /// on the monotonic clock, when any call the previous owner may have started
-/// has ended, then asks its status.
-async fn recover_queryable(
-    clock: &dyn Clock,
+/// has ended, then asks its status, with a permit taken after the wait and
+/// returned with the outcome.
+async fn recover_queryable<S: ?Sized>(
+    exec: &ToolExecutor<S>,
     tool: &dyn Tool,
     call: &ToolCall,
     opened_at: Duration,
     hidden: bool,
-) -> Outcome {
+) -> (Outcome, Permit) {
     let deadline = opened_at
         .saturating_add(START_WINDOW)
         .saturating_add(tool.timeout())
         .saturating_add(RECOVERY_MARGIN);
-    let wait = deadline.saturating_sub(clock.monotonic());
+    let wait = deadline.saturating_sub(exec.clock.monotonic());
     tracing::info!(
         wait_ms = wait.as_millis(),
         "queryable tool call found pending at takeover; asking its status after the wait"
     );
     tokio::time::sleep(wait).await;
-    ask_status(tool, call, hidden).await
+    let permit = exec.permit().await;
+    (ask_status(tool, call, hidden).await, permit)
 }
 
 /// Calls the tool once, under its timeout. A timeout (the call's future is
@@ -620,10 +672,17 @@ async fn unless_panicked<F: Future>(make: impl FnOnce() -> F) -> Option<F::Outpu
 }
 
 /// Waits the tool's timeout, so that any call of it that may still be
-/// running has ended, then asks whether the call took effect.
-async fn status_procedure(tool: &dyn Tool, call: &ToolCall, hidden: bool) -> Outcome {
+/// running has ended, then asks whether the call took effect, with a permit
+/// taken after the wait and returned with the outcome.
+async fn status_procedure<S: ?Sized>(
+    exec: &ToolExecutor<S>,
+    tool: &dyn Tool,
+    call: &ToolCall,
+    hidden: bool,
+) -> (Outcome, Permit) {
     tokio::time::sleep(tool.timeout()).await;
-    ask_status(tool, call, hidden).await
+    let permit = exec.permit().await;
+    (ask_status(tool, call, hidden).await, permit)
 }
 
 /// Asks [`Tool::status`], under the tool's timeout, up to
@@ -976,13 +1035,12 @@ mod tests {
     }
 
     /// A sink reporting every send attempt on a channel. It fails the first
-    /// `fail_first` sends; if `hold_retry` is set, a `tool_retry` send
-    /// notifies its first `Notify`, then waits for its second before
-    /// returning.
+    /// `fail_first` sends; if `hold` is set, a send of its kind notifies its
+    /// first `Notify`, then waits for its second before returning.
     struct Sink {
         attempts: mpsc::UnboundedSender<Attempt>,
         fail_first: Mutex<u32>,
-        hold_retry: Option<(Arc<Notify>, Arc<Notify>)>,
+        hold: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
     }
 
     impl OutcomeSink for Sink {
@@ -997,8 +1055,8 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            if let Some((reached, proceed)) = &self.hold_retry
-                && headers.get(headers::KIND).map(String::as_str) == Some(headers::KIND_TOOL_RETRY)
+            if let Some((kind, reached, proceed)) = &self.hold
+                && headers.get(headers::KIND).map(String::as_str) == Some(*kind)
             {
                 reached.notify_one();
                 proceed.notified().await;
@@ -1038,9 +1096,10 @@ mod tests {
     struct Options {
         allowed: AllowList,
         fail_first: u32,
-        hold_retry: Option<(Arc<Notify>, Arc<Notify>)>,
+        hold: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
         max_result: usize,
         blobs: Option<Offload>,
+        limit: EffectLimit,
     }
 
     impl Default for Options {
@@ -1048,9 +1107,10 @@ mod tests {
             Options {
                 allowed: AllowList::All,
                 fail_first: 0,
-                hold_retry: None,
+                hold: None,
                 max_result: 1_000_000,
                 blobs: None,
+                limit: EffectLimit::new(None),
             }
         }
     }
@@ -1070,7 +1130,7 @@ mod tests {
         let sink = Sink {
             attempts: tx,
             fail_first: Mutex::new(opts.fail_first),
-            hold_retry: opts.hold_retry,
+            hold: opts.hold,
         };
         let clock = Arc::new(TokioClock::new());
         let setup = ToolSetup {
@@ -1079,6 +1139,7 @@ mod tests {
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
             max_result: opts.max_result,
             blobs: opts.blobs,
+            limit: opts.limit,
         };
         Fixture {
             d: Dispatcher::with_sink("node-1", "t", None, Arc::new(sink), setup, no_regen()),
@@ -1710,7 +1771,11 @@ mod tests {
                 .statuses([ToolStatus::NotDone]),
         );
         let opts = Options {
-            hold_retry: Some((Arc::clone(&reached), Arc::clone(&proceed))),
+            hold: Some((
+                headers::KIND_TOOL_RETRY,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
             ..Options::default()
         };
         let mut f = fixture_with(&[&tool], opts);
@@ -2643,6 +2708,304 @@ mod tests {
             "no kind logged: {lines:?}"
         );
         for line in &lines {
+            assert!(!line.contains(MARKER), "content logged: {line}");
+        }
+    }
+
+    // ---- The limit on concurrent effects -----------------------------------
+
+    /// A [`fixture`] running one effect at a time, and its limit.
+    fn one_at_a_time(tools: &[&Arc<Scripted>]) -> (Fixture, EffectLimit) {
+        let limit = EffectLimit::new(Some(std::num::NonZeroUsize::MIN));
+        let opts = Options {
+            limit: limit.clone(),
+            ..Options::default()
+        };
+        (fixture_with(tools, opts), limit)
+    }
+
+    /// Lets the spawned tasks run until each of them waits.
+    async fn run_tasks() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_queryable_call_never_waits() {
+        let back = Arc::new(Scripted::new("b", Semantics::Idempotent));
+        let query = Arc::new(
+            Scripted::new("q", Semantics::Queryable)
+                .acts([Act::Slow(Duration::from_millis(10), Ok(json!(1)))]),
+        );
+        let (mut f, limit) = one_at_a_time(&[&back, &query]);
+        let held = limit.acquire().await;
+        let started = tokio::time::Instant::now();
+        let origin = f.now();
+        for i in 0..20 {
+            f.call(&format!("b:{i}"), "b", json!({}), origin);
+        }
+        run_tasks().await;
+        f.call(CALL, "q", json!({}), origin);
+        run_tasks().await;
+        assert_eq!(query.call_count(), 1, "the call waited");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // Counted apart: it holds no place.
+        assert_eq!((limit.running(), limit.unqueued()), (1, 1));
+        assert_eq!(limit.queued(), 20);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.unqueued()), (1, 0));
+        assert_eq!(limit.queued(), 20, "its end let a queued call run");
+        assert_eq!(back.call_count(), 0);
+        drop(held);
+        run_tasks().await;
+        assert_eq!(back.call_count(), 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_limit_spends_no_retry_of_a_queryable_call() {
+        let holder = Arc::new(Scripted::new("h", Semantics::Idempotent).acts([Act::Slow(
+            START_WINDOW + Duration::from_secs(1),
+            Ok(json!("slow")),
+        )]));
+        // Never called, it would say so: `NotDone` orders a retry.
+        let query =
+            Arc::new(Scripted::new("q", Semantics::Queryable).statuses([ToolStatus::NotDone]));
+        let (mut f, limit) = one_at_a_time(&[&holder, &query]);
+        let origin = f.now();
+        f.call("a:4", "h", json!({}), origin);
+        called(&holder, 1).await;
+        f.call_now("q");
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        let a = f.next().await;
+        assert_eq!(a.kind(), headers::KIND_TOOL_RESULT);
+        assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+        f.assert_silent().await;
+        assert_eq!(query.call_count(), 1);
+        assert!(query.asked().is_empty());
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stray_retry_order_takes_no_permit() {
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent));
+        let (mut f, limit) = one_at_a_time(&[&tool]);
+        let _held = limit.acquire().await;
+        let origin = f.now();
+        f.call_retried(CALL, "t", json!({}), 1, origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_FAILED);
+        assert_eq!(a.reason(), "retry_not_supported");
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+        assert_eq!(tool.call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_at_most_once_call_found_pending_takes_no_permit() {
+        let tool = Arc::new(Scripted::new("t", Semantics::AtMostOnce));
+        let (mut f, limit) = one_at_a_time(&[&tool]);
+        let _held = limit.acquire().await;
+        let started = tokio::time::Instant::now();
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_UNKNOWN);
+        assert_eq!(a.reason(), "owner_changed");
+        assert_eq!(started.elapsed(), Duration::ZERO, "sent after a wait");
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+        assert_eq!(tool.call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_at_most_once_call_never_waits() {
+        let tool = Arc::new(Scripted::new("t", Semantics::AtMostOnce));
+        let (mut f, limit) = one_at_a_time(&[&tool]);
+        let _held = limit.acquire().await;
+        f.call_now("t");
+        run_tasks().await;
+        assert_eq!(tool.call_count(), 1, "the call waited");
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_at_most_once_call_in_progress_keeps_no_call_waiting() {
+        let gate = Arc::new(Semaphore::new(0));
+        let once = Arc::new(
+            Scripted::new("o", Semantics::AtMostOnce)
+                .acts([Act::Wait(Arc::clone(&gate), Ok(json!("paid")))]),
+        );
+        let idem = Arc::new(Scripted::new("i", Semantics::Idempotent));
+        let (mut f, limit) = one_at_a_time(&[&once, &idem]);
+        let held = limit.acquire().await;
+        f.call_now("o");
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.unqueued()), (1, 1));
+        let origin = f.now();
+        f.call("a:4", "i", json!({}), origin);
+        run_tasks().await;
+        assert_eq!(limit.queued(), 1);
+        assert_eq!(idem.call_count(), 0, "started over the limit");
+        // The place is free, though the other call goes on.
+        drop(held);
+        let a = f.next().await;
+        assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+        assert_eq!(once.running(), 1);
+        gate.add_permits(1);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_dispatcher_ends_running_and_queued_calls() {
+        let hangs = |name, semantics| {
+            let day = Duration::from_secs(24 * 60 * 60);
+            let tool = Scripted::new(name, semantics).timeout(day);
+            Arc::new(tool.acts((0..5).map(|_| Act::Hang)))
+        };
+        let once = hangs("o", Semantics::AtMostOnce);
+        let idem = hangs("i", Semantics::Idempotent);
+        let (mut f, limit) = one_at_a_time(&[&once, &idem]);
+        let origin = f.now();
+        for i in 0..5 {
+            f.call(&format!("o:{i}"), "o", json!({}), origin);
+            f.call(&format!("i:{i}"), "i", json!({}), origin);
+        }
+        run_tasks().await;
+        assert_eq!((once.running(), idem.running()), (5, 1));
+        assert_eq!((limit.running(), limit.queued()), (1, 4));
+        assert_eq!(limit.unqueued(), 5);
+        drop(f);
+        run_tasks().await;
+        assert_eq!((once.running(), idem.running()), (0, 0));
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 0);
+        assert_eq!(idem.call_count(), 1, "a queued call ran");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idempotent_call_holds_its_permit_until_its_outcome_is_sent() {
+        let (reached, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent));
+        let limit = EffectLimit::new(Some(std::num::NonZeroUsize::MIN));
+        let opts = Options {
+            hold: Some((
+                headers::KIND_TOOL_RESULT,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
+            limit: limit.clone(),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        tokio::time::timeout(WAIT, reached.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        proceed.notify_one();
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_status_wait_holds_no_permit() {
+        let timeout = Duration::from_secs(30);
+        let query = Arc::new(
+            Scripted::new("q", Semantics::Queryable)
+                .timeout(timeout)
+                .acts([ambiguous()])
+                .statuses([ToolStatus::Done(Ok(json!("found")))]),
+        );
+        let other = Arc::new(Scripted::new("o", Semantics::Idempotent));
+        let (mut f, limit) = one_at_a_time(&[&query, &other]);
+        let started = tokio::time::Instant::now();
+        f.call_now("q");
+        called(&query, 1).await;
+        let origin = f.now();
+        f.call("a:4", "o", json!({}), origin);
+        let a = f.next().await;
+        assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+        assert_eq!(started.elapsed(), Duration::ZERO, "ran after the wait");
+        // The question itself needs a permit again.
+        run_tasks().await;
+        let held = limit.acquire().await;
+        tokio::time::sleep(timeout + Duration::from_secs(1)).await;
+        assert!(query.asked().is_empty(), "asked without a permit");
+        assert_eq!(limit.queued(), 1);
+        drop(held);
+        let a = f.next().await;
+        assert_sent(&a, headers::KIND_TOOL_RESULT);
+        assert_eq!(a.value(), json!("found"));
+        assert_eq!(query.call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recovered_queryable_call_takes_its_permit_after_the_wait_until_sent() {
+        let (reached, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let tool =
+            Arc::new(Scripted::new("t", Semantics::Queryable).statuses([ToolStatus::NotDone]));
+        let limit = EffectLimit::new(Some(std::num::NonZeroUsize::MIN));
+        let opts = Options {
+            hold: Some((
+                headers::KIND_TOOL_RETRY,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
+            limit: limit.clone(),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        let origin = f.recovered();
+        f.call(CALL, "t", json!({}), origin);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        tokio::time::timeout(WAIT, reached.notified())
+            .await
+            .expect("no tool_retry was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        proceed.notify_one();
+        assert_sent(&f.next().await, headers::KIND_TOOL_RETRY);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_wait_for_a_permit_is_logged_without_content() {
+        let (lines, _guard) = crate::crypt::captured::Lines::capture();
+        let tool = Arc::new(Scripted::new(MARKER, Semantics::Idempotent));
+        let (mut f, limit) = one_at_a_time(&[&tool]);
+        f.key = Some(AgentKey::generate().unwrap());
+        // At the threshold: not logged; over it: logged once it has its
+        // place, and, if it lasts, while it waits.
+        for (wait, logged) in [(5_000, 0), (5_001, 1), (7_000, 2)] {
+            let held = limit.acquire().await;
+            let origin = f.now();
+            f.call(CALL, MARKER, json!({"arg": MARKER}), origin);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            drop(held);
+            assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+            let all = lines.all();
+            let waits = all.iter().filter(|l| l.contains("call waited"));
+            assert_eq!(waits.count(), logged, "{all:?}");
+        }
+        let all = lines.all();
+        assert!(
+            all.iter()
+                .any(|l| l.starts_with("INFO") && l.contains("waited_ms=5001")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("calls are waiting")),
+            "{all:?}"
+        );
+        for line in &all {
             assert!(!line.contains(MARKER), "content logged: {line}");
         }
     }
