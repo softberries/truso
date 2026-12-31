@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "scenario": "recovery",
+  "variant": "naive",
+  "cell": "recover-1000000",
+  "run": 2,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T07:16:45Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "journal_records": 1000000.0,
+    "kill_to_first_output_ms": 26.411
+  },
+  "notes": [
+    "333333 steps over 100 agents preceded the kill, all completed, with no other priming",
+    "the probes were sent once /healthz answered, which was asked every 5 ms",
+    "no warm-up run at this size: it would take as long as a measured one"
+  ]
+}

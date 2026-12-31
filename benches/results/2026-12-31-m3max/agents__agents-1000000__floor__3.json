@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "scenario": "agents",
+  "variant": "floor",
+  "cell": "agents-1000000",
+  "run": 3,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T02:37:31Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "agents": 1000000.0,
+    "commands_per_s": 131107.77878840023,
+    "create_commands_per_s": 128690.78606374837,
+    "peak_rss_bytes": 260194304.0,
+    "priming_commands": 1000000.0,
+    "rss_after_bytes": 260194304.0
+  },
+  "notes": [
+    "pass 1 sent 1000000 commands, one to each agent, creating them on a fresh stack; it is measured (create_commands_per_s) and is the only load before pass 2",
+    "no warm-up run at this size: it would take as long as a measured one"
+  ]
+}

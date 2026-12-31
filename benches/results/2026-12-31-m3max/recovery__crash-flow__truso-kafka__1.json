@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "scenario": "recovery",
+  "variant": "truso-kafka",
+  "cell": "crash-flow",
+  "run": 1,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T07:24:52Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "acked_completed_only_after_resend": 0.0,
+    "applied_twice": 0.0,
+    "commands": 320516.0,
+    "commands_sent_again": 0.0,
+    "failed_outputs": 0.0,
+    "failed_sends": 0.0,
+    "kills": 20.0,
+    "kills_with_nothing_in_flight": 0.0,
+    "llm_calls_repeated": 1511.0,
+    "llm_delay_ms": 100.0,
+    "lost": 0.0,
+    "priming_commands": 1000.0,
+    "rate": 200.0,
+    "seed": 3957724824.0,
+    "side_effects_repeated": 0.0,
+    "state_regressions": 0.0,
+    "stopped_early": 0.0,
+    "tool_requests_repeated": 353.0,
+    "unreadable_outputs": 0.0,
+    "value_gaps": 0.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the crash load; it is not counted",
+    "commands in flight at each kill (sent, not completed): 106, 116, 109, 106, 100, 114, 121, 117, 117, 118, 112, 116, 113, 114, 119, 123, 115, 119, 116, 121",
+    "each kill came this many ms after the load had settled: 2604, 3302, 4701, 4462, 4931, 2330, 5180, 2112, 2554, 5081, 5384, 4564, 4143, 3878, 2896, 3707, 5315, 4471, 2937, 2429",
+    "ms from each kill until the replacement was ready: 43638, 44920, 43286, 44013, 44195, 43532, 43072, 43474, 45402, 44322, 43437, 45041, 44645, 42844, 43553, 42506, 42932, 44901, 44713, 44918",
+    "ms from then until the backlog was worked off (all that was sent completed within 2 s): 23920, 25466, 27189, 27335, 30200, 30814, 30529, 31087, 33198, 32725, 29471, 29896, 29714, 29274, 29852, 30824, 33060, 31031, 32070, 33525; only 2 s after that the load counts as settled, so that kills do not add up to an overload",
+    "the load went on while the node was down: the storage took the commands, which waited there; in flight includes commands so queued. Acknowledged commands were not sent again unless no command had completed for 60 s on a node that was ready; acked_completed_only_after_resend counts those that completed only after that. A command Truso skipped shows there or in lost; so would one that completed by itself after such a time, which cannot be told apart",
+    "the final value of an agent is the counter in its last output; commands sent again had the same command id, and one dropped as a duplicate outputs nothing, so the counters in an agent's outputs have to go up by exactly one: state_regressions counts outputs not above the one before (state gone back, or a step output twice), value_gaps the values left out (steps applied without a readable output); either is damage. Not seen: what was applied and gone again between two outputs, and what happened to an agent after its last output",
+    "side_effects_repeated depends on the tool: Truso sends an Idempotency-Key with each tool call and the stub honours it, so a call made again has no second effect; how many were made again is tool_requests_repeated, and with a tool that ignores the key each of them would be a repeated side effect",
+    "liveness timeout in effect: 45000 ms (the consumer group's session.timeout.ms, librdkafka's default), counted from the killed node's last heartbeat; its partitions change hands only after that"
+  ]
+}

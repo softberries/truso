@@ -1,0 +1,2 @@
+2026-12-31T04:27:50Z recovery recover-1000000-empty-dir truso-postgres run 2: truso-postgres: building the journal: a send failed: cannot send a command: abortable storage error: pool timed out while waiting for an open connection (218528 of 220429 commands sent have completed)
+2026-12-31T08:03:28Z scenario recovery: 1 runs of scenario recovery failed

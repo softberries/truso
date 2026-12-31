@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "scenario": "step",
+  "variant": "floor",
+  "cell": "ask0-paced",
+  "run": 3,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T00:48:58Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "commands_per_s": 199.8362525093917,
+    "completed": 6000.0,
+    "elapsed_s": 30.02458225,
+    "late_sends": 36.0,
+    "llm_delay_ms": 0.0,
+    "max_ms": 169.50554200000002,
+    "p50_minus_delay_ms": 0.48825,
+    "p50_ms": 0.48825,
+    "p99_minus_delay_ms": 4.287583000000001,
+    "p99_ms": 4.287583000000001,
+    "priming_commands": 1000.0,
+    "rate": 200.0,
+    "send_lag_p50_ms": 0.017458,
+    "send_lag_p99_ms": 1.441583,
+    "sent": 6000.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the measurement"
+  ]
+}

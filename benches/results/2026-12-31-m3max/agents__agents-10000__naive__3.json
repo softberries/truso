@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "scenario": "agents",
+  "variant": "naive",
+  "cell": "agents-10000",
+  "run": 3,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T00:54:38Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "agents": 10000.0,
+    "bytes_per_agent": 125.3376,
+    "bytes_per_step": 62.6688,
+    "commands_per_s": 8959.91914568963,
+    "create_commands_per_s": 9256.028219778837,
+    "peak_rss_bytes": 70975488.0,
+    "priming_commands": 10000.0,
+    "rss_after_bytes": 70975488.0,
+    "server_bytes": 1253376.0
+  },
+  "notes": [
+    "pass 1 sent 10000 commands, one to each agent, creating them on a fresh stack; it is measured (create_commands_per_s) and is the only load before pass 2",
+    "server_bytes is the table with its index, without the write-ahead log"
+  ]
+}

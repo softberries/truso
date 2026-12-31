@@ -4,8 +4,8 @@ What durability costs per step in Truso, and what a crash costs, next to a
 service that has none. The harness is `truso-bench`; it writes one JSON file per
 run and renders a report from them.
 
-No result is quoted here. Published results go to [`results/`](results/) with
-their raw files; none is committed yet.
+No result is quoted here. Published results are in [`results/`](results/), each
+a report with a directory of its raw files beside it.
 
 ## Run
 
@@ -48,7 +48,9 @@ target/release/truso-bench down            # removes the servers and their data
   other servers. Sizes and settings of a Kafka broker are read only from the
   compose broker's container (sizes also from `--kafka-container`).
 
-The duration of a full run has not been measured yet.
+A full run (`all`) took 7 h 45 min on the machine of
+[`results/2026-12-31-m3max.md`](results/2026-12-31-m3max.md), most of it in the
+1 000 000 cells of `agents` and `recovery`.
 
 ## What is measured
 
