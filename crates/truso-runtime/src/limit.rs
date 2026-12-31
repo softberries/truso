@@ -13,8 +13,14 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::Notify;
+
+use crate::clock::Clock;
+
+/// A call that waited longer than this for its place logs how long.
+const SLOW_QUEUE: Duration = Duration::from_secs(5);
 
 /// Where a call waits for a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,12 +108,29 @@ impl EffectLimit {
         }
     }
 
+    /// [`EffectLimit::acquire`], timed on `clock`: a wait longer than
+    /// [`SLOW_QUEUE`] is logged, in the caller's span.
+    pub(crate) async fn acquire_logged(&self, lane: Lane, clock: &dyn Clock) -> Permit {
+        let arrived = clock.monotonic();
+        let permit = self.acquire(lane).await;
+        let waited = clock.monotonic().saturating_sub(arrived);
+        if waited > SLOW_QUEUE {
+            tracing::info!(
+                waited_ms = waited.as_millis(),
+                "call waited for a place among the node's running effects"
+            );
+        }
+        permit
+    }
+
     /// Places taken now.
+    #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
         self.lock().running
     }
 
     /// Calls waiting for a place now, in both lanes.
+    #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         let state = self.lock();
         state.front.len() + state.back.len()
@@ -267,19 +290,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_aborted_waiter_loses_no_permit() {
-        let limit = limited(1);
-        let (tx, mut got) = mpsc::unbounded_channel();
-        let held = limit.acquire(Lane::Back).await;
-        let a = waiter(&limit, Lane::Back, "A", &tx).await;
-        a.abort();
-        assert!(a.await.unwrap_err().is_cancelled());
-        assert_eq!(limit.queued(), 0, "the aborted waiter left the queue");
-        waiter(&limit, Lane::Back, "B", &tx).await;
-        assert_eq!(limit.queued(), 1);
-        drop(held);
-        assert_eq!(next(&mut got).await, "B");
-        settle().await;
-        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        for lane in [Lane::Front, Lane::Back] {
+            let limit = limited(1);
+            let (tx, mut got) = mpsc::unbounded_channel();
+            let held = limit.acquire(Lane::Back).await;
+            let a = waiter(&limit, lane, "A", &tx).await;
+            a.abort();
+            assert!(a.await.unwrap_err().is_cancelled());
+            assert_eq!(limit.running(), 1, "{lane:?}: the holder keeps its place");
+            assert_eq!(limit.queued(), 0, "{lane:?}: the aborted waiter left");
+            waiter(&limit, lane, "B", &tx).await;
+            assert_eq!(limit.queued(), 1);
+            drop(held);
+            assert_eq!(next(&mut got).await, "B");
+            settle().await;
+            assert_eq!((limit.running(), limit.queued()), (0, 0), "{lane:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -334,5 +360,74 @@ mod tests {
         assert_eq!((limit.running(), limit.queued()), (1000, 0));
         drop(held);
         assert_eq!(limit.running(), 0);
+    }
+
+    /// Counts one running effect until dropped.
+    struct Held(Arc<AtomicUsize>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aborts_on_many_threads_keep_the_bound_and_lose_no_place() {
+        const MAX: usize = 4;
+        const TASKS: usize = 5_000;
+        let limit = limited(MAX);
+        let held = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        // A linear congruential generator with a fixed seed: the choices are
+        // the same on every run, the interleaving is the scheduler's.
+        let mut seed: u64 = 0x5eed;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut tasks = Vec::new();
+        let mut spared = 0;
+        for _ in 0..TASKS {
+            let lane = if below(2) == 0 {
+                Lane::Front
+            } else {
+                Lane::Back
+            };
+            let holds_for = below(4);
+            let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
+            let task = tokio::spawn(async move {
+                let _permit = limit.acquire(lane).await;
+                let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                // Dropped before the permit, so it never counts a freed place.
+                let _held = Held(held);
+                most.fetch_max(now, Ordering::SeqCst);
+                for _ in 0..holds_for {
+                    tokio::task::yield_now().await;
+                }
+            });
+            tasks.push((task, below(2) == 0));
+            // Aborts one of the latest tasks: queued, given a place, running
+            // or done, as the threads have it.
+            let at = tasks.len() - 1 - below(tasks.len().min(16) as u64) as usize;
+            if tasks[at].1 {
+                tasks[at].0.abort();
+            }
+        }
+        let mut finished = 0;
+        for (task, may_abort) in tasks {
+            let ended = timeout(Duration::from_secs(30), task)
+                .await
+                .expect("a task never got a place");
+            match ended {
+                Ok(()) => finished += 1,
+                Err(e) => assert!(e.is_cancelled() && may_abort, "{e}"),
+            }
+            spared += usize::from(!may_abort);
+        }
+        assert!(finished >= spared, "{finished} of {spared} finished");
+        assert!(most.load(Ordering::SeqCst) <= MAX);
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
 }

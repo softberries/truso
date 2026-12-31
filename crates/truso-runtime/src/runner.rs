@@ -32,6 +32,7 @@ use crate::clock::Clock;
 use crate::crypt::{self, CommandRefusal, Secrecy};
 use crate::dispatch::{Dispatcher, ToolSetup};
 use crate::failpoint;
+use crate::limit::EffectLimit;
 use crate::node::StoreFactory;
 use crate::partition::{PartitionState, byte_share};
 use crate::resident::{NotActivated, Passivation, Reason};
@@ -470,6 +471,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 store,
                 threshold: config.blob_options.threshold,
             }),
+            limit: EffectLimit::new(None),
         };
         let dispatcher = Dispatcher::new(
             config.storage.as_ref(),
@@ -8837,6 +8839,7 @@ mod tests {
             clock: Arc::clone(&c.clock),
             max_result: 1 << 20,
             blobs: None,
+            limit: EffectLimit::new(None),
         };
         let regen = crate::dispatch::RegenSetup {
             journal: c.storage.reader(),
