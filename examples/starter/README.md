@@ -14,7 +14,7 @@ greeting, and the agent counts the greetings each person got.
 From the root of the repository, with Docker and Rust installed. Start Kafka and the node:
 
 ```sh
-docker compose -f deploy/docker-compose.yml up -d
+docker compose -p truso-dev -f deploy/docker-compose.yml up -d
 export TRUSO_KAFKA_BOOTSTRAP=127.0.0.1:9092
 TRUSO_PARTITIONS=4 cargo run -p starter
 ```
@@ -29,15 +29,25 @@ cargo run -p truso-cli -- journal greeter lobby
 ```
 
 The last command prints the agent's journal: the command, the LLM call as recorded before it ran, its result, the
-agent's events and the output. Ctrl-C stops the node, and
-`docker compose -f deploy/docker-compose.yml down` stops and removes Kafka with its data.
+agent's events and the output. Ctrl-C stops the node. This removes the containers of the Compose file, Kafka and
+PostgreSQL, with their networks, volumes and all data in them:
+
+```sh
+docker compose -p truso-dev -f deploy/docker-compose.yml --profile postgres down -v
+```
 
 The LLM is a fake that echoes the prompt, so no key is needed. `TRUSO_LLM=anthropic` or `TRUSO_LLM=openai`
-chooses a real one; `src/main.rs` says which variables it needs. If a node crashes during an LLM call, the call
-may be made a second time; its answer is recorded and given to the agent once.
+chooses a real one; `src/main.rs` says which variables it needs. After a crash or a takeover a pending LLM call may be
+made again (more than once after several); its answer is journaled and delivered once.
 
-To run on PostgreSQL instead, set `TRUSO_STORAGE=postgres` and `TRUSO_POSTGRES_URL` for both the node and the
-CLI. The Compose file has a PostgreSQL for development, started with `--profile postgres`.
+To run on PostgreSQL instead, start it in place of Kafka, and set these variables in both terminals in place of
+`TRUSO_KAFKA_BOOTSTRAP`. The user and password are development-only values from the Compose file:
+
+```sh
+docker compose -p truso-dev -f deploy/docker-compose.yml up -d --wait postgres
+export TRUSO_STORAGE=postgres
+export TRUSO_POSTGRES_URL=postgres://truso:truso-dev@127.0.0.1:54329/truso
+```
 
 ## Test it
 

@@ -3,6 +3,11 @@
 # The project name is set because Compose's default is this directory's name,
 # `deploy`, which other repositories use too: Compose would then take their
 # containers and volumes for this file's, and replace them.
+#
+# Containers `truso-kafka` and `truso-redpanda` made by this file before it had
+# a name belong to the project `deploy`. Remove them once, with their data, or
+# `up` fails with "container name already in use":
+# `docker rm -f truso-kafka truso-redpanda`
 name: truso-dev
 
 services:
