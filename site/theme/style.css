@@ -170,7 +170,7 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { color: var(--link); }
 .example h2 { border: 0; padding: 0; margin: 0 0 0.6rem; font-family: var(--mono); font-size: 1.3rem; }
 .example .shows { color: var(--muted); }
 .date { color: var(--muted); font-size: 0.95rem; margin-bottom: 0.4rem; }
-.post { max-width: 46rem; }
+.prose.wide.post { max-width: 48rem; }
 .post-item h2 { font-family: var(--sans); }
 
 @media (max-width: 68rem) {
