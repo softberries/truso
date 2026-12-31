@@ -97,6 +97,9 @@ timeout. The chart's README says when that takes longer.
   chart's README says how, and that this was rendered, not run.
 - **A Kafka cluster with exactly two brokers** cannot work, by the code; this was not run. Topics are created with one
   replica when there is one broker and three otherwise.
+- **The chart needs Kubernetes 1.34 or later.** Its rollout guard, which stops an upgrade at the first node that cannot
+  start, does nothing on older versions: on 1.33 an upgrade to an unreachable storage replaced both nodes within 2 s.
+  It holds on 1.34 and 1.35.
 - **Nodes have no health endpoint**, and the node of `examples/starter` serves no metrics; the node of
   `examples/dispute-agent` shows how to serve them. Kubernetes restarts a node that exits but
   does not notice one that hangs; the storage does, and gives its partitions to another node.
