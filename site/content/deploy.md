@@ -27,6 +27,8 @@ not tried. This page is the part they share.
 
 ## The image
 
+From the root of the repository:
+
 ```bash
 docker build -f deploy/Dockerfile --build-arg PACKAGE=starter --build-arg BIN=starter-node -t truso-deploy/starter:latest .
 ```
@@ -53,12 +55,13 @@ unless their `group.min.session.timeout.ms` is changed.
 
 Measured:
 
-- With the defaults, one node restarted in place, 100 000 records to recover from: 45.4 s on Kafka and 10.3 s on
-  PostgreSQL from the kill to the first output (medians of 5 runs,
+- With the defaults, one node killed and restarted in place, with a journal of 100 000 records and its state directory
+  kept: 45.4 s on Kafka and 10.3 s on PostgreSQL from the kill to the first output (medians of 5 runs,
   [`benches/results/2026-12-31-m3max.md`](https://github.com/softberries/truso/blob/main/benches/results/2026-12-31-m3max.md)).
   Nearly all of it is the timeout.
 - With 6000 ms and a second node taking over, in the tests of the Compose stack and the chart: the last of 40 outputs
-  was there 7 to 11 s after the kill. That includes a 2 s delay of the fake LLM.
+  was there 7 to 11 s after the kill in the final runs of both tests; one earlier run of the Compose stack on Kafka took
+  14 s. That includes a 2 s delay of the fake LLM.
 
 A node that is stopped with SIGTERM (a rollout, a drain, `docker stop`) leaves by itself, and nothing waits for the
 timeout. The chart's README says when that takes longer.
@@ -68,8 +71,10 @@ timeout. The chart's README says when that takes longer.
 - **A command** is applied once. The tests check each of 40 commands for exactly one output.
 - **An LLM call** that was pending at the crash may be made again (more than once after several crashes or takeovers).
   Its answer is journaled and delivered once.
-- **A tool call** follows the semantics its tool declares; see the tool documentation before you connect a tool with
-  side effects.
+- **A tool call** follows the semantics its tool declares, one of three (`Semantics` in
+  `crates/truso-effects/src/tool.rs`): `Idempotent`, a failed call is retried with the same idempotency key;
+  `AtMostOnce`, a call never runs twice, and one with no recorded outcome is reported to the agent as unknown;
+  `Queryable`, the tool is asked whether the call took effect, and a call that did not is run again.
 
 ## Security
 
@@ -78,19 +83,24 @@ timeout. The chart's README says when that takes longer.
 - **The PostgreSQL URL** carries a password. It is passed in a variable (`TRUSO_POSTGRES_URL`), from an env file in
   Compose and from a Secret in the chart, and never on a command line.
 - **LLM keys** are read from the environment by your node. Give them to the nodes only: `node.env` in Compose, a Secret
-  through `node.envFrom` in the chart. The chart refuses a key written as a plain value.
+  through `node.envFrom` in the chart. The chart refuses a plain `value` for a variable whose name ends in `_KEY`,
+  `_TOKEN` or `_PASSWORD`; it cannot know a secret by any other name.
 - **The gateway** is published on 127.0.0.1 in the Compose stack and as a ClusterIP Service in the chart. Put TLS and
   your own ingress in front of it; neither is included.
 
 ## Limits today
 
-- **Kafka is plaintext only.** Truso's Kafka configuration has a bootstrap address and nothing else: no TLS, no SASL.
-  It cannot connect to a cluster that requires either, which includes Amazon MSK with TLS or IAM and Confluent Cloud.
+- **Kafka is plaintext only.** The settings Truso reads from the environment have no TLS and no SASL. It cannot connect
+  to a cluster that requires either, which includes Amazon MSK with TLS or IAM and Confluent Cloud.
 - **PostgreSQL 17 or later**, and TLS to it is supported by the driver but was not run in these tests. A server whose
   certificate comes from a private authority needs that authority's certificate mounted and named in the URL; the
   chart's README says how, and that this was rendered, not run.
-- **A Kafka cluster with exactly two brokers** does not work: topics are created with one replica when there is one
-  broker and three otherwise.
-- **Nodes have no health endpoint** and the stock binaries serve no metrics. Kubernetes restarts a node that exits but
+- **A Kafka cluster with exactly two brokers** cannot work, by the code; this was not run. Topics are created with one
+  replica when there is one broker and three otherwise.
+- **Nodes have no health endpoint**, and the node of `examples/starter` serves no metrics; the node of
+  `examples/dispute-agent` shows how to serve them. Kubernetes restarts a node that exits but
   does not notice one that hangs; the storage does, and gives its partitions to another node.
-- **Not tried:** several machines, a real storage class, several gateways, autoscaling, a reboot of the Compose host.
+- **Not tried:** a Linux host or an amd64 image (every run was on macOS arm64 with Docker Desktop), an image pulled
+  from a registry, several machines, a real storage class, several gateways, autoscaling, a reboot of the Compose host.
+- **Port 8080** is the default of the Compose stack's gateway and also the port of the quickstart's step 7. Stop the
+  quickstart's processes first, or set `TRUSO_GATEWAY_PORT` in `.env`.

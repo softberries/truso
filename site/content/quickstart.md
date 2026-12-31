@@ -4,9 +4,10 @@ description: Run a durable agent on Kafka or PostgreSQL, kill it with kill -9, a
 order: 1
 ---
 
-From a new clone, the whole page ran in 2 min 49 s on an Apple M3 Max (14 cores), with the crates and the Kafka image
-already downloaded: 64 s for the build, 65 s for the tests of step 8, the rest for the steps themselves. Your first run
-also downloads the crates and one image, and a slower machine compiles longer.
+From a new clone, this page and the next one, [Your first agent](first-agent.md), ran in 2 min 49 s on an Apple M3 Max
+(14 cores), with the crates and the Kafka image already downloaded: 64 s for the build of step 3 and 65 s for the
+first-agent page, most of it its test build. Your first run also downloads the crates and one image, and a slower
+machine compiles longer.
 
 You run a small agent, kill its process with `kill -9`, start it again and check what it did. Then you do the same in the
 middle of an LLM call. The LLM is a fake that echoes the prompt, so you need no key and no account.
