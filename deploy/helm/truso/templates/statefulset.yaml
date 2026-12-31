@@ -10,9 +10,9 @@ spec:
   serviceName: {{ include "truso.fullname" . }}-node
   replicas: {{ $node.replicas }}
   podManagementPolicy: Parallel
-  # Without a probe a pod counts as ready once its container runs. This keeps
-  # a rollout from passing a node that exits right after its start.
-  minReadySeconds: 10
+  # Without a probe a pod counts as ready once its container runs. This stops a
+  # rollout at a node that exits, for as long as it takes to give up.
+  minReadySeconds: {{ $node.minReadySeconds }}
   selector:
     matchLabels:
       {{- include "truso.selectorLabels" (list . "node") | nindent 6 }}
@@ -77,10 +77,18 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /data/state
-      {{- if not $node.persistence.enabled }}
+            {{- with $node.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- if or (not $node.persistence.enabled) $node.extraVolumes }}
       volumes:
+        {{- if not $node.persistence.enabled }}
         - name: state
           emptyDir: {}
+        {{- end }}
+        {{- with $node.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
   {{- if $node.persistence.enabled }}
   volumeClaimTemplates:

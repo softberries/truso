@@ -1,12 +1,13 @@
 {{/*
 The name of the release's objects. At most 40 characters, which leaves room
-for the suffixes that the StatefulSet and its pods add.
+for the suffixes that the StatefulSet and its pods add. A Service's name has no
+dots, and starts with a letter ("truso.validate").
 */}}
 {{- define "truso.fullname" -}}
 {{- if contains .Chart.Name .Release.Name -}}
-{{- .Release.Name | trunc 40 | trimSuffix "-" -}}
+{{- .Release.Name | replace "." "-" | trunc 40 | trimSuffix "-" -}}
 {{- else -}}
-{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 40 | trimSuffix "-" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | replace "." "-" | trunc 40 | trimSuffix "-" -}}
 {{- end -}}
 {{- end -}}
 
@@ -49,6 +50,7 @@ helm.sh/chart: {{ printf "%s-%s" $root.Chart.Name $root.Chart.Version | replace 
 {{/* Fails with the name of the first required value that is missing. */}}
 {{- define "truso.validate" -}}
 {{- $v := .Values -}}
+{{- if not (regexMatch "^[a-z]" .Release.Name) }}{{ fail "the release name must start with a letter: the names of Services do" }}{{ end -}}
 {{- if not $v.storage.kind }}{{ fail "storage.kind is required: kafka or postgres" }}{{ end -}}
 {{- if and (eq $v.storage.kind "kafka") (not $v.storage.kafka.bootstrap) }}{{ fail "storage.kafka.bootstrap is required with storage.kind=kafka: host:port[,host:port...]" }}{{ end -}}
 {{- if and (eq $v.storage.kind "postgres") (not $v.storage.postgres.existingSecret) }}{{ fail "storage.postgres.existingSecret is required with storage.kind=postgres: the name of a Secret that holds the connection URL" }}{{ end -}}
@@ -60,8 +62,15 @@ helm.sh/chart: {{ printf "%s-%s" $root.Chart.Name $root.Chart.Version | replace 
 {{- if not $v.gateway.types }}{{ fail "gateway.types is required: the agent types to serve (or set gateway.enabled=false)" }}{{ end -}}
 {{- if not $v.gateway.tokens.existingSecret }}{{ fail "gateway.tokens.existingSecret is required: the name of a Secret that holds the tokens file (or set gateway.enabled=false)" }}{{ end -}}
 {{- end -}}
+{{- /* Not in the schema, whose message would quote what was pasted. */ -}}
+{{- range $name, $secret := dict "storage.postgres.existingSecret" $v.storage.postgres.existingSecret "gateway.tokens.existingSecret" $v.gateway.tokens.existingSecret -}}
+{{- if and $secret (not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $secret)) }}{{ fail (printf "%s must be the name of a Secret, not what the Secret holds" $name) }}{{ end -}}
+{{- end -}}
 {{- $set := dict "TRUSO_STORAGE" "storage.kind" "TRUSO_KAFKA_BOOTSTRAP" "storage.kafka.bootstrap" "TRUSO_POSTGRES_URL" "storage.postgres.existingSecret" "TRUSO_POSTGRES_SCHEMA" "storage.postgres.schema" "TRUSO_PARTITIONS" "node.partitions" "TRUSO_AGENT_NAME" "node.agentName" "TRUSO_LIVENESS_TIMEOUT_MS" "node.livenessTimeoutMs" "TRUSO_STATE_DIR" "node.persistence" -}}
-{{- range $v.node.env -}}
-{{- if hasKey $set .name }}{{ fail (printf "node.env must not set %s: use %s" .name (get $set .name)) }}{{ end -}}
+{{- range $list, $env := dict "node.env" $v.node.env "gateway.env" $v.gateway.env -}}
+{{- range $env -}}
+{{- if hasKey $set .name }}{{ fail (printf "%s must not set %s: use %s" $list .name (get $set .name)) }}{{ end -}}
+{{- if and (regexMatch "(?i)_(KEY|TOKEN|PASSWORD)$" .name) .value }}{{ fail (printf "%s must not hold the value of %s: take it from a Secret with valueFrom" $list .name) }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

@@ -18,7 +18,7 @@ die() {
   exit 1
 }
 pass() { echo "PASS  $1"; }
-render() { helm --kube-context kind-truso-quickstart template truso truso "$@"; }
+render() { helm --kube-context kind-truso-quickstart template "${RELEASE:-truso}" truso "$@"; }
 # The render with the options $2... fails, and its message holds $1.
 refused() {
   local message="$1"
@@ -62,6 +62,19 @@ refused "additional properties 'url' not allowed" "${postgres[@]}" "${all[@]}" \
 refused "node.env must not set TRUSO_POSTGRES_URL: use storage.postgres.existingSecret" \
   "${postgres[@]}" "${all[@]}" --set 'node.env[0].name=TRUSO_POSTGRES_URL' --set 'node.env[0].value=x'
 
+for list in node.env gateway.env; do
+  for name in ANTHROPIC_API_KEY SOME_TOKEN db_password; do
+    refused "$list must not hold the value of $name" "${kafka[@]}" "${all[@]}" \
+      --set "${list}[0].name=$name" --set "${list}[0].value=made-up"
+  done
+done
+for secret in storage.postgres.existingSecret gateway.tokens.existingSecret; do
+  refused "$secret must be the name of a Secret" "${postgres[@]}" "${all[@]}" \
+    --set "$secret=postgres://u:made-up@db/truso"
+  if grep -qF made-up "$OUT/refused"; then die "the message quotes what was pasted for $secret"; fi
+done
+RELEASE=1st refused "the release name must start with a letter" "${kafka[@]}" "${all[@]}"
+
 # --------------------------------------------------------- 3. lint and render
 has() { grep -qF -- "$2" "$1" || die "no '$2' in $1: $(cat "$1")"; }
 hasnt() { if grep -qF -- "$2" "$1"; then die "'$2' in $1"; fi; }
@@ -95,6 +108,28 @@ hasnt "$OUT/postgres.yaml" TRUSO_KAFKA
 [ "$(grep -A3 'name: TRUSO_POSTGRES_URL' "$OUT/postgres.yaml" | grep -c 'secretKeyRef:')" = 2 ] ||
   die "TRUSO_POSTGRES_URL does not come from the Secret"
 pass "TRUSO_POSTGRES_URL comes from the Secret, for the nodes and the gateway"
+
+RELEASE=v1.2 render "${kafka[@]}" "${all[@]}" >"$OUT/dotted.yaml"
+has "$OUT/dotted.yaml" 'name: v1-2-truso-gateway'
+hasnt "$OUT/dotted.yaml" 'name: v1.2'
+pass "a release name with a dot gives names without"
+
+# A certificate authority for PostgreSQL, and a key from a Secret.
+cat >"$OUT/extra.yaml" <<'YAML'
+node: &extra
+  extraVolumes: [{ name: ca, secret: { secretName: postgres-ca } }]
+  extraVolumeMounts: [{ name: ca, mountPath: /etc/postgres-ca, readOnly: true }]
+  env: [{ name: SOME_API_KEY, valueFrom: { secretKeyRef: { name: keys, key: some } } }]
+  envFrom: [{ secretRef: { name: more } }]
+gateway: *extra
+YAML
+for persistence in true false; do
+  render "${postgres[@]}" "${all[@]}" --set "node.persistence.enabled=$persistence" -f "$OUT/extra.yaml" >"$OUT/extra"
+  for line in 'secretName: postgres-ca' 'mountPath: /etc/postgres-ca' 'name: SOME_API_KEY' 'name: more'; do
+    [ "$(grep -cF -- "$line" "$OUT/extra")" = 2 ] || die "'$line' is not in the nodes and the gateway: $(cat "$OUT/extra")"
+  done
+done
+pass "extra volumes, mounts and variables reach the nodes and the gateway"
 
 render "${kafka[@]}" "${node[@]}" --set gateway.enabled=false --set node.persistence.enabled=false >"$OUT/least.yaml"
 hasnt "$OUT/least.yaml" 'kind: Deployment'

@@ -4,63 +4,159 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "global": { "type": "object" },
+    "global": {
+      "type": "object"
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "repository": { "type": "string" },
-        "tag": { "type": "string" },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+        "repository": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "pullPolicy": {
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
       }
     },
-    "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
     "node": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "command": { "type": "string" },
-        "replicas": { "type": "integer", "minimum": 0 },
-        "partitions": { "type": ["integer", "null"], "minimum": 1 },
-        "agentName": { "type": "string" },
+        "command": {
+          "type": "string"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "partitions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "agentName": {
+          "type": "string"
+        },
         "persistence": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean" },
-            "size": { "type": "string", "minLength": 1 },
-            "storageClass": { "type": "string" }
+            "enabled": {
+              "type": "boolean"
+            },
+            "size": {
+              "type": "string",
+              "minLength": 1
+            },
+            "storageClass": {
+              "type": "string"
+            }
           }
         },
         "env": {
           "type": "array",
-          "items": { "type": "object", "required": ["name"] }
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ]
+          }
         },
-        "envFrom": { "type": "array", "items": { "type": "object" } },
-        "resources": { "type": "object" },
-        "livenessTimeoutMs": { "type": ["integer", "null"], "minimum": 100 },
-        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
-        "livenessProbe": { "type": "object" },
-        "readinessProbe": { "type": "object" }
+        "envFrom": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "resources": {
+          "type": "object"
+        },
+        "livenessTimeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "livenessProbe": {
+          "type": "object"
+        },
+        "readinessProbe": {
+          "type": "object"
+        },
+        "extraVolumes": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "minReadySeconds": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "storage": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "kind": { "enum": ["", "kafka", "postgres"] },
+        "kind": {
+          "enum": [
+            "",
+            "kafka",
+            "postgres"
+          ]
+        },
         "kafka": {
           "type": "object",
           "additionalProperties": false,
-          "properties": { "bootstrap": { "type": "string" } }
+          "properties": {
+            "bootstrap": {
+              "type": "string"
+            }
+          }
         },
         "postgres": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "existingSecret": { "type": "string" },
-            "urlKey": { "type": "string", "minLength": 1 },
-            "schema": { "type": "string", "pattern": "^([a-z_][a-z0-9_]{0,62})?$" }
+            "existingSecret": {
+              "type": "string"
+            },
+            "urlKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "schema": {
+              "type": "string",
+              "pattern": "^([a-z_][a-z0-9_]{0,62})?$"
+            }
           }
         }
       }
@@ -69,38 +165,98 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "replicas": { "type": "integer", "minimum": 0 },
+        "enabled": {
+          "type": "boolean"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 0
+        },
         "types": {
           "type": "array",
           "uniqueItems": true,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "tokens": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "existingSecret": { "type": "string" },
-            "key": { "type": "string", "minLength": 1 }
+            "existingSecret": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         },
         "service": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            "type": {
+              "enum": [
+                "ClusterIP",
+                "NodePort",
+                "LoadBalancer"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
           }
         },
-        "resources": { "type": "object" }
+        "resources": {
+          "type": "object"
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ]
+          }
+        },
+        "envFrom": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "extraVolumes": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
       }
     },
     "podDisruptionBudget": {
       "type": "object",
       "additionalProperties": false,
-      "properties": { "enabled": { "type": "boolean" } }
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
     },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" }
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    }
   }
 }
