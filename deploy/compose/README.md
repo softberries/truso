@@ -21,7 +21,8 @@ this one's. Keep it in.
    ```
 
 2. Copy the settings, then edit `.env`. For Kafka nothing has to change. For PostgreSQL set `COMPOSE_PROFILES` and
-   `TRUSO_STORAGE` to `postgres`, and put a password in both places marked `<password>`:
+   `TRUSO_STORAGE` to `postgres`, and `POSTGRES_PASSWORD` to the output of `openssl rand -hex 24`. While it is empty,
+   PostgreSQL does not start:
 
    ```sh
    (umask 077 && cp deploy/compose/.env.example deploy/compose/.env)
@@ -84,8 +85,14 @@ directory of `examples/` or `crates/`, and build it once with `cargo build -p <p
 | `TRUSO_PARTITIONS` | The partitions of the type. A node does not start with another number than the type was set up with |
 
 `compose.yml` gives the binary the variables that `examples/starter/src/main.rs` reads, `TRUSO_STATE_DIR` and
-`TRUSO_PARTITIONS` among them; yours has to read them too. Other settings of the node, such as `TRUSO_LLM` and the key
-of an LLM provider, go into `.env` as well. Every variable of `.env` reaches both nodes and the gateway.
+`TRUSO_PARTITIONS` among them; yours has to read them too.
+
+Every variable of `.env` reaches both nodes and the gateway. Settings of the nodes alone, such as `TRUSO_LLM` and the key
+of an LLM provider, go into `node.env`, which the gateway does not get. The file is optional and git-ignored:
+
+```sh
+(umask 077 && cp deploy/compose/node.env.example deploy/compose/node.env)
+```
 
 ## What the volumes hold
 
@@ -108,7 +115,8 @@ goes on. The default is 45 s on Kafka and 10 s on PostgreSQL; `TRUSO_LIVENESS_TI
 (more than once after several crashes or takeovers); its answer is journaled and delivered once.
 
 A node that exits by itself is restarted. One that was stopped or killed with `docker` stays down until the next
-`up -d`.
+`up -d`. After a reboot, or a restart of Docker, every service that was running comes back by itself (restart policy
+`unless-stopped`), provided that Docker itself starts at boot.
 
 ## Security
 
@@ -116,8 +124,10 @@ A node that exits by itself is restarted. One that was stopped or killed with `d
   broker on a private network, as it is here.
 - **PostgreSQL can use TLS.** Between the containers here it is not encrypted, as the server has no certificate. For a
   server elsewhere add `?sslmode=verify-full` to `TRUSO_POSTGRES_URL`: without it the client falls back to an
-  unencrypted connection if the server offers no TLS. For a certificate authority of your own add `sslrootcert=<path>`,
-  with the file mounted into the nodes and the gateway.
+  unencrypted connection if the server offers no TLS. The server's certificate is then checked against Mozilla's list of
+  certificate authorities, which is compiled into the binaries; the image's own certificates are not used for
+  PostgreSQL. For any other authority, your own or a private one of a hosting provider, add `&sslrootcert=<path>`, with
+  the file mounted into the nodes and the gateway.
 - **The gateway speaks plain HTTP** and is published on `127.0.0.1`. Put a TLS proxy in front before others can reach it.
 - **Tokens are stored as SHA-256 hashes**, in `tokens.toml` only. The gateway reads the file when it starts. After a
   change: `docker compose -p truso-deploy -f deploy/compose/compose.yml up -d --force-recreate --no-deps gateway`.
@@ -136,12 +146,15 @@ nodes and the gateway start then.
 kills `node-2` with SIGKILL while it still has commands to answer, sends 20 more, and checks that each of the 40 commands has
 exactly one output; that `node-2` gets partitions back when it is started again; and that no token or password is in a
 container's command or log or in the image's history. It uses the project `truso-deploy` and deletes it at the end, so
-it refuses to run if the project, `.env` or `tokens.toml` exists.
+it refuses to run if the project, `.env`, `node.env` or `tokens.toml` exists.
 
 | Statement | How it is known |
 |---|---|
 | Takeover after SIGKILL, one output for each command | `test.sh` |
 | uid 10001; requests without a token are refused; the token is not in a log | `test.sh` |
+| The gateway does not get the variables of `node.env` | `test.sh` |
+| PostgreSQL does not start with an empty password | Run by hand |
+| What comes back after a restart of Docker | Docker's documentation of restart policies; not tried |
 | A lost state volume is rebuilt with nothing missing | Run by hand on both storages |
 | The commands of this page | Run by hand on both storages |
 | A node refuses another number of partitions | Run by hand on both storages |

@@ -10,9 +10,12 @@ name: truso-deploy
 x-node: &node
   image: ${TRUSO_IMAGE:?set it in .env}
   command: ["${TRUSO_NODE_BIN:?set it in .env}"]
-  # The storage settings, a database password among them: never in `command`,
-  # which every user of the machine can read in the process list.
-  env_file: [.env]
+  # The storage settings, a database password among them, and what only the
+  # nodes get, such as an LLM key. Never in `command`, which every user of the
+  # machine can read in the process list.
+  env_file:
+    - .env
+    - { path: node.env, required: false }
   # A node that exits by itself comes back; one stopped or killed with docker
   # stays down until it is started.
   restart: unless-stopped
@@ -92,8 +95,9 @@ services:
       - --tokens=/etc/truso/tokens.toml
     env_file: [.env]
     environment: { NO_COLOR: "1" }
-    # It exits until the nodes have set up every type it serves.
-    restart: on-failure
+    # It exits until the nodes have set up every type it serves. Not
+    # `on-failure`: that does not start it again after a restart of Docker.
+    restart: unless-stopped
     # Plain HTTP: put a TLS proxy in front before others can reach it.
     ports: ["127.0.0.1:${TRUSO_GATEWAY_PORT:-8080}:8080"]
     volumes:

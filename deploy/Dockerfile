@@ -26,7 +26,7 @@ COPY proto proto
 RUN --mount=type=cache,id=truso-deploy-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=truso-deploy-target,target=/repo/target,sharing=locked \
     : "${PACKAGE:?give --build-arg PACKAGE=<package>}" "${BIN:?give --build-arg BIN=<binary>}" \
-    && find crates examples proto -type f -exec touch {} + \
+    && find crates examples benches proto -type f -exec touch {} + \
     && cargo build --release --locked -p "$PACKAGE" --bin "$BIN" -p truso-cli --bin truso \
     && install -D -t /out "target/release/$BIN" target/release/truso
 

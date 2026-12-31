@@ -7,7 +7,8 @@
 #
 # It uses the Compose project truso-deploy, as the README does, and removes it
 # with its volumes at the end. So it refuses to run, changing nothing, if that
-# project has containers or volumes, or if `.env` or `tokens.toml` exists.
+# project has containers or volumes, or if `.env`, `node.env` or `tokens.toml`
+# exists.
 set -euo pipefail
 # A caller's `bash -x` would print the token.
 set +x
@@ -27,6 +28,7 @@ for var in $(compgen -v | grep -E '^(TRUSO_|COMPOSE_|POSTGRES_)'); do unset "$va
 PROJECT=truso-deploy
 IMAGE=truso-deploy/starter:test
 ENV_FILE=deploy/compose/.env
+NODE_ENV_FILE=deploy/compose/node.env
 TOKENS_FILE=deploy/compose/tokens.toml
 LIVENESS_MS=6000
 # The LLM is slow, so that the kill finds calls without an answer.
@@ -73,7 +75,7 @@ finish() {
       status=1
     fi
   fi
-  if $WROTE_FILES; then rm -f "$ENV_FILE" "$TOKENS_FILE"; fi
+  if $WROTE_FILES; then rm -f "$ENV_FILE" "$NODE_ENV_FILE" "$TOKENS_FILE"; fi
   rm -r "$OUT"
   if [ "$status" = 0 ]; then
     echo "OK    the Compose stack on $BACKEND ($SECONDS s)"
@@ -90,7 +92,7 @@ trap 'exit 143' TERM HUP
 docker info >/dev/null 2>&1 || die "Docker does not answer; is it running?"
 there="$(leftovers)"
 [ -z "$there" ] || die "the project $PROJECT exists already; this test would remove it: $there"
-for file in "$ENV_FILE" "$TOKENS_FILE"; do
+for file in "$ENV_FILE" "$NODE_ENV_FILE" "$TOKENS_FILE"; do
   [ ! -e "$file" ] || die "$file exists; this test would overwrite it"
 done
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -124,6 +126,8 @@ sha256 = "$SHA256"
 roles = ["send", "read"]
 types = ["greeter"]
 EOF
+# The gateway, uid 10001, reads it, whatever the caller's umask.
+chmod 644 "$TOKENS_FILE"
 (umask 077 && cat >"$ENV_FILE") <<EOF
 TRUSO_IMAGE=$IMAGE
 TRUSO_NODE_BIN=starter-node
@@ -136,7 +140,11 @@ TRUSO_KAFKA_BOOTSTRAP=kafka:29092
 POSTGRES_PASSWORD=$PASSWORD
 TRUSO_POSTGRES_URL=postgres://truso:$PASSWORD@postgres:5432/truso
 TRUSO_LIVENESS_TIMEOUT_MS=$LIVENESS_MS
+EOF
+# The marker stands for an LLM key.
+(umask 077 && cat >"$NODE_ENV_FILE") <<EOF
 TRUSO_FAKE_LLM_DELAY_MS=$LLM_DELAY_MS
+NODE_ONLY_MARKER=not-a-key
 EOF
 services="$(dc config --services | sort | xargs)"
 [ "$services" = "$(printf '%s\n' gateway node-1 node-2 "$BACKEND" | sort | xargs)" ] ||
@@ -226,7 +234,8 @@ done
 TAKEOVER=$((SECONDS - KILLED))
 # Longer than the liveness timeout and an LLM call, for a second output of a
 # command to show up.
-sleep 10
+SETTLE=10
+sleep "$SETTLE"
 read_outputs "$OUT/outputs"
 for i in $(seq 1 40); do
   n="$(grep -cE "^[0-9]+ person-$i\$" "$OUT/outputs" || true)"
@@ -246,6 +255,8 @@ until owners >"$OUT/owners" 2>/dev/null && [ -n "$(partitions_of node-2 "$OUT/ow
   [ "$SECONDS" -lt "$deadline" ] || die "node-2 got no partition back"
   sleep 1
 done
+# Recovery, or an LLM call made again, may put out something late.
+sleep "$SETTLE"
 read_outputs "$OUT/again"
 [ "$(sort "$OUT/outputs")" = "$(sort "$OUT/again")" ] || die "the outputs changed when node-2 came back"
 pass "node-2 is back and owns partitions; the outputs are the same 40"
@@ -257,6 +268,16 @@ has_secret() { grep -qF -f <(printf '%s\n%s\n' "$TOKEN" "$PASSWORD"); }
 # The check itself: the environment is where the password has to be.
 docker inspect --format '{{json .Config.Env}}' "$(dc ps -q node-1)" >"$OUT/environment"
 has_secret <"$OUT/environment" || die "the search for secrets does not find the password in node-1's environment"
+for service in node-1 node-2 gateway; do
+  docker inspect --format '{{json .Config.Env}}' "$(dc ps -q "$service")" >"$OUT/environment"
+  found=no
+  if grep -q NODE_ONLY_MARKER "$OUT/environment"; then found=yes; fi
+  case "$service:$found" in
+    node-?:yes | gateway:no) ;;
+    *) die "a variable of node.env in the environment of $service: $found" ;;
+  esac
+done
+pass "the variables of node.env are in the environment of both nodes and not in the gateway's"
 containers=0
 for id in $(dc ps -aq); do
   name="$(docker inspect --format '{{.Name}}' "$id")"
