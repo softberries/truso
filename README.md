@@ -147,7 +147,7 @@ All of these are built and tested on both backends unless the row says otherwise
 | Timers and human waits | `ctx.schedule`, `ctx.await_human` with a timeout; answered with `truso reply` or over HTTP | `crates/truso-runtime/tests/waits.rs` |
 | Messages between agents | `ctx.send` and `ctx.ask`, delivered once | `crates/truso-runtime/tests/messages.rs` |
 | Command dedupe | A command sent twice with the same id is refused as a duplicate | `crates/truso-runtime/tests/messages.rs`, `tests/chaos/tests/messages.rs` |
-| Passivation | Idle agents leave memory (after 5 minutes by default) and come back unchanged | `crates/truso-runtime/src/resident.rs`; tests in `tests/messages.rs` and `tests/waits.rs` of that crate |
+| Passivation | Idle agents leave memory (after 5 minutes by default) and come back unchanged | `crates/truso-runtime/src/resident.rs`, `crates/truso-runtime/tests/messages.rs` |
 | Encryption and erasure | A key per agent; erasing an agent makes its journal unreadable | `crates/truso-crypt`, `crates/truso-runtime/tests/encryption.rs` |
 | Large payloads | Kept in a blob store, referenced from the journal | `crates/truso-blob`, `crates/truso-runtime/tests/blobs.rs` |
 | HTTP gateway | Send commands, read outputs, reply to waits; tokens with roles, scoped per agent type; OpenAPI document | `crates/truso-gateway`, `sdks/openapi.json` |
