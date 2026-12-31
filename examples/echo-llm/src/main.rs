@@ -7,10 +7,12 @@
 //! `TRUSO_AGENT_NAME`. `TRUSO_STORE` (`memory`, `redb`, or `rocksdb` if built
 //! with that feature) and `TRUSO_STATE_DIR` choose the local state store;
 //! without `TRUSO_STORE` the library default applies: redb with a state
-//! directory, memory without.
+//! directory, memory without. `TRUSO_FAKE_LLM_DELAY_MS` makes the fake LLM
+//! take that many milliseconds per answer (default 0: it answers at once).
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -36,6 +38,9 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Milliseconds the fake LLM takes to answer; 0 answers at once.
+    #[arg(long, env = "TRUSO_FAKE_LLM_DELAY_MS", default_value_t = 0)]
+    fake_llm_delay_ms: u64,
 }
 
 #[tokio::main]
@@ -54,9 +59,13 @@ async fn main() -> anyhow::Result<()> {
     if let Some(name) = args.name {
         opts = opts.name(name);
     }
+    let llm = match args.fake_llm_delay_ms {
+        0 => FakeLlm::new(),
+        ms => FakeLlm::with_delay(Duration::from_millis(ms)),
+    };
     let mut builder = Node::builder()
         .storage(truso_backends::from_env().await?)
-        .llm(Arc::new(FakeLlm::new()))
+        .llm(Arc::new(llm))
         .register::<EchoLlm>(opts);
     if let Some(store) = args.store {
         builder = builder.store(store);

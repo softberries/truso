@@ -1,3 +1,10 @@
+# Services for local development and the test kit.
+#
+# The project name is set because Compose's default is this directory's name,
+# `deploy`, which other repositories use too: Compose would then take their
+# containers and volumes for this file's, and replace them.
+name: truso-dev
+
 services:
   kafka:
     image: apache/kafka:4.4.0
@@ -39,6 +46,27 @@ services:
       - /var/lib/redpanda/data:uid=101,gid=101
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health -X brokers=127.0.0.1:19092 | grep -Eq 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # PostgreSQL for local development. Started only with `--profile postgres`.
+  # The user, password and database are for local development only: the port
+  # is published on 127.0.0.1, and nothing else should use these credentials.
+  postgres:
+    profiles: [postgres]
+    image: postgres:17
+    container_name: truso-postgres-dev
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_USER: truso
+      POSTGRES_PASSWORD: truso-dev
+      POSTGRES_DB: truso
+    healthcheck:
+      # Over TCP: during its first start the image runs a temporary server
+      # that listens on the Unix socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U truso -d truso"]
       interval: 2s
       timeout: 5s
       retries: 30

@@ -35,4 +35,4 @@ truso-core = { version = "0.0.0", path = "../truso-core" }
 tokio = { version = "1.54.1", features = ["time"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "test-util"] }
