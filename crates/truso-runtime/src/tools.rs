@@ -74,6 +74,18 @@
 //! the result is offloaded ([`crate::crypt::seal_outcome`]). Every call of
 //! an encrypted type, with a key or not, logs the kind and length of an
 //! error or reason, never its text ([`Secrecy`]).
+//!
+//! The effects of a node share a limit on how many run at once
+//! ([`crate::NodeBuilder::max_concurrent_effects`], default 256). LLM calls,
+//! regenerations, `Idempotent` tool calls and a `Queryable` tool's status
+//! question wait for a place, first come, first served, from before the first
+//! attempt until the outcome is sent; the wait before a status question holds
+//! none. A call bound to a moment, an `AtMostOnce` or `Queryable` tool call
+//! ordered by a commit, never waits: it takes a place at once and is counted,
+//! so those calls can put the node over the limit. A rejection,
+//! `owner_changed`, a stray retry order and a timer or wait timeout firing
+//! call nothing and take no place. A waiting call is cancelled with its
+//! partition.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};

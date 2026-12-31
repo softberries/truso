@@ -50,6 +50,17 @@
 //! transaction, and their outcomes come back as commands. LLM calls still
 //! pending when a partition is taken over are run again; tool calls are run
 //! by their tool's declared semantics (decisions 032, 034).
+//!
+//! The effects of a node, over all its agent types, share one limit on how
+//! many run at once ([`NodeBuilder::max_concurrent_effects`], default
+//! [`DEFAULT_MAX_CONCURRENT_EFFECTS`]). Its metrics, without labels:
+//! `truso_effects_running` (gauge of places taken, which calls that never
+//! wait can put over the limit), `truso_effects_queued` (gauge of calls
+//! waiting for a place) and `truso_effect_queue_seconds` (histogram of the
+//! time waited for each place taken by a call that waits its turn, 0 if one
+//! was free; a call that never waits records none). The gauges are first set
+//! when an effect takes a place; several nodes in one process write the same
+//! gauges.
 
 mod batch;
 mod blobs;
@@ -77,7 +88,7 @@ mod tools;
 pub use batch::BatchOptions;
 pub use blobs::{BLOB_THRESHOLD, BlobOptions};
 pub use clock::{Clock, SystemClock};
-pub use node::{AgentOptions, Node, NodeBuilder};
+pub use node::{AgentOptions, DEFAULT_MAX_CONCURRENT_EFFECTS, Node, NodeBuilder};
 pub use resident::Passivation;
 pub use signal::stop_signal;
 pub use snapshots::SnapshotPolicy;

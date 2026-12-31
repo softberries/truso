@@ -118,6 +118,9 @@ pub(crate) struct RunnerConfig {
     /// Where the agents' messages go; one for the node, shared by its
     /// runners.
     pub targets: Arc<Targets>,
+    /// The effects running at once; one limit for the node, shared by its
+    /// runners. See [`crate::NodeBuilder::max_concurrent_effects`].
+    pub limit: EffectLimit,
 }
 
 /// The operations of a partition's writer that the runner uses: a
@@ -471,7 +474,7 @@ impl<A: Agent, W: TxnWrite> Runner<A, W> {
                 store,
                 threshold: config.blob_options.threshold,
             }),
-            limit: EffectLimit::new(None),
+            limit: config.limit.clone(),
         };
         let dispatcher = Dispatcher::new(
             config.storage.as_ref(),
@@ -3356,6 +3359,7 @@ mod tests {
             snapshots: Some(SnapshotPolicy::default()),
             passivation: Passivation::off(),
             conversation: None,
+            limit: EffectLimit::new(None),
         }
     }
 

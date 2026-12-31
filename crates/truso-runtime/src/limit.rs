@@ -11,6 +11,12 @@
 //! most the number of such calls running; a place freed while it is exceeded
 //! goes to nobody.
 //!
+//! Metrics, through the `metrics` facade, without labels: the gauges
+//! `truso_effects_running` and `truso_effects_queued`, set at every change,
+//! and the histogram `truso_effect_queue_seconds`, the wait of each place
+//! taken through [`EffectLimit::acquire_logged`]; [`EffectLimit::take_now`]
+//! records no wait.
+//!
 //! Waiting and holding are both safe to cancel, since a lost partition aborts
 //! its calls: an aborted waiter leaves its queue, or passes on the place it
 //! had already been given; an aborted holder drops its permit.
@@ -48,6 +54,13 @@ struct State {
 }
 
 impl State {
+    /// Sets the gauges to what the state holds. Called under the lock after
+    /// every change, so an older count never replaces a newer one.
+    fn publish(&self) {
+        metrics::gauge!("truso_effects_running").set(self.running as f64);
+        metrics::gauge!("truso_effects_queued").set(self.queue.len() as f64);
+    }
+
     /// Gives a place that is no longer used to the next waiter, or frees it
     /// if nobody waits or more than `max` places are taken: a waiter runs
     /// only within the limit.
@@ -81,12 +94,14 @@ impl EffectLimit {
             let mut state = self.lock();
             if self.max.is_none_or(|max| state.running < max.get()) {
                 state.running += 1;
+                state.publish();
                 return Permit {
                     limit: self.clone(),
                 };
             }
             let given = Arc::new(Notify::new());
             state.queue.push_back(given.clone());
+            state.publish();
             Waiting {
                 limit: self,
                 given,
@@ -104,18 +119,24 @@ impl EffectLimit {
     /// must not be delayed. It counts like any other, so while it is held
     /// the calls that wait may wait longer.
     pub(crate) fn take_now(&self) -> Permit {
-        self.lock().running += 1;
+        let mut state = self.lock();
+        state.running += 1;
+        state.publish();
+        drop(state);
         Permit {
             limit: self.clone(),
         }
     }
 
-    /// [`EffectLimit::acquire`], timed on `clock`: a wait longer than
-    /// [`SLOW_QUEUE`] is logged, in the caller's span.
+    /// [`EffectLimit::acquire`], timed on `clock`: the wait is recorded in
+    /// `truso_effect_queue_seconds`, and one longer than [`SLOW_QUEUE`] is
+    /// logged, in the caller's span. What runs effects takes its places
+    /// through this.
     pub(crate) async fn acquire_logged(&self, clock: &dyn Clock) -> Permit {
         let arrived = clock.monotonic();
         let permit = self.acquire().await;
         let waited = clock.monotonic().saturating_sub(arrived);
+        metrics::histogram!("truso_effect_queue_seconds").record(waited.as_secs_f64());
         if waited > SLOW_QUEUE {
             tracing::info!(
                 waited_ms = waited.as_millis(),
@@ -123,6 +144,12 @@ impl EffectLimit {
             );
         }
         permit
+    }
+
+    /// The limit; `None` is no limit.
+    #[cfg(test)]
+    pub(crate) fn max(&self) -> Option<NonZeroUsize> {
+        self.max
     }
 
     /// Places taken now.
@@ -168,6 +195,7 @@ impl Drop for Waiting<'_> {
             // Only a hand-over takes a waiter off its queue.
             None => state.hand_over(self.limit.max),
         }
+        state.publish();
     }
 }
 
@@ -180,7 +208,9 @@ pub(crate) struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.limit.lock().hand_over(self.limit.max);
+        let mut state = self.limit.lock();
+        state.hand_over(self.limit.max);
+        state.publish();
     }
 }
 
@@ -189,11 +219,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use tokio::sync::mpsc;
     use tokio::task::{JoinHandle, JoinSet};
     use tokio::time::timeout;
 
     use super::*;
+    use crate::clock::TestClock;
 
     fn limited(max: usize) -> EffectLimit {
         EffectLimit::new(Some(NonZeroUsize::new(max).unwrap()))
@@ -375,6 +407,71 @@ mod tests {
         assert_eq!(next(&mut got).await, "B");
         settle().await;
         assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    /// The gauges of running and queued calls, and the waits, in seconds,
+    /// recorded since the last reading. A reading resets the recorder, so
+    /// each follows a change that sets the gauges again.
+    fn measured(snapshotter: &Snapshotter) -> (f64, f64, Vec<f64>) {
+        let (mut running, mut queued, mut waits) = (None, None, Vec::new());
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let key = key.key();
+            assert_eq!(key.labels().count(), 0, "{key:?}");
+            match (key.name(), value) {
+                ("truso_effects_running", DebugValue::Gauge(n)) => running = Some(n.0),
+                ("truso_effects_queued", DebugValue::Gauge(n)) => queued = Some(n.0),
+                ("truso_effect_queue_seconds", DebugValue::Histogram(values)) => {
+                    waits.extend(values.into_iter().map(|v| v.0));
+                }
+                (name, value) => panic!("{name}: {value:?}"),
+            }
+        }
+        (running.unwrap(), queued.unwrap(), waits)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gauges_follow_running_and_queued() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let clock = TestClock::default();
+        let limit = limited(1);
+        let waiting = || {
+            let (limit, clock) = (limit.clone(), clock.clone());
+            tokio::spawn(async move {
+                let _permit = limit.acquire_logged(&clock).await;
+            })
+        };
+
+        let held = limit.acquire_logged(&clock).await;
+        assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![0.0]));
+        let waiter = waiting();
+        settle().await;
+        assert_eq!(measured(&snapshotter), (1.0, 1.0, vec![]));
+        clock.advance(Duration::from_secs(2));
+        drop(held);
+        // The place is the waiter's, which has not run since.
+        assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
+        waiter.await.unwrap();
+        assert_eq!(measured(&snapshotter), (0.0, 0.0, vec![2.0]));
+
+        // Without waiting, over the limit too: no wait is recorded.
+        let first = limit.take_now();
+        assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
+        let second = limit.take_now();
+        assert_eq!(measured(&snapshotter), (2.0, 0.0, vec![]));
+        drop(second);
+        assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
+
+        // A cancelled waiter leaves the queue, and records no wait.
+        let waiter = waiting();
+        settle().await;
+        assert_eq!(measured(&snapshotter), (1.0, 1.0, vec![]));
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
+        drop(first);
+        assert_eq!(measured(&snapshotter), (0.0, 0.0, vec![]));
     }
 
     #[tokio::test(start_paused = true)]
