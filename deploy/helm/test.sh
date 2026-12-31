@@ -11,7 +11,9 @@
 # It makes the kind cluster truso-quickstart if there is none and keeps it for
 # the next run; --delete-cluster removes it. Everything else is in the namespace
 # truso-test, which it removes at the end. It has a kubeconfig of its own,
-# test/.kubeconfig, and neither reads nor changes yours.
+# test/.kubeconfig, and neither reads nor changes yours. The cluster has kind's
+# default Kubernetes, or that of the node image in TRUSO_KIND_IMAGE. The chart
+# refuses one before 1.34.
 set -euo pipefail
 # A caller's `bash -x` would print the token.
 set +x
@@ -112,9 +114,11 @@ trap 'exit 143' TERM HUP
 # -------------------------------------------------------------- 1. the cluster
 docker info >/dev/null 2>&1 || die "Docker does not answer; is it running?"
 if [ -n "$(kind get nodes --name "$CLUSTER" 2>/dev/null)" ]; then
+  [ "${TRUSO_KIND_IMAGE:-}" = "" ] || [ "$(docker inspect --format '{{.Config.Image}}' "$CLUSTER-control-plane")" = "$TRUSO_KIND_IMAGE" ] ||
+    die "the cluster there is not of $TRUSO_KIND_IMAGE; remove it with $0 --delete-cluster"
   kind export kubeconfig --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >"$OUT/kind" 2>&1 || { cat "$OUT/kind" >&2; die "no kubeconfig"; }
 else
-  kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 180s >"$OUT/kind" 2>&1 ||
+  kind create cluster --name "$CLUSTER" ${TRUSO_KIND_IMAGE:+--image "$TRUSO_KIND_IMAGE"} --kubeconfig "$KUBECONFIG" --wait 180s >"$OUT/kind" 2>&1 ||
     { cat "$OUT/kind" >&2; die "the cluster did not start"; }
 fi
 server="$(kubectl --context "$CONTEXT" config view --minify -o jsonpath='{.clusters[0].cluster.server}')"

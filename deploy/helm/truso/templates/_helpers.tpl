@@ -15,7 +15,7 @@ dots, and starts with a letter ("truso.validate").
 {{- define "truso.selectorLabels" -}}
 {{- $root := index . 0 -}}
 app.kubernetes.io/name: {{ $root.Chart.Name }}
-app.kubernetes.io/instance: {{ $root.Release.Name }}
+app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
 app.kubernetes.io/component: {{ index . 1 }}
 {{- end -}}
 
@@ -54,6 +54,7 @@ helm.sh/chart: {{ printf "%s-%s" $root.Chart.Name $root.Chart.Version | replace 
 {{- if not $v.storage.kind }}{{ fail "storage.kind is required: kafka or postgres" }}{{ end -}}
 {{- if and (eq $v.storage.kind "kafka") (not $v.storage.kafka.bootstrap) }}{{ fail "storage.kafka.bootstrap is required with storage.kind=kafka: host:port[,host:port...]" }}{{ end -}}
 {{- if and (eq $v.storage.kind "postgres") (not $v.storage.postgres.existingSecret) }}{{ fail "storage.postgres.existingSecret is required with storage.kind=postgres: the name of a Secret that holds the connection URL" }}{{ end -}}
+{{- if and (eq $v.storage.kind "postgres") $v.node.livenessTimeoutMs (le (mul $v.node.minReadySeconds 1000) (int64 $v.node.livenessTimeoutMs)) }}{{ fail "node.minReadySeconds must be longer than node.livenessTimeoutMs with storage.kind=postgres: a node that cannot reach the database exits only after that, and the rollout would go on to the next" }}{{ end -}}
 {{- if not $v.node.partitions }}{{ fail "node.partitions is required: the partition count of the agent type, fixed once it is set up" }}{{ end -}}
 {{- if not $v.image.repository }}{{ fail "image.repository is required: the image with your node binary and the truso CLI" }}{{ end -}}
 {{- if not $v.image.tag }}{{ fail "image.tag is required" }}{{ end -}}

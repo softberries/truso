@@ -4,6 +4,8 @@ Runs your node image as a StatefulSet and `truso gateway`, from the same image, 
 cluster or a PostgreSQL database, is yours: the chart does not install one. The commands are for the root of the
 repository.
 
+It needs Kubernetes 1.34 or later, and Helm refuses to install it on an older one: see "Rollouts".
+
 | Object | What it is |
 |---|---|
 | StatefulSet `<name>-node` | Your node binary, 2 pods by default. They share the partitions of the agent type |
@@ -66,8 +68,8 @@ repository.
    `--set storage.kind=postgres --set storage.postgres.existingSecret=truso-postgres`.
 
 The gateway exits until the nodes have set up every type it serves, and Kubernetes restarts it, so a few restarts at
-the first installation are normal. In 18 runs of `test.sh`, with the image and a running storage already on the cluster's
-machine, it was ready 12 to 14 s after `helm install`, after 2 restarts. Kubernetes waits longer before each restart, up
+the first installation are normal. In 20 runs of `test.sh` on Kubernetes 1.35, with the image and a running storage
+already on the cluster's machine, it was ready 12 to 14 s after `helm install`, after 2 restarts; in one on 1.34, 26 s. Kubernetes waits longer before each restart, up
 to 5 minutes, so it can be late if the nodes take long to start, for example to pull the image.
 
 ## Values
@@ -123,8 +125,8 @@ sooner, and also takes a slow node for a dead one sooner. Kafka brokers refuse l
 `group.min.session.timeout.ms` is changed.
 
 In `test.sh`, with 6000 ms, a node was killed with SIGKILL while it had commands to answer, and no pod replaced it until
-the other node had taken over. The last of the 40 outputs was there 10 to 11 s after the kill on Kafka (4 runs) and
-8 s on PostgreSQL (3 runs), 2 s of an LLM call included.
+the other node had taken over. The last of the 40 outputs was there 10 to 13 s after the kill on Kafka (6 runs) and
+8 s on PostgreSQL (4 runs), 2 s of an LLM call included.
 An LLM call that was pending may be made again (more than once after several crashes or takeovers); its answer is
 journaled and delivered once.
 
@@ -173,9 +175,13 @@ The gateway has both: `/healthz` for liveness, which answers once it listens, an
 - It stops the rollout at the first pod if the node exits within that time: a wrong command, another number of
   partitions, a storage that cannot be reached. On Kafka a node gives up after 30 s, on PostgreSQL after the liveness
   timeout, 10 s by default. If you set `node.livenessTimeoutMs` to 45 s or more on PostgreSQL, raise
-  `node.minReadySeconds` above it. The other nodes keep working.
+  `node.minReadySeconds` above it: the chart refuses it otherwise. The other nodes keep working.
 - It does not notice a node that runs but does no work: one that hangs, does not get partitions, or fails every LLM call
   because of a wrong key. It does not notice one that exits later either. For that, add a probe.
+
+The guard is why the chart needs Kubernetes 1.34. With pods that are managed in parallel, as here, an older one does not
+wait for `minReadySeconds` in a rollout. On 1.33.7 an upgrade to a Kafka that cannot be reached replaced the second node
+2 s after the first, and no node was left that worked.
 
 After a rollout that stopped, `helm rollback` alone is not enough: Kubernetes 1.35 did not replace the failing pod within
 4 minutes. Delete it: `kubectl delete pod <name>-node-<n>`.
@@ -237,12 +243,14 @@ each storage, and that no manifest holds a Secret, a ConfigMap, a database URL o
 `deploy/helm/test.sh <kafka|postgres>` makes a local [kind](https://kind.sigs.k8s.io) cluster with one machine, and in it
 the test storage of `deploy/helm/test/kind-storage.yaml`, which is not for real use. It installs the chart with the image
 of `examples/starter`, sends 20 commands through the gateway, kills a node, sends 20 more, and checks that the other
-node takes over and that each of the 40 has exactly one output. The cluster stays for the next run; `deploy/helm/test.sh --delete-cluster` removes it.
+node takes over and that each of the 40 has exactly one output. The cluster stays for the next run; `deploy/helm/test.sh --delete-cluster` removes it. `TRUSO_KIND_IMAGE` chooses
+another node image, and with it another Kubernetes.
 
 | Statement | How it is known |
 |---|---|
 | Takeover by the other node after SIGKILL, one output for each command; then the pod is replaced and gets partitions | `test.sh`, both storages, Kubernetes 1.35 |
-| A rollout to a storage that cannot be reached stops at the first pod, and the other node answers a command | `test.sh`, both storages |
+| A rollout to a storage that cannot be reached stops at the first pod, and the other node answers a command | `test.sh`, both storages on Kubernetes 1.35, Kafka on 1.34.3 |
+| On Kubernetes 1.33.7 it does not stop, and Helm refuses to install the chart there | `test.sh` on Kafka, once with the chart before it required 1.34 and once after |
 | How long a node takes to leave; `kubectl delete pod` hangs when it misses the deletion | By hand on Kafka, the second by delaying its request |
 | The gateway's port during its rollout | By hand: 997 requests from another pod, none refused |
 | uid and gid, capabilities, no new privileges, seccomp, read-only root file system | `test.sh`, read in the running containers |

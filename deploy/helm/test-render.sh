@@ -73,6 +73,9 @@ for secret in storage.postgres.existingSecret gateway.tokens.existingSecret; do
     --set "$secret=postgres://u:made-up@db/truso"
   if grep -qF made-up "$OUT/refused"; then die "the message quotes what was pasted for $secret"; fi
 done
+refused "node.minReadySeconds must be longer than node.livenessTimeoutMs" "${postgres[@]}" "${all[@]}" \
+  --set node.livenessTimeoutMs=45000
+refused "chart requires kubeVersion: >=1.34.0-0" "${kafka[@]}" "${all[@]}" --kube-version 1.33.0
 RELEASE=1st refused "the release name must start with a letter" "${kafka[@]}" "${all[@]}"
 
 # --------------------------------------------------------- 3. lint and render
@@ -83,7 +86,7 @@ for storage in kafka postgres; do
   helm --kube-context kind-truso-quickstart lint --strict truso "${s[@]}" "${all[@]}" >"$OUT/lint" 2>&1 ||
     die "helm lint: $(cat "$OUT/lint")"
   # Every optional object and field on.
-  render "${s[@]}" "${all[@]}" --set podDisruptionBudget.enabled=true --set node.livenessTimeoutMs=6000000 \
+  render "${s[@]}" "${all[@]}" --set podDisruptionBudget.enabled=true --set node.livenessTimeoutMs=6000000 --set node.minReadySeconds=6001 \
     --set node.livenessProbe.httpGet.path=/live --set node.agentName=greeter >"$OUT/$storage.yaml"
   for kind in StatefulSet Deployment Service ServiceAccount PodDisruptionBudget; do has "$OUT/$storage.yaml" "kind: $kind"; done
   has "$OUT/$storage.yaml" '"--types=greeter,other"'
@@ -113,6 +116,10 @@ RELEASE=v1.2 render "${kafka[@]}" "${all[@]}" >"$OUT/dotted.yaml"
 has "$OUT/dotted.yaml" 'name: v1-2-truso-gateway'
 hasnt "$OUT/dotted.yaml" 'name: v1.2'
 pass "a release name with a dot gives names without"
+RELEASE=true render "${kafka[@]}" "${all[@]}" --set podDisruptionBudget.enabled=true >"$OUT/true.yaml"
+has "$OUT/true.yaml" 'app.kubernetes.io/instance: "true"'
+hasnt "$OUT/true.yaml" 'app.kubernetes.io/instance: true'
+pass "a release named true gives labels that are strings"
 
 # A certificate authority for PostgreSQL, and a key from a Secret.
 cat >"$OUT/extra.yaml" <<'YAML'
