@@ -7,7 +7,7 @@
 # Containers `truso-kafka` and `truso-redpanda` made by this file before it had
 # a name belong to the project `deploy`. Remove them once, with their data, or
 # `up` fails with "container name already in use":
-# `docker rm -f truso-kafka truso-redpanda`
+# `docker rm -f -v truso-kafka truso-redpanda`
 name: truso-dev
 
 services:

@@ -12,7 +12,9 @@
 # every step passed. The steps have the numbers of the quickstart's sections.
 #
 # The commands in the `{ ... } >"$OUT/..."` groups are the pages' commands,
-# letter for letter and in the same order: check-commands.sh compares them.
+# letter for letter and in the same order: check-commands.sh compares them, in
+# both directions. A line in a group that the pages do not have ends with
+# `# script only`.
 set -euo pipefail
 
 usage() {
@@ -51,7 +53,10 @@ ECHO_PID=""
 GATEWAY_PID=""
 STARTER_PID=""
 
-# Ends step STEP if it takes longer than $1 seconds.
+# Ends the step if it takes longer than $1 seconds. Bash acts on the signal
+# only between two commands: this stops the `until` loops, whose commands are
+# short, but not a single command that hangs. Those that wait for something
+# have a limit of their own (`--timeout`, `--retry`, `--max-time`).
 watchdog() {
   local nap
   sleep "$1" &
@@ -235,18 +240,23 @@ passed "3 commands, outputs 1, 3, 6"
 step 5 "kill -9 the counter and start it again" 240
 {
   kill -9 "$COUNTER_PID"
-  KILLED=$SECONDS
-  killed "$COUNTER_PID"
+  KILLED=$SECONDS # script only
+  killed "$COUNTER_PID" # script only
   ./target/release/truso send counter "$AGENT" '{"Add":{"amount":4}}'
   ./target/release/truso send counter "$AGENT" '{"Add":{"amount":5}}'
   ./target/release/truso send counter "$AGENT" '{"Add":{"amount":6}}'
 } >"$OUT/5-send" 2>&1
+[ -n "$(find "$TRUSO_TMP/counter" -name state.redb)" ] ||
+  die "the killed node has no local copy of its state"
+{
+  rm -r "$TRUSO_TMP/counter"
+} >"$OUT/5-remove" 2>&1
 {
   TRUSO_STATE_DIR="$TRUSO_TMP/counter" ./target/release/counter > "$TRUSO_TMP/counter.log" 2>&1 &
   COUNTER_PID=$!
-  STARTED=$SECONDS
+  STARTED=$SECONDS # script only
   ./target/release/truso outputs counter --agent "$AGENT" --max 6 --timeout 60
-  ARRIVED=$SECONDS
+  ARRIVED=$SECONDS # script only
 } >"$OUT/5-outputs" 2>&1
 {
   ./target/release/truso outputs counter --agent "$AGENT" --timeout 5
@@ -258,6 +268,12 @@ shown 5-send
 shown 5-outputs
 shown 5-again
 shown 5-journal
+# The node says what it rebuilt the agent's partition from: the 9 records of
+# the first three commands at least, read from the journal.
+partition="$(sed -n '1s/^sent partition=\([0-9]*\) .*/\1/p' "$OUT/5-send")"
+recovered="$(grep "partition recovered .* partition=$partition " "$TRUSO_TMP/counter.log" | head -n 1)"
+replayed="$(echo "$recovered" | sed -n 's/.* replayed=\([0-9]*\) .*/\1/p')"
+[ "${replayed:-0}" -ge 9 ] || die "the partition was not rebuilt from the journal: $recovered"
 [ "$(grep -c '^sent ' "$OUT/5-send")" = 3 ] || die "three sends expected"
 same "outputs after the restart" "$(values 1 3 6 10 15 21)" "$(payloads 5-outputs)"
 same "outputs read again" "$(cat "$OUT/5-outputs")" "$(cat "$OUT/5-again")"
@@ -266,7 +282,7 @@ same "journal" \
 $((3 * i - 1)) Event
 $((3 * i)) OutputEmitted"; done)" \
   "$(awk '{ print $1, $2 }' "$OUT/5-journal")"
-passed "6 outputs, none missing, none twice; the 6th $((ARRIVED - STARTED)) s after the restart, $((ARRIVED - KILLED)) s after the kill"
+passed "$replayed journal records replayed; 6 outputs, none missing, none twice; the 6th $((ARRIVED - STARTED)) s after the restart, $((ARRIVED - KILLED)) s after the kill"
 
 # --------------------------------------------------- 6. kill during LLM call
 step 6 "kill -9 during an LLM call" 240
@@ -280,7 +296,7 @@ step 6 "kill -9 during an LLM call" 240
   ./target/release/truso send echo-llm "$AGENT" '{"Ask":{"text":"Are you still there?"}}'
   until ./target/release/truso journal echo-llm "$AGENT" | grep -q LlmIntent; do sleep 0.2; done
   kill -9 "$ECHO_PID"
-  killed "$ECHO_PID"
+  killed "$ECHO_PID" # script only
 } >"$OUT/6-kill" 2>&1
 {
   ./target/release/truso journal echo-llm "$AGENT"
@@ -293,9 +309,9 @@ same "journal while the call is pending" "1 InputReceived
 {
   TRUSO_STATE_DIR="$TRUSO_TMP/echo-llm" ./target/release/echo-llm > "$TRUSO_TMP/echo-llm.log" 2>&1 &
   ECHO_PID=$!
-  STARTED=$SECONDS
+  STARTED=$SECONDS # script only
   ./target/release/truso outputs echo-llm --agent "$AGENT" --max 1 --timeout 60
-  ARRIVED=$SECONDS
+  ARRIVED=$SECONDS # script only
 } >"$OUT/6-output" 2>&1
 {
   ./target/release/truso outputs echo-llm --agent "$AGENT" --timeout 5
@@ -332,7 +348,7 @@ grep -q '"status":"accepted".*"payload":{"value":28}' "$OUT/7-send" || die "the 
 numbers() { grep -oE '"value":[0-9]+' "$1" | cut -d: -f2 | xargs; }
 same "first page of the outputs" "1 3" "$(numbers "$OUT/7-outputs")"
 grep -q '"more":true' "$OUT/7-outputs" || die "the first page says there is no more"
-curl -s "http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/outputs" >"$OUT/7-all"
+curl -s --max-time 30 "http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/outputs" >"$OUT/7-all"
 same "all outputs over HTTP" "1 3 6 10 15 21 28" "$(numbers "$OUT/7-all")"
 passed "sent 7, got 28; 7 outputs listed"
 
@@ -366,14 +382,18 @@ passed "5 tests; one greeting"
 step 9 "stop the processes" 120
 {
   kill "$GATEWAY_PID" "$ECHO_PID" "$COUNTER_PID"
+  wait "$GATEWAY_PID" "$ECHO_PID" "$COUNTER_PID"
 } >"$OUT/9-stop" 2>&1
 for pid in "$GATEWAY_PID" "$ECHO_PID" "$COUNTER_PID"; do
-  wait "$pid" || die "process $pid did not stop cleanly"
+  if kill -0 "$pid" 2>/dev/null; then die "process $pid still runs"; fi
+done
+for node in counter echo-llm; do
+  grep -q "runner stopped" "$TRUSO_TMP/$node.log" || die "$node did not stop cleanly"
 done
 {
   rm -r "$TRUSO_TMP"
 } >>"$OUT/9-stop" 2>&1
-passed "all of them ended with status 0"
+passed "none left; both nodes stopped cleanly"
 if $DOWN; then
   step 9 "remove the storage" 120
   {

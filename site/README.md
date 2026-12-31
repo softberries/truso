@@ -6,7 +6,7 @@ The content of the Truso website. The website itself, which will render these pa
 |---|---|
 | `content/` | The pages, in Markdown. The front matter has `title`, `description` and `order` |
 | `tests/quickstart.sh` | Runs every command of `quickstart.md` and `first-agent.md` and checks the results |
-| `tests/check-commands.sh` | Checks that the pages show the commands of that script, and the code of the repository |
+| `tests/check-commands.sh` | Checks that the pages show the commands of that script, all of them and no others, and the code of the repository |
 
 After a change to a page, to the script or to `examples/starter`, run:
 

@@ -12,7 +12,7 @@ goes through its main parts.
 
 The state is what one agent remembers. There is one state per agent id, and your code never saves it:
 
-<!-- examples/starter/src/lib.rs:34-41 -->
+<!-- examples/starter/src/lib.rs:35-42 -->
 ```rust
 /// What one agent remembers. Your code never saves it; the runtime does.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ own, and answers may come in another order than the calls.
 
 A command is what others ask of the agent. It arrives as JSON, here `{"greet": "ada"}`:
 
-<!-- examples/starter/src/lib.rs:43-49 -->
+<!-- examples/starter/src/lib.rs:44-50 -->
 ```rust
 /// What others can ask of the agent, as JSON: `{"greet": "ada"}`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub enum Command {
 
 An event is what happened. Events go into the journal:
 
-<!-- examples/starter/src/lib.rs:51-66 -->
+<!-- examples/starter/src/lib.rs:52-67 -->
 ```rust
 /// What happened, as written to the journal. Old events are read again on
 /// every rebuild, so a change to this type must still read them.
@@ -69,7 +69,7 @@ pub enum Event {
 `handle` gets the state and one input. It cannot change the state. It returns events, and asks for effects and outputs
 through `ctx`:
 
-<!-- examples/starter/src/lib.rs:94-121 -->
+<!-- examples/starter/src/lib.rs:95-122 -->
 ```rust
     // Only decides. `call_llm` does not call the model: the runtime first
     // records the call in the journal, with the events, and then runs it.
@@ -113,7 +113,7 @@ count the greeting.
 
 ## `apply` changes the state
 
-<!-- examples/starter/src/lib.rs:134-148 -->
+<!-- examples/starter/src/lib.rs:135-149 -->
 ```rust
     // The same events must always give the same state. So `apply` uses only
     // its arguments: no clock, no random numbers, no files, no network.
@@ -132,9 +132,16 @@ count the greeting.
     }
 ```
 
-This is the only place where the state changes. After a crash, or when another node takes over, the runtime rebuilds the
-state: it takes the last snapshot, if there is one, and calls `apply` on the events after it. That gives the right state
-only if `apply` does the same thing every time.
+This is the only place where the state changes. After a restart, or when another node takes over, the runtime brings the
+state up to date with `apply`. Where it starts from depends on what there is:
+
+1. The node's local copy of the state, in `TRUSO_STATE_DIR`, if it matches the journal. Only the events after it are
+   applied.
+2. Without a usable copy, the snapshots in storage, if there are any, and the events after them.
+3. Without snapshots, nothing: every event in the journal is applied. This is what you saw in step 5 of the quickstart,
+   where you deleted the local copy.
+
+The result is right only if `apply` does the same thing every time.
 
 ## Test it
 
@@ -181,6 +188,9 @@ against it. It sends 20 commands and checks that each greeting is there once.
 Run them from the root of the repository, in the terminal of the [quickstart](quickstart.md), where storage runs and the
 variables are set. `TRUSO_TEST_STORAGE` chooses the storage of the second kind:
 
+This is a debug build, separate from the release build of the quickstart. From nothing it took 51 seconds, with the
+crates already downloaded, and 2.9 GB of disk.
+
 ```bash
 TRUSO_TEST_STORAGE="$TRUSO_STORAGE" cargo test -p starter
 ```
@@ -188,12 +198,12 @@ TRUSO_TEST_STORAGE="$TRUSO_STORAGE" cargo test -p starter
 ```text
 running 5 tests
 test commands_are_plain_json_and_an_empty_name_is_rejected ... ok
-test results_out_of_order_go_to_the_right_name ... ok
 test failed_greeting_reports_an_error_and_is_not_counted ... ok
+test results_out_of_order_go_to_the_right_name ... ok
 test greeting_counts_per_person ... ok
 test greeter_runs_on_real_storage ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.59s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.62s
 ```
 
 Only the part of the output with the tests is shown.
@@ -208,6 +218,8 @@ STARTER_PID=$!
 until ./target/release/truso owners greeter > /dev/null 2>&1; do sleep 1; done
 ```
 
+If this does not return, look at `$TRUSO_TMP/starter.log`.
+
 Greet someone, then read the output and the journal:
 
 ```bash
@@ -217,15 +229,15 @@ Greet someone, then read the output and the journal:
 ```
 
 ```text
-sent partition=2 offset=0
-demo-1798735363 seq=7 {"name":"ada","count":1,"greeting":"echo: Write a one-line greeting for ada."}
-1 InputReceived 2026-12-31T16:43:36.72Z cause=2:0 {"greet": "ada"}
-2 LlmIntent 2026-12-31T16:43:36.72Z cause=2:0 call=demo-1798735363:2 {"model":"fake","messages":[{"role":"user","content":[{"type":"text","text":"Write a one-line greeting for ada."}]}],"max_tokens":256}
-3 Event 2026-12-31T16:43:36.72Z cause=2:0 {"Asked":{"call":"demo-1798735363:2","name":"ada"}}
-4 InputReceived 2026-12-31T16:43:40.472Z cause=2:1 call=demo-1798735363:2 
-5 LlmResult 2026-12-31T16:43:40.472Z cause=2:1 call=demo-1798735363:2 {"message":{"role":"assistant","content":[{"type":"text","text":"echo: Write a one-line greeting for ada."}]},"stop":{"type":"end_turn"},"usage":{"input_tokens":0,"output_tokens":0},"model":"fake","latency_ms":3003}
-6 Event 2026-12-31T16:43:40.472Z cause=2:1 {"Greeted":"demo-1798735363:2"}
-7 OutputEmitted 2026-12-31T16:43:40.472Z cause=2:1 {"name":"ada","count":1,"greeting":"echo: Write a one-line greeting for ada."}
+sent partition=1 offset=0
+demo-1798736097 seq=7 {"name":"ada","count":1,"greeting":"echo: Write a one-line greeting for ada."}
+1 InputReceived 2026-12-31T16:56:09.001Z cause=1:0 {"greet": "ada"}
+2 LlmIntent 2026-12-31T16:56:09.001Z cause=1:0 call=demo-1798736097:2 {"model":"fake","messages":[{"role":"user","content":[{"type":"text","text":"Write a one-line greeting for ada."}]}],"max_tokens":256}
+3 Event 2026-12-31T16:56:09.001Z cause=1:0 {"Asked":{"call":"demo-1798736097:2","name":"ada"}}
+4 InputReceived 2026-12-31T16:56:12.76Z cause=1:1 call=demo-1798736097:2 
+5 LlmResult 2026-12-31T16:56:12.76Z cause=1:1 call=demo-1798736097:2 {"message":{"role":"assistant","content":[{"type":"text","text":"echo: Write a one-line greeting for ada."}]},"stop":{"type":"end_turn"},"usage":{"input_tokens":0,"output_tokens":0},"model":"fake","latency_ms":3003}
+6 Event 2026-12-31T16:56:12.76Z cause=1:1 {"Greeted":"demo-1798736097:2"}
+7 OutputEmitted 2026-12-31T16:56:12.76Z cause=1:1 {"name":"ada","count":1,"greeting":"echo: Write a one-line greeting for ada."}
 ```
 
 You can follow the code in the journal. `handle` got the command (record 1) and asked for a call (2) with the event

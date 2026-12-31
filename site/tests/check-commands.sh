@@ -2,22 +2,30 @@
 # Checks that the pages show what is run and what is in the repository:
 #
 # - every command in a ```bash block of the pages is a line of quickstart.sh,
-#   in the same order. Lines are compared whole, after joining lines continued
-#   with `\`, squeezing spaces and writing `${NAME}` as `$NAME`;
+#   in the same order;
+# - every command in a `{ ... }` group of quickstart.sh is in the pages, as
+#   many times as in the script, unless the line ends with `# script only`;
+# - a block of the pages is ```bash, ```text or ```rust: a command in any other
+#   one would go unchecked;
 # - every ```rust block follows a comment `<!-- <file>:<first>-<last> -->` and
 #   equals those lines of that file.
 #
-#   site/tests/check-commands.sh [<page>...]    default: the two tested pages
+# Commands are compared as whole lines, after joining lines continued with
+# `\`, squeezing spaces and writing `${NAME}` as `$NAME`.
 #
-# Runs none of the commands. Prints one line per page; exits 1 on any
-# difference.
+#   site/tests/check-commands.sh [<directory with the pages>]
+#
+# The default directory is site/content. Runs none of the commands. Exits 1 on
+# any difference.
 set -euo pipefail
 
+PAGES="$(cd "${1:-$(dirname "$0")/../content}" && pwd)"
 cd "$(dirname "$0")/../.."
 SCRIPT="${QUICKSTART_SCRIPT:-site/tests/quickstart.sh}"
-if [ $# -eq 0 ]; then
-  set -- site/content/quickstart.md site/content/first-agent.md
-fi
+NAMES="quickstart.md first-agent.md"
+# In a variable, because bash and the C library read a quoted or escaped `<`
+# in a pattern in different ways.
+SOURCE_PATTERN='^<!-- ([^: ]+):([0-9]+)-([0-9]+) -->$'
 
 # One command per line, normalised; blank lines and comments are left out.
 normalise() {
@@ -40,9 +48,31 @@ bash_blocks() {
   awk '/^```/ { inside = ($0 == "```bash"); next } inside' "$1"
 }
 
-# Compares the commands of page $1 with the script; prints what differs.
+# The lines of the script's groups that the pages must have.
+groups() {
+  awk '
+    /^ *\{$/ { inside = 1; next }
+    /^ *\}( *>.*)?$/ { inside = 0 }
+    inside && !/# script only$/' "$SCRIPT"
+}
+
+# Prints the blocks of page $1 that are none of bash, text and rust.
+check_fences() {
+  awk -v page="$2" '
+    /^[ \t]*(```|~~~)/ {
+      if (open) { open = 0; next }
+      open = 1
+      if ($0 !~ /^```(bash|text|rust)$/) {
+        print page ":" NR ": only ```bash, ```text and ```rust blocks are checked: " $0
+        bad = 1
+      }
+    }
+    END { exit bad }' "$1"
+}
+
+# Compares the commands of page $1, named $2, with the script.
 check_commands() {
-  awk -v page="$1" '
+  awk -v page="$2" '
     NR == FNR { script[NR] = $0; known[$0] = 1; lines = NR; next }
     {
       count++
@@ -57,9 +87,25 @@ check_commands() {
     }' <(normalise <"$SCRIPT") <(bash_blocks "$1" | normalise)
 }
 
-# Compares each quoted ```rust block of page $1 with the file it names.
+# Compares the commands of the script's groups with those of all pages.
+check_script() {
+  awk '
+    NR == FNR { shown[$0]++; next }
+    { ran[$0]++; count++ }
+    END {
+      if (!count) { print "script: no commands found"; exit 1 }
+      for (line in ran)
+        if (ran[line] != shown[line] + 0) {
+          print "script: " ran[line] " times in the script, " shown[line] + 0 " in the pages: " line
+          bad = 1
+        }
+      exit bad
+    }' <(for name in $NAMES; do bash_blocks "$PAGES/$name"; done | normalise) <(groups | normalise)
+}
+
+# Compares each quoted ```rust block of page $1, named $2, with its source.
 check_quotes() {
-  local page="$1" bad=0 line number=0 source="" block="" inside=false file first last
+  local page="$2" bad=0 line number=0 source="" block="" inside=false file first last
   while IFS= read -r line || [ -n "$line" ]; do
     number=$((number + 1))
     if $inside; then
@@ -68,7 +114,7 @@ check_quotes() {
         continue
       fi
       inside=false
-      if [[ "$source" =~ ^\<!--\ ([^:\ ]+):([0-9]+)-([0-9]+)\ --\>$ ]]; then
+      if [[ "$source" =~ $SOURCE_PATTERN ]]; then
         file="${BASH_REMATCH[1]}" first="${BASH_REMATCH[2]}" last="${BASH_REMATCH[3]}"
         if [ ! -f "$file" ]; then
           echo "$page:$number: no file $file"
@@ -89,20 +135,28 @@ check_quotes() {
       # Only the line right before a block counts.
       source="$line"
     fi
-  done <"$page"
+  done <"$1"
   return "$bad"
 }
 
 status=0
-for page in "$@"; do
+for name in $NAMES; do
+  page="$PAGES/$name"
   result=0
-  check_commands "$page" || result=1
-  check_quotes "$page" || result=1
+  check_fences "$page" "$name" || result=1
+  check_commands "$page" "$name" || result=1
+  check_quotes "$page" "$name" || result=1
   if [ "$result" = 0 ]; then
-    echo "PASS  $page: $(bash_blocks "$page" | normalise | wc -l | tr -d ' ') commands, $(grep -c '^```rust' "$page" || true) quotes"
+    echo "PASS  $name: $(bash_blocks "$page" | normalise | wc -l | tr -d ' ') commands, $(grep -c '^```rust' "$page" || true) quotes"
   else
-    echo "FAIL  $page"
+    echo "FAIL  $name"
     status=1
   fi
 done
+if check_script; then
+  echo "PASS  script: the pages show its $(groups | normalise | wc -l | tr -d ' ') commands"
+else
+  echo "FAIL  script"
+  status=1
+fi
 exit "$status"

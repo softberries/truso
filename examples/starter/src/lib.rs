@@ -8,8 +8,9 @@
 //! - `apply` changes the state by one event.
 //!
 //! The runtime writes the events to a journal. After a crash, or on another
-//! node, it rebuilds the state: it takes the last snapshot, if there is one,
-//! and calls `apply` on the events after it.
+//! node, it brings the state up to date: it starts from the node's local copy
+//! if that matches the journal, else from the last snapshot, else from
+//! nothing, and calls `apply` on the events after that.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
