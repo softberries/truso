@@ -22,7 +22,7 @@ use crate::scenario::recovery::{
     CRASH_CELL, DAMAGE, QUICK_LIVENESS, QUIET, Restart, STOPPED_EARLY, cell_name, planned_kills,
     planned_times, records_per_agent,
 };
-use crate::scenario::{agents, step};
+use crate::scenario::{EFFECTS_NOTE, agents, step};
 
 const BANNER: &str = "QUICK RUN: not a published result";
 const PROBE_BANNER: &str = "PROBE RUN: kills without the wait between them, not a published result";
@@ -979,17 +979,31 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool, probe: bool) {
         );
     }
     side_effects(out, &value, &early, kills);
-    out.push_str(if probe {
-        "No kill waited for the backlog of the one before (`--no-settle`), so what one crash \
-         costs cannot be read from these figures: they show what repeated crashes under a \
-         sustained load do.\n\n"
+    if probe {
+        out.push_str(
+            "No kill waited for the backlog of the one before (`--no-settle`), so what one crash \
+             costs cannot be read from these figures: they show what repeated crashes under a \
+             sustained load do.\n\n",
+        );
     } else {
-        "Every kill waits until the backlog of the one before is worked off (catch-up times \
-         above), so this measures one crash at a time under a steady load. A known limit of \
-         Truso that this benchmark does not measure, seen in a development probe that is not \
-         part of these results: without that wait, repeated crashes under sustained load built a \
-         backlog that Truso sent again at once at each restart and did not recover from.\n\n"
-    });
+        let limit = TRUSO
+            .iter()
+            .filter_map(|&variant| crash(variant))
+            .flat_map(|run| &run.notes)
+            .find(|note| note.contains(EFFECTS_NOTE))
+            .map_or_else(|| "not recorded".to_owned(), |note| one_line(note));
+        let _ = writeln!(
+            out,
+            "Every kill waits until the backlog of the one before is worked off (catch-up times \
+             above), so this measures one crash at a time under a steady load. Not measured \
+             here: in a development probe of a build without a limit on concurrent effects, \
+             which is not part of these results, repeated crashes under sustained load without \
+             that wait built a backlog that Truso sent again at once at each restart and did \
+             not recover from. A Truso node now has such a limit unless it is turned off (in \
+             these runs: {limit}); what it changes under repeated crashes is not measured by \
+             this benchmark's normal run.\n",
+        );
+    }
     out.push_str("What the counting cannot see is said in the notes below.\n\n");
     write_notes(out, runs, "recovery", Some(CRASH_CELL));
 }

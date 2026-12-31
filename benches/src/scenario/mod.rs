@@ -144,6 +144,9 @@ pub fn report_failure(ctx: &Ctx, what: &str, error: &anyhow::Error) {
     }
 }
 
+/// What every note of [`effects_note`] contains, for the report to find it.
+pub(crate) const EFFECTS_NOTE: &str = "at once on the node";
+
 /// The note on how many effects a Truso node runs at once, if started with
 /// `max_concurrent_effects`; none for a baseline.
 fn effects_note(variant: Variant, max_concurrent_effects: Option<usize>) -> Option<String> {
@@ -158,7 +161,7 @@ fn effects_note(variant: Variant, max_concurrent_effects: Option<usize>) -> Opti
         || "no limit on the effects".to_owned(),
         |limit| format!("at most {limit} effects"),
     );
-    Some(format!("{limit} at once on the node ({origin})"))
+    Some(format!("{limit} {EFFECTS_NOTE} ({origin})"))
 }
 
 /// The context of an error of a run: what failed, and whether it was because

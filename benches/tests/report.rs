@@ -501,6 +501,30 @@ fn a_probe_result_is_bannered() {
 }
 
 #[test]
+fn a_normal_report_says_of_which_build_the_overload_was_and_which_limit_it_ran_with() {
+    let limit = "at most 256 effects at once on the node (the runtime's default)";
+    let mut with_limit = crash(TrusoPostgres, 20.0);
+    with_limit.notes.push(limit.into());
+    let report = render(&[crash(Naive, 20.0), with_limit], &clean());
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("Every kill waits until the backlog"))
+        .unwrap();
+    assert!(
+        line.contains("a development probe of a build without a limit on concurrent effects"),
+        "{line}"
+    );
+    assert!(line.contains(&format!("in these runs: {limit}")), "{line}");
+    assert!(
+        line.contains("is not measured by this benchmark's normal run"),
+        "{line}"
+    );
+    // A result that names no limit: nothing is made up.
+    let report = render(&[crash(TrusoPostgres, 20.0)], &clean());
+    assert!(report.contains("in these runs: not recorded"), "{report}");
+}
+
+#[test]
 fn a_probe_that_broke_off_does_not_show_a_lost_that_was_not_counted() {
     let mut broken_off = probe(TrusoKafka);
     broken_off.metrics.insert("stopped_early".into(), 1.0);
