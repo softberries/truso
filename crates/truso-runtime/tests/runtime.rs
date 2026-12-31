@@ -596,6 +596,14 @@ async fn two_agent_types_share_one_limit() {
         .await
         .expect("the calls were not all ordered");
     }
+    timeout(T, async {
+        while llm.running.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("two calls never ran at once");
+    // Time for a third call to start, if the limit let it.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(llm.running.load(Ordering::SeqCst), 2);
     llm.gate.add_permits(2 * CALLS);

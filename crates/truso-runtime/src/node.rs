@@ -391,7 +391,8 @@ impl NodeBuilder {
     /// bound to a moment never waits: an `AtMostOnce` or `Queryable` tool call
     /// ordered by a commit takes a place at once and is counted, so more than
     /// the limit can run by the number of those in progress, and a steady
-    /// stream of them keeps waiting calls waiting.
+    /// stream of them keeps waiting calls waiting. The status question a
+    /// `Queryable` call asks later waits like any other.
     pub fn max_concurrent_effects(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.max_effects = limit;
         self

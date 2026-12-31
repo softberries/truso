@@ -82,10 +82,10 @@
 //! attempt until the outcome is sent; the wait before a status question holds
 //! none. A call bound to a moment, an `AtMostOnce` or `Queryable` tool call
 //! ordered by a commit, never waits: it takes a place at once and is counted,
-//! so those calls can put the node over the limit. A rejection,
-//! `owner_changed`, a stray retry order and a timer or wait timeout firing
-//! call nothing and take no place. A waiting call is cancelled with its
-//! partition.
+//! so those calls can put the node over the limit; a `Queryable` call's
+//! later status question waits like any other. A rejection, `owner_changed`,
+//! a stray retry order and a timer or wait timeout firing call nothing and
+//! take no place. A waiting call is cancelled with its partition.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};

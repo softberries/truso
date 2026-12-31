@@ -58,9 +58,10 @@
 //! wait can put over the limit), `truso_effects_queued` (gauge of calls
 //! waiting for a place) and `truso_effect_queue_seconds` (histogram of the
 //! time waited for each place taken by a call that waits its turn, 0 if one
-//! was free; a call that never waits records none). The gauges are first set
-//! when an effect takes a place; several nodes in one process write the same
-//! gauges.
+//! was free; a call that never waits records none, but a `Queryable` call's
+//! later status question waits and is recorded like any other). The gauges
+//! are first set when an effect takes a place; several nodes in one process
+//! write the same gauges.
 
 mod batch;
 mod blobs;
