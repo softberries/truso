@@ -1,0 +1,78 @@
+{
+  "repo": "https://github.com/softberries/truso",
+  "feature_groups": [
+    {
+      "name": "Durability",
+      "items": [
+        {"name": "Journal as the source of truth", "text": "Every command, event, call and output of an agent is a record in Kafka or PostgreSQL. A node rebuilds an agent from a snapshot and the journal.", "where": "crates/truso-storage", "status": "works"},
+        {"name": "One transaction per step", "text": "The journal record, the outputs and the reader's progress are written together, so a command is applied once.", "where": "crates/truso-runtime/tests/runtime.rs", "status": "works"},
+        {"name": "Fencing", "text": "One owner per partition. A node that was paused or cut off and comes back has its writes refused.", "where": "tests/chaos/tests/zombie.rs", "status": "works"},
+        {"name": "Automatic takeover", "text": "When a node dies, another takes over its partitions after a liveness timeout: 45 s by default on Kafka, 10 s on PostgreSQL.", "where": "tests/chaos/tests/kill9.rs", "status": "works"},
+        {"name": "Snapshots", "text": "Lossless, every 100 records of an agent by default, so recovery does not read the whole journal.", "where": "crates/truso-runtime/tests/snapshots.rs", "status": "works"},
+        {"name": "Schema evolution", "text": "A new version of an agent reads the events and snapshots of the old one.", "where": "crates/truso-runtime/tests/schema.rs", "status": "works"},
+        {"name": "Passivation", "text": "Idle agents leave memory, after 5 minutes by default, and come back unchanged.", "where": "crates/truso-runtime/src/resident.rs", "status": "works"}
+      ]
+    },
+    {
+      "name": "Calls to the outside",
+      "items": [
+        {"name": "LLM calls", "text": "Anthropic and OpenAI providers and a fake for tests. A call is journaled as an intent before it is made, and its answer is journaled once.", "where": "crates/truso-effects", "status": "works"},
+        {"name": "Tool calls", "text": "HTTP tools and MCP tools. Each tool declares how it may be repeated: Idempotent, AtMostOnce or Queryable.", "where": "crates/truso-effects/src/tool.rs", "status": "works"},
+        {"name": "A limit on concurrent calls", "text": "At most 256 LLM calls and idempotent tool calls at once per node by default, so a backlog after an outage does not start everything at the same moment.", "where": "crates/truso-runtime/tests/effect_limit.rs", "status": "works"},
+        {"name": "Large payloads", "text": "Kept in a content-addressed blob store and referenced from the journal.", "where": "crates/truso-blob", "status": "works"}
+      ]
+    },
+    {
+      "name": "Conversations, time and people",
+      "items": [
+        {"name": "Conversations", "text": "The runtime keeps the conversation. A long one is sent to the model as a summary plus the recent turns, and a summary can be regenerated from the original turns.", "where": "crates/truso-runtime/tests/conversation.rs", "status": "works"},
+        {"name": "Timers", "text": "An agent schedules a timer and cancels it; it fires after restarts and takeovers.", "where": "crates/truso-runtime/tests/waits.rs", "status": "works"},
+        {"name": "Waiting for a person", "text": "An agent asks a question and waits, with an optional timeout. The answer comes through the CLI or over HTTP.", "where": "crates/truso-runtime/tests/waits.rs", "status": "works"},
+        {"name": "Messages between agents", "text": "Send and ask, with a timeout for the answer. A message is delivered once.", "where": "crates/truso-runtime/tests/messages.rs", "status": "works"},
+        {"name": "Command dedupe", "text": "A command sent twice with the same id is refused as a duplicate.", "where": "crates/truso-runtime/tests/messages.rs", "status": "works"}
+      ]
+    },
+    {
+      "name": "Access and operations",
+      "items": [
+        {"name": "HTTP gateway", "text": "Send commands, read outputs, answer waits. Tokens have roles and are scoped per agent type; only their hashes are stored.", "where": "crates/truso-gateway", "status": "works"},
+        {"name": "Clients", "text": "Python (synchronous and asyncio), TypeScript and Rust clients for the gateway, and an OpenAPI document.", "where": "sdks", "status": "works"},
+        {"name": "Command line", "text": "truso send, outputs, journal, dead, erase, regenerate, reply, owners and gateway.", "where": "crates/truso-cli", "status": "works"},
+        {"name": "Encryption and erasure", "text": "A key per agent. Erasing an agent makes its journal unreadable.", "where": "crates/truso-runtime/tests/encryption.rs", "status": "works"},
+        {"name": "Records that cannot be processed", "text": "Set aside in a dead-letter stream and listed with truso dead, so one bad record does not stop a partition.", "where": "crates/truso-cli", "status": "works"},
+        {"name": "Testing without storage", "text": "A harness runs an agent in memory, for unit tests of handle and apply.", "where": "crates/truso-testkit", "status": "works"},
+        {"name": "Deployment files", "text": "A Dockerfile for any node, a Compose stack and a Helm chart for Kubernetes 1.34 or later.", "where": "deploy", "status": "works"},
+        {"name": "gRPC API", "text": "The gateway is HTTP only.", "where": "", "status": "not built"},
+        {"name": "TLS and SASL to Kafka", "text": "Kafka connections are plaintext today.", "where": "", "status": "not built"},
+        {"name": "Health endpoint for nodes", "text": "A node opens no port. The storage notices a node that hangs; Kubernetes does not.", "where": "", "status": "not built"}
+      ]
+    }
+  ],
+  "examples": [
+    {"name": "counter", "path": "examples/counter", "text": "Adds amounts and puts out the new total. The smallest agent, and the one the quickstart kills.", "shows": "Commands, events, outputs, recovery from the journal", "run": "cargo run --release -p counter"},
+    {"name": "echo-llm", "path": "examples/echo-llm", "text": "Forwards each question to an LLM and records the answer. Runs with a fake model that can answer after a delay.", "shows": "An LLM call as intent and result; a kill during a call", "run": "cargo run --release -p echo-llm -- --fake-llm-delay-ms 3000"},
+    {"name": "starter", "path": "examples/starter", "text": "An agent to copy: asks an LLM for a greeting and counts greetings per name. Fake, Anthropic or OpenAI model.", "shows": "A whole agent with tests, and the node binary around it", "run": "cargo run --release -p starter"},
+    {"name": "tool-agent", "path": "examples/tool-agent", "text": "Calls a tool for each command and records how every call ended, with three HTTP tools of different semantics.", "shows": "Idempotent, AtMostOnce and Queryable tools", "run": ""},
+    {"name": "chat-agent", "path": "examples/chat-agent", "text": "Runs a tool-use loop on an LLM provider: the model asks for a lookup, the agent calls the tool and hands the result back.", "shows": "A conversation kept by the runtime, with tools", "run": ""},
+    {"name": "dispute-agent", "path": "examples/dispute-agent", "text": "Card chargebacks with two agent types. One agent per chargeback gathers evidence with tools, has an LLM assess it, waits for the merchant and files a response. A guided demo of 12 fault scenarios checks itself.", "shows": "Everything together: tools, LLM, waits, messages, snapshots, erasure, a new version, the gateway", "run": "cd examples/dispute-agent/demo && ./demo.sh postgres"}
+  ],
+  "benchmarks": {
+    "source": "benches/results/2026-12-31-m3max.md",
+    "series": ["Truso on Kafka", "Truso on PostgreSQL", "Naive service", "In-memory floor"],
+    "metrics": [
+      {"name": "Peak throughput", "unit": "commands/s", "better": "higher", "note": "20 000 plain steps over 1000 agents, unpaced, one node, 5 runs", "values": [4209.2, 1858.0, 9034.1, 73642.1], "ranges": ["3835.7-4409.9", "1851.1-1915.7", "8919.6-9297.4", "69707.3-93868.3"]},
+      {"name": "Latency at 200 commands/s, p50", "unit": "ms", "better": "lower", "note": "3 runs. A Truso latency ends when the output is read from the outputs stream; a baseline's at its HTTP response", "values": [58.5, 27.89, 0.79, 0.28], "ranges": ["57.75-67.68", "26.50-28.45", "0.70-0.82", "0.18-0.30"]},
+      {"name": "Latency at 200 commands/s, p99", "unit": "ms", "better": "lower", "note": "3 runs", "values": [105.3, 61.18, 1.77, 1.68], "ranges": ["87.06-174.2", "57.73-67.44", "1.39-1.80", "0.36-2.03"]},
+      {"name": "Peak memory with 100 000 agents", "unit": "MiB", "better": "lower", "note": "5 runs", "values": [363.0, 308.7, 69.91, 113.9], "ranges": ["357.5-364.6", "306.2-311.7", "60.88-70.94", "81.16-121.8"]},
+      {"name": "Peak memory with 1 000 000 agents", "unit": "MiB", "better": "lower", "note": "3 runs. On PostgreSQL a pass took over 5 minutes, so idle agents were evicted", "values": [3294.7, 2220.0, 70.55, 248.1], "ranges": ["3292.7-3294.8", "2218.8-2224.7", "68.67-71.23", "230.4-259.8"]},
+      {"name": "Kill to first output, journal of 100 000 records", "unit": "ms", "better": "lower", "note": "5 runs, default liveness timeouts, state directory kept. For Truso nearly all of it is the wait for the timeout", "values": [45372.5, 10342.3, 21.38, 28.65], "ranges": ["44663.5-45755.7", "10330.9-10346.7", "20.69-23.62", "27.05-29.66"]}
+    ],
+    "recovery": [
+      {"case": "State directory kept", "kafka": "833 ms, 0 records replayed", "postgres": "86 ms, 0 records replayed"},
+      {"case": "State directory empty", "kafka": "1119 ms, 3237 records replayed, 100 agents from snapshots", "postgres": "293 ms, 6882 records replayed, 100 agents from snapshots"}
+    ],
+    "storage": [
+      {"what": "Stored per step", "kafka": "744 bytes", "postgres": "1985 bytes", "naive": "59 bytes"}
+    ]
+  }
+}
