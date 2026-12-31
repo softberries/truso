@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "scenario": "agents",
+  "variant": "truso-postgres",
+  "cell": "agents-10000",
+  "run": 0,
+  "warmup": true,
+  "quick": false,
+  "started_utc": "2026-12-31T00:53:22Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "agents": 10000.0,
+    "bytes_per_agent": 3565.1584,
+    "bytes_per_step": 1782.5792,
+    "commands_per_s": 1769.343279047817,
+    "create_commands_per_s": 1797.2116125961372,
+    "peak_rss_bytes": 55754752.0,
+    "priming_commands": 10000.0,
+    "rss_after_bytes": 55754752.0,
+    "server_bytes": 35651584.0,
+    "state_dir_bytes": 8945664.0
+  },
+  "notes": [
+    "pass 1 sent 10000 commands, one to each agent, creating them on a fresh stack; it is measured (create_commands_per_s) and is the only load before pass 2",
+    "state_dir_bytes is the file lengths while the node ran; redb may not have flushed everything, and grows its files in steps, so free space counts too",
+    "server_bytes is the tables of the schema with their indexes, without the write-ahead log"
+  ]
+}

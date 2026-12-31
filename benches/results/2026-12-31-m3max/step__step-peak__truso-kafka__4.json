@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "scenario": "step",
+  "variant": "truso-kafka",
+  "cell": "step-peak",
+  "run": 4,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T00:28:04Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "commands_per_s": 4209.183844011129,
+    "completed": 20000.0,
+    "elapsed_s": 4.751514959,
+    "late_sends": 0.0,
+    "llm_delay_ms": 0.0,
+    "max_ms": 4640.914417,
+    "p50_ms": 2234.7709170000003,
+    "p99_ms": 4540.678667,
+    "priming_commands": 1000.0,
+    "rate": 0.0,
+    "send_lag_p50_ms": 0.0,
+    "send_lag_p99_ms": 0.0,
+    "sent": 20000.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the measurement"
+  ]
+}

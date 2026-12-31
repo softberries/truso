@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "scenario": "recovery",
+  "variant": "truso-kafka",
+  "cell": "recover-100000-empty-dir",
+  "run": 0,
+  "warmup": true,
+  "quick": false,
+  "started_utc": "2026-12-31T02:50:56Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "from_snapshots": 100.0,
+    "journal_records": 100000.0,
+    "kill_to_first_output_ms": 45794.149042,
+    "recovery_max_took_ms": 1086.0,
+    "replayed": 2691.0,
+    "wait_for_ownership_ms": 44689.43994140625
+  },
+  "notes": [
+    "33333 steps over 100 agents preceded the kill, all completed, with no other priming",
+    "the probes were sent right after the new process was started and waited in the storage; the first output ends the time",
+    "wait_for_ownership_ms is from the kill to the start of the first recovery, which is logged at its end with a length in whole milliseconds; clamped at 0",
+    "liveness timeout in effect: 45000 ms (the consumer group's session.timeout.ms, librdkafka's default), counted from the killed node's last heartbeat; its partitions change hands only after that"
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "cpu": "Apple M3 Max",
+  "cores": 14,
+  "memory_bytes": 103079215104,
+  "os": "macOS 26.7.3, Darwin 25.6.0",
+  "docker": "29.8.1",
+  "docker_vm": "14 CPUs, 46.5 GiB",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "commit": "e9a0271c6ca9658969f760883e218f1373503882",
+  "dirty": false,
+  "built_commit": "e9a0271c6ca9658969f760883e218f1373503882",
+  "built_dirty": false,
+  "build": "release",
+  "kafka_image": "apache/kafka:4.4.0",
+  "postgres_version": "17.9 (Debian 17.9-1.pgdg13+1)",
+  "postgres_settings": {
+    "fsync": "on",
+    "full_page_writes": "on",
+    "max_connections": "100",
+    "shared_buffers": "128MB",
+    "synchronous_commit": "on"
+  },
+  "kafka_settings": {
+    "default.replication.factor": "1",
+    "log.flush.interval.messages": "9223372036854775807",
+    "log.flush.interval.ms": "null",
+    "min.insync.replicas": "1"
+  },
+  "load": [
+    {
+      "scenario": "step",
+      "start": 2.1,
+      "end": 7.91
+    },
+    {
+      "scenario": "agents",
+      "start": 7.91,
+      "end": 13.06
+    },
+    {
+      "scenario": "recovery",
+      "start": 13.06,
+      "end": 4.13
+    }
+  ]
+}

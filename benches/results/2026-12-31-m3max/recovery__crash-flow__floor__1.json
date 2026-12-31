@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "scenario": "recovery",
+  "variant": "floor",
+  "cell": "crash-flow",
+  "run": 1,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T08:01:14Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "applied_twice": 0.0,
+    "commands": 26153.0,
+    "commands_sent_again": 861.0,
+    "failed_outputs": 0.0,
+    "failed_sends": 861.0,
+    "kills": 20.0,
+    "kills_with_nothing_in_flight": 0.0,
+    "llm_calls_repeated": 1214.0,
+    "llm_delay_ms": 100.0,
+    "lost": 24625.0,
+    "priming_commands": 1000.0,
+    "rate": 200.0,
+    "seed": 3957724824.0,
+    "side_effects_repeated": 404.0,
+    "stopped_early": 0.0,
+    "tool_requests_repeated": 404.0,
+    "unreadable_outputs": 0.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the crash load; it is not counted",
+    "commands in flight at each kill (sent, not completed): 40, 41, 41, 41, 41, 40, 41, 41, 40, 40, 40, 41, 40, 41, 41, 41, 41, 41, 40, 41",
+    "each kill came this many ms after the load had settled: 2604, 3302, 4701, 4462, 4931, 2330, 5180, 2112, 2554, 5081, 5384, 4564, 4143, 3878, 2896, 3707, 5315, 4471, 2937, 2429",
+    "ms from each kill until the replacement was ready: 44, 12, 13, 14, 11, 14, 14, 13, 15, 10, 14, 13, 11, 12, 12, 11, 14, 13, 15, 12",
+    "ms from then until the backlog was worked off (all that was sent completed within 2 s): 418, 422, 423, 420, 423, 425, 421, 423, 422, 418, 420, 419, 421, 423, 420, 420, 422, 419, 422, 423; only 2 s after that the load counts as settled, so that kills do not add up to an overload",
+    "the load went on while the service was down: those requests failed at once and were sent again after the restart; in flight is requests without an answer yet",
+    "state_regressions and value_gaps are not measured for a baseline: its answers have no order. The floor starts empty after every kill, so its final values hold only what was applied after the last one; lost = commands never answered + for each agent the answered commands beyond its final value; a command applied twice across a kill does not show, its first application being gone",
+    "side_effects_repeated depends on the client: this baseline sends no Idempotency-Key, so every request in tool_requests_repeated is a repeated side effect; with this stub a baseline that passed a stable key would not repeat the side effect"
+  ]
+}

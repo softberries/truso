@@ -11,7 +11,27 @@ workspace = true
 
 [features]
 ## Also benchmark the RocksDB state store.
-rocksdb = ["truso-state/rocksdb"]
+rocksdb = ["truso-runtime/rocksdb", "truso-state/rocksdb"]
+
+[lib]
+name = "truso_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench-naive"
+path = "src/bin/bench-naive.rs"
+
+[[bin]]
+name = "bench-node"
+path = "src/bin/bench-node.rs"
+
+[[bin]]
+name = "bench-stub"
+path = "src/bin/bench-stub.rs"
+
+[[bin]]
+name = "truso-bench"
+path = "src/bin/truso-bench.rs"
 
 [[bin]]
 name = "truso-load"
@@ -23,14 +43,32 @@ harness = false
 
 [dependencies]
 anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 counter = { version = "0.0.0", path = "../examples/counter" }
+# The client truso-kafka uses, to read the default of its liveness timeout.
+rdkafka = "0.40.0"
+reqwest = { version = "0.13.5", default-features = false }
+# The open-file limit, without unsafe code of our own.
+rustix = { version = "1.1.6", features = ["process"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# The client truso-postgres uses, with its features.
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["parsing"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 truso-backends = { version = "0.0.0", path = "../crates/truso-backends" }
+truso-core = { version = "0.0.0", path = "../crates/truso-core" }
+truso-effects = { version = "0.0.0", path = "../crates/truso-effects" }
+truso-postgres = { version = "0.0.0", path = "../crates/truso-postgres" }
+truso-runtime = { version = "0.0.0", path = "../crates/truso-runtime" }
 truso-storage = { version = "0.0.0", path = "../crates/truso-storage" }
 
 [dev-dependencies]
 criterion = "0.8.2"
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 truso-state = { version = "0.0.0", path = "../crates/truso-state" }
+truso-testkit = { path = "../crates/truso-testkit" }

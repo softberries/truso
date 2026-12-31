@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "scenario": "step",
+  "variant": "truso-postgres",
+  "cell": "ask0-peak",
+  "run": 5,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T00:52:46Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "commands_per_s": 1065.4403732088467,
+    "completed": 20000.0,
+    "elapsed_s": 18.77158075,
+    "late_sends": 0.0,
+    "llm_delay_ms": 0.0,
+    "max_ms": 15093.020666999999,
+    "p50_minus_delay_ms": 11644.353625000002,
+    "p50_ms": 11644.353625000002,
+    "p99_minus_delay_ms": 14426.755084,
+    "p99_ms": 14426.755084,
+    "priming_commands": 1000.0,
+    "rate": 0.0,
+    "send_lag_p50_ms": 0.0,
+    "send_lag_p99_ms": 0.0,
+    "sent": 20000.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the measurement"
+  ]
+}

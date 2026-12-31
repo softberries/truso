@@ -5,3 +5,4 @@
 .idea/
 /.superpowers/
 /tests/chaos/target
+benches/results/scratch/

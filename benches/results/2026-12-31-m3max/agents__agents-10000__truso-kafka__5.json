@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "scenario": "agents",
+  "variant": "truso-kafka",
+  "cell": "agents-10000",
+  "run": 5,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T00:55:07Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "agents": 10000.0,
+    "bytes_per_agent": 1146.1158,
+    "bytes_per_step": 573.0579,
+    "commands_per_s": 4048.9717742869607,
+    "create_commands_per_s": 3833.7300423508937,
+    "peak_rss_bytes": 78069760.0,
+    "priming_commands": 10000.0,
+    "rss_after_bytes": 78069760.0,
+    "server_bytes": 11461158.0,
+    "state_dir_bytes": 11726848.0
+  },
+  "notes": [
+    "pass 1 sent 10000 commands, one to each agent, creating them on a fresh stack; it is measured (create_commands_per_s) and is the only load before pass 2",
+    "state_dir_bytes is the file lengths while the node ran; redb may not have flushed everything, and grows its files in steps, so free space counts too",
+    "server_bytes is the log segments of the agent type's topics, without their indexes"
+  ]
+}

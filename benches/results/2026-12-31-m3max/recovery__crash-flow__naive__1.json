@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "scenario": "recovery",
+  "variant": "naive",
+  "cell": "crash-flow",
+  "run": 1,
+  "warmup": false,
+  "quick": false,
+  "started_utc": "2026-12-31T07:59:00Z",
+  "command_line": [
+    "truso-bench",
+    "--out",
+    "benches/results/scratch/full-2026-12-31",
+    "all"
+  ],
+  "metrics": {
+    "applied_twice": 2.0,
+    "commands": 26281.0,
+    "commands_sent_again": 896.0,
+    "failed_outputs": 0.0,
+    "failed_sends": 896.0,
+    "kills": 20.0,
+    "kills_with_nothing_in_flight": 0.0,
+    "llm_calls_repeated": 1224.0,
+    "llm_delay_ms": 100.0,
+    "lost": 0.0,
+    "priming_commands": 1000.0,
+    "rate": 200.0,
+    "seed": 3957724824.0,
+    "side_effects_repeated": 410.0,
+    "stopped_early": 0.0,
+    "tool_requests_repeated": 410.0,
+    "unreadable_outputs": 0.0
+  },
+  "notes": [
+    "a priming load of 1000 commands preceded the crash load; it is not counted",
+    "commands in flight at each kill (sent, not completed): 41, 41, 41, 41, 41, 40, 40, 40, 41, 41, 41, 41, 41, 40, 41, 41, 41, 41, 41, 41",
+    "each kill came this many ms after the load had settled: 2604, 3302, 4701, 4462, 4931, 2330, 5180, 2112, 2554, 5081, 5384, 4564, 4143, 3878, 2896, 3707, 5315, 4471, 2937, 2429",
+    "ms from each kill until the replacement was ready: 69, 27, 21, 26, 25, 22, 22, 28, 23, 23, 25, 26, 20, 23, 23, 14, 24, 21, 22, 25",
+    "ms from then until the backlog was worked off (all that was sent completed within 2 s): 448, 453, 431, 453, 449, 444, 429, 451, 440, 449, 448, 438, 434, 446, 433, 435, 444, 436, 434, 450; only 2 s after that the load counts as settled, so that kills do not add up to an overload",
+    "the load went on while the service was down: those requests failed at once and were sent again after the restart; in flight is requests without an answer yet",
+    "state_regressions and value_gaps are not measured for a baseline: its answers have no order. applied_twice is what the final values show beyond the answered requests: requests carried out whose answer died with the service, and that were sent again; within one agent a loss and a repeat cancel in the final value",
+    "side_effects_repeated depends on the client: this baseline sends no Idempotency-Key, so every request in tool_requests_repeated is a repeated side effect; with this stub a baseline that passed a stable key would not repeat the side effect"
+  ]
+}
