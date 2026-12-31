@@ -48,9 +48,12 @@ target/release/truso-bench down            # removes the servers and their data
   the crash part is run, and each kill comes 5 s after the replacement of the one
   before is ready, without waiting for the backlog (`--seed` changes nothing
   then). After the last kill the load ends and everything sent is waited for or
-  given up, and the damage is counted and reported as in any other run. A run in
-  which the node ends by itself stops there and keeps its result. A probe writes
-  its `report.md` itself, also if it failed. Its results are marked
+  given up, and the damage is counted. A run in which the node ends by itself stops
+  there and keeps its result. Commands without a completion that it had not waited
+  for are then not counted, a note says how many they are, and if it had waited for
+  none, `lost` is shown as not measured unless a loss was seen; so are the
+  repeated calls if the stub cannot be asked. A probe writes its `report.md`
+  itself, also if it failed. Its results are marked
   `"probe": true`, the report carries a banner and keeps them out of the
   tables of other results, and `--publish` refuses them, also with
   `--allow-incomplete`.
@@ -170,7 +173,9 @@ the compose servers, "read" a reading of the source.
 | Overload without the wait between kills | Seen in a probe made during development; not reproduced by this harness: `--no-settle` was run for this README only with `--quick`, on PostgreSQL, and that did not overload Truso |
 | `recovery --no-settle` runs only the crash part, marks its result as a probe and says that no kill waited | Test (`tests/scenario_recovery.rs`, on the backend under test), and run |
 | Its kills come 5 s after each replacement is ready, without a wait for the backlog | Read (`src/scenario/recovery.rs`); the time between the kills was not measured |
-| It keeps its result if the node ends by itself, and writes `report.md` also if it failed | Read (`src/scenario/recovery.rs`, `src/bin/truso-bench.rs`); in the runs the node did not end and nothing failed, and `report.md` was written |
+| It keeps its result if the node ends by itself, does not show `lost` as 0 if it waited for nothing, and says how many commands it did not count | Test (`tests/scenario_recovery_probe_broken_off.rs`: a node whose database is taken away; the losses of a run that breaks off in the closing round: on a paused clock with a fake target) |
+| Without the stub's ledger the repeated calls are not measured and other damage still counts | Test of the parts (`src/scenario/recovery.rs`); no run without an answering stub was made |
+| It writes `report.md`, also if it failed | Run, without a failure; with one: read (`src/bin/truso-bench.rs`) |
 | A probe is bannered, has tables of its own and is refused by `--publish`, also with `--allow-incomplete` | Test |
 | `--max-concurrent-effects`: 0 is no limit, without it the runtime's default | Test (`tests/effect_limit.rs`) |
 | It reaches the node, and the notes of Truso's results name the limit | Run (the node's command line, with 0, and the reports with 0 and without the option); the notes also by test, in `recovery`; in `step` and `agents`: read |

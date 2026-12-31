@@ -501,6 +501,20 @@ fn a_probe_result_is_bannered() {
 }
 
 #[test]
+fn a_probe_that_broke_off_does_not_show_a_lost_that_was_not_counted() {
+    let mut broken_off = probe(TrusoKafka);
+    broken_off.metrics.insert("stopped_early".into(), 1.0);
+    broken_off.metrics.remove("lost");
+    broken_off.metrics.remove("side_effects_repeated");
+    let report = render(&[broken_off], &clean());
+    assert_eq!(row(&report, "crash-flow", "lost")[0], "not measured");
+    let kills = "20 of 20 planned: **stopped early**";
+    assert_eq!(row(&report, "crash-flow", "kills")[0], kills);
+    assert!(report.contains("had fewer kills than planned or broke off after the last"));
+    assert!(!report.contains("repeated 0 side effects"), "{report}");
+}
+
+#[test]
 fn publish_refuses_a_probe_result() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let target = tmp.path().join("published.md");

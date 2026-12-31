@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, anyhow, bail, ensure};
+use anyhow::{Context, bail, ensure};
 use rdkafka::ClientConfig;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -74,7 +74,7 @@ const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(300);
 /// In a probe a kill comes this long after the replacement of the one before
 /// was ready; the first, after the load began.
 const PROBE_KILL_AFTER: Duration = Duration::from_secs(5);
-/// How long the stub's ledger is asked for. A node that overloaded the host
+/// How long the stub's ledger is asked for in a probe. A node that overloaded the host
 /// may have left it without free ports for a while.
 const LEDGER_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often to look whether the commands waited for have completed.
@@ -322,6 +322,11 @@ struct Counts {
     /// The agents' final values were not read, so neither what is lost nor
     /// what was applied twice is known.
     values_unknown: bool,
+    /// A probe that broke off before anything was waited for: only commands
+    /// that completed are counted, so that none is lost was not seen.
+    nothing_waited_for: bool,
+    /// The stub's ledger was not read, so what was called again is not known.
+    ledger_unread: bool,
     /// `None` for a baseline.
     truso: Option<TrusoCounts>,
     failed_outputs: u64,
@@ -343,13 +348,17 @@ struct TrusoCounts {
 
 /// The line that reports what Truso must never do, if it did. Commands that
 /// ended in a failed output, or in one that could not be read, are among the
-/// lost; the numbers of those outputs are given too.
+/// lost; the numbers of those outputs are given too. What was not counted is
+/// said to be so.
 fn defect(variant: Variant, counts: &Counts, seed: u64) -> Option<String> {
     let metrics = damage_metrics(counts);
-    let damage = DAMAGE.map(|name| (name, metrics.get(name).copied().unwrap_or_default()));
-    let damaged = is_truso(variant) && damage.iter().any(|&(_, n)| n > 0.0);
+    let damage = DAMAGE.map(|name| (name, metrics.get(name)));
+    let damaged = is_truso(variant) && damage.iter().any(|(_, n)| n.is_some_and(|&n| n > 0.0));
     damaged.then(|| {
-        let damage = damage.map(|(name, n)| format!("{name}={n}")).join(" ");
+        let shown = |n: Option<&f64>| n.map_or_else(|| "not-counted".to_owned(), f64::to_string);
+        let damage = damage
+            .map(|(name, n)| format!("{name}={}", shown(n)))
+            .join(" ");
         format!(
             "DEFECT {} {damage} failed_outputs={} unreadable_outputs={} seed={seed}",
             variant.name(),
@@ -674,6 +683,9 @@ const SETTLING: &str = "waiting for commands to complete";
 /// copies included, so that a repeat still queued shows before the count. On a
 /// baseline nothing is queued once every request has its answer.
 ///
+/// `waited_for` is set to how many of the commands sent first have been waited
+/// for, also if it fails later: those without a completion were given up.
+///
 /// # Errors
 ///
 /// Those of [`settle`].
@@ -681,9 +693,12 @@ async fn wind_down(
     session: &Session,
     alive: &dyn Fn() -> anyhow::Result<()>,
     agents: u64,
+    waited_for: &mut u64,
 ) -> anyhow::Result<()> {
     session.pause();
-    settle(session, alive, session.sent(), 0).await?;
+    let sent = session.sent();
+    settle(session, alive, sent, 0).await?;
+    *waited_for = sent;
     let round = session.sent() + agents;
     session.resume();
     while session.sent() < round {
@@ -741,8 +756,9 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         kill_moments(seed, crash.kills)
     };
     let mut ended = kill_repeatedly(&mut stack, &session, moments, probe, &mut progress).await;
+    let mut wound_down = 0;
     if ended.is_ok() {
-        ended = wind_down(&session, &|| alive(&stack), plan.agents)
+        ended = wind_down(&session, &|| alive(&stack), plan.agents, &mut wound_down)
             .await
             .with_context(|| failure(&stack, variant, SETTLING));
     }
@@ -761,13 +777,14 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
     }
 
     session.pause();
-    let waited_for = if broke_off.is_some() {
-        waited_for
-    } else {
-        session.sent()
+    let waited_for = match broke_off {
+        None => session.sent(),
+        // No kill of a probe waited for anything.
+        Some(_) if probe => wound_down,
+        Some(_) => waited_for,
     };
     let (failed_sends, sent_again) = (session.failed_sends(), session.sent_again());
-    let unanswered = session.unanswered();
+    let uncounted = session.unanswered() - session.unanswered_of_first(waited_for);
     let after_resend = session.completed_only_after_resend();
     let markers = session.markers_sent();
     let outcome = session.finish();
@@ -791,12 +808,18 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         let values = values.with_context(|| failure(&stack, variant, "reading the final values"));
         (Some(values?), None)
     };
-    let ledger = match ledger(&stack).await {
-        Ok(ledger) => ledger,
-        Err(e) => return Err(broke_off.unwrap_or(e)),
+    let (ledger, unread) = if probe {
+        ledger_or_why_not(ledger(&stack).await)
+    } else {
+        match stack.ledger().await {
+            Ok(ledger) => (ledger, None),
+            Err(e) => return Err(broke_off.unwrap_or(e)),
+        }
     };
     let counts = Counts {
         values_unknown: values.is_none(),
+        nothing_waited_for: probe && broke_off.is_some() && waited_for == 0,
+        ledger_unread: unread.is_some(),
         tally: tally(
             &sent,
             &outcome.completions,
@@ -808,13 +831,16 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         unreadable_outputs: target.unreadable_outputs(),
     };
 
-    let not_counted = (probe && broke_off.is_some()).then(|| {
-        format!(
-            "{unanswered} commands had no completion when the run broke off; they are not in lost, \
-             and what became of them is not known"
-        )
-    });
-    let cut_short = cut_short(kills.len(), crash.kills, stuck, broke_off);
+    let cut_short = match broke_off {
+        Some(e) if probe => Some(probe_cut_short(
+            kills.len(),
+            crash.kills,
+            waited_for,
+            uncounted,
+            &e,
+        )),
+        broke_off => cut_short(kills.len(), crash.kills, stuck, broke_off),
+    };
     let idle_kills = kills.iter().filter(|kill| kill.in_flight == 0).count();
     let mut metrics = damage_metrics(&counts);
     metrics.extend(
@@ -833,7 +859,7 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
     );
     let mut notes = crash_notes(variant, primed, &kills, probe);
     notes.extend(cut_short.clone());
-    notes.extend(not_counted);
+    notes.extend(unread.clone());
     notes.extend(liveness_note(variant, ctx.quick));
     notes.extend(effects_note(variant, ctx.max_concurrent_effects));
     notes.extend(outcome.notes);
@@ -846,8 +872,26 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
     let written = write(ctx, variant, cell, 1, started_utc, metrics, notes);
     Ok(Crashed {
         defect: defect(variant, &counts, seed),
-        written: written.and_then(|()| cut_short.map_or(Ok(()), |why| Err(anyhow!(why)))),
+        written: written.and_then(|()| {
+            let failed: Vec<_> = cut_short.into_iter().chain(unread).collect();
+            ensure!(failed.is_empty(), failed.join("; "));
+            Ok(())
+        }),
     })
+}
+
+/// The ledger, or an empty one and the note on what is not known without it.
+fn ledger_or_why_not(ledger: anyhow::Result<Ledger>) -> (Ledger, Option<String>) {
+    match ledger {
+        Ok(ledger) => (ledger, None),
+        Err(e) => {
+            let why = format!(
+                "side_effects_repeated, llm_calls_repeated and tool_requests_repeated are not \
+                 measured: {e:#}"
+            );
+            (Ledger::default(), Some(why))
+        }
+    }
 }
 
 /// What reached the stub, asked for again for [`LEDGER_TIMEOUT`] if it cannot
@@ -891,19 +935,51 @@ fn cut_short(
     })
 }
 
+/// Why a probe of `done` kills broke off with `e`, and what it counted:
+/// `uncounted` commands had no completion and were not waited for.
+fn probe_cut_short(
+    done: usize,
+    planned: usize,
+    waited_for: u64,
+    uncounted: u64,
+    e: &anyhow::Error,
+) -> String {
+    let counted = if waited_for == 0 {
+        "nothing was waited for, so only commands that completed are counted, and lost is absent \
+         unless a final counter is short of them"
+            .to_owned()
+    } else {
+        format!(
+            "counted are the first {waited_for} commands sent, which were waited for after the \
+             last kill or given up, and those sent later that completed"
+        )
+    };
+    format!(
+        "stopped after {done} of {planned} kills: {e:#}. This was a probe: {counted}. \
+         {uncounted} commands that had no completion when it broke off are not counted, and what \
+         became of them is not known. For a baseline lost and applied_twice are absent: its final \
+         values were not read"
+    )
+}
+
 /// What was counted, by metric name; what was not is absent.
 fn damage_metrics(counts: &Counts) -> BTreeMap<String, f64> {
     let tally = &counts.tally;
     let mut metrics = vec![
         ("commands", tally.commands),
-        ("side_effects_repeated", tally.side_effects_repeated),
-        ("llm_calls_repeated", tally.llm_calls_repeated),
-        ("tool_requests_repeated", tally.tool_requests_repeated),
         ("failed_outputs", counts.failed_outputs),
         ("unreadable_outputs", counts.unreadable_outputs),
     ];
+    if !counts.ledger_unread {
+        metrics.push(("side_effects_repeated", tally.side_effects_repeated));
+        metrics.push(("llm_calls_repeated", tally.llm_calls_repeated));
+        metrics.push(("tool_requests_repeated", tally.tool_requests_repeated));
+    }
     if !counts.values_unknown {
-        metrics.push(("lost", tally.lost));
+        // One that is there is a loss all the same.
+        if tally.lost > 0 || !counts.nothing_waited_for {
+            metrics.push(("lost", tally.lost));
+        }
         metrics.push(("applied_twice", tally.applied_twice));
     }
     if let Some(truso) = counts.truso {
@@ -1170,6 +1246,7 @@ fn crash_notes(variant: Variant, primed: u64, kills: &[Kill], probe: bool) -> Ve
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
     use clap::ValueEnum;
     use truso_storage::BoxFuture;
 
@@ -1219,10 +1296,10 @@ mod tests {
                 tool_requests_repeated: 5,
                 ..Tally::default()
             },
-            values_unknown: false,
             truso: Some(TrusoCounts::default()),
             failed_outputs: 5,
             unreadable_outputs: 6,
+            ..Counts::default()
         };
         assert_eq!(defect(Variant::TrusoKafka, &harmless, 1), None);
         let truso = |damage: fn(&mut TrusoCounts)| {
@@ -1472,7 +1549,7 @@ mod tests {
     async fn count_with(behaviour: Behaviour) -> anyhow::Result<(Counts, u64)> {
         let session = loaded(behaviour).await?;
         catch_up(&session, &|| Ok(()), 0).await?;
-        wind_down(&session, &|| Ok(()), AGENTS).await?;
+        wind_down(&session, &|| Ok(()), AGENTS, &mut 0).await?;
         let (sent, markers) = (session.sent(), session.markers_sent());
         let again = session.sent_again();
         let acked_completed_only_after_resend = session.completed_only_after_resend();
@@ -1490,6 +1567,102 @@ mod tests {
             ..Counts::default()
         };
         Ok((counts, again))
+    }
+
+    /// Winds a probe down on a target that never completes c-5 and that is gone
+    /// once `gone` says so of the commands sent before and by then, and counts
+    /// as the crash part does.
+    async fn probe_broken_off(gone: fn(u64, u64) -> bool) -> anyhow::Result<(u64, Counts)> {
+        let session = loaded(Behaviour {
+            takes: |_, marker, _| marker != "c-5",
+            lasts: at_once,
+        })
+        .await?;
+        let before = session.sent();
+        let alive = || {
+            ensure!(!gone(before, session.sent()), "gone");
+            Ok(())
+        };
+        let mut waited_for = 0;
+        let ended = wind_down(&session, &alive, AGENTS, &mut waited_for).await;
+        assert!(ended.is_err_and(|e| e.to_string() == "gone"));
+        let markers = session.markers_sent();
+        let outcome = session.finish();
+        let sent = counted(&plan(), markers, &outcome.completions, waited_for);
+        let values = follow_counters(&sent, &outcome.completions, PRIMED).final_values;
+        let counts = Counts {
+            tally: tally(&sent, &outcome.completions, &values, &Default::default()),
+            nothing_waited_for: waited_for == 0,
+            truso: Some(TrusoCounts::default()),
+            ..Counts::default()
+        };
+        Ok((waited_for, counts))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_waited_for_nothing_does_not_say_that_nothing_is_lost()
+    -> anyhow::Result<()> {
+        let (waited_for, mut counts) = probe_broken_off(|_, _| true).await?;
+        assert_eq!((waited_for, counts.tally.lost), (0, 0));
+        assert!(!damage_metrics(&counts).contains_key("lost"));
+        assert_eq!(defect(Variant::TrusoKafka, &counts, 42), None);
+        // Other damage is reported, and the line does not say lost=0.
+        counts.tally.applied_twice = 1;
+        let line = defect(Variant::TrusoKafka, &counts, 42).unwrap_or_default();
+        assert!(line.contains("lost=not-counted applied_twice=1"), "{line}");
+        // A counter that is short of the completions is a loss.
+        counts.tally.lost = 2;
+        assert_eq!(damage_metrics(&counts)["lost"], 2.0);
+        Ok(())
+    }
+
+    /// The commands given up before the target is gone stay lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_breaks_off_in_the_closing_round_keeps_its_losses() -> anyhow::Result<()> {
+        let (waited_for, counts) = probe_broken_off(|before, sent| sent > before).await?;
+        assert!(waited_for > 5);
+        assert_eq!(damage_metrics(&counts)["lost"], 1.0);
+        let line = defect(Variant::TrusoKafka, &counts, 42).unwrap_or_default();
+        assert!(line.contains("lost=1"), "{line}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_without_the_ledger_keeps_the_damage_it_knows() {
+        let (ledger, why) = ledger_or_why_not(Err(anyhow!("no answer")));
+        assert_eq!(ledger, Ledger::default());
+        let why = why.unwrap_or_default();
+        assert!(why.contains("not measured: no answer"), "{why}");
+        let mut counts = Counts {
+            ledger_unread: true,
+            truso: Some(TrusoCounts::default()),
+            ..Counts::default()
+        };
+        let metrics = damage_metrics(&counts);
+        for name in [
+            "side_effects_repeated",
+            "llm_calls_repeated",
+            "tool_requests_repeated",
+        ] {
+            assert!(!metrics.contains_key(name), "{name}");
+        }
+        assert_eq!(defect(Variant::TrusoKafka, &counts, 42), None);
+        counts.tally.lost = 3;
+        let line = defect(Variant::TrusoKafka, &counts, 42).unwrap_or_default();
+        assert!(line.contains("lost=3"), "{line}");
+        assert!(line.contains("side_effects_repeated=not-counted"), "{line}");
+    }
+
+    #[test]
+    fn a_probe_that_broke_off_says_what_it_counted() {
+        let why = |waited_for| probe_cut_short(20, 20, waited_for, 7, &anyhow!("node is gone"));
+        for waited_for in [0, 900] {
+            let why = why(waited_for);
+            assert!(why.starts_with("stopped after 20 of 20 kills: node is gone."));
+            assert!(why.contains("7 commands that had no completion"), "{why}");
+            assert_eq!(why.contains("nothing was waited for"), waited_for == 0);
+            assert_eq!(why.contains("the first 900 commands"), waited_for == 900);
+        }
     }
 
     /// The loss a resend would heal: nothing but the new metric shows it.

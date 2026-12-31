@@ -951,7 +951,7 @@ fn crash_section(out: &mut String, runs: &Runs<'_>, quick: bool, probe: bool) {
     out.push('\n');
     out.push_str(
         "Each figure is the total over the kills of one run per variant. A run marked \
-         **stopped early** had fewer kills than planned: its counts are not comparable with \
+         **stopped early** had fewer kills than planned or broke off after the last: its counts are not comparable with \
          those of a full run, and its note below says what they cover. The number \
          of commands can differ between variants, because the load goes on while a variant \
          is down.\n\n",
