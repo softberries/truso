@@ -44,17 +44,18 @@
 //! with a key or not, logs the kind and length of an error, never its text
 //! ([`Secrecy`]).
 //!
-//! The effects of a node share a limit on how many run at once
+//! A node limits how many effects run at once
 //! ([`crate::NodeBuilder::max_concurrent_effects`], default 256). LLM calls,
 //! regenerations, `Idempotent` tool calls and a `Queryable` tool's status
-//! question wait for a place, first come, first served, from before the first
-//! attempt until the outcome is sent; the wait before a status question holds
-//! none. A call bound to a moment, an `AtMostOnce` or `Queryable` tool call
-//! ordered by a commit, never waits: it takes a place at once and is counted,
-//! so those calls can put the node over the limit; a `Queryable` call's
-//! later status question waits like any other. A rejection, `owner_changed`,
-//! a stray retry order and a timer or wait timeout firing call nothing and
-//! take no place. A waiting call is cancelled with its partition.
+//! question wait for a place, first come, first served, and hold it from
+//! before the first attempt until the outcome is sent, pauses between
+//! attempts included; the wait before a status question holds none. A call
+//! bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered by a
+//! commit, is not limited: it never waits and takes no place, so it keeps no
+//! other call waiting; a `Queryable` call's later status question waits like
+//! any other. A rejection, `owner_changed`, a stray retry order and a timer
+//! or wait timeout firing call nothing and take no place. A waiting call is
+//! cancelled with its partition.
 //!
 //! The LLM calls and the `Idempotent` and `Queryable` tool calls of a
 //! partition this node loses are cancelled ([`Dispatcher::cancel_partition`]):
@@ -2637,27 +2638,29 @@ mod tests {
         assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
 
+    /// A sink whose sends report that they started, then wait.
+    #[derive(Default)]
+    struct Blocking {
+        started: tokio::sync::Notify,
+        proceed: tokio::sync::Notify,
+    }
+
+    impl OutcomeSink for Blocking {
+        async fn send(
+            &self,
+            _partition: i32,
+            _agent_id: &str,
+            _payload: &[u8],
+            _headers: &[(&str, &str)],
+        ) -> Result<(), StorageError> {
+            self.started.notify_one();
+            self.proceed.notified().await;
+            Ok(())
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_llm_call_holds_its_permit_until_its_outcome_is_sent() {
-        /// A sink whose sends report that they started, then wait.
-        #[derive(Default)]
-        struct Blocking {
-            started: tokio::sync::Notify,
-            proceed: tokio::sync::Notify,
-        }
-        impl OutcomeSink for Blocking {
-            async fn send(
-                &self,
-                _partition: i32,
-                _agent_id: &str,
-                _payload: &[u8],
-                _headers: &[(&str, &str)],
-            ) -> Result<(), StorageError> {
-                self.started.notify_one();
-                self.proceed.notified().await;
-                Ok(())
-            }
-        }
         let limit = limit_of(1);
         let sink = Arc::new(Blocking::default());
         let llm = LlmExecutor {
@@ -2678,6 +2681,64 @@ mod tests {
         sink.proceed.notify_one();
         call.await.unwrap();
         assert_eq!(limit.running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_regeneration_holds_its_permit_until_its_outcome_is_sent() {
+        let limit = limit_of(1);
+        let sink = Arc::new(Blocking::default());
+        let job = RegenJob {
+            llm: LlmExecutor {
+                provider: Arc::new(Scripted::new([ok("S1"), ok("S2"), ok("S3")])),
+                sink: Arc::clone(&sink),
+                clock: Arc::new(TestClock::default()),
+                blobs: None,
+                limit: limit.clone(),
+            },
+            setup: Arc::new(RegenSetup {
+                journal: Arc::new(Journal {
+                    records: talk_journal(),
+                    ..Journal::default()
+                }),
+                policy: Some(crate::test_support::policy(4, 2)),
+            }),
+            reads: Arc::new(Semaphore::new(1)),
+            agent_type: "t".to_owned(),
+        };
+        let task = tokio::spawn(async move {
+            let call = (AgentId::from("a"), 1, CallId::from("a:9"));
+            let regeneration = Regeneration {
+                cut_seq: 6,
+                generator: "scripted".into(),
+            };
+            run_regeneration(&job, &call, &regeneration, &Secrecy::default()).await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), sink.started.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        sink.proceed.notify_one();
+        task.await.unwrap();
+        assert_eq!(limit.running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_dispatcher_ends_running_and_queued_llm_calls() {
+        let limit = limit_of(2);
+        let provider = Arc::new(Scripted::replies((0..10).map(|_| Reply::Hang)));
+        let (mut d, sink) =
+            regen_dispatcher_with(provider.clone(), Arc::default(), None, limit.clone());
+        for i in 0..10 {
+            recover_llm_call(&mut d, i % 3, &format!("a:{i}"));
+        }
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (2, 8));
+        drop(d);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(provider.running.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(sent(&sink).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

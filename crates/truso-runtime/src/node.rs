@@ -387,12 +387,29 @@ impl NodeBuilder {
 
     /// The most LLM calls, regenerations, `Idempotent` tool calls and status
     /// questions the node runs at once, over all its agent types; `None`
-    /// removes the limit. Default [`DEFAULT_MAX_CONCURRENT_EFFECTS`]. A call
-    /// bound to a moment never waits: an `AtMostOnce` or `Queryable` tool call
-    /// ordered by a commit takes a place at once and is counted, so more than
-    /// the limit can run by the number of those in progress, and a steady
-    /// stream of them keeps waiting calls waiting. The status question a
-    /// `Queryable` call asks later waits like any other.
+    /// removes the limit. Default [`DEFAULT_MAX_CONCURRENT_EFFECTS`]. At the
+    /// limit they wait for a place, first come, first served.
+    ///
+    /// An `AtMostOnce` or `Queryable` tool call ordered by a commit is bound
+    /// to that moment, so it is not limited: it never waits, and keeps no
+    /// other call waiting. The node can thus run as many effects as the limit
+    /// plus those calls in progress; the gauge `truso_effects_running` counts
+    /// both. The status question a `Queryable` call asks later is limited
+    /// like the others.
+    ///
+    /// A place is held from the first attempt until the outcome is sent, the
+    /// pauses between attempts included. For an LLM call that can be 5
+    /// attempts (`MAX_LLM_ATTEMPTS`) of the provider's
+    /// [`timeout`](truso_effects::LlmProvider::timeout), by default 10
+    /// minutes ([`LLM_TIMEOUT`](truso_effects::LLM_TIMEOUT)), and 4 pauses of
+    /// at most 60 s (`MAX_RETRY_AFTER`): about 54 minutes in all. A
+    /// regeneration can make several such calls under one place, and holds it
+    /// too while it waits to read the journal, which one regeneration of an
+    /// agent type does at a time. So if a provider does not answer, as many
+    /// calls to it as the limit allows hold every place for that long, and
+    /// the other limited effects of every agent type of the node wait. While
+    /// calls wait longer than 5 s the node logs a warning, at most one every
+    /// 30 s.
     pub fn max_concurrent_effects(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.max_effects = limit;
         self

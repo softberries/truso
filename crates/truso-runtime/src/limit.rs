@@ -6,16 +6,20 @@
 //! while another call waits.
 //!
 //! A call bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered
-//! by a commit, takes a place at once, even when none is free
-//! ([`EffectLimit::take_now`]). The limit can then be exceeded, by at
-//! most the number of such calls running; a place freed while it is exceeded
-//! goes to nobody.
+//! by a commit, is not limited: its permit ([`EffectLimit::take_now`]) is
+//! given at once and only counts it, apart from the places. It neither uses
+//! up a place nor frees one, so however many such calls run, the others are
+//! served. The effects running are at most the limit plus those calls.
 //!
 //! Metrics, through the `metrics` facade, without labels: the gauges
-//! `truso_effects_running` and `truso_effects_queued`, set at every change,
-//! and the histogram `truso_effect_queue_seconds`, the wait of each place
-//! taken through [`EffectLimit::acquire_logged`]; [`EffectLimit::take_now`]
-//! records no wait.
+//! `truso_effects_running` (both counts together) and `truso_effects_queued`,
+//! set at every change, and the histogram `truso_effect_queue_seconds`, the
+//! wait of each place taken through [`EffectLimit::acquire_logged`];
+//! [`EffectLimit::take_now`] records no wait.
+//!
+//! While calls wait longer than [`SLOW_QUEUE`], one of them logs a warning
+//! every [`STALL_WARNING_EVERY`]; a call that waited that long also logs its
+//! wait once it has its place.
 //!
 //! Waiting and holding are both safe to cancel, since a lost partition aborts
 //! its calls: an aborted waiter leaves its queue, or passes on the place it
@@ -23,6 +27,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -30,11 +35,15 @@ use tokio::sync::Notify;
 
 use crate::clock::Clock;
 
-/// A call that waited longer than this for its place logs how long.
+/// A call that waited longer than this for its place logs how long; while
+/// calls wait longer than this, a warning says so.
 const SLOW_QUEUE: Duration = Duration::from_secs(5);
+/// Shortest time between two warnings that calls are waiting, over all the
+/// calls of a limit.
+const STALL_WARNING_EVERY: Duration = Duration::from_secs(30);
 
-/// A limit on the effects running at once, which only
-/// [`EffectLimit::take_now`] exceeds; clones share it.
+/// A limit on the effects running at once, except those counted by
+/// [`EffectLimit::take_now`]; clones share it.
 #[derive(Clone)]
 pub(crate) struct EffectLimit {
     /// Places in all; `None` is no limit.
@@ -47,28 +56,33 @@ pub(crate) struct EffectLimit {
 #[derive(Default)]
 struct State {
     /// Places taken, including those given to waiters that have not run
-    /// since; over the limit while [`EffectLimit::take_now`] exceeds it.
+    /// since; never more than the limit.
     running: usize,
+    /// Permits of [`EffectLimit::take_now`] held, which take no place.
+    unqueued: usize,
     /// The waiters, in arrival order.
     queue: VecDeque<Arc<Notify>>,
+    /// When the last warning that calls are waiting was logged, on the
+    /// clock of [`EffectLimit::acquire_logged`].
+    warned_at: Option<Duration>,
 }
 
 impl State {
     /// Sets the gauges to what the state holds. Called under the lock after
     /// every change, so an older count never replaces a newer one.
     fn publish(&self) {
-        metrics::gauge!("truso_effects_running").set(self.running as f64);
+        metrics::gauge!("truso_effects_running").set(self.in_progress() as f64);
         metrics::gauge!("truso_effects_queued").set(self.queue.len() as f64);
     }
 
+    /// The effects in progress, with a place or without.
+    fn in_progress(&self) -> usize {
+        self.running + self.unqueued
+    }
+
     /// Gives a place that is no longer used to the next waiter, or frees it
-    /// if nobody waits or more than `max` places are taken: a waiter runs
-    /// only within the limit.
-    fn hand_over(&mut self, max: Option<NonZeroUsize>) {
-        if max.is_some_and(|max| self.running > max.get()) {
-            self.running -= 1;
-            return;
-        }
+    /// if nobody waits.
+    fn hand_over(&mut self) {
         match self.queue.pop_front() {
             // The place stays counted: it is the waiter's now.
             Some(waiter) => waiter.notify_one(),
@@ -78,7 +92,7 @@ impl State {
 }
 
 impl EffectLimit {
-    /// A limit of `max` effects at once; `None` is no limit.
+    /// A limit of `max` places; `None` is no limit.
     pub(crate) fn new(max: Option<NonZeroUsize>) -> Self {
         Self {
             max,
@@ -95,9 +109,7 @@ impl EffectLimit {
             if self.max.is_none_or(|max| state.running < max.get()) {
                 state.running += 1;
                 state.publish();
-                return Permit {
-                    limit: self.clone(),
-                };
+                return self.permit(true);
             }
             let given = Arc::new(Notify::new());
             state.queue.push_back(given.clone());
@@ -110,31 +122,47 @@ impl EffectLimit {
         };
         waiting.given.notified().await;
         waiting.claimed = true;
-        Permit {
-            limit: self.clone(),
-        }
+        self.permit(true)
     }
 
-    /// A place taken without waiting, even over the limit: for a call that
-    /// must not be delayed. It counts like any other, so while it is held
-    /// the calls that wait may wait longer.
+    /// A permit without a place, given at once whatever runs: for a call
+    /// that must not be delayed. The call counts as running, but no other
+    /// call waits because of it.
     pub(crate) fn take_now(&self) -> Permit {
         let mut state = self.lock();
-        state.running += 1;
+        state.unqueued += 1;
         state.publish();
         drop(state);
+        self.permit(false)
+    }
+
+    /// A permit already counted in the state, as a place if `place`.
+    fn permit(&self, place: bool) -> Permit {
         Permit {
             limit: self.clone(),
+            place,
         }
     }
 
     /// [`EffectLimit::acquire`], timed on `clock`: the wait is recorded in
     /// `truso_effect_queue_seconds`, and one longer than [`SLOW_QUEUE`] is
-    /// logged, in the caller's span. What runs effects takes its places
-    /// through this.
+    /// logged, in the caller's span: while it lasts as a warning, which the
+    /// waiting calls share ([`EffectLimit::warn_stalled`]), and at its end.
+    /// What runs effects takes its places through this.
     pub(crate) async fn acquire_logged(&self, clock: &dyn Clock) -> Permit {
         let arrived = clock.monotonic();
-        let permit = self.acquire().await;
+        let mut acquired = pin!(self.acquire());
+        // Just past the threshold: a wait of exactly that long is not slow.
+        let mut check_in = SLOW_QUEUE + Duration::from_millis(1);
+        let permit = loop {
+            tokio::select! {
+                biased;
+                permit = &mut acquired => break permit,
+                () = tokio::time::sleep(check_in) => {
+                    check_in = self.warn_stalled(arrived, clock.monotonic());
+                }
+            }
+        };
         let waited = clock.monotonic().saturating_sub(arrived);
         metrics::histogram!("truso_effect_queue_seconds").record(waited.as_secs_f64());
         if waited > SLOW_QUEUE {
@@ -144,6 +172,36 @@ impl EffectLimit {
             );
         }
         permit
+    }
+
+    /// Logs that calls are waiting, for one that has waited since `arrived`
+    /// and still does at `now`, unless one of this limit's calls did so less
+    /// than [`STALL_WARNING_EVERY`] ago. Returns how long to wait before
+    /// asking again.
+    fn warn_stalled(&self, arrived: Duration, now: Duration) -> Duration {
+        let (waiting, running) = {
+            let mut state = self.lock();
+            // The caller was given its place just now, the last to wait.
+            if state.queue.is_empty() {
+                return STALL_WARNING_EVERY;
+            }
+            let next = state.warned_at.map(|at| at + STALL_WARNING_EVERY);
+            if let Some(left) = next.and_then(|next| next.checked_sub(now))
+                && !left.is_zero()
+            {
+                return left;
+            }
+            state.warned_at = Some(now);
+            (state.queue.len(), state.in_progress())
+        };
+        tracing::warn!(
+            waiting,
+            running,
+            limit = self.max.map(NonZeroUsize::get),
+            waited_ms = now.saturating_sub(arrived).as_millis(),
+            "calls are waiting for a place among the node's running effects"
+        );
+        STALL_WARNING_EVERY
     }
 
     /// The limit; `None` is no limit.
@@ -156,6 +214,12 @@ impl EffectLimit {
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
         self.lock().running
+    }
+
+    /// Calls in progress that never waited, which hold no place.
+    #[cfg(test)]
+    pub(crate) fn unqueued(&self) -> usize {
+        self.lock().unqueued
     }
 
     /// Calls waiting for a place now.
@@ -193,23 +257,30 @@ impl Drop for Waiting<'_> {
                 state.queue.remove(at);
             }
             // Only a hand-over takes a waiter off its queue.
-            None => state.hand_over(self.limit.max),
+            None => state.hand_over(),
         }
         state.publish();
     }
 }
 
-/// A place among the running effects, freed when dropped.
-#[must_use = "dropping the permit frees its place"]
+/// Counts one effect as running until dropped, which frees its place if it
+/// has one.
+#[must_use = "dropping the permit ends the effect it counts"]
 pub(crate) struct Permit {
-    /// The limit the place belongs to.
+    /// The limit it was given by.
     limit: EffectLimit,
+    /// Whether it holds a place; one of [`EffectLimit::take_now`] does not.
+    place: bool,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.limit.lock();
-        state.hand_over(self.limit.max);
+        if self.place {
+            state.hand_over();
+        } else {
+            state.unqueued -= 1;
+        }
         state.publish();
     }
 }
@@ -225,7 +296,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::clock::TestClock;
+    use crate::clock::{TestClock, TokioClock};
+    use crate::crypt::captured::Lines;
 
     fn limited(max: usize) -> EffectLimit {
         EffectLimit::new(Some(NonZeroUsize::new(max).unwrap()))
@@ -361,52 +433,137 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn take_now_never_waits_and_is_counted() {
-        // Whichever of the two is released first.
-        for taken_first in [false, true] {
-            let limit = limited(1);
-            let (tx, mut got) = mpsc::unbounded_channel();
-            let held = limit.acquire().await;
-            let taken = limit.take_now();
-            assert_eq!(limit.running(), 2);
-            waiter(&limit, "A", &tx).await;
-            let (first, second) = if taken_first {
-                (taken, held)
-            } else {
-                (held, taken)
-            };
-            drop(first);
-            settle().await;
-            assert!(got.try_recv().is_err(), "a waiter ran at the full limit");
-            assert_eq!((limit.running(), limit.queued()), (1, 1));
-            drop(second);
-            assert_eq!(next(&mut got).await, "A");
-            settle().await;
-            assert_eq!((limit.running(), limit.queued()), (0, 0));
-        }
+    async fn take_now_never_waits_and_uses_up_no_place() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire().await;
+        let taken = limit.take_now();
+        assert_eq!((limit.running(), limit.unqueued()), (1, 1));
+        waiter(&limit, "A", &tx).await;
+        assert_eq!(limit.queued(), 1);
+        // The place freed goes to the waiter, though `taken` is still held.
+        drop(held);
+        assert_eq!(next(&mut got).await, "A");
+        settle().await;
+        assert_eq!((limit.running(), limit.unqueued()), (0, 1));
+        // With the place free, `taken` makes nobody wait.
+        let second = timeout(Duration::from_secs(1), limit.acquire())
+            .await
+            .expect("waited for a call that takes no place");
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+        drop(taken);
+        assert_eq!((limit.running(), limit.unqueued()), (1, 0));
+        drop(second);
+        assert_eq!((limit.running(), limit.unqueued()), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_place_given_to_an_aborted_waiter_is_not_passed_on_over_the_limit() {
+    async fn the_end_of_a_call_that_never_waited_lets_no_waiter_run() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire().await;
+        let taken = limit.take_now();
+        waiter(&limit, "A", &tx).await;
+        drop(taken);
+        settle().await;
+        assert!(got.try_recv().is_err(), "a waiter ran at the full limit");
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        drop(held);
+        assert_eq!(next(&mut got).await, "A");
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_place_given_to_an_aborted_waiter_goes_on_whatever_take_now_holds() {
         let limit = limited(1);
         let (tx, mut got) = mpsc::unbounded_channel();
         let held = limit.acquire().await;
         let a = waiter(&limit, "A", &tx).await;
         waiter(&limit, "B", &tx).await;
-        // A is given the place, but is aborted before its task runs; a call
-        // that cannot wait has taken the limit over meanwhile.
+        // A is given the place, but is aborted before its task runs.
         drop(held);
         let taken = limit.take_now();
-        assert_eq!((limit.running(), limit.queued()), (2, 1));
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
         a.abort();
         assert!(a.await.unwrap_err().is_cancelled());
-        settle().await;
-        assert!(got.try_recv().is_err(), "a waiter ran at the full limit");
-        assert_eq!((limit.running(), limit.queued()), (1, 1));
-        drop(taken);
         assert_eq!(next(&mut got).await, "B");
         settle().await;
         assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 1);
+        drop(taken);
+        assert_eq!(limit.unqueued(), 0);
+    }
+
+    /// A task that waits for a place with [`EffectLimit::acquire_logged`]
+    /// and frees it at once.
+    fn logged_waiter(limit: &EffectLimit, clock: &Arc<TokioClock>) -> JoinHandle<()> {
+        let (limit, clock) = (limit.clone(), clock.clone());
+        tokio::spawn(async move {
+            let _permit = limit.acquire_logged(clock.as_ref()).await;
+        })
+    }
+
+    /// The captured warnings that calls are waiting.
+    fn warnings(lines: &Lines) -> Vec<String> {
+        let mut all = lines.all();
+        all.retain(|line| line.starts_with("WARN") && line.contains("calls are waiting"));
+        all
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_queue_warns_now_and_then_while_it_lasts() {
+        let (lines, _guard) = Lines::capture();
+        let clock = Arc::new(TokioClock::new());
+        let limit = limited(1);
+        let held = limit.acquire().await;
+        let taken = limit.take_now();
+        let mut waiters: Vec<_> = (0..50).map(|_| logged_waiter(&limit, &clock)).collect();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(warnings(&lines), Vec::<String>::new());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let first = warnings(&lines);
+        assert_eq!(first.len(), 1, "{first:?}");
+        for field in ["waiting=50", "running=2", "limit=1", "waited_ms=5001"] {
+            assert!(first[0].contains(field), "{field}: {first:?}");
+        }
+        // The one that warned may be gone: another goes on warning.
+        for waiter in waiters.drain(..25) {
+            waiter.abort();
+        }
+        tokio::time::sleep(Duration::from_secs(114)).await;
+        // At about 5, 35, 65 and 95 s of the 120.
+        let all = warnings(&lines);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!(all[3].contains("waiting=25"), "{all:?}");
+        drop((held, taken));
+        for waiter in waiters {
+            waiter.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(warnings(&lines).len(), 4, "warned with nobody waiting");
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_that_moves_warns_of_nothing() {
+        let (lines, _guard) = Lines::capture();
+        let clock = Arc::new(TokioClock::new());
+        let limit = limited(1);
+        // Always somebody waiting, for 2 minutes, but nobody past 5 s.
+        let mut held = limit.acquire().await;
+        for _ in 0..24 {
+            let waiter = tokio::spawn({
+                let (limit, clock) = (limit.clone(), clock.clone());
+                async move { limit.acquire_logged(clock.as_ref()).await }
+            });
+            tokio::time::sleep(SLOW_QUEUE).await;
+            assert_eq!(limit.queued(), 1);
+            drop(held);
+            held = waiter.await.unwrap();
+        }
+        drop(held);
+        assert_eq!(warnings(&lines), Vec::<String>::new());
     }
 
     /// The gauges of running and queued calls, and the waits, in seconds,
@@ -455,12 +612,14 @@ mod tests {
         waiter.await.unwrap();
         assert_eq!(measured(&snapshotter), (0.0, 0.0, vec![2.0]));
 
-        // Without waiting, over the limit too: no wait is recorded.
-        let first = limit.take_now();
+        // Without waiting: counted as running, and no wait is recorded.
+        let taken = limit.take_now();
         assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
-        let second = limit.take_now();
-        assert_eq!(measured(&snapshotter), (2.0, 0.0, vec![]));
-        drop(second);
+        let first = timeout(Duration::from_secs(1), limit.acquire_logged(&clock))
+            .await
+            .expect("waited for a call that takes no place");
+        assert_eq!(measured(&snapshotter), (2.0, 0.0, vec![0.0]));
+        drop(taken);
         assert_eq!(measured(&snapshotter), (1.0, 0.0, vec![]));
 
         // A cancelled waiter leaves the queue, and records no wait.
@@ -521,8 +680,9 @@ mod tests {
             let waits = below(4) != 0;
             let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
             let task = tokio::spawn(async move {
-                // Only calls that waited are counted: a place wrongly handed
-                // over while the limit is exceeded shows as one too many.
+                // Only calls that wait are counted: the others are not
+                // bounded, and a place wrongly handed over when one of them
+                // ends shows as one too many.
                 let (_permit, _held) = if waits {
                     let permit = limit.acquire().await;
                     let now = held.fetch_add(1, Ordering::SeqCst) + 1;
@@ -557,5 +717,6 @@ mod tests {
         assert!(finished >= spared, "{finished} of {spared} finished");
         assert!(most.load(Ordering::SeqCst) <= MAX);
         assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 0);
     }
 }

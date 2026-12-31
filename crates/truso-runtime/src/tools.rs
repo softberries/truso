@@ -75,17 +75,18 @@
 //! an encrypted type, with a key or not, logs the kind and length of an
 //! error or reason, never its text ([`Secrecy`]).
 //!
-//! The effects of a node share a limit on how many run at once
+//! A node limits how many effects run at once
 //! ([`crate::NodeBuilder::max_concurrent_effects`], default 256). LLM calls,
 //! regenerations, `Idempotent` tool calls and a `Queryable` tool's status
-//! question wait for a place, first come, first served, from before the first
-//! attempt until the outcome is sent; the wait before a status question holds
-//! none. A call bound to a moment, an `AtMostOnce` or `Queryable` tool call
-//! ordered by a commit, never waits: it takes a place at once and is counted,
-//! so those calls can put the node over the limit; a `Queryable` call's
-//! later status question waits like any other. A rejection, `owner_changed`,
-//! a stray retry order and a timer or wait timeout firing call nothing and
-//! take no place. A waiting call is cancelled with its partition.
+//! question wait for a place, first come, first served, and hold it from
+//! before the first attempt until the outcome is sent, pauses between
+//! attempts included; the wait before a status question holds none. A call
+//! bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered by a
+//! commit, is not limited: it never waits and takes no place, so it keeps no
+//! other call waiting; a `Queryable` call's later status question waits like
+//! any other. A rejection, `owner_changed`, a stray retry order and a timer
+//! or wait timeout firing call nothing and take no place. A waiting call is
+//! cancelled with its partition.
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
@@ -241,9 +242,9 @@ fn error_kind(e: &ToolError) -> &'static str {
 /// process until the outcome is sent, or until just before a `tool_retry`
 /// is sent. A run that calls the tool or asks its status holds a permit of
 /// the node's limit until the outcome is sent, except while it waits to ask
-/// the status; one that does neither takes none. An `AtMostOnce` or
-/// `Queryable` call ordered by a commit takes the permit for its calls
-/// without waiting.
+/// the status; one that does neither takes none. The permit for the calls of
+/// an `AtMostOnce` or `Queryable` call ordered by a commit is given without
+/// waiting and takes no place.
 pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
@@ -568,9 +569,9 @@ async fn run_with_retries(
 /// kind and length of an error or reason, not its text.
 ///
 /// The permit for the calls is taken once, before the first, without
-/// waiting, even at the full limit: a wait could outlast the start window,
-/// and each window missed spends one of the call's retries. Only the status
-/// question waits for one. Returns the permit held at the end, to be kept
+/// waiting and without a place, even at the full limit: a wait could outlast
+/// the start window, and each window missed spends one of the call's retries.
+/// Only the status question waits for a place. Returns the permit held at the end, to be kept
 /// until the outcome is sent.
 async fn run_queryable<S: ?Sized>(
     exec: &ToolExecutor<S>,
@@ -1034,13 +1035,12 @@ mod tests {
     }
 
     /// A sink reporting every send attempt on a channel. It fails the first
-    /// `fail_first` sends; if `hold_retry` is set, a `tool_retry` send
-    /// notifies its first `Notify`, then waits for its second before
-    /// returning.
+    /// `fail_first` sends; if `hold` is set, a send of its kind notifies its
+    /// first `Notify`, then waits for its second before returning.
     struct Sink {
         attempts: mpsc::UnboundedSender<Attempt>,
         fail_first: Mutex<u32>,
-        hold_retry: Option<(Arc<Notify>, Arc<Notify>)>,
+        hold: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
     }
 
     impl OutcomeSink for Sink {
@@ -1055,8 +1055,8 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            if let Some((reached, proceed)) = &self.hold_retry
-                && headers.get(headers::KIND).map(String::as_str) == Some(headers::KIND_TOOL_RETRY)
+            if let Some((kind, reached, proceed)) = &self.hold
+                && headers.get(headers::KIND).map(String::as_str) == Some(*kind)
             {
                 reached.notify_one();
                 proceed.notified().await;
@@ -1096,7 +1096,7 @@ mod tests {
     struct Options {
         allowed: AllowList,
         fail_first: u32,
-        hold_retry: Option<(Arc<Notify>, Arc<Notify>)>,
+        hold: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
         max_result: usize,
         blobs: Option<Offload>,
         limit: EffectLimit,
@@ -1107,7 +1107,7 @@ mod tests {
             Options {
                 allowed: AllowList::All,
                 fail_first: 0,
-                hold_retry: None,
+                hold: None,
                 max_result: 1_000_000,
                 blobs: None,
                 limit: EffectLimit::new(None),
@@ -1130,7 +1130,7 @@ mod tests {
         let sink = Sink {
             attempts: tx,
             fail_first: Mutex::new(opts.fail_first),
-            hold_retry: opts.hold_retry,
+            hold: opts.hold,
         };
         let clock = Arc::new(TokioClock::new());
         let setup = ToolSetup {
@@ -1771,7 +1771,11 @@ mod tests {
                 .statuses([ToolStatus::NotDone]),
         );
         let opts = Options {
-            hold_retry: Some((Arc::clone(&reached), Arc::clone(&proceed))),
+            hold: Some((
+                headers::KIND_TOOL_RETRY,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
             ..Options::default()
         };
         let mut f = fixture_with(&[&tool], opts);
@@ -2735,7 +2739,7 @@ mod tests {
                 .acts([Act::Slow(Duration::from_millis(10), Ok(json!(1)))]),
         );
         let (mut f, limit) = one_at_a_time(&[&back, &query]);
-        let _held = limit.acquire().await;
+        let held = limit.acquire().await;
         let started = tokio::time::Instant::now();
         let origin = f.now();
         for i in 0..20 {
@@ -2746,12 +2750,17 @@ mod tests {
         run_tasks().await;
         assert_eq!(query.call_count(), 1, "the call waited");
         assert_eq!(started.elapsed(), Duration::ZERO);
-        // Counted, over the limit.
-        assert_eq!((limit.running(), limit.queued()), (2, 20));
+        // Counted apart: it holds no place.
+        assert_eq!((limit.running(), limit.unqueued()), (1, 1));
+        assert_eq!(limit.queued(), 20);
         assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
         run_tasks().await;
-        assert_eq!((limit.running(), limit.queued()), (1, 20));
-        assert_eq!(back.call_count(), 0, "a queued call ran over the limit");
+        assert_eq!((limit.running(), limit.unqueued()), (1, 0));
+        assert_eq!(limit.queued(), 20, "its end let a queued call run");
+        assert_eq!(back.call_count(), 0);
+        drop(held);
+        run_tasks().await;
+        assert_eq!(back.call_count(), 20);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2822,7 +2831,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_at_most_once_call_keeps_idempotent_calls_waiting() {
+    async fn an_at_most_once_call_in_progress_keeps_no_call_waiting() {
         let gate = Arc::new(Semaphore::new(0));
         let once = Arc::new(
             Scripted::new("o", Semantics::AtMostOnce)
@@ -2833,19 +2842,73 @@ mod tests {
         let held = limit.acquire().await;
         f.call_now("o");
         run_tasks().await;
-        assert_eq!((once.running(), limit.running()), (1, 2));
+        assert_eq!((limit.running(), limit.unqueued()), (1, 1));
         let origin = f.now();
         f.call("a:4", "i", json!({}), origin);
         run_tasks().await;
-        // Back at the limit, which the call in progress fills.
-        drop(held);
-        run_tasks().await;
-        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        assert_eq!(limit.queued(), 1);
         assert_eq!(idem.call_count(), 0, "started over the limit");
-        gate.add_permits(1);
-        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        // The place is free, though the other call goes on.
+        drop(held);
         let a = f.next().await;
         assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+        assert_eq!(once.running(), 1);
+        gate.add_permits(1);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_dispatcher_ends_running_and_queued_calls() {
+        let hangs = |name, semantics| {
+            let day = Duration::from_secs(24 * 60 * 60);
+            let tool = Scripted::new(name, semantics).timeout(day);
+            Arc::new(tool.acts((0..5).map(|_| Act::Hang)))
+        };
+        let once = hangs("o", Semantics::AtMostOnce);
+        let idem = hangs("i", Semantics::Idempotent);
+        let (mut f, limit) = one_at_a_time(&[&once, &idem]);
+        let origin = f.now();
+        for i in 0..5 {
+            f.call(&format!("o:{i}"), "o", json!({}), origin);
+            f.call(&format!("i:{i}"), "i", json!({}), origin);
+        }
+        run_tasks().await;
+        assert_eq!((once.running(), idem.running()), (5, 1));
+        assert_eq!((limit.running(), limit.queued()), (1, 4));
+        assert_eq!(limit.unqueued(), 5);
+        drop(f);
+        run_tasks().await;
+        assert_eq!((once.running(), idem.running()), (0, 0));
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+        assert_eq!(limit.unqueued(), 0);
+        assert_eq!(idem.call_count(), 1, "a queued call ran");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idempotent_call_holds_its_permit_until_its_outcome_is_sent() {
+        let (reached, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let tool = Arc::new(Scripted::new("t", Semantics::Idempotent));
+        let limit = EffectLimit::new(Some(std::num::NonZeroUsize::MIN));
+        let opts = Options {
+            hold: Some((
+                headers::KIND_TOOL_RESULT,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
+            limit: limit.clone(),
+            ..Options::default()
+        };
+        let mut f = fixture_with(&[&tool], opts);
+        f.call_now("t");
+        tokio::time::timeout(WAIT, reached.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        proceed.notify_one();
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
         run_tasks().await;
         assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
@@ -2889,7 +2952,11 @@ mod tests {
             Arc::new(Scripted::new("t", Semantics::Queryable).statuses([ToolStatus::NotDone]));
         let limit = EffectLimit::new(Some(std::num::NonZeroUsize::MIN));
         let opts = Options {
-            hold_retry: Some((Arc::clone(&reached), Arc::clone(&proceed))),
+            hold: Some((
+                headers::KIND_TOOL_RETRY,
+                Arc::clone(&reached),
+                Arc::clone(&proceed),
+            )),
             limit: limit.clone(),
             ..Options::default()
         };
@@ -2914,8 +2981,9 @@ mod tests {
         let tool = Arc::new(Scripted::new(MARKER, Semantics::Idempotent));
         let (mut f, limit) = one_at_a_time(&[&tool]);
         f.key = Some(AgentKey::generate().unwrap());
-        // At the threshold: not logged; over it: logged.
-        for (wait, logged) in [(5_000, 0), (5_001, 1)] {
+        // At the threshold: not logged; over it: logged once it has its
+        // place, and, if it lasts, while it waits.
+        for (wait, logged) in [(5_000, 0), (5_001, 1), (7_000, 2)] {
             let held = limit.acquire().await;
             let origin = f.now();
             f.call(CALL, MARKER, json!({"arg": MARKER}), origin);
@@ -2923,13 +2991,18 @@ mod tests {
             drop(held);
             assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
             let all = lines.all();
-            let waits = all.iter().filter(|l| l.contains("waited_ms"));
+            let waits = all.iter().filter(|l| l.contains("call waited"));
             assert_eq!(waits.count(), logged, "{all:?}");
         }
         let all = lines.all();
         assert!(
             all.iter()
                 .any(|l| l.starts_with("INFO") && l.contains("waited_ms=5001")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|l| l.starts_with("WARN") && l.contains("calls are waiting")),
             "{all:?}"
         );
         for line in &all {
