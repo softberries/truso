@@ -54,9 +54,12 @@ GATEWAY_PID=""
 STARTER_PID=""
 
 # Ends the step if it takes longer than $1 seconds. Bash acts on the signal
-# only between two commands: this stops the `until` loops, whose commands are
-# short, but not a single command that hangs. Those that wait for something
-# have a limit of their own (`--timeout`, `--retry`, `--max-time`).
+# only between two commands, or during its own `wait`. So this stops the
+# `until` loops, whose commands are short. A command that takes too long is
+# not stopped: the step fails when the command has ended, and a command that
+# hangs forever hangs the script. Only a few are given a limit of their own
+# (`--timeout`, `--retry`, `--max-time`); `cargo`, `docker compose up` and
+# `truso send`, among others, are not.
 watchdog() {
   local nap
   sleep "$1" &
@@ -348,7 +351,7 @@ grep -q '"status":"accepted".*"payload":{"value":28}' "$OUT/7-send" || die "the 
 numbers() { grep -oE '"value":[0-9]+' "$1" | cut -d: -f2 | xargs; }
 same "first page of the outputs" "1 3" "$(numbers "$OUT/7-outputs")"
 grep -q '"more":true' "$OUT/7-outputs" || die "the first page says there is no more"
-curl -s --max-time 30 "http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/outputs" >"$OUT/7-all"
+curl -q -s --noproxy '*' --max-time 30 "http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/outputs" >"$OUT/7-all"
 same "all outputs over HTTP" "1 3 6 10 15 21 28" "$(numbers "$OUT/7-all")"
 passed "sent 7, got 28; 7 outputs listed"
 

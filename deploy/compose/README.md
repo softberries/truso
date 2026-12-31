@@ -12,6 +12,9 @@ one machine, so it survives the loss of a node, not of the machine. The commands
 Every command names the project, `-p truso-deploy`, so that Compose cannot take the containers of another project for
 this one's. Keep it in.
 
+It needs Docker with Compose 2.24.0 or later, the first version that lets `node.env` be missing
+(`docker compose version`). It was run with Compose 5.5.1.
+
 ## Start it
 
 1. Build the image. It holds your node binary and the `truso` CLI, and runs as uid 10001:
@@ -47,7 +50,9 @@ this one's. Keep it in.
 
    The gateway runs as uid 10001 and must be able to read the file: on Linux, `chmod 644 deploy/compose/tokens.toml`.
 
-4. Start the stack, and wait until the gateway is ready. It restarts until the nodes have set up the agent type:
+4. Start the stack, and wait until the gateway is ready. It restarts until the nodes have set up the agent type. If
+   something else uses port 8080, such as the gateway of the quickstart, set `TRUSO_GATEWAY_PORT` in `.env` to a free
+   port first, and use that one below:
 
    ```sh
    docker compose -p truso-deploy -f deploy/compose/compose.yml up -d
@@ -138,11 +143,13 @@ A node that exits by itself is restarted. One that was stopped or killed with `d
 ## A storage elsewhere
 
 Leave `COMPOSE_PROFILES` empty, and set `TRUSO_STORAGE` with `TRUSO_KAFKA_BOOTSTRAP` or `TRUSO_POSTGRES_URL`. Only the
-nodes and the gateway start then.
+nodes and the gateway start then. In the user name and password of a PostgreSQL URL, percent-encode the characters
+`@`, `/`, `:`, `#`, `%` and `$` (`%24`): the first five have a meaning in a URL, and Compose takes `$` for the start of
+a variable.
 
 ## What was checked
 
-`deploy/compose/test.sh <kafka|postgres>` builds the image of `examples/starter`, starts this stack, sends 20 commands,
+`deploy/compose/test.sh <kafka|postgres>` builds the image of `examples/starter`, starts this stack with the settings of `.env.example`, sends 20 commands,
 kills `node-2` with SIGKILL while it still has commands to answer, sends 20 more, and checks that each of the 40 commands has
 exactly one output; that `node-2` gets partitions back when it is started again; and that no token or password is in a
 container's command or log or in the image's history. It uses the project `truso-deploy` and deletes it at the end, so
@@ -154,9 +161,11 @@ it refuses to run if the project, `.env`, `node.env` or `tokens.toml` exists.
 | uid 10001; requests without a token are refused; the token is not in a log | `test.sh` |
 | The gateway does not get the variables of `node.env` | `test.sh` |
 | PostgreSQL does not start with an empty password | Run by hand |
-| What comes back after a restart of Docker | Docker's documentation of restart policies; not tried |
+| What comes back after a reboot or a restart of Docker | Docker's documentation of restart policies; not tried |
 | A lost state volume is rebuilt with nothing missing | Run by hand on both storages |
 | The commands of this page | Run by hand on both storages |
+| A Compose older than 5.5.1 | The minimum version is from Docker's documentation; not tried |
+| Linux hosts and amd64 images | Not tried: every run was on macOS on arm64 with Docker Desktop |
 | A node refuses another number of partitions | Run by hand on both storages |
 | Default liveness timeouts | Read in the code and in librdkafka's documentation |
 | A stopped node leaves at once; the gateway reads the tokens file only when it starts | Read in the code |

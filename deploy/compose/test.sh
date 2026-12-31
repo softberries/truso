@@ -128,19 +128,28 @@ types = ["greeter"]
 EOF
 # The gateway, uid 10001, reads it, whatever the caller's umask.
 chmod 644 "$TOKENS_FILE"
-(umask 077 && cat >"$ENV_FILE") <<EOF
-TRUSO_IMAGE=$IMAGE
-TRUSO_NODE_BIN=starter-node
-TRUSO_GATEWAY_TYPES=greeter
-TRUSO_GATEWAY_PORT=$PORT
-TRUSO_PARTITIONS=6
-COMPOSE_PROFILES=$BACKEND
-TRUSO_STORAGE=$BACKEND
-TRUSO_KAFKA_BOOTSTRAP=kafka:29092
-POSTGRES_PASSWORD=$PASSWORD
-TRUSO_POSTGRES_URL=postgres://truso:$PASSWORD@postgres:5432/truso
-TRUSO_LIVENESS_TIMEOUT_MS=$LIVENESS_MS
-EOF
+# `.env` is the shipped example, with only the values changed that this run
+# needs. A variable that the example does not have, set or in a comment, is an
+# error. Builtins only: the password is not to be in the process list.
+(umask 077 && cp deploy/compose/.env.example "$ENV_FILE")
+# setting <variable> <value>
+setting() {
+  local line text="" found=false
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "$1="* | "#$1="*) line="$1=$2" found=true ;;
+    esac
+    text="$text$line"$'\n'
+  done <"$ENV_FILE"
+  $found || die ".env.example has no $1"
+  printf '%s' "$text" >"$ENV_FILE"
+}
+setting TRUSO_IMAGE "$IMAGE"
+setting TRUSO_GATEWAY_PORT "$PORT"
+setting COMPOSE_PROFILES "$BACKEND"
+setting TRUSO_STORAGE "$BACKEND"
+setting POSTGRES_PASSWORD "$PASSWORD"
+setting TRUSO_LIVENESS_TIMEOUT_MS "$LIVENESS_MS"
 # The marker stands for an LLM key.
 (umask 077 && cat >"$NODE_ENV_FILE") <<EOF
 TRUSO_FAKE_LLM_DELAY_MS=$LLM_DELAY_MS
@@ -152,9 +161,9 @@ services="$(dc config --services | sort | xargs)"
 
 # --------------------------------------------------------------- 3. the stack
 # curl with the token, which it reads from standard input: its command line
-# is in the process list.
+# is in the process list. Not by way of a proxy, nor with your ~/.curlrc.
 api() {
-  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sSf --max-time 30 --config - "$@"
+  printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -q -sSf --noproxy '*' --max-time 30 --config - "$@"
 }
 # `<partition>  <node>  <address>` of each partition, `<node>` being the host
 # name and the process id.
@@ -165,7 +174,7 @@ partitions_of() { awk -v node="$1-1" '$2 == node { print $1 }' "$2"; }
 STARTED=true
 dc up -d >"$OUT/up" 2>&1 || { cat "$OUT/up" >&2; die "the stack did not start"; }
 deadline=$((SECONDS + 180))
-until curl -sf -o /dev/null --max-time 5 "$URL/readyz"; do
+until curl -q -sf --noproxy '*' -o /dev/null --max-time 5 "$URL/readyz"; do
   [ "$SECONDS" -lt "$deadline" ] || die "the gateway is not ready"
   sleep 1
 done
@@ -174,7 +183,7 @@ until owners >"$OUT/owners" 2>/dev/null && [ "$(wc -l <"$OUT/owners")" -eq 6 ] &
   [ "$SECONDS" -lt "$deadline" ] || die "the nodes do not share the partitions: $(cat "$OUT/owners")"
   sleep 1
 done
-status="$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/types/greeter/agents/agent-0/outputs")"
+status="$(curl -q -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 10 "$URL/v1/types/greeter/agents/agent-0/outputs")"
 [ "$status" = 401 ] || die "a request without a token got $status, not 401"
 pass "stack up on port $PORT; node-1 owns $(partitions_of node-1 "$OUT/owners" | wc -l | xargs) partitions, node-2 $(partitions_of node-2 "$OUT/owners" | wc -l | xargs)"
 
