@@ -144,8 +144,8 @@ A node that exits by itself is restarted. One that was stopped or killed with `d
 
 Leave `COMPOSE_PROFILES` empty, and set `TRUSO_STORAGE` with `TRUSO_KAFKA_BOOTSTRAP` or `TRUSO_POSTGRES_URL`. Only the
 nodes and the gateway start then. In the user name and password of a PostgreSQL URL, percent-encode the characters
-`@`, `/`, `:`, `#`, `%` and `$` (`%24`): the first five have a meaning in a URL, and Compose takes `$` for the start of
-a variable.
+`@`, `/`, `:`, `#`, `?`, `%` and `$` (`%24`): the first six have a meaning in a URL, and Compose takes `$` for the
+start of a variable.
 
 ## What was checked
 

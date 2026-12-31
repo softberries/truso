@@ -18,7 +18,7 @@ die() {
   exit 1
 }
 pass() { echo "PASS  $1"; }
-render() { helm --kube-context kind-truso-quickstart template "${RELEASE:-truso}" truso "$@"; }
+render() { helm --kube-context kind-truso-quickstart template "${RELEASE:-truso}" truso --kube-version 1.34.0 "$@"; }
 # The render with the options $2... fails, and its message holds $1.
 refused() {
   local message="$1"

@@ -60,8 +60,7 @@ Measured:
   [`benches/results/2026-12-31-m3max.md`](https://github.com/softberries/truso/blob/main/benches/results/2026-12-31-m3max.md)).
   Nearly all of it is the timeout.
 - With 6000 ms and a second node taking over, in the tests of the Compose stack and the chart: the last of 40 outputs
-  was there 7 to 11 s after the kill in the final runs of both tests; one earlier run of the Compose stack on Kafka took
-  14 s. That includes a 2 s delay of the fake LLM.
+  was there 7 to 14 s after the kill, over all runs of both tests. That includes a 2 s delay of the fake LLM.
 
 A node that is stopped with SIGTERM (a rollout, a drain, `docker stop`) leaves by itself, and nothing waits for the
 timeout. The chart's README says when that takes longer.
@@ -98,8 +97,8 @@ timeout. The chart's README says when that takes longer.
 - **A Kafka cluster with exactly two brokers** cannot work, by the code; this was not run. Topics are created with one
   replica when there is one broker and three otherwise.
 - **The chart needs Kubernetes 1.34 or later.** Its rollout guard, which stops an upgrade at the first node that cannot
-  start, does nothing on older versions: on 1.33 an upgrade to an unreachable storage replaced both nodes within 2 s.
-  It holds on 1.34 and 1.35.
+  start, did nothing on 1.33: after an upgrade to an unreachable storage the second node was replaced 2 s after the
+  first, and none was left. It held on 1.34 (run with Kafka only) and on 1.35.
 - **Nodes have no health endpoint**, and the node of `examples/starter` serves no metrics; the node of
   `examples/dispute-agent` shows how to serve them. Kubernetes restarts a node that exits but
   does not notice one that hangs; the storage does, and gives its partitions to another node.

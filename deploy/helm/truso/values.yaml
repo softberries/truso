@@ -42,7 +42,7 @@ node:
   livenessTimeoutMs: null
   # How long a new pod has to run before a rollout replaces the next one. Above
   # the 30 s after which a node exits that cannot reach Kafka. On PostgreSQL it
-  # exits after livenessTimeoutMs, and a value that is not above that is refused.
+  # exits after livenessTimeoutMs; if that is set, a value not above it is refused.
   minReadySeconds: 45
   # How long a node may take to leave: a takeover in progress, and with an
   # unreachable database about twice livenessTimeoutMs.
