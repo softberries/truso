@@ -58,6 +58,7 @@ mod crypt;
 mod dispatch;
 pub mod failpoint;
 pub mod golden;
+mod limit;
 mod node;
 mod partition;
 mod recovery;

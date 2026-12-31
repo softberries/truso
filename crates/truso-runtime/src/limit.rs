@@ -1,0 +1,338 @@
+//! The node's limit on effects (LLM and tool calls) running at once.
+//!
+//! A call takes a [`Permit`] before it runs and frees its place by dropping
+//! it. While every place is taken, calls wait in two lanes: a freed place
+//! goes to the front lane first, then to the back lane, each in arrival
+//! order. The place is handed over under the lock, so a newcomer never takes
+//! it while another call waits.
+//!
+//! Waiting and holding are both safe to cancel, since a lost partition aborts
+//! its calls: an aborted waiter leaves its queue, or passes on the place it
+//! had already been given; an aborted holder drops its permit.
+
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::Notify;
+
+/// Where a call waits for a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Served before every call in the back lane.
+    Front,
+    /// Served when the front lane is empty.
+    Back,
+}
+
+/// A limit on the effects running at once; clones share it.
+#[derive(Clone)]
+pub(crate) struct EffectLimit {
+    /// Places in all; `None` is no limit.
+    max: Option<NonZeroUsize>,
+    /// Shared by the clones, the permits and the waiters.
+    state: Arc<Mutex<State>>,
+}
+
+/// Who runs and who waits. Calls wait only while every place is taken.
+#[derive(Default)]
+struct State {
+    /// Places taken, including those given to waiters that have not run since.
+    running: usize,
+    /// Waiters of [`Lane::Front`], in arrival order.
+    front: VecDeque<Arc<Notify>>,
+    /// Waiters of [`Lane::Back`], in arrival order.
+    back: VecDeque<Arc<Notify>>,
+}
+
+impl State {
+    /// The queue of `lane`.
+    fn lane(&mut self, lane: Lane) -> &mut VecDeque<Arc<Notify>> {
+        match lane {
+            Lane::Front => &mut self.front,
+            Lane::Back => &mut self.back,
+        }
+    }
+
+    /// Gives a place that is no longer used to the next waiter, or frees it
+    /// if nobody waits.
+    fn hand_over(&mut self) {
+        match self.front.pop_front().or_else(|| self.back.pop_front()) {
+            // The place stays counted: it is the waiter's now.
+            Some(waiter) => waiter.notify_one(),
+            None => self.running -= 1,
+        }
+    }
+}
+
+impl EffectLimit {
+    /// A limit of `max` effects at once; `None` is no limit.
+    pub(crate) fn new(max: Option<NonZeroUsize>) -> Self {
+        Self {
+            max,
+            state: Arc::default(),
+        }
+    }
+
+    /// Takes a place, waiting in `lane` while there is none. Without a limit
+    /// it returns at once. A call arrives when this is first polled; dropping
+    /// the future at any point gives up its turn and loses no place.
+    pub(crate) async fn acquire(&self, lane: Lane) -> Permit {
+        let mut waiting = {
+            let mut state = self.lock();
+            if self.max.is_none_or(|max| state.running < max.get()) {
+                state.running += 1;
+                return Permit {
+                    limit: self.clone(),
+                };
+            }
+            let given = Arc::new(Notify::new());
+            state.lane(lane).push_back(given.clone());
+            Waiting {
+                limit: self,
+                lane,
+                given,
+                claimed: false,
+            }
+        };
+        waiting.given.notified().await;
+        waiting.claimed = true;
+        Permit {
+            limit: self.clone(),
+        }
+    }
+
+    /// Places taken now.
+    pub(crate) fn running(&self) -> usize {
+        self.lock().running
+    }
+
+    /// Calls waiting for a place now, in both lanes.
+    pub(crate) fn queued(&self) -> usize {
+        let state = self.lock();
+        state.front.len() + state.back.len()
+    }
+
+    /// The shared state.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A call waiting for a place. Dropped before it claims one, it leaves its
+/// queue or, if it was already given a place, passes that on.
+struct Waiting<'a> {
+    /// The limit it waits at.
+    limit: &'a EffectLimit,
+    /// The lane it waits in.
+    lane: Lane,
+    /// Notified once, when the place is given; also identifies the waiter in
+    /// its queue.
+    given: Arc<Notify>,
+    /// Whether the place now belongs to a [`Permit`].
+    claimed: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.claimed {
+            return;
+        }
+        let mut state = self.limit.lock();
+        let queue = state.lane(self.lane);
+        match queue.iter().position(|w| Arc::ptr_eq(w, &self.given)) {
+            Some(at) => {
+                queue.remove(at);
+            }
+            // Only a hand-over takes a waiter off its queue.
+            None => state.hand_over(),
+        }
+    }
+}
+
+/// A place among the running effects, freed when dropped.
+#[must_use = "dropping the permit frees its place"]
+pub(crate) struct Permit {
+    /// The limit the place belongs to.
+    limit: EffectLimit,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.limit.lock().hand_over();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use tokio::task::{JoinHandle, JoinSet};
+    use tokio::time::timeout;
+
+    use super::*;
+
+    fn limited(max: usize) -> EffectLimit {
+        EffectLimit::new(Some(NonZeroUsize::new(max).unwrap()))
+    }
+
+    /// Runs the other tasks until each of them waits: the tests' runtime has
+    /// one thread, so one yield polls every woken task; a few cover the
+    /// tasks those wake.
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Spawns a task that acquires a permit, reports `name` and frees the
+    /// permit, and lets it reach its place in the queue.
+    async fn waiter(
+        limit: &EffectLimit,
+        lane: Lane,
+        name: &'static str,
+        got: &mpsc::UnboundedSender<&'static str>,
+    ) -> JoinHandle<()> {
+        let (limit, got) = (limit.clone(), got.clone());
+        let task = tokio::spawn(async move {
+            let _permit = limit.acquire(lane).await;
+            got.send(name).unwrap();
+        });
+        settle().await;
+        task
+    }
+
+    /// The next name reported; fails instead of hanging if none comes.
+    async fn next(got: &mut mpsc::UnboundedReceiver<&'static str>) -> &'static str {
+        timeout(Duration::from_secs(1), got.recv())
+            .await
+            .expect("no waiter got the permit")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn holds_the_bound() {
+        let limit = limited(3);
+        let held = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut tasks = JoinSet::new();
+        for _ in 0..10 {
+            let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
+            tasks.spawn(async move {
+                let _permit = limit.acquire(Lane::Back).await;
+                let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                held.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        let finished = timeout(Duration::from_secs(1), tasks.join_all())
+            .await
+            .expect("a task never got a permit");
+        assert_eq!(finished.len(), 10);
+        assert_eq!(most.load(Ordering::SeqCst), 3);
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn back_lane_is_first_come_first_served() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire(Lane::Back).await;
+        for name in ["A", "B", "C"] {
+            waiter(&limit, Lane::Back, name, &tx).await;
+        }
+        assert_eq!(limit.queued(), 3);
+        drop(held);
+        assert_eq!(next(&mut got).await, "A");
+        assert_eq!(next(&mut got).await, "B");
+        assert_eq!(next(&mut got).await, "C");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn front_lane_goes_first() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire(Lane::Back).await;
+        waiter(&limit, Lane::Back, "A", &tx).await;
+        waiter(&limit, Lane::Back, "B", &tx).await;
+        waiter(&limit, Lane::Front, "F", &tx).await;
+        drop(held);
+        assert_eq!(next(&mut got).await, "F");
+        assert_eq!(next(&mut got).await, "A");
+        assert_eq!(next(&mut got).await, "B");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_waiter_loses_no_permit() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire(Lane::Back).await;
+        let a = waiter(&limit, Lane::Back, "A", &tx).await;
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        assert_eq!(limit.queued(), 0, "the aborted waiter left the queue");
+        waiter(&limit, Lane::Back, "B", &tx).await;
+        assert_eq!(limit.queued(), 1);
+        drop(held);
+        assert_eq!(next(&mut got).await, "B");
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permit_on_its_way_to_an_aborted_waiter_goes_on() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire(Lane::Back).await;
+        let a = waiter(&limit, Lane::Back, "A", &tx).await;
+        waiter(&limit, Lane::Back, "B", &tx).await;
+        // No await between the two: A has been given the place, but its task
+        // has not run since.
+        drop(held);
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        a.abort();
+        assert_eq!(next(&mut got).await, "B");
+        assert!(a.await.unwrap_err().is_cancelled());
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_holder_frees_its_place() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let holder = tokio::spawn({
+            let limit = limit.clone();
+            async move {
+                let _permit = limit.acquire(Lane::Back).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        settle().await;
+        assert_eq!(limit.running(), 1);
+        waiter(&limit, Lane::Back, "A", &tx).await;
+        assert_eq!(limit.queued(), 1);
+        holder.abort();
+        assert_eq!(next(&mut got).await, "A");
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_never_waits() {
+        let limit = EffectLimit::new(None);
+        let mut held = Vec::new();
+        for _ in 0..1000 {
+            let permit = timeout(Duration::from_secs(1), limit.acquire(Lane::Back))
+                .await
+                .expect("an unlimited acquire waited");
+            held.push(permit);
+        }
+        assert_eq!((limit.running(), limit.queued()), (1000, 0));
+        drop(held);
+        assert_eq!(limit.running(), 0);
+    }
+}
