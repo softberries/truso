@@ -1,0 +1,11 @@
+# Gives the node pods their names. No ports: nodes open none.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "truso.fullname" . }}-node
+  labels:
+    {{- include "truso.labels" (list . "node") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "truso.selectorLabels" (list . "node") | nindent 4 }}

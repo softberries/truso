@@ -1,0 +1,7 @@
+apiVersion: v2
+name: truso
+description: Truso nodes and the HTTP gateway, on a Kafka or PostgreSQL of your own
+type: application
+version: 0.1.0
+# policy/v1 and minReadySeconds of a StatefulSet.
+kubeVersion: ">=1.25.0-0"

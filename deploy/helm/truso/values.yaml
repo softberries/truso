@@ -1,0 +1,90 @@
+# Values of the Truso chart. README.md lists them in a table. "Required" ones
+# have no default: rendering fails with a message that names what is missing.
+
+image:
+  # Required. Your image, with the node binary and the `truso` CLI, such as
+  # deploy/Dockerfile of the Truso repository builds.
+  repository: ""
+  # Required. A string: a tag of digits needs quotes, or --set-string.
+  tag: ""
+  pullPolicy: IfNotPresent
+# Names of image pull secrets: [{name: my-registry}]
+imagePullSecrets: []
+
+node:
+  # Required. The node binary in the image, such as starter-node.
+  command: ""
+  replicas: 2
+  # Required. Partitions of the agent type. Fixed once the type is set up in
+  # the storage: a node does not start with another number.
+  partitions: null
+  # The agent type's name in the storage. Empty: the binary's own default.
+  agentName: ""
+  # The local state store, a copy of what is in the storage. Disabled: an
+  # emptyDir, which is lost with the pod.
+  persistence:
+    enabled: true
+    size: 1Gi
+    # Empty: the cluster's default storage class.
+    storageClass: ""
+  # Extra environment variables, as in a container's `env`. Take keys from a
+  # Secret with `valueFrom`, never as a `value`.
+  env: []
+  # As in a container's `envFrom`.
+  envFrom: []
+  resources: {}
+  # How long a node may be silent before the others take over its partitions.
+  # Empty: 45 s on Kafka, 10 s on PostgreSQL.
+  livenessTimeoutMs: null
+  terminationGracePeriodSeconds: 30
+  # Probes, as in a container. The stock nodes open no port, so there is none.
+  livenessProbe: {}
+  readinessProbe: {}
+
+storage:
+  # Required: kafka or postgres.
+  kind: ""
+  kafka:
+    # Required for kafka: host:port[,host:port...], reached without TLS or SASL.
+    bootstrap: ""
+  postgres:
+    # Required for postgres: a Secret that holds the connection URL.
+    existingSecret: ""
+    urlKey: url
+    # Empty: truso.
+    schema: ""
+
+gateway:
+  enabled: true
+  replicas: 1
+  # Required if enabled: the agent types to serve, by their names in the storage.
+  types: []
+  tokens:
+    # Required if enabled: a Secret that holds the tokens file, with hashes of tokens.
+    existingSecret: ""
+    key: tokens.toml
+  service:
+    type: ClusterIP
+    port: 8080
+  resources: {}
+
+podDisruptionBudget:
+  # At most one node pod at a time is evicted.
+  enabled: false
+
+# Of the node and gateway pods. uid 10001 is the user of deploy/Dockerfile.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  # Makes the state volume writable and the tokens file readable.
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+# Of their containers.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
