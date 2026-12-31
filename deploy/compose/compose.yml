@@ -1,0 +1,115 @@
+# Two Truso nodes, a gateway and one of the storages (profile kafka or
+# postgres). Settings come from `.env`, the gateway's token hashes from
+# `tokens.toml`: see README.md. Only the gateway's port is published, on
+# 127.0.0.1.
+#
+#   docker compose -p truso-deploy -f deploy/compose/compose.yml up -d
+
+name: truso-deploy
+
+x-node: &node
+  image: ${TRUSO_IMAGE:?set it in .env}
+  command: ["${TRUSO_NODE_BIN:?set it in .env}"]
+  # The storage settings, a database password among them: never in `command`,
+  # which every user of the machine can read in the process list.
+  env_file: [.env]
+  # A node that exits by itself comes back; one stopped or killed with docker
+  # stays down until it is started.
+  restart: unless-stopped
+  depends_on:
+    kafka: { condition: service_healthy, required: false }
+    postgres: { condition: service_healthy, required: false }
+
+services:
+  kafka:
+    profiles: [kafka]
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # One broker, so one copy of everything.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    # The image declares these as volumes, which would be left behind unnamed.
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 15s
+      retries: 40
+
+  postgres:
+    profiles: [postgres]
+    image: postgres:17
+    environment:
+      POSTGRES_USER: truso
+      POSTGRES_DB: truso
+      # Used when the volume is first set up only. Empty: it does not start.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      # Over TCP: the server of the image's first-run setup listens on the
+      # socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "truso", "-d", "truso"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+
+  # The host names are the names of the nodes in the logs and in `truso owners`.
+  node-1:
+    <<: *node
+    hostname: node-1
+    environment: { TRUSO_STATE_DIR: /data/state, NO_COLOR: "1" }
+    volumes: ["state-1:/data/state"]
+  node-2:
+    <<: *node
+    hostname: node-2
+    environment: { TRUSO_STATE_DIR: /data/state, NO_COLOR: "1" }
+    volumes: ["state-2:/data/state"]
+
+  gateway:
+    image: ${TRUSO_IMAGE:?set it in .env}
+    command:
+      - truso
+      - gateway
+      - --types=${TRUSO_GATEWAY_TYPES:?set it in .env}
+      - --listen=0.0.0.0:8080
+      - --tokens=/etc/truso/tokens.toml
+    env_file: [.env]
+    environment: { NO_COLOR: "1" }
+    # It exits until the nodes have set up every type it serves.
+    restart: on-failure
+    # Plain HTTP: put a TLS proxy in front before others can reach it.
+    ports: ["127.0.0.1:${TRUSO_GATEWAY_PORT:-8080}:8080"]
+    volumes:
+      # Hashes of tokens, not tokens. Without create_host_path: false a missing
+      # file would become an empty directory.
+      - type: bind
+        source: ./tokens.toml
+        target: /etc/truso/tokens.toml
+        read_only: true
+        bind: { create_host_path: false }
+    depends_on:
+      node-1: { condition: service_started }
+      node-2: { condition: service_started }
+
+volumes:
+  kafka-data:
+  postgres-data:
+  state-1:
+  state-2:
