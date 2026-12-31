@@ -71,7 +71,7 @@ use crate::RuntimeError;
 use crate::blobs::{self, Offload};
 use crate::clock::Clock;
 use crate::crypt::{self, Secrecy, Shown};
-use crate::limit::{EffectLimit, Lane};
+use crate::limit::EffectLimit;
 use crate::regenerate::{self, RegenError};
 use crate::timers::{Firing, What};
 use crate::tools::{self, Origin, ToolExecutor};
@@ -711,10 +711,7 @@ async fn run_llm_call<S: OutcomeSink + ?Sized>(
     req: &LlmRequest,
     secrecy: &Secrecy,
 ) {
-    let _permit = llm
-        .limit
-        .acquire_logged(Lane::Back, llm.clock.as_ref())
-        .await;
+    let _permit = llm.limit.acquire_logged(llm.clock.as_ref()).await;
     let outcome = complete_with_retry(
         llm.provider.as_ref(),
         req,
@@ -761,10 +758,7 @@ async fn run_regeneration<S: OutcomeSink + ?Sized>(
 ) {
     let (agent_id, partition, call_id) = call;
     let llm = &job.llm;
-    let _permit = llm
-        .limit
-        .acquire_logged(Lane::Back, llm.clock.as_ref())
-        .await;
+    let _permit = llm.limit.acquire_logged(llm.clock.as_ref()).await;
     let policy = job.setup.policy.as_ref();
     // `name` is the summarisers' code: it may panic.
     let named = policy.and_then(|policy| {
@@ -2632,6 +2626,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_llm_call_holds_its_permit_until_its_outcome_is_sent() {
+        /// A sink whose sends report that they started, then wait.
+        #[derive(Default)]
+        struct Blocking {
+            started: tokio::sync::Notify,
+            proceed: tokio::sync::Notify,
+        }
+        impl OutcomeSink for Blocking {
+            async fn send(
+                &self,
+                _partition: i32,
+                _agent_id: &str,
+                _payload: &[u8],
+                _headers: &[(&str, &str)],
+            ) -> Result<(), StorageError> {
+                self.started.notify_one();
+                self.proceed.notified().await;
+                Ok(())
+            }
+        }
+        let limit = limit_of(1);
+        let sink = Arc::new(Blocking::default());
+        let llm = LlmExecutor {
+            provider: Arc::new(Scripted::new([ok("yes")])),
+            sink: Arc::clone(&sink),
+            clock: Arc::new(TestClock::default()),
+            blobs: None,
+            limit: limit.clone(),
+        };
+        let call = tokio::spawn(async move {
+            let (agent, call) = (AgentId::from("a"), CallId::from("a:2"));
+            run_llm_call(&llm, &agent, 1, &call, &req(), &Secrecy::default()).await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), sink.started.notified())
+            .await
+            .expect("no outcome was sent");
+        assert_eq!(limit.running(), 1, "freed before the outcome was sent");
+        sink.proceed.notify_one();
+        call.await.unwrap();
+        assert_eq!(limit.running(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_waiting_call_is_not_queued_twice() {
         let limit = limit_of(1);
         let (mut d, sink, provider) = limited_dispatcher(&limit, 4);
@@ -2672,7 +2709,7 @@ mod tests {
     async fn a_rejection_takes_no_permit() {
         let limit = limit_of(1);
         let (mut d, sink, _) = limited_dispatcher(&limit, 0);
-        let _held = limit.acquire(Lane::Back).await;
+        let _held = limit.acquire().await;
         let call = EffectRequest::Tool {
             call_id: CallId::from("a:2"),
             request: ToolRequest {
@@ -2702,7 +2739,7 @@ mod tests {
         });
         let (mut d, sink) =
             regen_dispatcher_with(provider, Arc::clone(&journal), None, limit.clone());
-        let held = limit.acquire(Lane::Back).await;
+        let held = limit.acquire().await;
         dispatch_for_a(&mut d, regeneration("scripted"), Secrecy::default());
         run_tasks().await;
         assert_eq!((limit.running(), limit.queued()), (1, 1));

@@ -1,13 +1,13 @@
 //! The node's limit on effects (LLM and tool calls) running at once.
 //!
 //! A call takes a [`Permit`] before it runs and frees its place by dropping
-//! it. While every place is taken, calls wait in two lanes: a freed place
-//! goes to the front lane first, then to the back lane, each in arrival
-//! order. The place is handed over under the lock, so a newcomer never takes
-//! it while another call waits.
+//! it. While every place is taken, calls wait, first come, first served. A
+//! freed place is handed over under the lock, so a newcomer never takes it
+//! while another call waits.
 //!
-//! A call that must not be delayed takes a place at once, even when none is
-//! free ([`EffectLimit::take_now`]). The limit can then be exceeded, by at
+//! A call bound to a moment, an `AtMostOnce` or `Queryable` tool call ordered
+//! by a commit, takes a place at once, even when none is free
+//! ([`EffectLimit::take_now`]). The limit can then be exceeded, by at
 //! most the number of such calls running; a place freed while it is exceeded
 //! goes to nobody.
 //!
@@ -27,15 +27,6 @@ use crate::clock::Clock;
 /// A call that waited longer than this for its place logs how long.
 const SLOW_QUEUE: Duration = Duration::from_secs(5);
 
-/// Where a call waits for a place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lane {
-    /// Served before every call in the back lane.
-    Front,
-    /// Served when the front lane is empty.
-    Back,
-}
-
 /// A limit on the effects running at once, which only
 /// [`EffectLimit::take_now`] exceeds; clones share it.
 #[derive(Clone)]
@@ -52,21 +43,11 @@ struct State {
     /// Places taken, including those given to waiters that have not run
     /// since; over the limit while [`EffectLimit::take_now`] exceeds it.
     running: usize,
-    /// Waiters of [`Lane::Front`], in arrival order.
-    front: VecDeque<Arc<Notify>>,
-    /// Waiters of [`Lane::Back`], in arrival order.
-    back: VecDeque<Arc<Notify>>,
+    /// The waiters, in arrival order.
+    queue: VecDeque<Arc<Notify>>,
 }
 
 impl State {
-    /// The queue of `lane`.
-    fn lane(&mut self, lane: Lane) -> &mut VecDeque<Arc<Notify>> {
-        match lane {
-            Lane::Front => &mut self.front,
-            Lane::Back => &mut self.back,
-        }
-    }
-
     /// Gives a place that is no longer used to the next waiter, or frees it
     /// if nobody waits or more than `max` places are taken: a waiter runs
     /// only within the limit.
@@ -75,7 +56,7 @@ impl State {
             self.running -= 1;
             return;
         }
-        match self.front.pop_front().or_else(|| self.back.pop_front()) {
+        match self.queue.pop_front() {
             // The place stays counted: it is the waiter's now.
             Some(waiter) => waiter.notify_one(),
             None => self.running -= 1,
@@ -92,10 +73,10 @@ impl EffectLimit {
         }
     }
 
-    /// Takes a place, waiting in `lane` while there is none. Without a limit
+    /// Takes a place, waiting while there is none. Without a limit
     /// it returns at once. A call arrives when this is first polled; dropping
     /// the future at any point gives up its turn and loses no place.
-    pub(crate) async fn acquire(&self, lane: Lane) -> Permit {
+    pub(crate) async fn acquire(&self) -> Permit {
         let mut waiting = {
             let mut state = self.lock();
             if self.max.is_none_or(|max| state.running < max.get()) {
@@ -105,10 +86,9 @@ impl EffectLimit {
                 };
             }
             let given = Arc::new(Notify::new());
-            state.lane(lane).push_back(given.clone());
+            state.queue.push_back(given.clone());
             Waiting {
                 limit: self,
-                lane,
                 given,
                 claimed: false,
             }
@@ -132,9 +112,9 @@ impl EffectLimit {
 
     /// [`EffectLimit::acquire`], timed on `clock`: a wait longer than
     /// [`SLOW_QUEUE`] is logged, in the caller's span.
-    pub(crate) async fn acquire_logged(&self, lane: Lane, clock: &dyn Clock) -> Permit {
+    pub(crate) async fn acquire_logged(&self, clock: &dyn Clock) -> Permit {
         let arrived = clock.monotonic();
-        let permit = self.acquire(lane).await;
+        let permit = self.acquire().await;
         let waited = clock.monotonic().saturating_sub(arrived);
         if waited > SLOW_QUEUE {
             tracing::info!(
@@ -151,11 +131,10 @@ impl EffectLimit {
         self.lock().running
     }
 
-    /// Calls waiting for a place now, in both lanes.
+    /// Calls waiting for a place now.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        let state = self.lock();
-        state.front.len() + state.back.len()
+        self.lock().queue.len()
     }
 
     /// The shared state.
@@ -169,8 +148,6 @@ impl EffectLimit {
 struct Waiting<'a> {
     /// The limit it waits at.
     limit: &'a EffectLimit,
-    /// The lane it waits in.
-    lane: Lane,
     /// Notified once, when the place is given; also identifies the waiter in
     /// its queue.
     given: Arc<Notify>,
@@ -184,10 +161,9 @@ impl Drop for Waiting<'_> {
             return;
         }
         let mut state = self.limit.lock();
-        let queue = state.lane(self.lane);
-        match queue.iter().position(|w| Arc::ptr_eq(w, &self.given)) {
+        match state.queue.iter().position(|w| Arc::ptr_eq(w, &self.given)) {
             Some(at) => {
-                queue.remove(at);
+                state.queue.remove(at);
             }
             // Only a hand-over takes a waiter off its queue.
             None => state.hand_over(self.limit.max),
@@ -236,13 +212,12 @@ mod tests {
     /// permit, and lets it reach its place in the queue.
     async fn waiter(
         limit: &EffectLimit,
-        lane: Lane,
         name: &'static str,
         got: &mpsc::UnboundedSender<&'static str>,
     ) -> JoinHandle<()> {
         let (limit, got) = (limit.clone(), got.clone());
         let task = tokio::spawn(async move {
-            let _permit = limit.acquire(lane).await;
+            let _permit = limit.acquire().await;
             got.send(name).unwrap();
         });
         settle().await;
@@ -266,7 +241,7 @@ mod tests {
         for _ in 0..10 {
             let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
             tasks.spawn(async move {
-                let _permit = limit.acquire(Lane::Back).await;
+                let _permit = limit.acquire().await;
                 let now = held.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
                 tokio::task::yield_now().await;
@@ -282,12 +257,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn back_lane_is_first_come_first_served() {
+    async fn waiters_are_served_in_arrival_order() {
         let limit = limited(1);
         let (tx, mut got) = mpsc::unbounded_channel();
-        let held = limit.acquire(Lane::Back).await;
+        let held = limit.acquire().await;
         for name in ["A", "B", "C"] {
-            waiter(&limit, Lane::Back, name, &tx).await;
+            waiter(&limit, name, &tx).await;
         }
         assert_eq!(limit.queued(), 3);
         drop(held);
@@ -297,46 +272,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn front_lane_goes_first() {
+    async fn an_aborted_waiter_loses_no_permit() {
         let limit = limited(1);
         let (tx, mut got) = mpsc::unbounded_channel();
-        let held = limit.acquire(Lane::Back).await;
-        waiter(&limit, Lane::Back, "A", &tx).await;
-        waiter(&limit, Lane::Back, "B", &tx).await;
-        waiter(&limit, Lane::Front, "F", &tx).await;
+        let held = limit.acquire().await;
+        let a = waiter(&limit, "A", &tx).await;
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        assert_eq!(limit.running(), 1, "the holder keeps its place");
+        assert_eq!(limit.queued(), 0, "the aborted waiter left the queue");
+        waiter(&limit, "B", &tx).await;
+        assert_eq!(limit.queued(), 1);
         drop(held);
-        assert_eq!(next(&mut got).await, "F");
-        assert_eq!(next(&mut got).await, "A");
         assert_eq!(next(&mut got).await, "B");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_aborted_waiter_loses_no_permit() {
-        for lane in [Lane::Front, Lane::Back] {
-            let limit = limited(1);
-            let (tx, mut got) = mpsc::unbounded_channel();
-            let held = limit.acquire(Lane::Back).await;
-            let a = waiter(&limit, lane, "A", &tx).await;
-            a.abort();
-            assert!(a.await.unwrap_err().is_cancelled());
-            assert_eq!(limit.running(), 1, "{lane:?}: the holder keeps its place");
-            assert_eq!(limit.queued(), 0, "{lane:?}: the aborted waiter left");
-            waiter(&limit, lane, "B", &tx).await;
-            assert_eq!(limit.queued(), 1);
-            drop(held);
-            assert_eq!(next(&mut got).await, "B");
-            settle().await;
-            assert_eq!((limit.running(), limit.queued()), (0, 0), "{lane:?}");
-        }
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_permit_on_its_way_to_an_aborted_waiter_goes_on() {
         let limit = limited(1);
         let (tx, mut got) = mpsc::unbounded_channel();
-        let held = limit.acquire(Lane::Back).await;
-        let a = waiter(&limit, Lane::Back, "A", &tx).await;
-        waiter(&limit, Lane::Back, "B", &tx).await;
+        let held = limit.acquire().await;
+        let a = waiter(&limit, "A", &tx).await;
+        waiter(&limit, "B", &tx).await;
         // No await between the two: A has been given the place, but its task
         // has not run since.
         drop(held);
@@ -355,13 +314,13 @@ mod tests {
         let holder = tokio::spawn({
             let limit = limit.clone();
             async move {
-                let _permit = limit.acquire(Lane::Back).await;
+                let _permit = limit.acquire().await;
                 std::future::pending::<()>().await;
             }
         });
         settle().await;
         assert_eq!(limit.running(), 1);
-        waiter(&limit, Lane::Back, "A", &tx).await;
+        waiter(&limit, "A", &tx).await;
         assert_eq!(limit.queued(), 1);
         holder.abort();
         assert_eq!(next(&mut got).await, "A");
@@ -375,10 +334,10 @@ mod tests {
         for taken_first in [false, true] {
             let limit = limited(1);
             let (tx, mut got) = mpsc::unbounded_channel();
-            let held = limit.acquire(Lane::Back).await;
+            let held = limit.acquire().await;
             let taken = limit.take_now();
             assert_eq!(limit.running(), 2);
-            waiter(&limit, Lane::Front, "A", &tx).await;
+            waiter(&limit, "A", &tx).await;
             let (first, second) = if taken_first {
                 (taken, held)
             } else {
@@ -399,9 +358,9 @@ mod tests {
     async fn a_place_given_to_an_aborted_waiter_is_not_passed_on_over_the_limit() {
         let limit = limited(1);
         let (tx, mut got) = mpsc::unbounded_channel();
-        let held = limit.acquire(Lane::Back).await;
-        let a = waiter(&limit, Lane::Back, "A", &tx).await;
-        waiter(&limit, Lane::Back, "B", &tx).await;
+        let held = limit.acquire().await;
+        let a = waiter(&limit, "A", &tx).await;
+        waiter(&limit, "B", &tx).await;
         // A is given the place, but is aborted before its task runs; a call
         // that cannot wait has taken the limit over meanwhile.
         drop(held);
@@ -423,7 +382,7 @@ mod tests {
         let limit = EffectLimit::new(None);
         let mut held = Vec::new();
         for _ in 0..1000 {
-            let permit = timeout(Duration::from_secs(1), limit.acquire(Lane::Back))
+            let permit = timeout(Duration::from_secs(1), limit.acquire())
                 .await
                 .expect("an unlimited acquire waited");
             held.push(permit);
@@ -461,11 +420,6 @@ mod tests {
         let mut tasks = Vec::new();
         let mut spared = 0;
         for _ in 0..TASKS {
-            let lane = if below(2) == 0 {
-                Lane::Front
-            } else {
-                Lane::Back
-            };
             let holds_for = below(4);
             let waits = below(4) != 0;
             let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
@@ -473,7 +427,7 @@ mod tests {
                 // Only calls that waited are counted: a place wrongly handed
                 // over while the limit is exceeded shows as one too many.
                 let (_permit, _held) = if waits {
-                    let permit = limit.acquire(lane).await;
+                    let permit = limit.acquire().await;
                     let now = held.fetch_add(1, Ordering::SeqCst) + 1;
                     most.fetch_max(now, Ordering::SeqCst);
                     (permit, Some(Held(held)))
