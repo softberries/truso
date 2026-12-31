@@ -12,6 +12,9 @@
 //! unless everything stands still ([`QUIET`]): a copy would complete in the
 //! place of a command Truso skipped. Then the damage is counted
 //! ([`crate::accounting`]).
+//!
+//! As a *probe* ([`Ctx::no_settle`]) only the crash part is run, and no kill
+//! waits for the backlog of the one before ([`PROBE_KILL_AFTER`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -25,12 +28,14 @@ use tokio::time::Instant;
 use truso_storage::partition_for;
 
 use super::{
-    Ctx, Schedule, ensure_no_results, failure, prime, raise_open_files, run_failed, run_id, utc_now,
+    Ctx, Schedule, effects_note, ensure_no_results, failure, prime, raise_open_files, run_failed,
+    run_id, utc_now,
 };
 use crate::accounting::{Sent, Tally, follow_counters, tally};
 use crate::load::{self, IN_FLIGHT, Plan, Session};
 use crate::procs::{PARTITIONS, Recovered, Stack, StackOpts};
 use crate::result::{self, RunResult, SCHEMA, Variant};
+use crate::stub::Ledger;
 use crate::target::{Done, Kind, Target};
 
 const SCENARIO: &str = "recovery";
@@ -66,6 +71,12 @@ const CAUGHT_UP: Duration = Duration::from_secs(2);
 /// Longest time for that, after which the variant does not keep up with the
 /// load.
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(300);
+/// In a probe a kill comes this long after the replacement of the one before
+/// was ready; the first, after the load began.
+const PROBE_KILL_AFTER: Duration = Duration::from_secs(5);
+/// How long the stub's ledger is asked for. A node that overloaded the host
+/// may have left it without free ports for a while.
+const LEDGER_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often to look whether the commands waited for have completed.
 const POLL: Duration = Duration::from_millis(20);
 /// The first and the longest wait, without progress on the commands waited
@@ -223,7 +234,7 @@ pub fn kill_moments(seed: u64, kills: usize) -> Vec<Duration> {
 /// Runs the time part, its cells as [`step::run`](super::step::run) does,
 /// and then the crash part once for each variant. The kill moments of the
 /// crash part come from `seed`, or from the clock; it is printed and in the
-/// results.
+/// results. A probe is the crash part alone.
 ///
 /// # Errors
 ///
@@ -241,7 +252,12 @@ pub async fn run(ctx: &Ctx, seed: Option<u64>) -> anyhow::Result<()> {
     ensure_no_results(ctx, SCENARIO)?;
     println!("{SCENARIO} seed={seed}");
     let mut ends = Ends::default();
-    for size in sizes_of(ctx.quick) {
+    let timed = if ctx.no_settle {
+        Vec::new()
+    } else {
+        sizes_of(ctx.quick)
+    };
+    for size in timed {
         let mut schedule = Schedule::new(&ways(&ctx.variants), size.warmups, size.runs)?;
         while let Some((run, way)) = schedule.next() {
             if let Err(e) = time_run(ctx, &size, way, run).await {
@@ -356,6 +372,7 @@ fn stack_opts(ctx: &Ctx, llm_delay: Duration) -> anyhow::Result<StackOpts> {
         work_dir: ctx.out.join("work"),
         state_dir: None,
         liveness_timeout: ctx.quick.then_some(QUICK_LIVENESS),
+        max_concurrent_effects: ctx.max_concurrent_effects,
     })
 }
 
@@ -404,6 +421,7 @@ fn write(
         run,
         warmup: run == 0,
         quick: ctx.quick,
+        probe: ctx.no_settle,
         started_utc,
         command_line: ctx.command_line.clone(),
         metrics,
@@ -492,6 +510,7 @@ async fn time_run(ctx: &Ctx, size: &Size, way: Way, run: u32) -> anyhow::Result<
         );
     }
     notes.extend(liveness_note(variant, ctx.quick));
+    notes.extend(effects_note(variant, ctx.max_concurrent_effects));
     if variant == Variant::Floor {
         notes.push("the floor recovers nothing: its state is gone with the process".to_owned());
     }
@@ -558,20 +577,23 @@ fn recovery_metrics(lines: &[Recovered], killed_unix_ms: f64) -> Vec<(String, f6
 
 /// One kill of the crash part.
 struct Kill {
-    /// Time since the load had settled.
+    /// Time since the load had settled; in a probe, since the replacement of
+    /// the kill before was ready.
     after: Duration,
     /// Commands the target had in hand ([`Session::in_flight`]).
     in_flight: u64,
     /// From the kill until the replacement was ready.
     down: Duration,
-    /// From then until the backlog was worked off ([`CAUGHT_UP`]).
-    catch_up: Duration,
+    /// From then until the backlog was worked off ([`CAUGHT_UP`]); `None` in a
+    /// probe, which does not wait for that.
+    catch_up: Option<Duration>,
 }
 
 /// How far the crash part of a variant got.
 #[derive(Default)]
 struct Progress {
-    /// The kills whose backlog was worked off, or given up.
+    /// The kills whose backlog was worked off, or given up; in a probe, those
+    /// whose replacement got ready.
     kills: Vec<Kill>,
     /// Commands given up as lost so far.
     given_up: u64,
@@ -591,16 +613,17 @@ struct Crashed {
 }
 
 /// Kills and restarts the node or service under the load of `session`, each
-/// time waiting until the backlog is worked off.
+/// time waiting until the backlog is worked off, unless it is a `probe`.
 ///
 /// # Errors
 ///
-/// If the replacement does not get ready or ends by itself, or does not keep
-/// up with the load. `progress` holds the kills before.
+/// If the replacement does not get ready or ends by itself, or, unless it is a
+/// `probe`, does not keep up with the load. `progress` holds the kills before.
 async fn kill_repeatedly(
     stack: &mut Stack,
     session: &Session,
     moments: Vec<Duration>,
+    probe: bool,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let variant = stack.variant();
@@ -617,16 +640,22 @@ async fn kill_repeatedly(
         stack.restart_subject(None).await?;
         stack.wait_ready().await?;
         let ready = Instant::now();
+        let mut kill = Kill {
+            after,
+            in_flight,
+            down: ready - killed,
+            catch_up: None,
+        };
+        if probe {
+            progress.kills.push(kill);
+            continue;
+        }
         let caught_up = catch_up(session, &|| alive(stack), progress.given_up).await;
         let caught_up = caught_up.with_context(|| failure(stack, variant, SETTLING))?;
         progress.given_up = caught_up.given_up;
         progress.waited_for = caught_up.waited_for;
-        progress.kills.push(Kill {
-            after,
-            in_flight,
-            down: ready - killed,
-            catch_up: ready.elapsed(),
-        });
+        kill.catch_up = Some(ready.elapsed());
+        progress.kills.push(kill);
         if caught_up.stuck {
             progress.stuck = true;
             break;
@@ -683,8 +712,9 @@ fn counted(plan: &Plan, markers: Vec<String>, completions: &[Done], waited_for: 
 }
 
 /// Runs the crash part of `variant` and writes its result, also if it breaks
-/// off after the first kill was dealt with; then with the kills until there,
-/// marked, and the error is returned.
+/// off after the first kill was dealt with, or, in a probe, at any time under
+/// the load; then with the kills until there, marked, and the error is
+/// returned.
 async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Crashed> {
     let crash = crash_of(ctx.quick);
     let mut stack = Stack::start(variant, &ctx.servers, &stack_opts(ctx, LLM_DELAY)?).await?;
@@ -704,8 +734,13 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
     let started_utc = utc_now();
     let session = Session::start(stack.target()?, &plan).await?;
     let mut progress = Progress::default();
-    let moments = kill_moments(seed, crash.kills);
-    let mut ended = kill_repeatedly(&mut stack, &session, moments, &mut progress).await;
+    let probe = ctx.no_settle;
+    let moments = if probe {
+        vec![PROBE_KILL_AFTER; crash.kills]
+    } else {
+        kill_moments(seed, crash.kills)
+    };
+    let mut ended = kill_repeatedly(&mut stack, &session, moments, probe, &mut progress).await;
     if ended.is_ok() {
         ended = wind_down(&session, &|| alive(&stack), plan.agents)
             .await
@@ -719,6 +754,7 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         ..
     } = progress;
     if kills.is_empty()
+        && !probe
         && let Some(e) = broke_off
     {
         return Err(e);
@@ -731,6 +767,7 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         session.sent()
     };
     let (failed_sends, sent_again) = (session.failed_sends(), session.sent_again());
+    let unanswered = session.unanswered();
     let after_resend = session.completed_only_after_resend();
     let markers = session.markers_sent();
     let outcome = session.finish();
@@ -754,7 +791,7 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         let values = values.with_context(|| failure(&stack, variant, "reading the final values"));
         (Some(values?), None)
     };
-    let ledger = match stack.ledger().await {
+    let ledger = match ledger(&stack).await {
         Ok(ledger) => ledger,
         Err(e) => return Err(broke_off.unwrap_or(e)),
     };
@@ -771,6 +808,12 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         unreadable_outputs: target.unreadable_outputs(),
     };
 
+    let not_counted = (probe && broke_off.is_some()).then(|| {
+        format!(
+            "{unanswered} commands had no completion when the run broke off; they are not in lost, \
+             and what became of them is not known"
+        )
+    });
     let cut_short = cut_short(kills.len(), crash.kills, stuck, broke_off);
     let idle_kills = kills.iter().filter(|kill| kill.in_flight == 0).count();
     let mut metrics = damage_metrics(&counts);
@@ -788,9 +831,11 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         ]
         .map(|(name, value)| (name.to_owned(), value)),
     );
-    let mut notes = crash_notes(variant, primed, &kills);
+    let mut notes = crash_notes(variant, primed, &kills, probe);
     notes.extend(cut_short.clone());
+    notes.extend(not_counted);
     notes.extend(liveness_note(variant, ctx.quick));
+    notes.extend(effects_note(variant, ctx.max_concurrent_effects));
     notes.extend(outcome.notes);
     println!(
         "{SCENARIO} {CRASH_CELL} {} run 1: {}",
@@ -803,6 +848,19 @@ async fn crash_run(ctx: &Ctx, variant: Variant, seed: u64) -> anyhow::Result<Cra
         defect: defect(variant, &counts, seed),
         written: written.and_then(|()| cut_short.map_or(Ok(()), |why| Err(anyhow!(why)))),
     })
+}
+
+/// What reached the stub, asked for again for [`LEDGER_TIMEOUT`] if it cannot
+/// be read.
+async fn ledger(stack: &Stack) -> anyhow::Result<Ledger> {
+    let deadline = Instant::now() + LEDGER_TIMEOUT;
+    loop {
+        let ledger = stack.ledger().await;
+        if ledger.is_ok() || Instant::now() >= deadline {
+            return ledger;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// The metric that is 1 if the crash part ended before its plan did.
@@ -1008,7 +1066,7 @@ async fn asked_values(
 }
 
 /// What a reader of the tally has to know.
-fn crash_notes(variant: Variant, primed: u64, kills: &[Kill]) -> Vec<String> {
+fn crash_notes(variant: Variant, primed: u64, kills: &[Kill], probe: bool) -> Vec<String> {
     let list = |value: fn(&Kill) -> String| kills.iter().map(value).collect::<Vec<_>>().join(", ");
     let mut notes = vec![
         format!("a priming load of {primed} commands preceded the crash load; it is not counted"),
@@ -1016,23 +1074,39 @@ fn crash_notes(variant: Variant, primed: u64, kills: &[Kill]) -> Vec<String> {
             "commands in flight at each kill (sent, not completed): {}",
             list(|kill| kill.in_flight.to_string())
         ),
-        format!(
+    ];
+    if !probe {
+        notes.push(format!(
             "each kill came this many ms after the load had settled: {}",
             list(|kill| kill.after.as_millis().to_string())
-        ),
+        ));
+    }
+    notes.push(format!(
+        "ms from each kill until the replacement was ready: {}",
+        list(|kill| kill.down.as_millis().to_string())
+    ));
+    notes.push(if probe {
         format!(
-            "ms from each kill until the replacement was ready: {}",
-            list(|kill| kill.down.as_millis().to_string())
-        ),
+            "a probe (--no-settle): each kill came {} ms after the replacement of the one before \
+             was ready, the first that long after the load began, and none waited until the \
+             backlog of the one before was gone; only after the last planned kill does the load \
+             end and is everything sent waited for, or given up",
+            PROBE_KILL_AFTER.as_millis()
+        )
+    } else {
+        let catch_up = |kill: &Kill| {
+            let ms = kill.catch_up.map(|d| d.as_millis().to_string());
+            ms.unwrap_or_else(|| "not waited for".to_owned())
+        };
         format!(
             "ms from then until the backlog was worked off (all that was sent completed within \
              {} s): {}; only {} s after that the load counts as \
              settled, so that kills do not add up to an overload",
             CAUGHT_UP.as_secs(),
-            list(|kill| kill.catch_up.as_millis().to_string()),
+            list(catch_up),
             LOAD_AFTER_BACKLOG.as_secs()
-        ),
-    ];
+        )
+    });
     let during = if is_truso(variant) {
         format!(
             "the load went on while the node was down: the storage took the commands, which \
@@ -1044,9 +1118,11 @@ fn crash_notes(variant: Variant, primed: u64, kills: &[Kill]) -> Vec<String> {
             QUIET.as_secs()
         )
     } else {
-        "the load went on while the service was down: those requests failed at once and were \
-         sent again after the restart; in flight is requests without an answer yet"
-            .to_owned()
+        let when = if probe { "last kill" } else { "restart" };
+        format!(
+            "the load went on while the service was down: those requests failed at once and \
+             were sent again after the {when}; in flight is requests without an answer yet"
+        )
     };
     notes.push(during);
     let counted = match variant {
@@ -1212,13 +1288,53 @@ mod tests {
     #[test]
     fn every_result_says_on_what_the_side_effects_depend() {
         for variant in Variant::value_variants() {
-            let notes = crash_notes(*variant, 1, &[]).join("\n");
+            let notes = crash_notes(*variant, 1, &[], false).join("\n");
             assert!(notes.contains("Idempotency-Key"), "{notes}");
             assert!(notes.contains("tool_requests_repeated"), "{notes}");
             let unordered = "state_regressions and value_gaps are not measured for a baseline";
             assert_eq!(notes.contains(unordered), !is_truso(*variant), "{notes}");
             assert!(is_truso(*variant) || !notes.contains("Truso"), "{notes}");
         }
+    }
+
+    #[test]
+    fn a_probe_says_that_no_kill_waited() {
+        let kill = |catch_up| Kill {
+            after: PROBE_KILL_AFTER,
+            in_flight: 7,
+            down: Duration::from_secs(1),
+            catch_up,
+        };
+        let settled = crash_notes(Variant::Naive, 1, &[kill(Some(CAUGHT_UP))], false).join("\n");
+        assert!(
+            settled.contains("worked off (all that was sent"),
+            "{settled}"
+        );
+        assert!(settled.contains("were sent again after the restart"));
+        let probe = crash_notes(Variant::Naive, 1, &[kill(None)], true).join("\n");
+        assert!(probe.contains("5000 ms after the replacement"), "{probe}");
+        assert!(probe.contains("not completed): 7"), "{probe}");
+        assert!(!probe.contains("settled"), "{probe}");
+        assert!(probe.contains("were sent again after the last kill"));
+    }
+
+    #[test]
+    fn the_effect_limit_in_effect_is_noted_for_truso() {
+        let note = |limit| effects_note(Variant::TrusoKafka, limit).unwrap_or_default();
+        assert_eq!(
+            note(None),
+            "at most 256 effects at once on the node (the runtime's default)"
+        );
+        let set = "(set with --max-concurrent-effects)";
+        assert_eq!(
+            note(Some(8)),
+            format!("at most 8 effects at once on the node {set}")
+        );
+        assert_eq!(
+            note(Some(0)),
+            format!("no limit on the effects at once on the node {set}")
+        );
+        assert_eq!(effects_note(Variant::Naive, Some(8)), None);
     }
 
     #[test]

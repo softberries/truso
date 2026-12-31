@@ -130,6 +130,13 @@ async fn a_takeover_with_many_pending_calls_stays_at_the_limit() {
     // dropped too, so a Kafka consumer may still leave the group.)
     node_a.abort();
     assert!(node_a.await.unwrap_err().is_cancelled());
+    timeout(T, async {
+        while held.running.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("calls of node A outlived it");
 
     // B starts from an empty state directory and finds every call pending.
     let answering = Arc::new(CountingLlm {

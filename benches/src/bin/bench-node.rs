@@ -44,6 +44,10 @@ struct Args {
     /// Directory of the local state stores; required unless the store is `memory`.
     #[arg(long, env = "TRUSO_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Most effects (LLM and tool calls) the node runs at once; 0 is no limit
+    /// [default: the runtime's].
+    #[arg(long, value_name = "N")]
+    max_concurrent_effects: Option<usize>,
 }
 
 #[tokio::main]
@@ -71,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         .storage(truso_backends::from_env().await?)
         .llm(Arc::new(llm))
         .tool(Arc::new(charge_tool(stub)?))
+        .max_concurrent_effects(procs::effect_limit(args.max_concurrent_effects))
         .register::<BenchAgent>(opts);
     if let Some(store) = args.store {
         builder = builder.store(store);

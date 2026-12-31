@@ -83,30 +83,37 @@ fn assert_crash(r: &RunResult) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn every_variant_gets_its_quick_results() {
+/// The servers of the fixtures, and the Truso variant of `TRUSO_TEST_STORAGE`.
+/// They run as long as the fixtures are held.
+async fn servers() -> (Servers, Variant, (StorageFixture, Option<PostgresFixture>)) {
     let storage = StorageFixture::start().await;
-    let other;
-    let postgres = match storage.postgres() {
-        Some(postgres) => postgres,
-        None => {
-            other = PostgresFixture::start().await;
-            &other
-        }
+    let other = match storage.postgres() {
+        Some(_) => None,
+        None => Some(PostgresFixture::start().await),
     };
+    let postgres = storage.postgres().or(other.as_ref()).unwrap();
     let kafka = storage.kafka().map(|k| k.config().bootstrap_servers);
+    let servers = Servers {
+        kafka_bootstrap: kafka.unwrap_or_else(|| "127.0.0.1:1".to_owned()),
+        postgres_url: postgres.url().to_owned(),
+    };
     let truso = match storage.backend() {
         Backend::Kafka => Variant::TrusoKafka,
         Backend::Postgres => Variant::TrusoPostgres,
     };
+    (servers, truso, (storage, other))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_variant_gets_its_quick_results() {
+    let (servers, truso, _fixtures) = servers().await;
     let out = tempfile::tempdir().unwrap();
     let ctx = Ctx {
-        servers: Servers {
-            kafka_bootstrap: kafka.unwrap_or_else(|| "127.0.0.1:1".to_owned()),
-            postgres_url: postgres.url().to_owned(),
-        },
+        servers,
         out: out.path().to_owned(),
         quick: true,
+        no_settle: false,
+        max_concurrent_effects: None,
         variants: vec![truso, Variant::Naive, Variant::Floor],
         command_line: vec!["truso-bench".to_owned(), "recovery".to_owned()],
         kafka_container: None,
@@ -130,7 +137,10 @@ async fn every_variant_gets_its_quick_results() {
     assert_eq!(results.len(), expected.len());
     for r in &results {
         assert_eq!((r.scenario.as_str(), r.run), ("recovery", 1));
-        assert!(r.quick && !r.warmup);
+        assert!(r.quick && !r.warmup && !r.probe);
+        // Every result of Truso says how many effects may run at once.
+        let limit = r.notes.iter().any(|n| n.starts_with("at most 256 effects"));
+        assert_eq!(limit, r.variant == truso, "{:?}", r.notes);
         if r.cell == "crash-flow" {
             assert_crash(r);
         } else {
@@ -146,4 +156,35 @@ async fn every_variant_gets_its_quick_results() {
     // Results of an earlier run are not mixed with new ones.
     let error = scenario::recovery::run(&ctx, None).await.unwrap_err();
     assert!(format!("{error:#}").contains("already"), "{error:#}");
+}
+
+/// Whether Truso keeps up without the wait between the kills is what the probe
+/// is there to find out; here it is only that the run ends and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_is_the_crash_part_with_kills_5_s_after_each_replacement() {
+    let (servers, truso, _fixtures) = servers().await;
+    let out = tempfile::tempdir().unwrap();
+    let ctx = Ctx {
+        servers,
+        out: out.path().to_owned(),
+        quick: true,
+        no_settle: true,
+        max_concurrent_effects: Some(8),
+        variants: vec![truso],
+        command_line: vec!["truso-bench".to_owned(), "recovery".to_owned()],
+        kafka_container: None,
+    };
+    let ended = scenario::recovery::run(&ctx, Some(SEED)).await;
+    let results = result::read_dir(out.path()).unwrap();
+    assert_eq!(results.len(), 1, "{ended:?}");
+    let r = &results[0];
+    let shown = format!("{ended:?} {:?} {:?}", r.metrics, r.notes);
+    assert_eq!((r.cell.as_str(), r.variant), ("crash-flow", truso));
+    assert!(r.probe && r.quick, "{shown}");
+    assert_eq!(r.metrics["kills"], 3.0, "{shown}");
+    let has = |text: &str| r.notes.iter().any(|note| note.contains(text));
+    assert!(has("5000 ms after the replacement"), "{shown}");
+    assert!(has("at most 8 effects at once"), "{shown}");
+    assert!(!has("until the backlog was worked off"), "{shown}");
+    assert!(!has("after the load had settled"), "{shown}");
 }

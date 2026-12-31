@@ -17,7 +17,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use time::OffsetDateTime;
 
 use crate::load::{self, Plan};
-use crate::procs::Stack;
+use crate::procs::{self, Stack};
 use crate::result::{self, Variant};
 use crate::servers::Servers;
 use crate::target::Target;
@@ -34,6 +34,12 @@ pub struct Ctx {
     pub out: PathBuf,
     /// Reduced sizes; the results are marked as quick.
     pub quick: bool,
+    /// Makes [`recovery`] a probe: only its crash part, in which no kill waits
+    /// for the backlog of the one before. The results are marked as a probe.
+    pub no_settle: bool,
+    /// The most effects a Truso node runs at once
+    /// ([`effect_limit`](crate::procs::effect_limit)).
+    pub max_concurrent_effects: Option<usize>,
     /// What to measure, in the order the runs take turns. No repeats.
     pub variants: Vec<Variant>,
     /// The command line of the harness, stored in every result.
@@ -136,6 +142,23 @@ pub fn report_failure(ctx: &Ctx, what: &str, error: &anyhow::Error) {
     if let Err(e) = result::log_failure(&ctx.out, &utc_now(), what, error) {
         eprintln!("{e:#}");
     }
+}
+
+/// The note on how many effects a Truso node runs at once, if started with
+/// `max_concurrent_effects`; none for a baseline.
+fn effects_note(variant: Variant, max_concurrent_effects: Option<usize>) -> Option<String> {
+    if matches!(variant, Variant::Naive | Variant::Floor) {
+        return None;
+    }
+    let origin = match max_concurrent_effects {
+        None => "the runtime's default",
+        Some(_) => "set with --max-concurrent-effects",
+    };
+    let limit = procs::effect_limit(max_concurrent_effects).map_or_else(
+        || "no limit on the effects".to_owned(),
+        |limit| format!("at most {limit} effects"),
+    );
+    Some(format!("{limit} at once on the node ({origin})"))
 }
 
 /// The context of an error of a run: what failed, and whether it was because

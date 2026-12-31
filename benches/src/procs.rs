@@ -9,6 +9,7 @@
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use truso_runtime::DEFAULT_MAX_CONCURRENT_EFFECTS;
 
 use crate::result::Variant;
 use crate::servers::Servers;
@@ -321,6 +323,16 @@ pub struct StackOpts {
     /// How long the storage waits for a silent Truso node before its
     /// partitions change hands; `None`: the backend's default.
     pub liveness_timeout: Option<Duration>,
+    /// `--max-concurrent-effects` of a Truso node, at each of its starts
+    /// ([`effect_limit`]); `None`: it is not passed.
+    pub max_concurrent_effects: Option<usize>,
+}
+
+/// What `--max-concurrent-effects` of `bench-node` means for
+/// [`NodeBuilder::max_concurrent_effects`](truso_runtime::NodeBuilder::max_concurrent_effects):
+/// 0 is no limit, and without the option it is the runtime's default.
+pub fn effect_limit(max_concurrent_effects: Option<usize>) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(max_concurrent_effects.unwrap_or(DEFAULT_MAX_CONCURRENT_EFFECTS))
 }
 
 /// One partition's recovery, as the node logged it.
@@ -626,7 +638,9 @@ impl Stack {
         let (binary, args) = match variant {
             Variant::TrusoKafka | Variant::TrusoPostgres => {
                 env.extend(pairs(&[("BENCH_STUB_URL", &stub_url)]));
-                ("bench-node", Vec::new())
+                let limit = opts.max_concurrent_effects.map(|n| n.to_string());
+                let args = limit.map(|n| ["--max-concurrent-effects".to_owned(), n]);
+                ("bench-node", args.into_iter().flatten().collect())
             }
             Variant::Naive | Variant::Floor => {
                 let mut args = vec!["--listen", "127.0.0.1:0", "--stub-url", &stub_url];
