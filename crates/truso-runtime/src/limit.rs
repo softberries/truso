@@ -6,6 +6,11 @@
 //! order. The place is handed over under the lock, so a newcomer never takes
 //! it while another call waits.
 //!
+//! A call that must not be delayed takes a place at once, even when none is
+//! free ([`EffectLimit::take_now`]). The limit can then be exceeded, by at
+//! most the number of such calls running; a place freed while it is exceeded
+//! goes to nobody.
+//!
 //! Waiting and holding are both safe to cancel, since a lost partition aborts
 //! its calls: an aborted waiter leaves its queue, or passes on the place it
 //! had already been given; an aborted holder drops its permit.
@@ -31,7 +36,8 @@ pub(crate) enum Lane {
     Back,
 }
 
-/// A limit on the effects running at once; clones share it.
+/// A limit on the effects running at once, which only
+/// [`EffectLimit::take_now`] exceeds; clones share it.
 #[derive(Clone)]
 pub(crate) struct EffectLimit {
     /// Places in all; `None` is no limit.
@@ -43,7 +49,8 @@ pub(crate) struct EffectLimit {
 /// Who runs and who waits. Calls wait only while every place is taken.
 #[derive(Default)]
 struct State {
-    /// Places taken, including those given to waiters that have not run since.
+    /// Places taken, including those given to waiters that have not run
+    /// since; over the limit while [`EffectLimit::take_now`] exceeds it.
     running: usize,
     /// Waiters of [`Lane::Front`], in arrival order.
     front: VecDeque<Arc<Notify>>,
@@ -61,8 +68,13 @@ impl State {
     }
 
     /// Gives a place that is no longer used to the next waiter, or frees it
-    /// if nobody waits.
-    fn hand_over(&mut self) {
+    /// if nobody waits or more than `max` places are taken: a waiter runs
+    /// only within the limit.
+    fn hand_over(&mut self, max: Option<NonZeroUsize>) {
+        if max.is_some_and(|max| self.running > max.get()) {
+            self.running -= 1;
+            return;
+        }
         match self.front.pop_front().or_else(|| self.back.pop_front()) {
             // The place stays counted: it is the waiter's now.
             Some(waiter) => waiter.notify_one(),
@@ -103,6 +115,16 @@ impl EffectLimit {
         };
         waiting.given.notified().await;
         waiting.claimed = true;
+        Permit {
+            limit: self.clone(),
+        }
+    }
+
+    /// A place taken without waiting, even over the limit: for a call that
+    /// must not be delayed. It counts like any other, so while it is held
+    /// the calls that wait may wait longer.
+    pub(crate) fn take_now(&self) -> Permit {
+        self.lock().running += 1;
         Permit {
             limit: self.clone(),
         }
@@ -168,7 +190,7 @@ impl Drop for Waiting<'_> {
                 queue.remove(at);
             }
             // Only a hand-over takes a waiter off its queue.
-            None => state.hand_over(),
+            None => state.hand_over(self.limit.max),
         }
     }
 }
@@ -182,7 +204,7 @@ pub(crate) struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.limit.lock().hand_over();
+        self.limit.lock().hand_over(self.limit.max);
     }
 }
 
@@ -348,6 +370,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn take_now_never_waits_and_is_counted() {
+        // Whichever of the two is released first.
+        for taken_first in [false, true] {
+            let limit = limited(1);
+            let (tx, mut got) = mpsc::unbounded_channel();
+            let held = limit.acquire(Lane::Back).await;
+            let taken = limit.take_now();
+            assert_eq!(limit.running(), 2);
+            waiter(&limit, Lane::Front, "A", &tx).await;
+            let (first, second) = if taken_first {
+                (taken, held)
+            } else {
+                (held, taken)
+            };
+            drop(first);
+            settle().await;
+            assert!(got.try_recv().is_err(), "a waiter ran at the full limit");
+            assert_eq!((limit.running(), limit.queued()), (1, 1));
+            drop(second);
+            assert_eq!(next(&mut got).await, "A");
+            settle().await;
+            assert_eq!((limit.running(), limit.queued()), (0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_place_given_to_an_aborted_waiter_is_not_passed_on_over_the_limit() {
+        let limit = limited(1);
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let held = limit.acquire(Lane::Back).await;
+        let a = waiter(&limit, Lane::Back, "A", &tx).await;
+        waiter(&limit, Lane::Back, "B", &tx).await;
+        // A is given the place, but is aborted before its task runs; a call
+        // that cannot wait has taken the limit over meanwhile.
+        drop(held);
+        let taken = limit.take_now();
+        assert_eq!((limit.running(), limit.queued()), (2, 1));
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        settle().await;
+        assert!(got.try_recv().is_err(), "a waiter ran at the full limit");
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        drop(taken);
+        assert_eq!(next(&mut got).await, "B");
+        settle().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unlimited_never_waits() {
         let limit = EffectLimit::new(None);
         let mut held = Vec::new();
@@ -396,13 +467,19 @@ mod tests {
                 Lane::Back
             };
             let holds_for = below(4);
+            let waits = below(4) != 0;
             let (limit, held, most) = (limit.clone(), held.clone(), most.clone());
             let task = tokio::spawn(async move {
-                let _permit = limit.acquire(lane).await;
-                let now = held.fetch_add(1, Ordering::SeqCst) + 1;
-                // Dropped before the permit, so it never counts a freed place.
-                let _held = Held(held);
-                most.fetch_max(now, Ordering::SeqCst);
+                // Only calls that waited are counted: a place wrongly handed
+                // over while the limit is exceeded shows as one too many.
+                let (_permit, _held) = if waits {
+                    let permit = limit.acquire(lane).await;
+                    let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    (permit, Some(Held(held)))
+                } else {
+                    (limit.take_now(), None)
+                };
                 for _ in 0..holds_for {
                     tokio::task::yield_now().await;
                 }

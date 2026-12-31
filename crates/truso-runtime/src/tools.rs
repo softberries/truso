@@ -228,8 +228,8 @@ fn error_kind(e: &ToolError) -> &'static str {
 /// partition `run.partition`. `claim` marks the call as running in this
 /// process until the outcome is sent, or until just before a `tool_retry`
 /// is sent. A run that calls the tool or asks its status holds a permit of
-/// the node's limit until the outcome is sent; one that does neither takes
-/// none.
+/// the node's limit until the outcome is sent, which only an `AtMostOnce`
+/// call takes without waiting; one that does neither takes none.
 pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
     exec: &ToolExecutor<S>,
     tool: &dyn Tool,
@@ -277,7 +277,14 @@ pub(crate) async fn execute<S: OutcomeSink + ?Sized>(
         }
         (Origin::Committed { .. }, semantics @ (Semantics::Idempotent | Semantics::AtMostOnce))
         | (Origin::Recovered { .. }, semantics @ Semantics::Idempotent) => {
-            let permit = exec.permit(Lane::Back).await;
+            // An `AtMostOnce` call is not cancelled with its partition, so one
+            // that waited could start long after the new owner reported its
+            // outcome unknown: it never waits, even at the full limit.
+            let permit = if semantics == Semantics::AtMostOnce {
+                exec.limit.take_now()
+            } else {
+                exec.permit(Lane::Back).await
+            };
             let outcome = run_with_retries(tool, call, semantics, hidden).await;
             (outcome, Some(permit))
         }
@@ -2771,6 +2778,48 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO, "sent after a wait");
         assert_eq!((limit.running(), limit.queued()), (1, 0));
         assert_eq!(tool.call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_at_most_once_call_never_waits() {
+        let tool = Arc::new(Scripted::new("t", Semantics::AtMostOnce));
+        let (mut f, limit) = one_at_a_time(&[&tool]);
+        let _held = limit.acquire(Lane::Back).await;
+        f.call_now("t");
+        run_tasks().await;
+        assert_eq!(tool.call_count(), 1, "the call waited");
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_at_most_once_call_keeps_idempotent_calls_waiting() {
+        let gate = Arc::new(Semaphore::new(0));
+        let once = Arc::new(
+            Scripted::new("o", Semantics::AtMostOnce)
+                .acts([Act::Wait(Arc::clone(&gate), Ok(json!("paid")))]),
+        );
+        let idem = Arc::new(Scripted::new("i", Semantics::Idempotent));
+        let (mut f, limit) = one_at_a_time(&[&once, &idem]);
+        let held = limit.acquire(Lane::Back).await;
+        f.call_now("o");
+        run_tasks().await;
+        assert_eq!((once.running(), limit.running()), (1, 2));
+        let origin = f.now();
+        f.call("a:4", "i", json!({}), origin);
+        run_tasks().await;
+        // Back at the limit, which the call in progress fills.
+        drop(held);
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (1, 1));
+        assert_eq!(idem.call_count(), 0, "started over the limit");
+        gate.add_permits(1);
+        assert_sent(&f.next().await, headers::KIND_TOOL_RESULT);
+        let a = f.next().await;
+        assert_eq!(a.header(headers::CALL_ID), Some("a:4"));
+        run_tasks().await;
+        assert_eq!((limit.running(), limit.queued()), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]
