@@ -4,7 +4,9 @@ description: Run a durable agent on Kafka or PostgreSQL, kill it with kill -9, a
 order: 1
 ---
 
-<!-- TIMING: cold-clone figure filled in by the controller -->
+From a new clone, the whole page ran in 2 min 49 s on an Apple M3 Max (14 cores), with the crates and the Kafka image
+already downloaded: 64 s for the build, 65 s for the tests of step 8, the rest for the steps themselves. Your first run
+also downloads the crates and one image, and a slower machine compiles longer.
 
 You run a small agent, kill its process with `kill -9`, start it again and check what it did. Then you do the same in the
 middle of an LLM call. The LLM is a fake that echoes the prompt, so you need no key and no account.
@@ -23,7 +25,8 @@ can rebuild the agent.
   `aws-lc-sys`, also needs CMake if its normal build cannot run on your system.
 - `curl`, for step 7.
 - Free ports on 127.0.0.1: 9092 for Kafka or 54329 for PostgreSQL, and 8080 for step 7.
-- About 1.1 GB of disk for the build, and about 0.5 GB for the image of Kafka or PostgreSQL.
+- About 4 GB of disk for the builds (1.1 GB for the release build of step 3, the rest for the test build of step 8), and
+  about 0.5 GB for the image of Kafka or PostgreSQL.
 
 Clone `https://github.com/softberries/truso` and stay in the root of the repository. Use one terminal, with `bash` or
 `zsh`, for the whole page: later steps use variables set in earlier ones.
