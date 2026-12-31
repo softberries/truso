@@ -191,7 +191,7 @@ def read_page(path):
 # ---------------------------------------------------------------- Layout
 
 NAV = [("docs/quickstart.html", "Docs"), ("features.html", "Features"), ("examples.html", "Examples"),
-       ("benchmarks.html", "Benchmarks")]
+       ("benchmarks.html", "Benchmarks"), ("blog/index.html", "Blog")]
 
 THEME_SCRIPT = ("<script>(function(){try{var t=localStorage.getItem('truso-theme');"
                 "if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}})()</script>")
@@ -510,6 +510,25 @@ def benchmarks_page():
                   "against a naive service and an in-memory floor.", body, current="Benchmarks")
 
 
+def post_page(post):
+    body = f"""<article class="prose wide post">
+<p class="date">{esc(post["meta"]["date"])}</p>
+<h1>{esc(post["meta"]["title"])}</h1>
+<p class="lede">{esc(post["meta"]["description"])}</p>
+{post["body"]}
+</article>"""
+    return layout(f'{post["meta"]["title"]} - Truso', post["meta"]["description"], body, depth=1, current="Blog")
+
+
+def blog_index(posts):
+    items = "".join(
+        f'<section class="example post-item"><p class="date">{esc(p["meta"]["date"])}</p>'
+        f'<h2><a href="{p["slug"]}.html">{esc(p["meta"]["title"])}</a></h2><p>{esc(p["meta"]["description"])}</p></section>'
+        for p in posts)
+    body = f'<article class="prose wide"><h1>Blog</h1>{items}</article>'
+    return layout("Blog - Truso", "Posts about Truso.", body, depth=1, current="Blog")
+
+
 # ---------------------------------------------------------------- Build
 
 def check_links(written):
@@ -536,6 +555,7 @@ def main():
     if DIST.exists():
         shutil.rmtree(DIST)
     (DIST / "docs").mkdir(parents=True)
+    (DIST / "blog").mkdir()
     shutil.copytree(SITE / "theme", DIST / "assets")
     pages = sorted((read_page(p) for p in (SITE / "content").glob("*.md")), key=lambda p: int(p["meta"]["order"]))
     written = {
@@ -546,6 +566,10 @@ def main():
     }
     for page in pages:
         written[DIST / "docs" / f'{page["slug"]}.html'] = doc_page(page, pages)
+    posts = sorted((read_page(p) for p in (SITE / "posts").glob("*.md")), key=lambda p: p["meta"]["date"], reverse=True)
+    written[DIST / "blog" / "index.html"] = blog_index(posts)
+    for post in posts:
+        written[DIST / "blog" / f'{post["slug"]}.html'] = post_page(post)
     for item in DATA["examples"] + [i for g in DATA["feature_groups"] for i in g["items"]]:
         where = item.get("path") or item.get("where")
         if where and not (ROOT / where).exists():
