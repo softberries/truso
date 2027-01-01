@@ -8,8 +8,10 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory site/dist
 ```
 
 The build needs Python 3.12 or later. It fails if a link between pages points at a page or a heading that does not
-exist, or if `data/site.json` names a path that is not in the repository. `site/dist/` is not tracked. The site is not
-online anywhere yet.
+exist, or if `data/site.json` names a path that is not in the repository. `site/dist/` is not tracked.
+
+The site is served by GitHub Pages at <https://softberries.github.io/truso/> from the `gh-pages` branch, which holds
+only the built pages. `site/publish.sh` builds the site and pushes it there; it does nothing if nothing changed.
 
 | Path | What it holds |
 |---|---|

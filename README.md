@@ -6,6 +6,8 @@ A Truso agent belongs to one business entity: a customer, an account, a chargeba
 state, writes every step it takes to a journal, and goes on after a crash, a deploy or the loss of its machine
 from where the journal ends.
 
+Website, with the docs, examples and benchmarks: <https://softberries.github.io/truso/>
+
 > **Status: pre-release.** Nothing is published to crates.io, PyPI or npm, there is no container image, and APIs
 > may change. Everything below was run on one machine (macOS, arm64); see [Limits today](#limits-today).
 
