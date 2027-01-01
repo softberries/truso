@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kill -9 an AI agent and see what is left - Truso</title>
+<meta name="description" content="Truso journals every step of an agent in Kafka or PostgreSQL. What that buys after a crash, what it costs, and what does not work yet.">
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem('truso-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}})()</script>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+</head>
+<body class="">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="../index.html"><img src="../assets/mark.svg" alt="" width="26" height="26">Truso</a>
+  <nav aria-label="Main"><a href="../docs/quickstart.html">Docs</a><a href="../features.html">Features</a><a href="../examples.html">Examples</a><a href="../benchmarks.html">Benchmarks</a><a href="../blog/index.html" aria-current="page">Blog</a><a href="https://github.com/softberries/truso">GitHub</a></nav>
+  <button type="button" class="theme" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.75a7.25 7.25 0 0 0 0 14.5z" fill="currentColor"/></svg>
+  </button>
+</header>
+<main id="main">
+<article class="prose wide post">
+<p class="date">2026-12-31</p>
+<h1>Kill -9 an AI agent and see what is left</h1>
+<p class="lede">Truso journals every step of an agent in Kafka or PostgreSQL. What that buys after a crash, what it costs, and what does not work yet.</p>
+<p>An AI agent that does real work is a long-running process with state: a conversation, a half-finished plan, a tool call that went out and has not come back. Processes die. The interesting question is what is left afterwards, and whether the agent can go on without doing something twice.</p>
+<p>Truso is our answer to that question. It is a runtime for stateful agents, written in Rust, that writes every step an agent takes to a journal in Kafka or PostgreSQL. This post shows what that gives you, measured, and where it stops. It is a pre-release: nothing is published to a package registry yet, and everything below was run on one machine.</p>
+<h2 id="the-demonstration">The demonstration<a class="anchor" href="#the-demonstration" aria-label="Link to this section">#</a></h2>
+<p>The quickstart runs a counter agent, sends it the amounts 1, 2 and 3, and reads the totals 1, 3, 6. Then it does three things in a row that a demo usually avoids:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>kill -9 <span class="tok-s">&quot;$COUNTER_PID&quot;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:4}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:5}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:6}}&#x27;</span>
+rm -r <span class="tok-s">&quot;$TRUSO_TMP/counter&quot;</span></code></pre></figure>
+<p>The node is killed without a chance to shut down, three commands arrive while nothing runs, and the node's local state is deleted. A new process then prints:</p>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=3 {&quot;value&quot;:1}
+demo-1798736097 seq=6 {&quot;value&quot;:3}
+demo-1798736097 seq=9 {&quot;value&quot;:6}
+demo-1798736097 seq=12 {&quot;value&quot;:10}
+demo-1798736097 seq=15 {&quot;value&quot;:15}
+demo-1798736097 seq=18 {&quot;value&quot;:21}</code></pre></figure>
+<p>The total goes on from 6 to 10, 15 and 21. The new process had no copy of the 6. It read the journal and applied the agent's events again. A lost command or one counted twice would give other numbers. A script runs every command of that page against Kafka and against PostgreSQL, so the page cannot drift from the code.</p>
+<h2 id="how-it-works">How it works<a class="anchor" href="#how-it-works" aria-label="Link to this section">#</a></h2>
+<p>An agent is a state and two functions. <code>handle</code> reads an input and decides which events to record and which calls to ask for. <code>apply</code> changes the state from an event and is deterministic. The runtime does the rest:</p>
+<ul><li>The journal record, the agent's outputs and the reader's progress are written in one transaction, so a command is applied once.</li><li>A side effect is journaled as an intent before it happens, and its result is journaled afterwards. Replay reads results. It does not make calls again.</li><li>One node owns a partition. A node that was paused and comes back late is fenced: its writes are refused.</li><li>Local state is a copy. With it, a restart replays only newer records; without it, the node rebuilds from snapshots and the journal.</li></ul>
+<h2 id="what-once-means-for-an-llm-call">What "once" means for an LLM call<a class="anchor" href="#what-once-means-for-an-llm-call" aria-label="Link to this section">#</a></h2>
+<p>It is tempting to write "exactly-once LLM calls". That would be false, and it is worth saying why. If a node dies after it sent a request to a provider and before it recorded the answer, nobody can know whether the provider did the work. Truso makes the call again. So the precise statement is this: a pending LLM call may be made again, more than once after several crashes or takeovers; its answer is journaled and delivered to the agent once.</p>
+<p>For tools the agent's author chooses, because only they know the tool. A tool declares one of three semantics. <code>Idempotent</code>: a failed call is retried with the same idempotency key. <code>AtMostOnce</code>: a call never runs twice, and one with no recorded outcome is reported to the agent as unknown. <code>Queryable</code>: the tool is asked whether the call took effect, and a call that did not is run again.</p>
+<h2 id="what-it-costs">What it costs<a class="anchor" href="#what-it-costs" aria-label="Link to this section">#</a></h2>
+<p>We measured Truso against a naive service that keeps one PostgreSQL row per agent, and against an in-memory floor. Both baselines do less: they have no journal, no command log and no deduplication. One run, one machine (an Apple M3 Max), medians:</p>
+<div class="table-wrap"><table><thead><tr><th></th><th>Truso on Kafka</th><th>Truso on PostgreSQL</th><th>Naive service</th></tr></thead><tbody><tr><td>Peak throughput (commands/s)</td><td>4209</td><td>1858</td><td>9034</td></tr><tr><td>p50 latency at 200 commands/s (ms)</td><td>58.5</td><td>27.9</td><td>0.79</td></tr><tr><td>Peak memory with 100 000 agents (MiB)</td><td>363</td><td>309</td><td>70</td></tr></tbody></table></div>
+<p>Truso is slower and larger. That is the price of the journal, and for an agent whose every step is an LLM call that takes seconds, tens of milliseconds are not where the time goes. The latency figures are also not like for like: a Truso latency ends when the output is read from the outputs stream, a baseline's at its HTTP response.</p>
+<p>The number that matters more in practice is how long a takeover takes. A killed node is only noticed once it has been silent for a liveness timeout: 45 s by default on Kafka and 10 s on PostgreSQL. With the defaults, the first output after a kill came after 45.4 s and 10.3 s; the rebuilding of state itself took under a second on Kafka and under a tenth of a second on PostgreSQL, with a journal of 100 000 records and the state directory kept. With the timeout set to 6 s, in our deployment tests, the last of 40 outputs was there 7 to 14 s after a node was killed.</p>
+<h2 id="what-we-found-while-writing-the-deployment-files">What we found while writing the deployment files<a class="anchor" href="#what-we-found-while-writing-the-deployment-files" aria-label="Link to this section">#</a></h2>
+<p>Two findings are worth passing on, because neither is about Truso.</p>
+<p>Our Helm chart replaces nodes one at a time and relies on <code>minReadySeconds</code> to stop a rollout whose nodes cannot start. On Kubernetes 1.33 that did nothing for a StatefulSet with parallel pod management: after an upgrade to an unreachable storage, the second node was replaced 2 s after the first, and none was left. On 1.34 (run with Kafka) and 1.35 the rollout stopped at the first pod. The chart now requires 1.34.</p>
+<p>And <code>kubectl delete pod --grace-period=0 --force</code> is not a kill. On our kind cluster the process still got SIGTERM and stopped cleanly, so a test built on it proved nothing about crashes. Our test now sends SIGKILL and checks for exit code 137.</p>
+<h2 id="what-does-not-work-yet">What does not work yet<a class="anchor" href="#what-does-not-work-yet" aria-label="Link to this section">#</a></h2>
+<ul><li>Everything was run on macOS on arm64 with Docker Desktop. No Linux host and no cluster of several machines yet.</li><li>Kafka connections are plaintext: there is no TLS or SASL setting.</li><li>No test has called a real LLM provider. The Anthropic and OpenAI wire formats were exercised against a scripted local server.</li><li>The gateway is HTTP only, and nodes have no health endpoint.</li></ul>
+<h2 id="try-it">Try it<a class="anchor" href="#try-it" aria-label="Link to this section">#</a></h2>
+<p>The <a href="../docs/quickstart.html">quickstart</a> takes a few minutes: both tutorial pages ran in 2 min 49 s from a new clone on our machine, with the downloads already cached. Then read <a href="../docs/first-agent.html">an agent's code</a>, or see what <a href="../benchmarks.html">the journal costs</a> in full.</p>
+</article>
+</main>
+<footer class="foot">
+  <p>Truso is open source under Apache-2.0, and pre-release: nothing is published to a package registry yet.</p>
+  <p><a href="../docs/quickstart.html">Quickstart</a><a href="../docs/deploy.html">Deploy</a><a href="../benchmarks.html">Benchmarks</a><a href="https://github.com/softberries/truso">Source</a></p>
+  <p class="name">Named after a Viking-age trading post near today's Elbląg. A Softberries project.</p>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>
