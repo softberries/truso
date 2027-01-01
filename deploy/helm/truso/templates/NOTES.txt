@@ -1,0 +1,21 @@
+{{- $name := include "truso.fullname" . -}}
+{{ .Values.node.replicas }} node(s) run {{ .Values.node.command }} on {{ .Values.storage.kind }}, with {{ .Values.node.partitions | int64 }} partitions.
+
+  kubectl --namespace {{ .Release.Namespace }} logs statefulset/{{ $name }}-node
+{{- if .Values.gateway.enabled }}
+
+The gateway restarts until the nodes have set up {{ join ", " .Values.gateway.types }}. Wait for it, and reach it from here:
+
+  kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ $name }}-gateway
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ $name }}-gateway 8080:{{ .Values.gateway.service.port }}
+
+Which node owns which partition:
+
+  kubectl --namespace {{ .Release.Namespace }} exec deployment/{{ $name }}-gateway -- truso owners {{ first .Values.gateway.types }}
+
+It speaks plain HTTP: put TLS in front before others can reach it.
+{{- end }}
+{{- if .Values.node.persistence.enabled }}
+
+Uninstalling keeps the nodes' volume claims, state-{{ $name }}-node-<n>.
+{{- end }}

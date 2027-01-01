@@ -1,0 +1,36 @@
+# Inherits nothing from the workspace, so that this directory can be copied
+# out of the repository: only the `path` dependencies need a change (README).
+[package]
+name = "starter"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A small Truso agent to copy and change"
+publish = false
+
+[[bin]]
+name = "starter-node"
+path = "src/main.rs"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+truso-backends = { version = "0.0.0", path = "../../crates/truso-backends" }
+truso-core = { version = "0.0.0", path = "../../crates/truso-core" }
+truso-effects = { version = "0.0.0", path = "../../crates/truso-effects" }
+truso-runtime = { version = "0.0.0", path = "../../crates/truso-runtime" }
+
+[dev-dependencies]
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+truso-testkit = { path = "../../crates/truso-testkit" }

@@ -1,0 +1,107 @@
+{{- include "truso.validate" . -}}
+{{- $node := .Values.node -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "truso.fullname" . }}-node
+  labels:
+    {{- include "truso.labels" (list . "node") | nindent 4 }}
+spec:
+  serviceName: {{ include "truso.fullname" . }}-node
+  replicas: {{ $node.replicas }}
+  podManagementPolicy: Parallel
+  # Without a probe a pod counts as ready once its container runs. This stops a
+  # rollout at a node that exits, for as long as it takes to give up.
+  minReadySeconds: {{ $node.minReadySeconds }}
+  selector:
+    matchLabels:
+      {{- include "truso.selectorLabels" (list . "node") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "truso.selectorLabels" (list . "node") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "truso.fullname" . }}
+      automountServiceAccountToken: false
+      # Variables such as TRUSO_NODE_PORT, made from the names of Services.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $node.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: node
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [{{ $node.command | quote }}]
+          env:
+            {{- include "truso.storageEnv" . | nindent 12 }}
+            - name: TRUSO_PARTITIONS
+              value: {{ $node.partitions | int64 | quote }}
+            {{- with $node.agentName }}
+            - name: TRUSO_AGENT_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $node.livenessTimeoutMs }}
+            - name: TRUSO_LIVENESS_TIMEOUT_MS
+              value: {{ . | int64 | quote }}
+            {{- end }}
+            - name: TRUSO_STATE_DIR
+              value: /data/state
+            - name: NO_COLOR
+              value: "1"
+            {{- with $node.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $node.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $node.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $node.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $node.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /data/state
+            {{- with $node.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- if or (not $node.persistence.enabled) $node.extraVolumes }}
+      volumes:
+        {{- if not $node.persistence.enabled }}
+        - name: state
+          emptyDir: {}
+        {{- end }}
+        {{- with $node.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- if $node.persistence.enabled }}
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $node.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $node.persistence.size | quote }}
+  {{- end }}

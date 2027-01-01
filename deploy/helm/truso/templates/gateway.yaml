@@ -1,0 +1,114 @@
+{{- if .Values.gateway.enabled -}}
+{{- $gateway := .Values.gateway -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "truso.fullname" . }}-gateway
+  labels:
+    {{- include "truso.labels" (list . "gateway") | nindent 4 }}
+spec:
+  replicas: {{ $gateway.replicas }}
+  selector:
+    matchLabels:
+      {{- include "truso.selectorLabels" (list . "gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "truso.selectorLabels" (list . "gateway") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "truso.fullname" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        # It exits until the nodes have set up every type it serves, and is
+        # restarted.
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - truso
+            - gateway
+            - {{ printf "--types=%s" (join "," $gateway.types) | quote }}
+            - --listen=0.0.0.0:8080
+            - --tokens=/etc/truso/tokens.toml
+          env:
+            {{- include "truso.storageEnv" . | nindent 12 }}
+            - name: NO_COLOR
+              value: "1"
+            {{- with $gateway.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $gateway.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          # SIGTERM closes the port at once, while the Service may still send
+          # connections here for a moment.
+          lifecycle:
+            preStop:
+              exec:
+                command: [sleep, "5"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            # It listens only once the storage has answered.
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 5
+          {{- with $gateway.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tokens
+              mountPath: /etc/truso
+              readOnly: true
+            {{- with $gateway.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tokens
+          secret:
+            secretName: {{ $gateway.tokens.existingSecret | quote }}
+            # The gateway reads it through fsGroup.
+            defaultMode: 0440
+            items:
+              - key: {{ $gateway.tokens.key | quote }}
+                path: tokens.toml
+        {{- with $gateway.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "truso.fullname" . }}-gateway
+  labels:
+    {{- include "truso.labels" (list . "gateway") | nindent 4 }}
+spec:
+  type: {{ $gateway.service.type }}
+  selector:
+    {{- include "truso.selectorLabels" (list . "gateway") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $gateway.service.port }}
+      targetPort: http
+{{- end }}

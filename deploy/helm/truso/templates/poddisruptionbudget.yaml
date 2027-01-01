@@ -1,0 +1,13 @@
+{{- if .Values.podDisruptionBudget.enabled -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "truso.fullname" . }}-node
+  labels:
+    {{- include "truso.labels" (list . "node") | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "truso.selectorLabels" (list . "node") | nindent 6 }}
+{{- end }}

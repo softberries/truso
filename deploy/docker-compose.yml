@@ -1,3 +1,15 @@
+# Services for local development and the test kit.
+#
+# The project name is set because Compose's default is this directory's name,
+# `deploy`, which other repositories use too: Compose would then take their
+# containers and volumes for this file's, and replace them.
+#
+# Containers `truso-kafka` and `truso-redpanda` made by this file before it had
+# a name belong to the project `deploy`. Remove them once, with their data, or
+# `up` fails with "container name already in use":
+# `docker rm -f -v truso-kafka truso-redpanda`
+name: truso-dev
+
 services:
   kafka:
     image: apache/kafka:4.4.0
@@ -8,7 +20,9 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      # Not `localhost`: librdkafka may resolve it to ::1, where nothing
+      # listens (the port is published on 127.0.0.1 only).
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
@@ -39,6 +53,27 @@ services:
       - /var/lib/redpanda/data:uid=101,gid=101
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health -X brokers=127.0.0.1:19092 | grep -Eq 'Healthy:.+true'"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # PostgreSQL for local development. Started only with `--profile postgres`.
+  # The user, password and database are for local development only: the port
+  # is published on 127.0.0.1, and nothing else should use these credentials.
+  postgres:
+    profiles: [postgres]
+    image: postgres:17
+    container_name: truso-postgres-dev
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_USER: truso
+      POSTGRES_PASSWORD: truso-dev
+      POSTGRES_DB: truso
+    healthcheck:
+      # Over TCP: during its first start the image runs a temporary server
+      # that listens on the Unix socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U truso -d truso"]
       interval: 2s
       timeout: 5s
       retries: 30

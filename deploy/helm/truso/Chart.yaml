@@ -1,0 +1,8 @@
+apiVersion: v2
+name: truso
+description: Truso nodes and the HTTP gateway, on a Kafka or PostgreSQL of your own
+type: application
+version: 0.1.0
+# Before 1.34 a StatefulSet whose pods are managed in parallel, as here, ignores
+# minReadySeconds in a rollout: a bad setting takes every node down.
+kubeVersion: ">=1.34.0-0"
