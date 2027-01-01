@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quickstart - Truso</title>
+<meta name="description" content="Run a durable agent on Kafka or PostgreSQL, kill it with kill -9, and see that nothing is lost or counted twice.">
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem('truso-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}})()</script>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+</head>
+<body class="">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="../index.html"><img src="../assets/mark.svg" alt="" width="26" height="26">Truso</a>
+  <nav aria-label="Main"><a href="../docs/quickstart.html" aria-current="page">Docs</a><a href="../features.html">Features</a><a href="../examples.html">Examples</a><a href="../benchmarks.html">Benchmarks</a><a href="../blog/index.html">Blog</a><a href="https://github.com/softberries/truso">GitHub</a></nav>
+  <button type="button" class="theme" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.75a7.25 7.25 0 0 0 0 14.5z" fill="currentColor"/></svg>
+  </button>
+</header>
+<main id="main">
+<div class="doc">
+<aside class="doc-side"><p>Docs</p><ul><li><a href="quickstart.html" aria-current="page">Quickstart</a></li><li><a href="first-agent.html">Your first agent</a></li><li><a href="deploy.html">Deploy</a></li></ul></aside>
+<article class="prose">
+<h1>Quickstart</h1>
+<p class="lede">Run a durable agent on Kafka or PostgreSQL, kill it with kill -9, and see that nothing is lost or counted twice.</p>
+<p>From a new clone, this page and the next one, <a href="first-agent.html">Your first agent</a>, ran in 2 min 49 s on an Apple M3 Max (14 cores), with the crates and the Kafka image already downloaded: 64 s for the build of step 3 and 65 s for the first-agent page, most of it its test build. Your first run also downloads the crates and one image, and a slower machine compiles longer.</p>
+<p>You run a small agent, kill its process with <code>kill -9</code>, start it again and check what it did. Then you do the same in the middle of an LLM call. The LLM is a fake that echoes the prompt, so you need no key and no account.</p>
+<p>A Truso agent is a state and two functions. A process that runs agents is a <em>node</em>. A node writes every input, event, call and output of an agent to a journal, in Kafka or in PostgreSQL. The journal is the source of truth: from it, a node can rebuild the agent.</p>
+<h2 id="1-prerequisites">1. Prerequisites<a class="anchor" href="#1-prerequisites" aria-label="Link to this section">#</a></h2>
+<ul><li>Docker with Compose.</li><li>Rust, installed with <code>rustup</code>. The file <code>rust-toolchain.toml</code> selects the stable channel; this page was run with 1.99.1. If yours is older, run <code>rustup update stable</code>.</li><li>A C and a C++ compiler, <code>make</code> and <code>bash</code>. The build compiles librdkafka, the Kafka client, from source. This was checked on macOS (arm64) only, not on Linux, where a bare system may need more packages. One crate, <code>aws-lc-sys</code>, also needs CMake if its normal build cannot run on your system.</li><li><code>curl</code>, for step 7.</li><li>Free ports on 127.0.0.1: 9092 for Kafka or 54329 for PostgreSQL, and 8080 for step 7.</li><li>About 4 GB of disk for the builds (1.1 GB for the release build of step 3, the rest for the test build of step 8), and about 0.5 GB for the image of Kafka or PostgreSQL.</li></ul>
+<p>Clone <code>https://github.com/softberries/truso</code> and stay in the root of the repository. Use one terminal, with <code>bash</code> or <code>zsh</code>, for the whole page: later steps use variables set in earlier ones.</p>
+<h2 id="2-start-storage">2. Start storage<a class="anchor" href="#2-start-storage" aria-label="Link to this section">#</a></h2>
+<p>Set a directory for temporary files, an id for your agent, the number of partitions, and how long a silent node counts as alive (step 5 explains it). The id is new each time, so you can repeat the page on the same storage.</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code><span class="tok-k">export</span> TRUSO_TMP=<span class="tok-s">&quot;$(mktemp -d)&quot;</span>
+<span class="tok-k">export</span> AGENT=<span class="tok-s">&quot;demo-$(date +%s)&quot;</span>
+<span class="tok-k">export</span> TRUSO_PARTITIONS=4
+<span class="tok-k">export</span> TRUSO_LIVENESS_TIMEOUT_MS=6000</code></pre></figure>
+<p>Then choose one of the two. The rest of the page is the same for both.</p>
+<p><strong>Kafka.</strong> Start one broker, wait until it answers, and tell Truso where it is:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>docker compose -p truso-dev -f deploy/docker-compose.yml up -d
+<span class="tok-k">until</span> docker exec truso-kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 &gt; /dev/null 2&gt;&amp;1; <span class="tok-k">do</span> sleep 1; <span class="tok-k">done</span>
+<span class="tok-k">export</span> TRUSO_STORAGE=kafka
+<span class="tok-k">export</span> TRUSO_KAFKA_BOOTSTRAP=127.0.0.1:9092</code></pre></figure>
+<p><strong>PostgreSQL.</strong> The user and password in this URL are the development-only values from <code>deploy/docker-compose.yml</code>. The URL goes into a variable, not into an option, because other users of a machine can see the options of a process:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>docker compose -p truso-dev -f deploy/docker-compose.yml up -d --wait postgres
+<span class="tok-k">export</span> TRUSO_STORAGE=postgres
+<span class="tok-k">export</span> TRUSO_POSTGRES_URL=postgres://truso:truso-dev@127.0.0.1:54329/truso</code></pre></figure>
+<h2 id="3-build">3. Build<a class="anchor" href="#3-build" aria-label="Link to this section">#</a></h2>
+<p>Build two example nodes, the starter for the next page, and the command-line tool <code>truso</code>:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>cargo build --release -p counter -p echo-llm -p starter -p truso-cli</code></pre></figure>
+<p>The last line, here from a run with little left to build:</p>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>    Finished `release` profile [optimized] target(s) in 6.48s</code></pre></figure>
+<h2 id="4-run-an-agent">4. Run an agent<a class="anchor" href="#4-run-an-agent" aria-label="Link to this section">#</a></h2>
+<p>Start a node with the <code>counter</code> agent in the background, and wait until it has set up its storage. <code>TRUSO_STATE_DIR</code> is where the node keeps a local copy of the state of its agents, so that it can start faster:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>TRUSO_STATE_DIR=<span class="tok-s">&quot;$TRUSO_TMP/counter&quot;</span> ./target/release/counter &gt; <span class="tok-s">&quot;$TRUSO_TMP/counter.log&quot;</span> 2&gt;&amp;1 &amp;
+COUNTER_PID=$!
+<span class="tok-k">until</span> ./target/release/truso owners counter &gt; /dev/null 2&gt;&amp;1; <span class="tok-k">do</span> sleep 1; <span class="tok-k">done</span></code></pre></figure>
+<p>If this does not return, the node may have stopped: look at <code>$TRUSO_TMP/counter.log</code>.</p>
+<p>Send it three commands. <code>truso send</code> writes a command to storage and prints where it is; it does not wait for the agent:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:1}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:2}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:3}}&#x27;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>sent partition=1 offset=0
+sent partition=1 offset=1
+sent partition=1 offset=2</code></pre></figure>
+<p>Read the outputs. The agent puts out its new total after each command. <code>--max 3</code> stops after three outputs, and <code>--timeout 60</code> after 60 seconds:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso outputs counter --agent <span class="tok-s">&quot;$AGENT&quot;</span> --max 3 --timeout 60</code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=3 {&quot;value&quot;:1}
+demo-1798736097 seq=6 {&quot;value&quot;:3}
+demo-1798736097 seq=9 {&quot;value&quot;:6}</code></pre></figure>
+<p><code>seq</code> is the position of the output in the agent's journal. Without <code>--max</code> and <code>--timeout</code> the command keeps following new outputs. It always reads from the beginning, so if you stop it and start it again it prints the old outputs again.</p>
+<h2 id="5-kill-it">5. Kill it<a class="anchor" href="#5-kill-it" aria-label="Link to this section">#</a></h2>
+<p>Kill the node with SIGKILL, which gives it no chance to shut down cleanly. Then send three more commands while no node runs:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>kill -9 <span class="tok-s">&quot;$COUNTER_PID&quot;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:4}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:5}}&#x27;</span>
+./target/release/truso send counter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:6}}&#x27;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>sent partition=1 offset=3
+sent partition=1 offset=4
+sent partition=1 offset=5</code></pre></figure>
+<p>Your shell may also report that the process was killed. The commands are in storage and wait there.</p>
+<p>Now delete the node's local copy of the state too. Only the journal is left, as if the machine were gone:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>rm -r <span class="tok-s">&quot;$TRUSO_TMP/counter&quot;</span></code></pre></figure>
+<p>Start the node again and ask for six outputs:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>TRUSO_STATE_DIR=<span class="tok-s">&quot;$TRUSO_TMP/counter&quot;</span> ./target/release/counter &gt; <span class="tok-s">&quot;$TRUSO_TMP/counter.log&quot;</span> 2&gt;&amp;1 &amp;
+COUNTER_PID=$!
+./target/release/truso outputs counter --agent <span class="tok-s">&quot;$AGENT&quot;</span> --max 6 --timeout 60</code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=3 {&quot;value&quot;:1}
+demo-1798736097 seq=6 {&quot;value&quot;:3}
+demo-1798736097 seq=9 {&quot;value&quot;:6}
+demo-1798736097 seq=12 {&quot;value&quot;:10}
+demo-1798736097 seq=15 {&quot;value&quot;:15}
+demo-1798736097 seq=18 {&quot;value&quot;:21}</code></pre></figure>
+<p>The first three lines appear right away. The other three take a few seconds. A killed node does not say goodbye, so storage keeps its partitions reserved until it has been silent for the liveness timeout. Only then does the new process get them. The time counts from the node's last sign of life, so the longer you take to start it again, the less you wait.</p>
+<p>In the recorded runs the sixth output came 3 seconds after the restart on Kafka, and 6 to 7 seconds after it on PostgreSQL. This page sets the timeout to 6 seconds. The defaults are 45 seconds on Kafka and 10 seconds on PostgreSQL.</p>
+<p>The total went on from 6 to 10, 15 and 21. The node had no copy of the 6: it read the journal and applied its events again. A lost command, or one counted twice, would give other numbers. Read the outputs once more, for five seconds and without <code>--max</code>, to see that no seventh arrives:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso outputs counter --agent <span class="tok-s">&quot;$AGENT&quot;</span> --timeout 5</code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=3 {&quot;value&quot;:1}
+demo-1798736097 seq=6 {&quot;value&quot;:3}
+demo-1798736097 seq=9 {&quot;value&quot;:6}
+demo-1798736097 seq=12 {&quot;value&quot;:10}
+demo-1798736097 seq=15 {&quot;value&quot;:15}
+demo-1798736097 seq=18 {&quot;value&quot;:21}</code></pre></figure>
+<p>The journal has every step the agent took. Each command gives three records: the input, the agent's event, and the output.</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso journal counter <span class="tok-s">&quot;$AGENT&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>1 InputReceived 2026-12-31T16:55:11.153Z cause=1:0 {&quot;Add&quot;:{&quot;amount&quot;:1}}
+2 Event 2026-12-31T16:55:11.153Z cause=1:0 {&quot;Added&quot;:{&quot;amount&quot;:1}}
+3 OutputEmitted 2026-12-31T16:55:11.153Z cause=1:0 {&quot;value&quot;:1}
+...
+16 InputReceived 2026-12-31T16:55:17.519Z cause=1:5 {&quot;Add&quot;:{&quot;amount&quot;:6}}
+17 Event 2026-12-31T16:55:17.519Z cause=1:5 {&quot;Added&quot;:{&quot;amount&quot;:6}}
+18 OutputEmitted 2026-12-31T16:55:17.519Z cause=1:5 {&quot;value&quot;:21}</code></pre></figure>
+<p>Records 4 to 15 are left out here. <code>cause</code> is the partition and offset of the command that led to the record.</p>
+<h2 id="6-kill-it-during-an-llm-call">6. Kill it during an LLM call<a class="anchor" href="#6-kill-it-during-an-llm-call" aria-label="Link to this section">#</a></h2>
+<p>An LLM call is harder, because it happens outside the journal. Truso writes the call to the journal first, as an <em>intent</em>, and only then makes it. Start the <code>echo-llm</code> agent with a fake LLM that takes 3 seconds to answer:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code><span class="tok-k">export</span> TRUSO_FAKE_LLM_DELAY_MS=3000
+TRUSO_STATE_DIR=<span class="tok-s">&quot;$TRUSO_TMP/echo-llm&quot;</span> ./target/release/echo-llm &gt; <span class="tok-s">&quot;$TRUSO_TMP/echo-llm.log&quot;</span> 2&gt;&amp;1 &amp;
+ECHO_PID=$!
+<span class="tok-k">until</span> ./target/release/truso owners echo-llm &gt; /dev/null 2&gt;&amp;1; <span class="tok-k">do</span> sleep 1; <span class="tok-k">done</span></code></pre></figure>
+<p>If this does not return, look at <code>$TRUSO_TMP/echo-llm.log</code>.</p>
+<p>Send a question, wait until the intent is in the journal, and kill the node before the answer comes. Paste these lines together, because you have 3 seconds:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso send echo-llm <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;Ask&quot;:{&quot;text&quot;:&quot;Are you still there?&quot;}}&#x27;</span>
+<span class="tok-k">until</span> ./target/release/truso journal echo-llm <span class="tok-s">&quot;$AGENT&quot;</span> | grep -q LlmIntent; <span class="tok-k">do</span> sleep 0.2; <span class="tok-k">done</span>
+kill -9 <span class="tok-s">&quot;$ECHO_PID&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>sent partition=1 offset=0</code></pre></figure>
+<p>The journal has the intent and no result:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso journal echo-llm <span class="tok-s">&quot;$AGENT&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>1 InputReceived 2026-12-31T16:55:28.528Z cause=1:0 {&quot;Ask&quot;:{&quot;text&quot;:&quot;Are you still there?&quot;}}
+2 LlmIntent 2026-12-31T16:55:28.528Z cause=1:0 call=demo-1798736097:2 {&quot;model&quot;:&quot;fake&quot;,&quot;messages&quot;:[{&quot;role&quot;:&quot;user&quot;,&quot;content&quot;:[{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;Are you still there?&quot;}]}],&quot;max_tokens&quot;:1024}</code></pre></figure>
+<p>Start the node again and wait for the answer. This time the local copy of the state stays. The node resumes from it, if it matches the journal, and reads only the journal records after it:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>TRUSO_STATE_DIR=<span class="tok-s">&quot;$TRUSO_TMP/echo-llm&quot;</span> ./target/release/echo-llm &gt; <span class="tok-s">&quot;$TRUSO_TMP/echo-llm.log&quot;</span> 2&gt;&amp;1 &amp;
+ECHO_PID=$!
+./target/release/truso outputs echo-llm --agent <span class="tok-s">&quot;$AGENT&quot;</span> --max 1 --timeout 60</code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=6 {&quot;answer&quot;:&quot;echo: Are you still there?&quot;}</code></pre></figure>
+<p>In the recorded runs this took 8 seconds from the restart on Kafka and 9 on PostgreSQL: the wait explained in step 5, and the 3 seconds of the fake LLM. The new process found the intent without a result and made the call again. Check that there is one answer, and one result in the journal:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso outputs echo-llm --agent <span class="tok-s">&quot;$AGENT&quot;</span> --timeout 5
+./target/release/truso journal echo-llm <span class="tok-s">&quot;$AGENT&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>demo-1798736097 seq=6 {&quot;answer&quot;:&quot;echo: Are you still there?&quot;}
+1 InputReceived 2026-12-31T16:55:28.528Z cause=1:0 {&quot;Ask&quot;:{&quot;text&quot;:&quot;Are you still there?&quot;}}
+2 LlmIntent 2026-12-31T16:55:28.528Z cause=1:0 call=demo-1798736097:2 {&quot;model&quot;:&quot;fake&quot;,&quot;messages&quot;:[{&quot;role&quot;:&quot;user&quot;,&quot;content&quot;:[{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;Are you still there?&quot;}]}],&quot;max_tokens&quot;:1024}
+3 InputReceived 2026-12-31T16:55:38.244Z cause=1:1 call=demo-1798736097:2 
+4 LlmResult 2026-12-31T16:55:38.244Z cause=1:1 call=demo-1798736097:2 {&quot;message&quot;:{&quot;role&quot;:&quot;assistant&quot;,&quot;content&quot;:[{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;echo: Are you still there?&quot;}]},&quot;stop&quot;:{&quot;type&quot;:&quot;end_turn&quot;},&quot;usage&quot;:{&quot;input_tokens&quot;:0,&quot;output_tokens&quot;:0},&quot;model&quot;:&quot;fake&quot;,&quot;latency_ms&quot;:3003}
+5 Event 2026-12-31T16:55:38.244Z cause=1:1 {&quot;Answered&quot;:{&quot;text&quot;:&quot;echo: Are you still there?&quot;}}
+6 OutputEmitted 2026-12-31T16:55:38.244Z cause=1:1 {&quot;answer&quot;:&quot;echo: Are you still there?&quot;}</code></pre></figure>
+<p>What Truso promises here: after a crash or a takeover, a pending LLM call may be made again, and more than once after several of them. Your provider may bill each one. The answer is journaled and delivered to the agent once.</p>
+<h2 id="7-the-same-over-http">7. The same over HTTP<a class="anchor" href="#7-the-same-over-http" aria-label="Link to this section">#</a></h2>
+<p><code>truso gateway</code> serves the agents over HTTP. It exits if an agent type is not set up yet, so start the node first; the <code>counter</code> node of step 5 still runs. <code>--insecure-no-auth</code> turns authentication off. It is for local use only, and the gateway refuses it on any address but a loopback one:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso gateway --insecure-no-auth --types counter --listen 127.0.0.1:8080 &gt; <span class="tok-s">&quot;$TRUSO_TMP/gateway.log&quot;</span> 2&gt;&amp;1 &amp;
+GATEWAY_PID=$!
+curl -sf --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:8080/readyz</code></pre></figure>
+<p>Send a command. With <code>wait=output</code> the answer comes when the agent has put something out. If that takes longer than 30 seconds, the answer is 202 with the status <code>pending</code>, and the command stays stored:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>curl -s -w <span class="tok-s">&#x27;\n&#x27;</span> -H <span class="tok-s">&#x27;Content-Type: application/json&#x27;</span> -d <span class="tok-s">&#x27;{&quot;Add&quot;:{&quot;amount&quot;:7}}&#x27;</span> <span class="tok-s">&quot;http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/commands?wait=output&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>{&quot;status&quot;:&quot;accepted&quot;,&quot;partition&quot;:1,&quot;offset&quot;:6,&quot;seq&quot;:19,&quot;output&quot;:{&quot;agent_id&quot;:&quot;demo-1798736097&quot;,&quot;seq&quot;:21,&quot;codec&quot;:&quot;json&quot;,&quot;partition&quot;:1,&quot;offset&quot;:8,&quot;payload&quot;:{&quot;value&quot;:28}}}</code></pre></figure>
+<p>It is the same agent, so the total goes from 21 to 28. Read its outputs, two per page:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>curl -s -w <span class="tok-s">&#x27;\n&#x27;</span> <span class="tok-s">&quot;http://127.0.0.1:8080/v1/types/counter/agents/$AGENT/outputs?limit=2&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>{&quot;items&quot;:[{&quot;agent_id&quot;:&quot;demo-1798736097&quot;,&quot;seq&quot;:3,&quot;codec&quot;:&quot;json&quot;,&quot;partition&quot;:1,&quot;offset&quot;:0,&quot;payload&quot;:{&quot;value&quot;:1}},{&quot;agent_id&quot;:&quot;demo-1798736097&quot;,&quot;seq&quot;:6,&quot;codec&quot;:&quot;json&quot;,&quot;partition&quot;:1,&quot;offset&quot;:1,&quot;payload&quot;:{&quot;value&quot;:3}}],&quot;next&quot;:&quot;o2&quot;,&quot;more&quot;:true}</code></pre></figure>
+<p><code>more</code> says that there may be more outputs. Pass the value of <code>next</code> as the parameter <code>cursor</code> to get them.</p>
+<h2 id="8-where-next">8. Where next<a class="anchor" href="#8-where-next" aria-label="Link to this section">#</a></h2>
+<p><a href="first-agent.html">Your first agent</a> goes through the code of an agent that calls an LLM, tests it and runs it. It uses the storage and the variables of this page, so read it before you clean up.</p>
+<h2 id="9-clean-up">9. Clean up<a class="anchor" href="#9-clean-up" aria-label="Link to this section">#</a></h2>
+<p>Stop the three processes, wait until they have ended, and delete the temporary files:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>kill <span class="tok-s">&quot;$GATEWAY_PID&quot;</span> <span class="tok-s">&quot;$ECHO_PID&quot;</span> <span class="tok-s">&quot;$COUNTER_PID&quot;</span>
+wait <span class="tok-s">&quot;$GATEWAY_PID&quot;</span> <span class="tok-s">&quot;$ECHO_PID&quot;</span> <span class="tok-s">&quot;$COUNTER_PID&quot;</span>
+rm -r <span class="tok-s">&quot;$TRUSO_TMP&quot;</span></code></pre></figure>
+<p>Remove the storage containers of this repository, Kafka and PostgreSQL, with all their data:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>docker compose -p truso-dev -f deploy/docker-compose.yml --profile postgres down -v</code></pre></figure>
+<p>---</p>
+<p>The script <code>site/tests/quickstart.sh</code> runs every command of this page and of <a href="first-agent.html">Your first agent</a>, and checks what they print. The outputs shown here are from one of its runs on Kafka. Last recorded result:</p>
+<ul><li>Date: 2026-12-31. Commit of the runtime: <code>efae972</code>.</li><li>Result: every step passed, twice on Kafka (4.4.0) and twice on PostgreSQL (17).</li><li>Machine: laptop with an Apple M3 Max and 96 GB of memory, macOS, Docker 29.8.1.</li></ul>
+<p>Seconds per step in these runs, in whole seconds:</p>
+<div class="table-wrap"><table><thead><tr><th>Step</th><th>Kafka</th><th>PostgreSQL</th></tr></thead><tbody><tr><td>2. Start storage, images already pulled</td><td>2 to 5</td><td>3</td></tr><tr><td>3. Build, nothing or little left to compile</td><td>0 to 7</td><td>0</td></tr><tr><td>4. Run an agent</td><td>4 to 6</td><td>1</td></tr><tr><td>5. Kill it</td><td>10 to 11</td><td>11 to 12</td></tr><tr><td>6. Kill it during an LLM call</td><td>17</td><td>15 to 16</td></tr><tr><td>7. The same over HTTP</td><td>2</td><td>1</td></tr><tr><td>Your first agent, tests already compiled or nearly</td><td>15 to 28</td><td>8</td></tr><tr><td>9. Clean up, without removing the storage</td><td>1</td><td>0</td></tr></tbody></table></div>
+<nav class="prev-next" aria-label="Pages"><a class="next" href="first-agent.html"><span>Next</span>Your first agent</a></nav>
+</article>
+<aside class="doc-toc"><p>On this page</p><ul><li><a href="#1-prerequisites">1. Prerequisites</a></li><li><a href="#2-start-storage">2. Start storage</a></li><li><a href="#3-build">3. Build</a></li><li><a href="#4-run-an-agent">4. Run an agent</a></li><li><a href="#5-kill-it">5. Kill it</a></li><li><a href="#6-kill-it-during-an-llm-call">6. Kill it during an LLM call</a></li><li><a href="#7-the-same-over-http">7. The same over HTTP</a></li><li><a href="#8-where-next">8. Where next</a></li><li><a href="#9-clean-up">9. Clean up</a></li></ul></aside>
+</div>
+</main>
+<footer class="foot">
+  <p>Truso is open source under Apache-2.0, and pre-release: nothing is published to a package registry yet.</p>
+  <p><a href="../docs/quickstart.html">Quickstart</a><a href="../docs/deploy.html">Deploy</a><a href="../benchmarks.html">Benchmarks</a><a href="https://github.com/softberries/truso">Source</a></p>
+  <p class="name">Named after a Viking-age trading post near today's Elbląg. A Softberries project.</p>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

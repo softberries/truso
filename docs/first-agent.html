@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your first agent - Truso</title>
+<meta name="description" content="Go through the starter agent, its state, its two functions, an LLM call and its tests, and run it.">
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem('truso-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}})()</script>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+</head>
+<body class="">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="../index.html"><img src="../assets/mark.svg" alt="" width="26" height="26">Truso</a>
+  <nav aria-label="Main"><a href="../docs/quickstart.html" aria-current="page">Docs</a><a href="../features.html">Features</a><a href="../examples.html">Examples</a><a href="../benchmarks.html">Benchmarks</a><a href="../blog/index.html">Blog</a><a href="https://github.com/softberries/truso">GitHub</a></nav>
+  <button type="button" class="theme" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.75a7.25 7.25 0 0 0 0 14.5z" fill="currentColor"/></svg>
+  </button>
+</header>
+<main id="main">
+<div class="doc">
+<aside class="doc-side"><p>Docs</p><ul><li><a href="quickstart.html">Quickstart</a></li><li><a href="first-agent.html" aria-current="page">Your first agent</a></li><li><a href="deploy.html">Deploy</a></li></ul></aside>
+<article class="prose">
+<h1>Your first agent</h1>
+<p class="lede">Go through the starter agent, its state, its two functions, an LLM call and its tests, and run it.</p>
+<p><code>examples/starter</code> is a small agent to copy and change. It greets people: each command names a person, an LLM writes the greeting, and the agent counts the greetings each person got. The agent is one file, <code>src/lib.rs</code>. This page goes through its main parts.</p>
+<h2 id="state">State<a class="anchor" href="#state" aria-label="Link to this section">#</a></h2>
+<p>The state is what one agent remembers. There is one state per agent id, and your code never saves it:</p>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code><span class="tok-c">/// What one agent remembers. Your code never saves it; the runtime does.</span>
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+<span class="tok-k">pub</span> <span class="tok-k">struct</span> State {
+    <span class="tok-c">/// Greetings each person got, by name.</span>
+    <span class="tok-k">pub</span> greetings: BTreeMap&lt;String, u64&gt;,
+    <span class="tok-c">/// LLM calls without an answer yet, and the name each one is for.</span>
+    <span class="tok-k">pub</span> pending: BTreeMap&lt;CallId, String&gt;,
+}</code></pre></figure>
+<p><code>pending</code> holds the LLM calls without an answer. The agent needs it because the answer comes later, as an input of its own, and answers may come in another order than the calls.</p>
+<h2 id="commands-and-events">Commands and events<a class="anchor" href="#commands-and-events" aria-label="Link to this section">#</a></h2>
+<p>A command is what others ask of the agent. It arrives as JSON, here <code>{&quot;greet&quot;: &quot;ada&quot;}</code>:</p>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code><span class="tok-c">/// What others can ask of the agent, as JSON: `{&quot;greet&quot;: &quot;ada&quot;}`.</span>
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = <span class="tok-s">&quot;snake_case&quot;</span>)]
+<span class="tok-k">pub</span> <span class="tok-k">enum</span> Command {
+    <span class="tok-c">/// Greets the person with this name.</span>
+    Greet(String),
+}</code></pre></figure>
+<p>An event is what happened. Events go into the journal:</p>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code><span class="tok-c">/// What happened, as written to the journal. Old events are read again on</span>
+<span class="tok-c">/// every rebuild, so a change to this type must still read them.</span>
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+<span class="tok-k">pub</span> <span class="tok-k">enum</span> Event {
+    <span class="tok-c">/// The LLM was asked to greet `name`.</span>
+    Asked {
+        <span class="tok-c">/// The call, to match its result to the name.</span>
+        call: CallId,
+        <span class="tok-c">/// Who the greeting is for.</span>
+        name: String,
+    },
+    <span class="tok-c">/// The LLM answered this call: one more greeting for its name.</span>
+    Greeted(CallId),
+    <span class="tok-c">/// This call failed for good: no greeting.</span>
+    Failed(CallId),
+}</code></pre></figure>
+<h2 id="handle-decides"><code>handle</code> decides<a class="anchor" href="#handle-decides" aria-label="Link to this section">#</a></h2>
+<p><code>handle</code> gets the state and one input. It cannot change the state. It returns events, and asks for effects and outputs through <code>ctx</code>:</p>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code>    <span class="tok-c">// Only decides. `call_llm` does not call the model: the runtime first</span>
+    <span class="tok-c">// records the call in the journal, with the events, and then runs it.</span>
+    <span class="tok-c">// The result comes back later as an input of its own.</span>
+    <span class="tok-k">fn</span> handle(state: &amp;State, input: Input&lt;Command&gt;, ctx: &amp;<span class="tok-k">mut</span> Ctx) -&gt; Decision&lt;Event&gt; {
+        <span class="tok-k">match</span> input {
+            Input::Command(Command::Greet(name)) =&gt; {
+                <span class="tok-k">if</span> name.trim().is_empty() {
+                    <span class="tok-k">return</span> Decision::Reject(<span class="tok-s">&quot;the name is empty&quot;</span>.to_owned());
+                }
+                <span class="tok-k">let</span> model = MODEL.get().map_or(<span class="tok-s">&quot;fake&quot;</span>, String::as_str);
+                <span class="tok-k">let</span> prompt = format!(<span class="tok-s">&quot;Write a one-line greeting for {name}.&quot;</span>);
+                <span class="tok-k">let</span> call = ctx.call_llm(LlmRequest::prompt(model, prompt, MAX_TOKENS));
+                Decision::Accept(vec![Event::Asked { call, name }])
+            }
+            Input::LlmResult(result) =&gt; {
+                <span class="tok-k">let</span> Some(name) = state.pending.get(&amp;result.call_id) <span class="tok-k">else</span> {
+                    <span class="tok-k">return</span> Decision::Reject(<span class="tok-s">&quot;unknown call&quot;</span>.to_owned());
+                };
+                ctx.emit(&amp;Greeting {
+                    name: name.clone(),
+                    count: state.greetings.get(name).copied().unwrap_or(0) + 1,
+                    greeting: result.text(),
+                });
+                Decision::Accept(vec![Event::Greeted(result.call_id)])
+            }
+            _ =&gt; Decision::Reject(<span class="tok-s">&quot;unsupported input&quot;</span>.to_owned()),
+        }
+    }</code></pre></figure>
+<p>For a command it asks for an LLM call and remembers, in the event <code>Asked</code>, which name the call is for. <code>call_llm</code> returns an id and does not call the model. The runtime writes the call and the event to the journal first, and then makes the call.</p>
+<p>For a result it looks up the name, puts out the greeting, and returns the event <code>Greeted</code>. An input the agent does not want is rejected with a reason, and the state stays as it is.</p>
+<p>If the call fails for good, the runtime calls <code>on_llm_failed</code> instead. The starter puts out the error there and does not count the greeting.</p>
+<h2 id="apply-changes-the-state"><code>apply</code> changes the state<a class="anchor" href="#apply-changes-the-state" aria-label="Link to this section">#</a></h2>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code>    <span class="tok-c">// The same events must always give the same state. So `apply` uses only</span>
+    <span class="tok-c">// its arguments: no clock, no random numbers, no files, no network.</span>
+    <span class="tok-k">fn</span> apply(state: &amp;<span class="tok-k">mut</span> State, event: &amp;Event) {
+        <span class="tok-k">match</span> event {
+            Event::Asked { call, name } =&gt; {
+                state.pending.insert(call.clone(), name.clone());
+            }
+            Event::Greeted(call) =&gt; {
+                <span class="tok-k">if</span> <span class="tok-k">let</span> Some(name) = state.pending.remove(call) {
+                    *state.greetings.entry(name).or_default() += 1;
+                }
+            }
+            Event::Failed(call) =&gt; drop(state.pending.remove(call)),
+        }
+    }</code></pre></figure>
+<p>This is the only place where the state changes. After a restart, or when another node takes over, the runtime brings the state up to date with <code>apply</code>. Where it starts from depends on what there is:</p>
+<ol><li>The node's local copy of the state, in <code>TRUSO_STATE_DIR</code>, if it matches the journal. Only the events after it are applied.</li><li>Without a usable copy, the snapshots in storage, if there are any, and the events after them.</li><li>Without snapshots, nothing: every event in the journal is applied. This is what you saw in step 5 of the quickstart, where you deleted the local copy.</li></ol>
+<p>The result is right only if <code>apply</code> does the same thing every time.</p>
+<h2 id="test-it">Test it<a class="anchor" href="#test-it" aria-label="Link to this section">#</a></h2>
+<p>The starter has two kinds of tests. The first kind runs in memory, without a node, storage or a model. The test sends commands, sees the calls the agent asked for, and answers them itself:</p>
+<figure class="code code-source"><div class="code-head"><span>Rust</span><button type="button" class="copy">Copy</button></div><pre><code>#[test]
+<span class="tok-k">fn</span> greeting_counts_per_person() {
+    <span class="tok-k">let</span> <span class="tok-k">mut</span> h = AgentHarness::&lt;Greeter&gt;::new(<span class="tok-s">&quot;lobby&quot;</span>);
+    h.send(greet(<span class="tok-s">&quot;ada&quot;</span>)).send(greet(<span class="tok-s">&quot;ada&quot;</span>)).send(greet(<span class="tok-s">&quot;bob&quot;</span>));
+
+    <span class="tok-c">// Nothing is called yet: the harness shows the calls the agent asked for.</span>
+    <span class="tok-k">let</span> calls = h.pending_llm();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].1.messages[0].text().contains(<span class="tok-s">&quot;ada&quot;</span>));
+    assert!(calls[2].1.messages[0].text().contains(<span class="tok-s">&quot;bob&quot;</span>));
+    assert!(h.outputs::&lt;Greeting&gt;().is_empty());
+
+    <span class="tok-c">// The test plays the model.</span>
+    h.resolve_llm(&amp;calls[0].0, <span class="tok-s">&quot;Hello, Ada!&quot;</span>)
+        .resolve_llm(&amp;calls[1].0, <span class="tok-s">&quot;Ada, again!&quot;</span>)
+        .resolve_llm(&amp;calls[2].0, <span class="tok-s">&quot;Hi, Bob!&quot;</span>);
+    assert_eq!(
+        h.outputs::&lt;Greeting&gt;(),
+        [
+            greeting(<span class="tok-s">&quot;ada&quot;</span>, 1, <span class="tok-s">&quot;Hello, Ada!&quot;</span>),
+            greeting(<span class="tok-s">&quot;ada&quot;</span>, 2, <span class="tok-s">&quot;Ada, again!&quot;</span>),
+            greeting(<span class="tok-s">&quot;bob&quot;</span>, 1, <span class="tok-s">&quot;Hi, Bob!&quot;</span>),
+        ]
+    );
+    assert!(h.state().pending.is_empty());
+    h.assert_replay_matches();
+}</code></pre></figure>
+<p><code>assert_replay_matches</code> rebuilds the state from the journal and compares it with the state the agent has. It catches an <code>apply</code> that gives another state the second time.</p>
+<p>The second kind, <code>greeter_runs_on_real_storage</code>, starts storage in a container of its own and runs the real node process against it. It sends 20 commands and checks that each greeting is there once.</p>
+<p>Run them from the root of the repository, in the terminal of the <a href="quickstart.html">quickstart</a>, where storage runs and the variables are set. <code>TRUSO_TEST_STORAGE</code> chooses the storage of the second kind:</p>
+<p>This is a debug build, separate from the release build of the quickstart. From nothing it took 51 seconds, with the crates already downloaded, and 2.9 GB of disk.</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>TRUSO_TEST_STORAGE=<span class="tok-s">&quot;$TRUSO_STORAGE&quot;</span> cargo test -p starter</code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>running 5 tests
+test commands_are_plain_json_and_an_empty_name_is_rejected ... ok
+test failed_greeting_reports_an_error_and_is_not_counted ... ok
+test results_out_of_order_go_to_the_right_name ... ok
+test greeting_counts_per_person ... ok
+test greeter_runs_on_real_storage ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.62s</code></pre></figure>
+<p>Only the part of the output with the tests is shown.</p>
+<h2 id="run-it">Run it<a class="anchor" href="#run-it" aria-label="Link to this section">#</a></h2>
+<p>The quickstart built the node, <code>starter-node</code>. Start it as you started the others:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>TRUSO_STATE_DIR=<span class="tok-s">&quot;$TRUSO_TMP/starter&quot;</span> ./target/release/starter-node &gt; <span class="tok-s">&quot;$TRUSO_TMP/starter.log&quot;</span> 2&gt;&amp;1 &amp;
+STARTER_PID=$!
+<span class="tok-k">until</span> ./target/release/truso owners greeter &gt; /dev/null 2&gt;&amp;1; <span class="tok-k">do</span> sleep 1; <span class="tok-k">done</span></code></pre></figure>
+<p>If this does not return, look at <code>$TRUSO_TMP/starter.log</code>.</p>
+<p>Greet someone, then read the output and the journal:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>./target/release/truso send greeter <span class="tok-s">&quot;$AGENT&quot;</span> <span class="tok-s">&#x27;{&quot;greet&quot;: &quot;ada&quot;}&#x27;</span>
+./target/release/truso outputs greeter --agent <span class="tok-s">&quot;$AGENT&quot;</span> --max 1 --timeout 60
+./target/release/truso journal greeter <span class="tok-s">&quot;$AGENT&quot;</span></code></pre></figure>
+<figure class="code code-output"><div class="code-head"><span>Output</span></div><pre><code>sent partition=1 offset=0
+demo-1798736097 seq=7 {&quot;name&quot;:&quot;ada&quot;,&quot;count&quot;:1,&quot;greeting&quot;:&quot;echo: Write a one-line greeting for ada.&quot;}
+1 InputReceived 2026-12-31T16:56:09.001Z cause=1:0 {&quot;greet&quot;: &quot;ada&quot;}
+2 LlmIntent 2026-12-31T16:56:09.001Z cause=1:0 call=demo-1798736097:2 {&quot;model&quot;:&quot;fake&quot;,&quot;messages&quot;:[{&quot;role&quot;:&quot;user&quot;,&quot;content&quot;:[{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;Write a one-line greeting for ada.&quot;}]}],&quot;max_tokens&quot;:256}
+3 Event 2026-12-31T16:56:09.001Z cause=1:0 {&quot;Asked&quot;:{&quot;call&quot;:&quot;demo-1798736097:2&quot;,&quot;name&quot;:&quot;ada&quot;}}
+4 InputReceived 2026-12-31T16:56:12.76Z cause=1:1 call=demo-1798736097:2 
+5 LlmResult 2026-12-31T16:56:12.76Z cause=1:1 call=demo-1798736097:2 {&quot;message&quot;:{&quot;role&quot;:&quot;assistant&quot;,&quot;content&quot;:[{&quot;type&quot;:&quot;text&quot;,&quot;text&quot;:&quot;echo: Write a one-line greeting for ada.&quot;}]},&quot;stop&quot;:{&quot;type&quot;:&quot;end_turn&quot;},&quot;usage&quot;:{&quot;input_tokens&quot;:0,&quot;output_tokens&quot;:0},&quot;model&quot;:&quot;fake&quot;,&quot;latency_ms&quot;:3003}
+6 Event 2026-12-31T16:56:12.76Z cause=1:1 {&quot;Greeted&quot;:&quot;demo-1798736097:2&quot;}
+7 OutputEmitted 2026-12-31T16:56:12.76Z cause=1:1 {&quot;name&quot;:&quot;ada&quot;,&quot;count&quot;:1,&quot;greeting&quot;:&quot;echo: Write a one-line greeting for ada.&quot;}</code></pre></figure>
+<p>You can follow the code in the journal. <code>handle</code> got the command (record 1) and asked for a call (2) with the event <code>Asked</code> (3). The result came back as an input (4, 5), and <code>handle</code> returned <code>Greeted</code> (6) and put out the greeting (7). The answer takes 3 seconds because <code>TRUSO_FAKE_LLM_DELAY_MS</code> is still set from the quickstart.</p>
+<p>Stop the node:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>kill <span class="tok-s">&quot;$STARTER_PID&quot;</span></code></pre></figure>
+<h2 id="use-a-real-llm">Use a real LLM<a class="anchor" href="#use-a-real-llm" aria-label="Link to this section">#</a></h2>
+<p>The node chooses the LLM by variables when it starts. The code of the agent stays the same.</p>
+<div class="table-wrap"><table><thead><tr><th><code>TRUSO_LLM</code></th><th>Also needed</th></tr></thead><tbody><tr><td><code>fake</code> (default)</td><td>Nothing</td></tr><tr><td><code>anthropic</code></td><td><code>TRUSO_LLM_MODEL</code>, and the key in <code>ANTHROPIC_API_KEY</code></td></tr><tr><td><code>openai</code></td><td><code>TRUSO_LLM_MODEL</code> and <code>OPENAI_BASE_URL</code>, such as <code>https://api.openai.com/v1</code>; the key in <code>OPENAI_API_KEY</code>, if the server wants one</td></tr></tbody></table></div>
+<p>Keys are read from the environment only. The runs behind this page used the fake LLM, not a real one.</p>
+<p>After a crash or a takeover a pending LLM call may be made again, and more than once after several of them. Its answer is journaled and delivered to the agent once.</p>
+<h2 id="make-it-yours">Make it yours<a class="anchor" href="#make-it-yours" aria-label="Link to this section">#</a></h2>
+<p><code>examples/starter/README.md</code> says how to copy the directory out of the repository and which paths to change. Then change the state, the commands and events, and the two functions.</p>
+<p>To remove what the quickstart started, go back to <a href="quickstart.html#9-clean-up">its last step</a>.</p>
+<nav class="prev-next" aria-label="Pages"><a class="prev" href="quickstart.html"><span>Previous</span>Quickstart</a><a class="next" href="deploy.html"><span>Next</span>Deploy</a></nav>
+</article>
+<aside class="doc-toc"><p>On this page</p><ul><li><a href="#state">State</a></li><li><a href="#commands-and-events">Commands and events</a></li><li><a href="#handle-decides"><code>handle</code> decides</a></li><li><a href="#apply-changes-the-state"><code>apply</code> changes the state</a></li><li><a href="#test-it">Test it</a></li><li><a href="#run-it">Run it</a></li><li><a href="#use-a-real-llm">Use a real LLM</a></li><li><a href="#make-it-yours">Make it yours</a></li></ul></aside>
+</div>
+</main>
+<footer class="foot">
+  <p>Truso is open source under Apache-2.0, and pre-release: nothing is published to a package registry yet.</p>
+  <p><a href="../docs/quickstart.html">Quickstart</a><a href="../docs/deploy.html">Deploy</a><a href="../benchmarks.html">Benchmarks</a><a href="https://github.com/softberries/truso">Source</a></p>
+  <p class="name">Named after a Viking-age trading post near today's Elbląg. A Softberries project.</p>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>

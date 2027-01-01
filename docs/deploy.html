@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploy - Truso</title>
+<meta name="description" content="Run your node and the gateway with Docker Compose or on Kubernetes, and what to know before you do.">
+<meta name="color-scheme" content="light dark">
+<script>(function(){try{var t=localStorage.getItem('truso-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}})()</script>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
+</head>
+<body class="">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <a class="brand" href="../index.html"><img src="../assets/mark.svg" alt="" width="26" height="26">Truso</a>
+  <nav aria-label="Main"><a href="../docs/quickstart.html" aria-current="page">Docs</a><a href="../features.html">Features</a><a href="../examples.html">Examples</a><a href="../benchmarks.html">Benchmarks</a><a href="../blog/index.html">Blog</a><a href="https://github.com/softberries/truso">GitHub</a></nav>
+  <button type="button" class="theme" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 2.75a7.25 7.25 0 0 0 0 14.5z" fill="currentColor"/></svg>
+  </button>
+</header>
+<main id="main">
+<div class="doc">
+<aside class="doc-side"><p>Docs</p><ul><li><a href="quickstart.html">Quickstart</a></li><li><a href="first-agent.html">Your first agent</a></li><li><a href="deploy.html" aria-current="page">Deploy</a></li></ul></aside>
+<article class="prose">
+<h1>Deploy</h1>
+<p class="lede">Run your node and the gateway with Docker Compose or on Kubernetes, and what to know before you do.</p>
+<p>A Truso deployment has three parts:</p>
+<ul><li><strong>Storage.</strong> Kafka or PostgreSQL. It holds the journal, which is the source of truth, and decides which node owns which partition.</li><li><strong>Nodes.</strong> Your own binary: a Rust program that registers your agents and runs them, as <code>examples/starter</code> does. There is no generic node to download. Each node keeps a local copy of its partitions' state in a state directory.</li><li><strong>The gateway.</strong> <code>truso gateway</code>, an HTTP API for sending commands and reading outputs. It is optional: a program can also write to the storage directly, as <code>truso send</code> does.</li></ul>
+<p>The repository has files for three ways to run them. Each has a test that kills a node and checks that every command still gets exactly one output.</p>
+<div class="table-wrap"><table><thead><tr><th>Way</th><th>Files</th><th>Tested with</th></tr></thead><tbody><tr><td>An image of your node</td><td><code>deploy/Dockerfile</code></td><td>Built and run by both tests below</td></tr><tr><td>Docker Compose: storage, two nodes, the gateway</td><td><code>deploy/compose/</code></td><td><code>deploy/compose/test.sh</code>, Kafka and PostgreSQL</td></tr><tr><td>Kubernetes: a Helm chart for nodes and the gateway</td><td><code>deploy/helm/truso/</code></td><td><code>deploy/helm/test.sh</code> on a local kind cluster (Kubernetes 1.35, one machine), Kafka and PostgreSQL</td></tr></tbody></table></div>
+<p>The README in each directory has the steps and the list of what was run, what was only read in the code, and what was not tried. This page is the part they share.</p>
+<h2 id="the-image">The image<a class="anchor" href="#the-image" aria-label="Link to this section">#</a></h2>
+<p>From the root of the repository:</p>
+<figure class="code code-source"><div class="code-head"><span>Shell</span><button type="button" class="copy">Copy</button></div><pre><code>docker build -f deploy/Dockerfile --build-arg PACKAGE=starter --build-arg BIN=starter-node -t truso-deploy/starter:latest .</code></pre></figure>
+<p><code>PACKAGE</code> and <code>BIN</code> name your node's package and binary in the workspace. The image holds that binary and the <code>truso</code> CLI, and runs as uid 10001. Nothing is published to a registry: you build the image and push it where your cluster can pull it.</p>
+<h2 id="what-is-safe-to-lose">What is safe to lose<a class="anchor" href="#what-is-safe-to-lose" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>What</th><th>If it is lost</th></tr></thead><tbody><tr><td>A node process or its machine</td><td>Another node takes over its partitions after the liveness timeout and goes on.</td></tr><tr><td>A node's state directory</td><td>Nothing but time. With the directory, a restarted node resumes from it and replays only the newer journal records. Without it, it rebuilds from the last snapshots, if there are any, and the journal.</td></tr><tr><td>The gateway</td><td>Nothing is lost; callers cannot send or read until it is back. It keeps no state.</td></tr><tr><td>The storage</td><td>Everything. Back it up and replicate it as you would any database or Kafka cluster.</td></tr></tbody></table></div>
+<h2 id="how-long-a-takeover-takes">How long a takeover takes<a class="anchor" href="#how-long-a-takeover-takes" aria-label="Link to this section">#</a></h2>
+<p>A node that is killed is noticed only once it has been silent for the liveness timeout: 45 s on Kafka (the consumer group's session timeout, librdkafka's default) and 10 s on PostgreSQL by default. <code>TRUSO_LIVENESS_TIMEOUT_MS</code> sets it. A lower value takes over sooner and also takes a slow node for a dead one sooner; Kafka brokers refuse less than 6000 unless their <code>group.min.session.timeout.ms</code> is changed.</p>
+<p>Measured:</p>
+<ul><li>With the defaults, one node killed and restarted in place, with a journal of 100 000 records and its state directory kept: 45.4 s on Kafka and 10.3 s on PostgreSQL from the kill to the first output (medians of 5 runs, [<code>benches/results/2026-12-31-m3max.md</code>](https://github.com/softberries/truso/blob/main/benches/results/2026-12-31-m3max.md)). Nearly all of it is the timeout.</li><li>With 6000 ms and a second node taking over, in the tests of the Compose stack and the chart: the last of 40 outputs was there 7 to 14 s after the kill, over all runs of both tests. That includes a 2 s delay of the fake LLM.</li></ul>
+<p>A node that is stopped with SIGTERM (a rollout, a drain, <code>docker stop</code>) leaves by itself, and nothing waits for the timeout. The chart's README says when that takes longer.</p>
+<h2 id="what-a-crash-can-repeat">What a crash can repeat<a class="anchor" href="#what-a-crash-can-repeat" aria-label="Link to this section">#</a></h2>
+<ul><li><strong>A command</strong> is applied once. The tests check each of 40 commands for exactly one output.</li><li><strong>An LLM call</strong> that was pending at the crash may be made again (more than once after several crashes or takeovers). Its answer is journaled and delivered once.</li><li><strong>A tool call</strong> follows the semantics its tool declares, one of three (<code>Semantics</code> in <code>crates/truso-effects/src/tool.rs</code>): <code>Idempotent</code>, a failed call is retried with the same idempotency key; <code>AtMostOnce</code>, a call never runs twice, and one with no recorded outcome is reported to the agent as unknown; <code>Queryable</code>, the tool is asked whether the call took effect, and a call that did not is run again.</li></ul>
+<h2 id="security">Security<a class="anchor" href="#security" aria-label="Link to this section">#</a></h2>
+<ul><li><strong>Tokens.</strong> The gateway reads a file of token hashes; <code>truso gateway token</code> prints a token once and stores nothing. A token has roles and agent types it may use.</li><li><strong>The PostgreSQL URL</strong> carries a password. It is passed in a variable (<code>TRUSO_POSTGRES_URL</code>), from an env file in Compose and from a Secret in the chart, and never on a command line.</li><li><strong>LLM keys</strong> are read from the environment by your node. Give them to the nodes only: <code>node.env</code> in Compose, a Secret through <code>node.envFrom</code> in the chart. The chart refuses a plain <code>value</code> for a variable whose name ends in <code>_KEY</code>, <code>_TOKEN</code> or <code>_PASSWORD</code>; it cannot know a secret by any other name.</li><li><strong>The gateway</strong> is published on 127.0.0.1 in the Compose stack and as a ClusterIP Service in the chart. Put TLS and your own ingress in front of it; neither is included.</li></ul>
+<h2 id="limits-today">Limits today<a class="anchor" href="#limits-today" aria-label="Link to this section">#</a></h2>
+<ul><li><strong>Kafka is plaintext only.</strong> The settings Truso reads from the environment have no TLS and no SASL. It cannot connect to a cluster that requires either, which includes Amazon MSK with TLS or IAM and Confluent Cloud.</li><li><strong>PostgreSQL 17 or later</strong>, and TLS to it is supported by the driver but was not run in these tests. A server whose certificate comes from a private authority needs that authority's certificate mounted and named in the URL; the chart's README says how, and that this was rendered, not run.</li><li><strong>A Kafka cluster with exactly two brokers</strong> cannot work, by the code; this was not run. Topics are created with one replica when there is one broker and three otherwise.</li><li><strong>The chart needs Kubernetes 1.34 or later.</strong> Its rollout guard, which stops an upgrade at the first node that cannot start, did nothing on 1.33: after an upgrade to an unreachable storage the second node was replaced 2 s after the first, and none was left. It held on 1.34 (run with Kafka only) and on 1.35.</li><li><strong>Nodes have no health endpoint</strong>, and the node of <code>examples/starter</code> serves no metrics; the node of <code>examples/dispute-agent</code> shows how to serve them. Kubernetes restarts a node that exits but does not notice one that hangs; the storage does, and gives its partitions to another node.</li><li><strong>Not tried:</strong> a Linux host or an amd64 image (every run was on macOS arm64 with Docker Desktop), an image pulled from a registry, several machines, a real storage class, several gateways, autoscaling, a reboot of the Compose host.</li><li><strong>Port 8080</strong> is the default of the Compose stack's gateway and also the port of the quickstart's step 7. Stop the quickstart's processes first, or set <code>TRUSO_GATEWAY_PORT</code> in <code>.env</code>.</li></ul>
+<nav class="prev-next" aria-label="Pages"><a class="prev" href="first-agent.html"><span>Previous</span>Your first agent</a></nav>
+</article>
+<aside class="doc-toc"><p>On this page</p><ul><li><a href="#the-image">The image</a></li><li><a href="#what-is-safe-to-lose">What is safe to lose</a></li><li><a href="#how-long-a-takeover-takes">How long a takeover takes</a></li><li><a href="#what-a-crash-can-repeat">What a crash can repeat</a></li><li><a href="#security">Security</a></li><li><a href="#limits-today">Limits today</a></li></ul></aside>
+</div>
+</main>
+<footer class="foot">
+  <p>Truso is open source under Apache-2.0, and pre-release: nothing is published to a package registry yet.</p>
+  <p><a href="../docs/quickstart.html">Quickstart</a><a href="../docs/deploy.html">Deploy</a><a href="../benchmarks.html">Benchmarks</a><a href="https://github.com/softberries/truso">Source</a></p>
+  <p class="name">Named after a Viking-age trading post near today's Elbląg. A Softberries project.</p>
+</footer>
+<script src="../assets/site.js"></script>
+</body>
+</html>
